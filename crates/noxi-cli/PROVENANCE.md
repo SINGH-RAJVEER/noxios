@@ -1,4 +1,4 @@
-# noxi-cli provenance
+# noxi provenance
 
 The `noxi` command is project-owned source at https://github.com/SINGH-RAJVEER/nix-rs under `crates/noxi-cli/`, prepared for preview release `0.1.1`. Its own command parsing, file loading, and evaluation/output driver are GPL-3.0-only (Apache-2.0 before 2026-11-26), with text in [LICENSE](LICENSE). This package bundles no imported Snix module tree or copied Nix fixture suite.
 

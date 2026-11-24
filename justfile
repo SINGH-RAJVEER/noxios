@@ -55,7 +55,7 @@ test-fast results="target/compat-results/fast":
 # Store tier: reference comparisons in isolated diverted stores, including the functional scripts under both engines and the evaluation comparison.
 test-store results="target/compat-results/store": reference
 	cargo build -p noxi-commands --bins
-	cargo build -p noxi-cli --bin noxi
+	cargo build -p noxi --bin noxi
 	cargo build -p noxi-compat-tests --bin differential-eval
 	NOXI_REFERENCE_BIN="{{justfile_directory()}}/target/nix-reference/bin" NOXI_TEST_BUSYBOX="{{justfile_directory()}}/target/test-busybox" \
 		{{compat-results}} run --tier store --dir "{{results}}" -- bash -c 'status=0; cargo nextest run --workspace --all-features --profile store --no-fail-fast || status=$?; target/debug/differential-eval target/nix-reference/bin/nix-instantiate target/debug/noxi "$NOXI_RESULTS_DIR/differential-eval-report.json" || status=$?; exit $status'
@@ -98,14 +98,14 @@ harness-archive archive="target/compat-results/harness.tar.zst":
 licenses:
 	cargo deny check licenses
 
-# Regenerate THIRD_PARTY.md for the packaged executables from noxi-cli's locked dependency graph, which contains noxi-commands and noxi-daemon, then append the LGPL-2.1 text of the bundled CppNix files, which cargo-about does not see.
+# Regenerate THIRD_PARTY.md for the packaged executables from the noxi crate's locked dependency graph, which contains noxi-commands and noxi-daemon, then append the LGPL-2.1 text of the bundled CppNix files, which cargo-about does not see.
 third-party:
 	cargo about generate --locked --offline --fail -m crates/noxi-cli/Cargo.toml -c about.toml third-party.hbs -o THIRD_PARTY.md
 	{ printf '\n## GNU Lesser General Public License 2.1 (bundled CppNix files)\n\nThe CppNix files listed under Bundled upstream sources are licensed LGPL-2.1-or-later; the text below is the LGPL-2.1 from the reference revision.\n\n~~~text\n'; cat crates/noxi/eval/COPYING; printf '~~~\n'; } >> THIRD_PARTY.md
 
 # Compare the preview evaluator with an explicitly selected CppNix executable.
 eval-compare reference report="/tmp/noxi-eval-comparison.json":
-	cargo build -p noxi-cli --bin noxi
+	cargo build -p noxi --bin noxi
 	cargo build -p noxi-compat-tests --bin differential-eval
 	target/debug/differential-eval "{{reference}}" target/debug/noxi "{{report}}"
 
@@ -127,7 +127,7 @@ reference:
 
 # Build portable release executables before collecting timings.
 bench-build:
-	cargo build --release -p noxi-cli -p noxi-commands -p noxi-daemon
+	cargo build --release -p noxi -p noxi-commands -p noxi-daemon
 
 # Validate benchmark oracles, process accounting, and timeout cleanup.
 bench-test:

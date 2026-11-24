@@ -14,7 +14,7 @@ let
 		cargo = toolchain;
 		rustc = toolchain;
 	};
-	members = [ "noxi-cli" ] ++ lib.optionals replacement [ "noxi-commands" "noxi-daemon" ];
+	members = [ "noxi" ] ++ lib.optionals replacement [ "noxi-commands" "noxi-daemon" ];
 	flags = lib.concatMap (member: [ "-p" member ]) members;
 	# The executables CppNix 2.35.2 installs that noxi does not implement,
 	# each installed as an explicit exit-127 placeholder. Every reference
