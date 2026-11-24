@@ -1,9 +1,9 @@
-# noxi-cli
+# noxi
 
-The `noxi` native command for the noxi engine. Release `0.0.1` is an incomplete preview that evaluates pure Nix expressions. APIs and command behavior may change.
+The `noxi` native command for the noxi engine. Release `0.0.5` is an incomplete preview that evaluates pure Nix expressions. APIs and command behavior may change.
 
 ```sh
-cargo install noxi-cli --version 0.0.1 --root "$HOME/.local/noxi-preview"
+cargo install noxi --version 0.0.5 --root "$HOME/.local/noxi-preview"
 "$HOME/.local/noxi-preview/bin/noxi" eval --expr '1 + 2'
 "$HOME/.local/noxi-preview/bin/noxi" eval --file ./example.nix
 "$HOME/.local/noxi-preview/bin/noxi" --version

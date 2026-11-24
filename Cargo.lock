@@ -1439,6 +1439,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "noxi"
+version = "0.0.5"
+dependencies = [
+ "noxi-eval",
+ "noxi-events",
+ "noxi-system",
+ "noxi-test-support",
+ "tempfile",
+]
+
+[[package]]
 name = "noxi-build"
 version = "0.0.4"
 dependencies = [
@@ -1456,17 +1467,6 @@ dependencies = [
  "tempfile",
  "thiserror",
  "tracing",
-]
-
-[[package]]
-name = "noxi-cli"
-version = "0.0.5"
-dependencies = [
- "noxi-eval",
- "noxi-events",
- "noxi-system",
- "noxi-test-support",
- "tempfile",
 ]
 
 [[package]]
@@ -1766,7 +1766,7 @@ dependencies = [
 
 [[package]]
 name = "noxi-system"
-version = "0.0.4"
+version = "0.0.5"
 dependencies = [
  "libc",
  "noxi-commands",

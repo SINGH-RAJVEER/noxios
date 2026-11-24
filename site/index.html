@@ -3,8 +3,8 @@
 <head>
 	<meta charset="utf-8">
 	<meta name="viewport" content="width=device-width, initial-scale=1">
-	<title>noxi OS</title>
-	<meta name="description" content="noxi OS is a NixOS-derived operating system built on noxi, a Rust Nix engine qualified byte for byte against CppNix 2.35.2, with one operation layer behind its CLI, TUI and NixBox GUI.">
+	<title>NoxiOS</title>
+	<meta name="description" content="NoxiOS is a NixOS-derived operating system built on noxi, a Rust Nix engine qualified byte for byte against CppNix 2.35.2, with one operation layer behind its CLI, TUI and NixBox GUI.">
 	<link rel="icon" href="/favicon.svg" type="image/svg+xml">
 	<meta name="theme-color" content="#07080b">
 	<link rel="preconnect" href="https://fonts.googleapis.com">
@@ -822,12 +822,12 @@
 
 	<header>
 		<div class="wrap nav">
-			<a class="brand" href="#top" aria-label="noxi OS home">
+			<a class="brand" href="#top" aria-label="NoxiOS home">
 				<svg viewBox="0 0 24 24" fill="none" aria-hidden="true">
 					<path d="M12 2.5a9.5 9.5 0 1 0 9.2 11.9A7.5 7.5 0 0 1 12 2.5Z" stroke="currentColor" stroke-width="1.4"/>
 					<circle cx="17.5" cy="5.5" r="1.2" fill="currentColor"/>
 				</svg>
-				noxi <em style="font-style:italic;color:var(--fg-muted)">OS</em>
+				Noxi<em style="font-style:italic;color:var(--fg-muted)">OS</em>
 			</a>
 			<nav class="nav-links">
 				<a href="#system">System</a>
@@ -851,14 +851,14 @@
 				<div class="reveal">
 					<span class="eyebrow">A declarative operating system</span>
 					<h1>Describe the machine.<br>Build it exactly.<br><em>Return any time.</em></h1>
-					<p class="lede">noxi OS is a NixOS-derived system designed to evaluate, build, activate and roll back itself with noxi, a Rust Nix engine checked byte for byte against CppNix. One configuration drives the CLI, the TUI and the NixBox desktop app, from a single laptop to a fleet.</p>
+					<p class="lede">NoxiOS is a NixOS-derived system designed to evaluate, build, activate and roll back itself with noxi, a Rust Nix engine checked byte for byte against CppNix. One configuration drives the CLI, the TUI and the NixBox desktop app, from a single laptop to a fleet.</p>
 					<div class="cta">
 						<a class="btn primary" href="#system">Explore the system</a>
 						<a class="btn" href="#engine">See the evidence</a>
 					</div>
 					<div class="install">
 						<span class="prompt">$</span>
-						<code id="installCmd">cargo install --path crates/noxi-cli --locked</code>
+						<code id="installCmd">cargo install noxi</code>
 						<button class="copy" data-copy="installCmd">Copy</button>
 					</div>
 				</div>
@@ -952,7 +952,7 @@
 						<span class="eyebrow">Live</span>
 						<h2>Watch the system <em>think.</em></h2>
 					</div>
-					<p>Interactive sketches of how noxi OS behaves. The store path below is computed for real; the rest illustrate specified behavior.</p>
+					<p>Interactive sketches of how NoxiOS behaves. The store path below is computed for real; the rest illustrate specified behavior.</p>
 				</div>
 				<div class="bento">
 					<div class="cell span-6 reveal">
@@ -1075,7 +1075,7 @@
 						<span class="eyebrow">The engine underneath</span>
 						<h2>Compatible is a <em>measurement,</em><br>not a promise.</h2>
 					</div>
-					<p>noxi OS stands on an engine that must first replace CppNix 2.35.2 on existing systems. Evaluator output, derivation bytes, NAR archives, store schemas, protocol exchanges and real NixOS rebuilds are compared on the same inputs. Failures and unrun cases stay on the page.</p>
+					<p>NoxiOS stands on an engine that must first replace CppNix 2.35.2 on existing systems. Evaluator output, derivation bytes, NAR archives, store schemas, protocol exchanges and real NixOS rebuilds are compared on the same inputs. Failures and unrun cases stay on the page.</p>
 				</div>
 				<div class="bento" style="margin-bottom:56px">
 					<div class="cell span-3 reveal">
@@ -1138,7 +1138,7 @@
 						<span class="eyebrow">Direction</span>
 						<h2>Engine first.<br><em>Then the whole system.</em></h2>
 					</div>
-					<p>An image that merely boots with noxi installed is not the goal. noxi OS is done when an installed machine can evaluate, build, activate, reboot into and roll back its own generations. New behavior stays additive throughout.</p>
+					<p>An image that merely boots with noxi installed is not the goal. NoxiOS is done when an installed machine can evaluate, build, activate, reboot into and roll back its own generations. New behavior stays additive throughout.</p>
 				</div>
 				<div class="road reveal">
 					<div class="stop now">
@@ -1150,7 +1150,7 @@
 					<div class="stop">
 						<div class="node"></div>
 						<span class="k">Next</span>
-						<h4>noxi OS</h4>
+						<h4>NoxiOS</h4>
 						<p>Installer, Secure Boot choice, and a system that rebuilds and maintains itself with the qualified engine.</p>
 					</div>
 					<div class="stop">
@@ -1183,7 +1183,7 @@
 
 	<footer>
 		<div class="wrap foot">
-			<span>noxi OS, Apache-2.0. Engine reference target CppNix 2.35.2, x86_64-linux.</span>
+			<span>NoxiOS, Apache-2.0. Engine reference target CppNix 2.35.2, x86_64-linux.</span>
 			<span><a href="https://github.com/SINGH-RAJVEER/nix-rs">Source</a> &nbsp;/&nbsp; <a href="#system">System</a> &nbsp;/&nbsp; <a href="#engine">Engine</a> &nbsp;/&nbsp; <a href="#roadmap">Roadmap</a></span>
 		</div>
 	</footer>
@@ -1587,7 +1587,7 @@
 				["NixOS activation", "pass", 0, "Disposable VM rounds: build, test, switch, boot, reboot, rollback, install and return to CppNix."],
 				["NixOS and Home Manager evaluation", "part", 0, "Derivation paths match through eval-config.nix; flake entry points still unrun."],
 				["C and C++ libraries", "unrun", 0, "Consumer inventory, headers and unchanged-binary interoperability are pending."],
-				["Installed OS lifecycle", "unrun", 0, "Install, self-update, reboot and recovery on noxi OS."],
+				["Installed OS lifecycle", "unrun", 0, "Install, self-update, reboot and recovery on NoxiOS."],
 				["NixBox TUI and GUI parity", "unrun", 0, "Shared operations, preview and apply, accessibility, headless fallback."],
 				["NixBox engine integration", "unrun", 0, "Locked-revision resolution, evaluated candidate plans, direct realization and declarative persistence."],
 				["OS-native CLI diagnostics", "unrun", 0, "Structured rebuild events, concise errors, raw-log retrieval, JSON, TTY and CI modes."],
