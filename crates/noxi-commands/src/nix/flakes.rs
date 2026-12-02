@@ -110,6 +110,15 @@ mod operations {
 		let _ = &state;
 		super::super::repl::type_builtin(co, value).await
 	}
+	#[builtin("repl_edit")]
+	async fn builtin_repl_edit(
+		state: Rc<State>,
+		co: GenCo,
+		#[lazy] value: Value,
+	) -> Result<Value, ErrorKind> {
+		let _ = &state;
+		super::super::repl::edit_target_builtin(co, value).await
+	}
 	#[builtin("repl_names")]
 	async fn builtin_repl_names(
 		state: Rc<State>,
@@ -1132,6 +1141,7 @@ fn adapter_frame(hint: &str) -> bool {
 		"while calling the 'eval_print' builtin",
 		"while calling the 'repl_type' builtin",
 		"while calling the 'repl_names' builtin",
+		"while calling the 'repl_edit' builtin",
 		"while calling the 'flake_select' builtin",
 	]
 	.contains(&hint)

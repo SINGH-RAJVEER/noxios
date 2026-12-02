@@ -202,6 +202,12 @@ impl Lambda {
 		&mut self.chunk
 	}
 
+	/// Where the function starts, CppNix's `ExprLambda::pos`; `None` for
+	/// thunks.
+	pub fn span(&self) -> Option<Span> {
+		self.span
+	}
+
 	/// For a function taking an attribute set pattern, whether the pattern
 	/// accepts extra attributes (`...`); `None` for a plain `name: ...`.
 	pub fn formals_ellipsis(&self) -> Option<bool> {

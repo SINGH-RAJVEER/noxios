@@ -118,6 +118,77 @@ fn repl_rejects_a_non_flake_startup_installable() {
 }
 
 #[test]
+fn repl_edit_opens_sources_like_the_reference() {
+	// `repl.sh` runs `:e derivation` and `:e <nix/fetchurl.nix>` with
+	// `EDITOR=cat`; built-in sources are shown from read-only copies.
+	let cat = std::env::split_paths(&std::env::var_os("PATH").unwrap())
+		.map(|dir| dir.join("cat"))
+		.find(|path| path.is_file())
+		.expect("cat on PATH");
+	let work = noxi_test_support::tempdir().unwrap();
+	fs::write(work.path().join("x.nix"), "{ a = 1; f = x: x; }\n").unwrap();
+	let input = concat!(
+		":e derivation\n",
+		":e <nix/fetchurl.nix>\n",
+		":e x: x\n",
+		":e map\n",
+		":e \"rel\"\n",
+		":e {}\n",
+		":e { meta.position = 3; }\n",
+		":e { meta.position = \"rel:3\"; }\n",
+		":e { meta.position = \"/x:abc\"; }\n",
+		":l ./x.nix\n",
+		":e f\n",
+		":e ./x.nix\n",
+		"a\n",
+	);
+	let edit = |bin: &Path| {
+		let root = noxi_test_support::tempdir().unwrap();
+		let mut child = Command::new(bin)
+			.env_clear()
+			.env("HOME", root.path())
+			.env("NIX_CONF_DIR", root.path())
+			.env("NIX_USER_CONF_FILES", "")
+			.env("NIX_CONFIG", "substituters =\nbuild-users-group =\n")
+			.env("EDITOR", &cat)
+			.current_dir(work.path())
+			.args([
+				"--extra-experimental-features",
+				"nix-command flakes",
+				"--store",
+				&format!("local?root={}", root.path().display()),
+				"repl",
+			])
+			.stdin(Stdio::piped())
+			.stdout(Stdio::piped())
+			.stderr(Stdio::piped())
+			.spawn()
+			.unwrap();
+		child
+			.stdin
+			.take()
+			.unwrap()
+			.write_all(input.as_bytes())
+			.unwrap();
+		child.wait_with_output().unwrap()
+	};
+	let expected = edit(&reference());
+	let actual = edit(Path::new(env!("CARGO_BIN_EXE_nix")));
+	let shown = String::from_utf8_lossy(&expected.stdout);
+	assert!(shown.contains("derivationStrict"), "{shown}");
+	assert!(shown.contains("builtin:fetchurl"), "{shown}");
+	assert_eq!(actual.status.code(), expected.status.code());
+	assert_eq!(
+		String::from_utf8_lossy(&actual.stdout),
+		String::from_utf8_lossy(&expected.stdout)
+	);
+	assert_eq!(
+		String::from_utf8_lossy(&actual.stderr),
+		String::from_utf8_lossy(&expected.stderr)
+	);
+}
+
+#[test]
 fn nar_pack_list_cat_and_key_conversion() {
 	let d = noxi_test_support::tempdir().unwrap();
 	let tree = d.path().join("tree");

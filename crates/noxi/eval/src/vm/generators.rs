@@ -1366,7 +1366,9 @@ pub async fn request_print(co: &GenCo, value: Value, options: PrintOptions) -> N
 	}
 }
 
-pub(crate) async fn request_span_pos(co: &GenCo, span: Span) -> Value {
+/// The `file`, `line` and `column` of a span as `unsafeGetAttrPos` returns
+/// them, or `null` for a span in an unnamed source.
+pub async fn request_span_pos(co: &GenCo, span: Span) -> Value {
 	match co.yield_(VMRequest::GetSpanPos(span)).await {
 		VMResponse::GetSpanPos(span) => span,
 		msg => panic!("noxi bug: VM responded with incorrect generator message: {msg}"),

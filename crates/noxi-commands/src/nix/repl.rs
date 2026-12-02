@@ -15,7 +15,7 @@ use std::process::ExitCode;
 
 use bstr::ByteSlice;
 use noxi_eval::{
-	CatchableErrorKind, ErrorKind, NixAttrs, PrintOptions, Value,
+	AddContext, CatchableErrorKind, CoercionKind, ErrorKind, NixAttrs, PrintOptions, Value,
 	generators::{self, GenCo},
 };
 
@@ -393,6 +393,190 @@ pub async fn type_builtin(co: GenCo, value: Value) -> Result<Value, ErrorKind> {
 	Ok(Value::from(text))
 }
 
+/// The file and line `:edit` opens for a value, as `{ file; line; }`, or
+/// `{ error; }` for a function without a file and `{ missing = true; }` for
+/// a package without `meta.position`.
+pub async fn edit_target_builtin(co: GenCo, value: Value) -> Result<Value, ErrorKind> {
+	fn target(file: String, line: i64) -> Value {
+		Value::attrs(NixAttrs::from_iter([
+			("file", Value::from(file)),
+			("line", Value::Integer(line)),
+		]))
+	}
+	/// `coerceToPath`, with `frame` as its error context.
+	async fn coerce_path(
+		co: &GenCo,
+		value: Value,
+		frame: &'static str,
+	) -> Result<Result<String, Value>, ErrorKind> {
+		let text = match value {
+			Value::Path(p) => return Ok(Ok(p.to_string_lossy().into_owned())),
+			value => match generators::request_string_coerce_in(
+				co,
+				value,
+				CoercionKind {
+					strong: false,
+					import_paths: false,
+				},
+				Some(frame),
+			)
+			.await
+			{
+				Ok(s) => s.to_str_lossy().into_owned(),
+				Err(caught) => return Ok(Err(Value::Catchable(Box::new(caught)))),
+			},
+		};
+		if text.starts_with('/') {
+			Ok(Ok(text))
+		} else {
+			Err(ErrorKind::NotAnAbsolutePath(text.into()).trace(None, frame))
+		}
+	}
+	let value = generators::request_force(&co, value).await;
+	match value {
+		Value::Catchable(_) => Ok(value),
+		Value::Path(_) | Value::String(_) => Ok(
+			match coerce_path(&co, value, "while evaluating the filename to edit").await? {
+				Ok(file) => target(file, 0),
+				Err(caught) => caught,
+			},
+		),
+		Value::Closure(closure) => {
+			let span = closure.lambda().span();
+			match span {
+				Some(span) => match generators::request_span_pos(&co, span).await {
+					Value::Attrs(pos) => {
+						let file = pos.select("file").map(Session::text).unwrap_or_default();
+						let line = match pos.select("line") {
+							Some(Value::Integer(line)) => *line,
+							_ => 0,
+						};
+						Ok(target(file, line))
+					}
+					_ => {
+						let shown = generators::request_position(&co, span).await;
+						Ok(Value::attrs(NixAttrs::from_iter([(
+							"error",
+							Value::from(format!(
+								"'{}' cannot be shown in an editor",
+								shown.to_str_lossy()
+							)),
+						)])))
+					}
+				},
+				None => Ok(Value::attrs(NixAttrs::from_iter([(
+					"error",
+					Value::from("'«none»:0' cannot be shown in an editor"),
+				)]))),
+			}
+		}
+		// `findPackageFilename`: `meta.position` as `<file>:<line>`; a failed
+		// lookup reports the package as having no position.
+		value => {
+			let missing = || Value::attrs(NixAttrs::from_iter([("missing", Value::Bool(true))]));
+			let Value::Attrs(attrs) = value else {
+				return Ok(missing());
+			};
+			let Some(meta) = attrs.select("meta") else {
+				return Ok(missing());
+			};
+			let Value::Attrs(meta) = generators::request_force(&co, meta.clone()).await else {
+				return Ok(missing());
+			};
+			let Some(position) = meta.select("position") else {
+				return Ok(missing());
+			};
+			let position = generators::request_force(&co, position.clone()).await;
+			if position.is_catchable() {
+				return Ok(missing());
+			}
+			let text = match coerce_path(
+				&co,
+				position,
+				"while evaluating the 'meta.position' attribute of a derivation",
+			)
+			.await?
+			{
+				Ok(text) => text,
+				Err(caught) => return Ok(caught),
+			};
+			let parsed = text
+				.rsplit_once(':')
+				.and_then(|(file, line)| Some((file, line.parse::<u32>().ok()?)));
+			Ok(match parsed {
+				Some((file, line)) => target(file.to_owned(), line.into()),
+				None => Value::attrs(NixAttrs::from_iter([(
+					"error",
+					Value::from(format!("cannot parse 'meta.position' attribute '{text}'")),
+				)])),
+			})
+		}
+	}
+}
+
+/// Run `$EDITOR` on `file` as `editorFor` and `runProgram2` do; a file
+/// without a physical path is opened as a read-only temporary copy. Returns
+/// whether a physical file was opened, after which the REPL reloads.
+fn open_in_editor(file: &str, line: i64) -> Result<bool, String> {
+	let editor = std::env::var("EDITOR")
+		.ok()
+		.filter(|e| !e.is_empty())
+		.unwrap_or_else(|| "cat".into());
+	let mut args: Vec<String> = editor
+		.split([' ', '\t', '\n', '\r'])
+		.filter(|s| !s.is_empty())
+		.map(str::to_owned)
+		.collect();
+	if line > 0
+		&& ["emacs", "nano", "vim", "kak"]
+			.iter()
+			.any(|e| editor.contains(e))
+	{
+		args.push(format!("+{line}"));
+	}
+	if args.is_empty() {
+		return Err("no editor given in EDITOR".into());
+	}
+	// CppNix serves these from in-memory accessors.
+	let contents = if let Some(name) = file.strip_prefix("«nix-internal»/") {
+		(name == "derivation-internal.nix").then(noxi_glue::derivation_source)
+	} else {
+		noxi_glue::store::corepkg_source(Path::new(file))
+	};
+	let copy = match contents {
+		Some(contents) => {
+			let dir = tempfile::Builder::new()
+				.prefix("nix-edit")
+				.tempdir()
+				.map_err(|e| e.to_string())?;
+			let base = Path::new(file)
+				.file_name()
+				.map(|n| n.to_owned())
+				.unwrap_or_else(|| "nix-edit".into());
+			let path = dir.path().join(base);
+			std::fs::write(&path, contents).map_err(|e| e.to_string())?;
+			std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o400))
+				.map_err(|e| e.to_string())?;
+			Some((dir, path))
+		}
+		None => None,
+	};
+	let program = args.remove(0);
+	let target = copy
+		.as_ref()
+		.map_or_else(|| Path::new(file).to_owned(), |(_, path)| path.clone());
+	let _ = std::io::stdout().flush();
+	// `runProgram2`'s status is not checked.
+	if let Err(e) = std::process::Command::new(&program)
+		.args(&args)
+		.arg(&target)
+		.status()
+	{
+		return Err(format!("executing '{program}': {e}"));
+	}
+	Ok(copy.is_none())
+}
+
 /// The names of a set added to the scope, in lexicographic order.
 pub async fn names_builtin(co: GenCo, value: Value) -> Result<Value, ErrorKind> {
 	let value = generators::request_force(&co, value).await;
@@ -754,7 +938,37 @@ fn process(session: &mut Session, input: &str) -> Result<Line, Failure> {
 				print_error(&message);
 			}
 		}
-		":i" | ":sh" | ":u" | ":e" | ":edit" | ":doc" => {
+		":e" | ":edit" => {
+			let fragment = session.fragment(arg);
+			let Outcome::Value(Value::Attrs(target)) =
+				session.evaluate(&format!("__noxi_repl_edit {fragment}"))?
+			else {
+				return Ok(Line::Prompt);
+			};
+			if let Some(message) = target.select("error") {
+				print_error(&Session::text(message));
+			} else if target.select("missing").is_some() {
+				print_error(&format!(
+					"package '{arg}' has no source location information"
+				));
+			} else {
+				let file = target.select("file").map(Session::text).unwrap_or_default();
+				let line = match target.select("line") {
+					Some(Value::Integer(line)) => *line,
+					_ => 0,
+				};
+				match open_in_editor(&file, line) {
+					// Files may have changed: `resetFileCache` and
+					// `reloadFilesAndFlakes`.
+					Ok(true) => {
+						session.reload(false)?;
+					}
+					Ok(false) => {}
+					Err(message) => print_error(&message),
+				}
+			}
+		}
+		":i" | ":sh" | ":u" | ":doc" => {
 			print_error(&format!("the noxi repl does not support '{command}' yet"));
 		}
 		"" => {
