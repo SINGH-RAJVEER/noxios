@@ -116,6 +116,9 @@ fn store_state_log_and_conf_directories_follow_the_environment() {
 	let s = |items: &[&str]| items.iter().map(|s| s.to_string()).collect::<Vec<_>>();
 	let file = file.to_str().unwrap();
 	let payload = payload.to_str().unwrap();
+	// A store's `store` parameter overrides `NIX_STORE_DIR`, as in the
+	// upstream `nested-sandboxing` script's stores.
+	let chroot = format!("{}?store=/other-store", root.join("chroot").display());
 	let steps = vec![
 		s(&[
 			"nix-instantiate",
@@ -134,6 +137,7 @@ fn store_state_log_and_conf_directories_follow_the_environment() {
 		]),
 		s(&["nix-instantiate", file]),
 		s(&["nix-build", "--no-out-link", file]),
+		s(&["nix-build", "--dry-run", "--store", &chroot, file]),
 		s(&["nix", "store", "add-file", payload]),
 		s(&["nix", "path-info", "--json", "--json-format", "2", "--all"]),
 		s(&["nix-store", "--gc", "--print-dead"]),

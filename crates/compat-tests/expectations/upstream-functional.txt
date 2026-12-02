@@ -391,7 +391,7 @@ tests/functional/multiple-outputs.sh pass pass pass
 tests/functional/nar-access.nix support
 tests/functional/nar-access.sh pass pass pass
 tests/functional/nars.sh gap fail pass # main in nars.sh:99: --restore does not apply use-case-hack
-tests/functional/nested-sandboxing.sh gap fail pass # main in nested-sandboxing.sh:24:
+tests/functional/nested-sandboxing.sh pass pass pass
 tests/functional/nested-sandboxing/command.sh support
 tests/functional/nested-sandboxing/runner.nix support
 tests/functional/nix-build-examples.nix support
