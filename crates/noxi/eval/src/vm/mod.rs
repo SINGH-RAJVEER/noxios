@@ -432,6 +432,10 @@ pub(crate) enum BuiltinContexts {
 	/// CppNix, which adds such frames as an error passes, the value is
 	/// printed only when a trace needs the frame.
 	Printed(Vec<(&'static str, Value)>),
+
+	/// One frame without a position, repeated, as CppNix adds the same
+	/// frame at each level of a recursion an error passes.
+	Repeated(&'static str, usize),
 }
 
 /// The trace of frames that contribute none.
@@ -2146,6 +2150,9 @@ impl<IO> VM<'_, IO> {
 								.iter()
 								.map(|(prefix, value)| self.printed_context(prefix, value)),
 						),
+						Some(BuiltinContexts::Repeated(hint, count)) => {
+							traces.extend(std::iter::repeat_n(Trace::new(None, *hint), *count))
+						}
 					}
 					if let Some(path) = path {
 						traces.extend(path.borrow().iter().cloned());

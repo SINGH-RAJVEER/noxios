@@ -57,6 +57,44 @@ fn print_error(message: &str) {
 	}
 }
 
+/// `logger->cout(trim(renderMarkdownToTerminal(markdown)))`. The Markdown
+/// source is printed as it is, as CppNix prints it with
+/// `_NIX_TEST_RAW_MARKDOWN=1`; noxi has no terminal renderer.
+fn print_markdown(markdown: &str) {
+	println!("{}", markdown.trim_matches([' ', '\n', '\r', '\t']));
+}
+
+/// For `:doc E.a.b`, the code of the set `E.a` and an expression for the
+/// name `b`, as `evalExceptFinalSelect` splits a selection without a
+/// default.
+fn selection(code: &str) -> Option<(String, String)> {
+	use rnix::ast::{Attr, Expr};
+	use rowan::ast::AstNode;
+
+	let mut expr = rnix::Root::parse(code).ok().ok()?.expr()?;
+	while let Expr::Paren(paren) = expr {
+		expr = paren.expr()?;
+	}
+	let Expr::Select(select) = expr else {
+		return None;
+	};
+	if select.or_token().is_some() {
+		return None;
+	}
+	let attrs: Vec<Attr> = select.attrpath()?.attrs().collect();
+	let end = match attrs.as_slice() {
+		[.., before, _] => before.syntax().text_range().end(),
+		_ => select.expr()?.syntax().text_range().end(),
+	};
+	let set = code[select.syntax().text_range().start().into()..end.into()].to_owned();
+	let name = match attrs.last()? {
+		Attr::Ident(ident) => nix_string_literal(&ident.syntax().text().to_string()),
+		Attr::Str(name) => name.syntax().text().to_string(),
+		Attr::Dynamic(name) => format!("({})", name.expr()?.syntax().text()),
+	};
+	Some((set, name))
+}
+
 /// `isVarName`: printed without quotes.
 fn is_var_name(name: &str) -> bool {
 	let mut chars = name.chars();
@@ -412,6 +450,123 @@ pub async fn type_builtin(co: GenCo, value: Value) -> Result<Value, ErrorKind> {
 		_ => "a thunk".to_owned(),
 	};
 	Ok(Value::from(text))
+}
+
+/// A position as CppNix prints a `Pos`, or `None` for a missing one.
+fn shown_position(shown: NixString) -> Option<String> {
+	let shown = shown.to_str_lossy();
+	(shown != "«none»:0").then(|| shown.into_owned())
+}
+
+/// What `EvalState::getDoc` finds for a value.
+enum Doc {
+	Text(String),
+	/// CppNix documents its primops from its own sources, which noxi lacks.
+	Builtin,
+	None,
+}
+
+/// `EvalState::getDoc` for a forced value. A functor is applied to itself
+/// first, so the documentation of what it returns is shown.
+async fn get_doc(co: &GenCo, mut value: Value) -> Result<Result<Doc, Value>, ErrorKind> {
+	let mut levels = 0;
+	loop {
+		let functor = match &value {
+			Value::Closure(closure) => {
+				let lambda = closure.lambda();
+				let (pos, doc) = match lambda.span() {
+					Some(span) => (
+						shown_position(generators::request_position(co, span).await),
+						generators::request_doc_comment(co, span, true)
+							.await
+							.map(|doc| doc.to_str_lossy().into_owned())
+							.unwrap_or_default(),
+					),
+					None => (None, String::new()),
+				};
+				let mut text = String::new();
+				match lambda.name() {
+					None | Some("") => text.push_str("Function "),
+					Some(name) => {
+						text.push_str(&format!("Function `{name}`"));
+						text.push_str(if pos.is_some() { "\\\n  … " } else { "\\\n" });
+					}
+				}
+				if let Some(pos) = pos {
+					text.push_str(&format!("defined at {pos}"));
+				}
+				if !doc.is_empty() {
+					text.push_str("\n\n");
+				}
+				text.push_str(&doc);
+				return Ok(Ok(Doc::Text(text)));
+			}
+			Value::Attrs(attrs) => match attrs.select("__functor") {
+				Some(functor) => functor.clone(),
+				None => return Ok(Ok(Doc::None)),
+			},
+			Value::Builtin(_) => return Ok(Ok(Doc::Builtin)),
+			_ => return Ok(Ok(Doc::None)),
+		};
+		// A failure gets a frame for each functor level it passes.
+		levels += 1;
+		generators::request_builtin_context_repeated(
+			co,
+			"while partially calling '__functor' to retrieve documentation",
+			levels,
+		)
+		.await;
+		// The first argument is not the user's, so the documentation is that
+		// of the partially applied functor.
+		let applied = generators::request_call_with(co, functor, [value]).await;
+		value = generators::request_force(co, applied).await;
+		if value.is_catchable() {
+			return Ok(Err(value));
+		}
+		// Like CppNix, each level holds a call, so a functor that returns a
+		// new functor each time stops at `max-call-depth`.
+		generators::request_add_call_depth(co).await;
+	}
+}
+
+/// The documentation `:doc` prints for a value, as `{ doc; }`,
+/// `{ builtin = true; }` for a builtin noxi has none for, or `{ }` when it
+/// has none.
+pub async fn doc_builtin(co: GenCo, value: Value) -> Result<Value, ErrorKind> {
+	let value = generators::request_force(&co, value).await;
+	if value.is_catchable() {
+		return Ok(value);
+	}
+	Ok(match get_doc(&co, value).await? {
+		Ok(Doc::Text(doc)) => Value::attrs(NixAttrs::from_iter([("doc", Value::from(doc))])),
+		Ok(Doc::Builtin) => Value::attrs(NixAttrs::from_iter([("builtin", Value::Bool(true))])),
+		Ok(Doc::None) => Value::attrs(NixAttrs::empty()),
+		Err(caught) => caught,
+	})
+}
+
+/// Where `:doc` finds attribute `name` of `set` defined, as
+/// `{ name; pos; doc; }` with `doc` null when no doc comment precedes it,
+/// or `{ }` when the attribute has no position.
+pub async fn attr_doc_builtin(co: GenCo, set: Value, name: Value) -> Result<Value, ErrorKind> {
+	let set = generators::request_force(&co, set).await;
+	if set.is_catchable() {
+		return Ok(set);
+	}
+	let attrs = set.to_attrs()?;
+	let name = name.to_str()?;
+	let Some(span) = attrs.get_attr_pos(name.as_bstr()) else {
+		return Ok(Value::attrs(NixAttrs::empty()));
+	};
+	let Some(pos) = shown_position(generators::request_position(&co, span).await) else {
+		return Ok(Value::attrs(NixAttrs::empty()));
+	};
+	let doc = generators::request_doc_comment(&co, span, false).await;
+	Ok(Value::attrs(NixAttrs::from_iter([
+		("name", Value::String(name)),
+		("pos", Value::from(pos)),
+		("doc", doc.map_or(Value::Null, Value::String)),
+	])))
 }
 
 /// The file and line `:edit` opens for a value, as `{ file; line; }`, or
@@ -893,7 +1048,7 @@ fn process(session: &mut Session, input: &str) -> Result<Line, Failure> {
 	};
 	let evaluating = matches!(
 		command,
-		"" | ":a" | ":add" | ":t" | ":p" | ":print" | ":b" | ":bl" | ":log"
+		"" | ":a" | ":add" | ":t" | ":p" | ":print" | ":b" | ":bl" | ":log" | ":doc"
 	);
 	if evaluating && incomplete(arg) {
 		return Ok(Line::Incomplete);
@@ -1007,7 +1162,55 @@ fn process(session: &mut Session, input: &str) -> Result<Line, Failure> {
 				}
 			}
 		}
-		":i" | ":sh" | ":u" | ":doc" => {
+		":doc" => {
+			let fragment = session.fragment(arg);
+			let Outcome::Value(Value::Attrs(found)) =
+				session.evaluate(&format!("__noxi_repl_doc {fragment}"))?
+			else {
+				return Ok(Line::Prompt);
+			};
+			if let Some(doc) = found.select("doc") {
+				print_markdown(&noxi_eval::strip_indentation(&Session::text(doc)));
+				return Ok(Line::Prompt);
+			}
+			if found.select("builtin").is_some() {
+				print_error("the noxi repl does not have the documentation of builtins");
+				return Ok(Line::Prompt);
+			}
+			// The value succeeded, so the set it was selected from does too.
+			let fallback = match selection(arg) {
+				Some((set, name)) => {
+					let set = session.fragment(&set);
+					match session.evaluate(&format!("__noxi_repl_attr_doc {set} {name}"))? {
+						Outcome::Value(Value::Attrs(found)) => Some(found),
+						_ => return Ok(Line::Prompt),
+					}
+				}
+				None => None,
+			};
+			match fallback.as_ref().and_then(|found| {
+				Some((
+					found.select("name")?,
+					found.select("pos")?,
+					found.select("doc")?,
+				))
+			}) {
+				Some((name, pos, doc)) => {
+					let mut markdown = format!(
+						"Attribute `{}`\n\n  … defined at {}\n\n",
+						Session::text(name),
+						Session::text(pos)
+					);
+					match doc {
+						Value::String(doc) => markdown.push_str(&doc.to_str_lossy()),
+						_ => markdown.push_str("No documentation found.\n\n"),
+					}
+					print_markdown(&markdown);
+				}
+				None => print_error("value does not have documentation"),
+			}
+		}
+		":i" | ":sh" | ":u" => {
 			print_error(&format!("the noxi repl does not support '{command}' yet"));
 		}
 		"" => {

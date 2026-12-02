@@ -119,6 +119,25 @@ mod operations {
 		let _ = &state;
 		super::super::repl::edit_target_builtin(co, value).await
 	}
+	#[builtin("repl_doc")]
+	async fn builtin_repl_doc(
+		state: Rc<State>,
+		co: GenCo,
+		#[lazy] value: Value,
+	) -> Result<Value, ErrorKind> {
+		let _ = &state;
+		super::super::repl::doc_builtin(co, value).await
+	}
+	#[builtin("repl_attr_doc")]
+	async fn builtin_repl_attr_doc(
+		state: Rc<State>,
+		co: GenCo,
+		#[lazy] set: Value,
+		name: Value,
+	) -> Result<Value, ErrorKind> {
+		let _ = &state;
+		super::super::repl::attr_doc_builtin(co, set, name).await
+	}
 	#[builtin("repl_names")]
 	async fn builtin_repl_names(
 		state: Rc<State>,

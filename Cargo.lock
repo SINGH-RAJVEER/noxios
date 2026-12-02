@@ -1489,6 +1489,7 @@ dependencies = [
  "noxi-test-support",
  "regex",
  "rnix",
+ "rowan",
  "rusqlite",
  "rustc-hash 2.1.3",
  "rustls",

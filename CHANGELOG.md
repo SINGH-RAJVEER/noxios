@@ -5,6 +5,7 @@ Changes to each crate in this workspace, grouped by crate and version, newest fi
 Changes that have not reached a version yet go under an `Unreleased` heading for that crate.
 
 ## Repository - Unreleased
+- `nix repl` supports `:doc` as CppNix 2.35.2 does: functions show their name, position and RFC 145 doc comment from a file, functors are applied to themselves first, and a selected attribute without one shows the comment before its definition. Output is the raw Markdown that CppNix prints with `_NIX_TEST_RAW_MARKDOWN=1`. Terminal rendering is not supported, and `:doc` of a builtin is an explicit error, because noxi does not have CppNix's builtin documentation.
 - `nix repl` lists `:ll` in the order the loaded names were first created, as CppNix lists a set by symbol, instead of sorting them. Names CppNix creates at startup, such as builtin names, can still be listed in a different order.
 - `nix repl` and `nix eval` print `«repeated»` for sets and lists they have already printed, as CppNix 2.35.2 does, instead of failing on a cycle. Empty sets count as one set. `nix repl` continues a binding whose string is unfinished on the next line.
 - `nix repl` supports `:e` and `:edit` as CppNix 2.35.2 does: files, functions (including the `derivation` builtin) and packages with `meta.position` open in `$EDITOR`, sources without a physical path open as read-only temporary copies, and the REPL reloads after a real file is edited. The embedded `<nix/fetchurl.nix>` starts with the reference's leading newline, so its positions match.
@@ -201,6 +202,7 @@ Nix language parser, compiler and bytecode VM with the pure builtins, imported f
 
 ### Unreleased
 
+- Doc comments (RFC 145) are attached as CppNix's lexer and parser attach them, and `generators::request_doc_comment` returns one for a lambda or attribute position in a file source. `strip_indentation` is CppNix's `stripIndentation` and `Lambda::name` is public. Builtins can count a call with `request_add_call_depth` and set a repeated context frame with `request_builtin_context_repeated` (2026-12-03).
 - `NixString::intern_order` gives the order in which short strings were first interned, which the REPL uses as CppNix's symbol order (2026-12-02).
 - Empty attribute sets share one identity, like CppNix's `Bindings::emptyBindings`, so printed values show a second empty set as `«repeated»`. `removeAttrs` and `intersectAttrs` that leave nothing of nonempty sets, and literals whose dynamic names are all `null`, make sets of their own, as CppNix's nonzero-capacity builders do. `NixAttrs::as_ptr` and `Thunk::as_ptr` are public (2026-12-02).
 - String coercion through `__toString`, `outPath` and nested lists is limited by `max-call-depth`; an endless chain looped forever before. The upstream `eval.sh` functional script passes (2026-11-25).

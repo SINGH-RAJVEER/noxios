@@ -1,5 +1,6 @@
 //! Native modern command comparisons with private stores.
 use std::{
+	ffi::OsStr,
 	fs,
 	io::Write,
 	path::{Path, PathBuf},
@@ -183,41 +184,101 @@ fn repl_edit_opens_sources_like_the_reference() {
 		":e ./x.nix\n",
 		"a\n",
 	);
-	let edit = |bin: &Path| {
-		let root = noxi_test_support::tempdir().unwrap();
-		let mut child = Command::new(bin)
-			.env_clear()
-			.env("HOME", root.path())
-			.env("NIX_CONF_DIR", root.path())
-			.env("NIX_USER_CONF_FILES", "")
-			.env("NIX_CONFIG", "substituters =\nbuild-users-group =\n")
-			.env("EDITOR", &cat)
-			.current_dir(work.path())
-			.args([
-				"--extra-experimental-features",
-				"nix-command flakes",
-				"--store",
-				&format!("local?root={}", root.path().display()),
-				"repl",
-			])
-			.stdin(Stdio::piped())
-			.stdout(Stdio::piped())
-			.stderr(Stdio::piped())
-			.spawn()
-			.unwrap();
-		child
-			.stdin
-			.take()
-			.unwrap()
-			.write_all(input.as_bytes())
-			.unwrap();
-		child.wait_with_output().unwrap()
-	};
-	let expected = edit(&reference());
-	let actual = edit(Path::new(env!("CARGO_BIN_EXE_nix")));
-	let shown = String::from_utf8_lossy(&expected.stdout);
+	let shown = same_repl(work.path(), &[("EDITOR", cat.as_os_str())], input);
+	let shown = String::from_utf8_lossy(&shown.stdout);
 	assert!(shown.contains("derivationStrict"), "{shown}");
 	assert!(shown.contains("builtin:fetchurl"), "{shown}");
+}
+
+#[test]
+fn repl_doc_reads_doc_comments_like_the_reference() {
+	let work = noxi_test_support::tempdir().unwrap();
+	fs::write(
+		work.path().join("doc.nix"),
+		concat!(
+			"rec {\n",
+			"  /**\n",
+			"    Multiply two numbers.\n",
+			"\n",
+			"    # Example\n",
+			"\n",
+			"    ```nix\n",
+			"    multiply 2 3\n",
+			"    ```\n",
+			"  */\n",
+			"  multiply = p: q: p * q;\n",
+			"  plain = x: x;\n",
+			"  lib = {\n",
+			"    /** A constant. */\n",
+			"    constant = 42;\n",
+			"    undocumented = 1;\n",
+			"  };\n",
+			"  doubler = {\n",
+			"    /** Double the argument. */\n",
+			"    __functor = self: x: x * 2;\n",
+			"  };\n",
+			"  diverging = let f = x: { __functor = self: f (x + 1); }; in f null;\n",
+			"}\n",
+		),
+	)
+	.unwrap();
+	// Markdown is rendered for a terminal unless the test variable is set.
+	same_repl(
+		work.path(),
+		&[("_NIX_TEST_RAW_MARKDOWN", "1".as_ref())],
+		concat!(
+			":l ./doc.nix\n",
+			":doc multiply\n",
+			":doc multiply 2\n",
+			":doc plain\n",
+			":doc lib.constant\n",
+			":doc lib.undocumented\n",
+			":doc lib\n",
+			":doc doubler\n",
+			":doc diverging\n",
+			"/** In the REPL. */ f = x: x\n",
+			":doc f\n",
+		),
+	);
+}
+
+/// A REPL session in `work` with a private store and `env` added.
+fn repl(bin: &Path, work: &Path, env: &[(&str, &OsStr)], input: &str) -> Output {
+	let root = noxi_test_support::tempdir().unwrap();
+	let mut child = Command::new(bin)
+		.env_clear()
+		.env("HOME", root.path())
+		.env("NIX_CONF_DIR", root.path())
+		.env("NIX_USER_CONF_FILES", "")
+		.env("NIX_CONFIG", "substituters =\nbuild-users-group =\n")
+		.envs(env.iter().copied())
+		.current_dir(work)
+		.args([
+			"--extra-experimental-features",
+			"nix-command flakes",
+			"--store",
+			&format!("local?root={}", root.path().display()),
+			"repl",
+		])
+		.stdin(Stdio::piped())
+		.stdout(Stdio::piped())
+		.stderr(Stdio::piped())
+		.spawn()
+		.unwrap();
+	child
+		.stdin
+		.take()
+		.unwrap()
+		.write_all(input.as_bytes())
+		.unwrap();
+	child.wait_with_output().unwrap()
+}
+
+/// [`repl`] on both engines, which must print the same; the reference's
+/// output.
+fn same_repl(work: &Path, env: &[(&str, &OsStr)], input: &str) -> Output {
+	let expected = repl(&reference(), work, env, input);
+	let actual = repl(Path::new(env!("CARGO_BIN_EXE_nix")), work, env, input);
 	assert_eq!(actual.status.code(), expected.status.code());
 	assert_eq!(
 		String::from_utf8_lossy(&actual.stdout),
@@ -227,6 +288,7 @@ fn repl_edit_opens_sources_like_the_reference() {
 		String::from_utf8_lossy(&actual.stderr),
 		String::from_utf8_lossy(&expected.stderr)
 	);
+	expected
 }
 
 #[test]
