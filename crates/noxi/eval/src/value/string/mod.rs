@@ -361,7 +361,8 @@ impl NixStringInner {
 
 #[derive(Default)]
 struct InternerInner {
-	map: hashbrown::HashTable<NonNull<c_void>>,
+	/// Each interned string with the order in which it was first interned.
+	map: hashbrown::HashTable<(NonNull<c_void>, u32)>,
 	#[cfg(feature = "no_leak")]
 	#[allow(clippy::disallowed_types)] // Not using the default hasher
 	interned_strings: FxHashSet<NonNull<c_void>>,
@@ -381,19 +382,27 @@ where
 impl InternerInner {
 	pub fn intern(&mut self, contents: &[u8]) -> NixString {
 		let hashed = hash(contents);
-		if let Some(s) = self.map.find(hashed, |m| NixString(*m) == contents) {
+		if let Some((s, _)) = self.map.find(hashed, |(m, _)| NixString(*m) == contents) {
 			return NixString(*s);
 		}
 
 		// Interned strings are never counted: they stay immortal and shared by pointer.
 		let string = NixString::new_allocation(contents, None, false);
-		self.map.insert_unique(hashed, string.0, |entry| {
-			// SAFETY: Table entries point to initialized, permanently allocated strings.
-			hash(unsafe { NixStringInner::data_slice(*entry) })
-		});
+		let order = u32::try_from(self.map.len()).unwrap_or(u32::MAX);
+		self.map
+			.insert_unique(hashed, (string.0, order), |(entry, _)| {
+				// SAFETY: Table entries point to initialized, permanently allocated strings.
+				hash(unsafe { NixStringInner::data_slice(*entry) })
+			});
 		#[cfg(feature = "no_leak")]
 		self.interned_strings.insert(string.0);
 		string
+	}
+
+	fn order(&self, contents: &[u8]) -> Option<u32> {
+		self.map
+			.find(hash(contents), |(m, _)| NixString(*m) == contents)
+			.map(|(_, order)| *order)
 	}
 }
 
@@ -403,6 +412,10 @@ struct Interner(RefCell<InternerInner>);
 impl Interner {
 	pub fn intern(&self, s: &[u8]) -> NixString {
 		self.0.borrow_mut().intern(s)
+	}
+
+	fn order(&self, s: &[u8]) -> Option<u32> {
+		self.0.borrow().order(s)
 	}
 
 	#[cfg(feature = "no_leak")]
@@ -715,6 +728,14 @@ impl NixString {
 		}
 
 		Self::new_inner(contents, context)
+	}
+
+	/// The position of `contents` in this thread's order of first interning,
+	/// or `None` for contents never interned. Attribute names are interned
+	/// when they are parsed or created, so this approximates the creation
+	/// order of CppNix's symbol table.
+	pub fn intern_order(contents: &[u8]) -> Option<u32> {
+		INTERNER.with(|i| i.order(contents))
 	}
 
 	fn new_inner(contents: &[u8], context: Option<Box<NixContext>>) -> Self {

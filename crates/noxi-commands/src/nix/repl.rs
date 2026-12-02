@@ -16,7 +16,8 @@ use std::process::ExitCode;
 
 use bstr::ByteSlice;
 use noxi_eval::{
-	AddContext, CatchableErrorKind, CoercionKind, ErrorKind, NixAttrs, PrintOptions, Value,
+	AddContext, CatchableErrorKind, CoercionKind, ErrorKind, NixAttrs, NixString, PrintOptions,
+	Value,
 	generators::{self, GenCo},
 };
 
@@ -597,16 +598,27 @@ fn open_in_editor(file: &str, line: i64) -> Result<bool, String> {
 	Ok(copy.is_none())
 }
 
-/// The names of a set added to the scope, in lexicographic order.
+/// The names of a set added to the scope, in the order `:ll` lists them.
+/// CppNix orders a set by symbol, that is by when each name was first
+/// created; names noxi never interned follow in lexicographic order.
 pub async fn names_builtin(co: GenCo, value: Value) -> Result<Value, ErrorKind> {
 	let value = generators::request_force(&co, value).await;
 	if value.is_catchable() {
 		return Ok(value);
 	}
 	let attrs = value.to_attrs()?;
-	let names: Vec<Value> = attrs
+	let mut names: Vec<_> = attrs
 		.iter_sorted()
-		.map(|(name, _)| Value::from(name.to_str_lossy().into_owned()))
+		.map(|(name, _)| {
+			let order = NixString::intern_order(name.as_bytes()).unwrap_or(u32::MAX);
+			(order, name.to_str_lossy().into_owned())
+		})
+		.collect();
+	// The sort is stable, so uninterned names keep their lexicographic order.
+	names.sort_by_key(|(order, _)| *order);
+	let names: Vec<Value> = names
+		.into_iter()
+		.map(|(_, name)| Value::from(name))
 		.collect();
 	Ok(Value::List(names.into()))
 }
@@ -737,7 +749,10 @@ impl Session {
 		}
 		self.layers.push(layer);
 		notice(&format!("Added {} variables.", names.len()));
-		let shown: Vec<String> = names.iter().take(20).map(|n| attribute_name(n)).collect();
+		// `lexicographicOrder`, while `:ll` keeps the set's own order.
+		let mut sorted: Vec<&String> = names.iter().collect();
+		sorted.sort();
+		let shown: Vec<String> = sorted.iter().take(20).map(|n| attribute_name(n)).collect();
 		notice(&shown.join(", "));
 		if names.len() > 20 {
 			notice(&format!("... and {} more; view with :ll", names.len() - 20));
