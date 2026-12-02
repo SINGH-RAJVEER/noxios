@@ -6,6 +6,7 @@ Changes that have not reached a version yet go under an `Unreleased` heading for
 
 ## Repository - Unreleased
 - `NIX_GET_COMPLETIONS` completes flags with their descriptions, `--option` setting names, path and flake reference flag values, and flake and `--file` attribute paths as CppNix 2.35.2 does; `completions.sh` passes (2026-12-02).
+- Completing a flake input name exits 1 with CppNix 2.35.2's `error: MESSAGE` when no flake is found or a flake cannot be read, after the names found before the error, instead of printing an evaluator trace and exiting 0. It parses every flake reference before reading any and reads none for commands without installables, such as `why-depends`. A missing path flake is reported as `getting status of "PATH": No such file or directory` (2026-12-02).
 - `nix log` finds local logs for resolved content-addressed derivations. Parallel keep-going builds count failed dependencies. `nix-store --restore` reports unordered NAR entries and rejects empty destinations and destinations ending in `/.` or `/..`.
 - `noxi-cli` is licensed GPL-3.0-only, the license of every crate it links, and the repository has a root `LICENSE` with the GPLv3 text. Published `noxi-cli` versions keep their Apache-2.0 metadata (2026-11-26).
 - The deliberate differences from CppNix 2.35.2 that are kept, because matching would expose a secret, weaken isolation or damage the store, are listed in `docs/compatibility-matrix.md` (2026-11-26).
@@ -132,6 +133,7 @@ The workspace is being published under the `noxi-` names. `noxi-hash`, `noxi-eva
 
 ### Unreleased
 
+- `Error::sys` words an I/O error as CppNix's `SysError` does, without Rust's ` (os error N)`. A missing path flake reference is reported with it as `getting status of "PATH": ...` (2026-12-02).
 - `SuppressWarnings` drops `warn` output on the current thread while held. The flake commands use it so that the re-resolution after a lock write does not repeat lock warnings (2026-11-21).
 - Expose fetcher-attribute parsing and formatting for evaluator builtins, with reference checks for common inputs and repeated query parameters. (2026-10-03).
 
@@ -396,6 +398,7 @@ Serializes Rust values into Nix and deserializes Nix values into Rust types, imp
 
 ### Unreleased
 
+- `fetch::flake::input_names` returns the input names of a flake as `getFlake` reads them, from every registry and without locking, for shell completion (2026-12-02).
 - An invalid derivation output name is reported as the name of the output's path (2026-11-25).
 - Impure and restricted evaluation with a chroot store reads a path below the store directory from the host when it exists there, before the chroot store, as CppNix's union accessor does, and lists the union of a directory both have; pure evaluation still sees only the store. Import from derivation finds content-addressed outputs built through a resolved derivation (2026-11-25).
 - A flake `path:` input under the store directory that a diverted store (`--store /mnt`) lacks is read from the host's store, as CppNix's `PathInputScheme` reads it, rather than from inside the diverted store. `nixos-install --flake` relies on this for inputs locked to the installer's store (2026-11-21).
