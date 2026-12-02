@@ -7,7 +7,7 @@ The [root plan](PLAN.md) states the sole product direction: qualify the drop-in 
 The `noxi` preview evaluates pure expressions and does not replace `nix`. It also carries the native `noxi flake update`, `noxi system` and `noxi snapshot` commands ([flakes](docs/flakes.md#native-noxi-flake-update), [system commands](docs/system-commands.md), [snapshots](docs/snapshots.md)), which drive the compatibility engine in-process and are tested offline but not yet qualified in VMs. [Distribution](docs/distribution.md) lists what it can and cannot do.
 
 ```sh
-cargo install --path crates/noxi-cli --locked
+cargo install noxi
 noxi eval --expr '1 + 2'
 ```
 

@@ -28,7 +28,7 @@ Each row lists the upstream project, the revision that was imported, the license
 | CppNix behavior, close to the C++ | `crates/noxi-build`, `crates/noxi-daemon` | CppNix 2.35.2, same revision | Project code, GPL-3.0-only | `noxi-build`'s `PROVENANCE.md` says it "adapts routines"; `noxi-daemon` follows `daemon.cc`'s `performOp` and `TunnelLogger`. Whether any file is a translation is open. See [Open items](#open-items). |
 | Project-owned crates | `crates/noxi-system`, `crates/noxi-events`, `crates/noxi-cli`, `crates/noxi-test-support` | None | GPL-3.0-only | Each `PROVENANCE.md` states that no source is copied. |
 
-Every file in this table that is embedded with `include_str!` is compiled into the packaged executables, because `noxi-cli` depends on `noxi-system`, which links `noxi-commands`, `noxi-glue` and `noxi-store`.
+Every file in this table that is embedded with `include_str!` is compiled into the packaged executables, because `noxi` depends on `noxi-system`, which links `noxi-commands`, `noxi-glue` and `noxi-store`.
 
 The Snix revision is the one recorded in [crates/noxi/PROVENANCE.md](../crates/noxi/PROVENANCE.md), which also lists the Snix components that were not copied. CppNix behavior is taken from the pinned reference in [tests/nix-snapshot.lock](../tests/nix-snapshot.lock).
 
@@ -53,9 +53,9 @@ Project-generated fixtures are not third-party copies, and each one names the re
 
 ### Shipped dependency graph
 
-The flake packages executables from `crates/noxi-cli`, `crates/noxi-commands` and `crates/noxi-daemon` (see `nix/package.nix`). Since `noxi-cli` gained its `noxi-system` dependency on 2026-11-12, its normal and build dependency closure on `x86_64-unknown-linux-gnu` contains `noxi-commands`, `noxi-daemon`, `noxi-store`, `noxi-build`, `noxi-flake` and their closures. `cargo tree` on 2026-11-20 found no crate in the `noxi-commands` or `noxi-daemon` closure that is missing from `noxi-cli`'s, so one notice generated from `noxi-cli` covers all three.
+The flake packages executables from `crates/noxi-cli`, `crates/noxi-commands` and `crates/noxi-daemon` (see `nix/package.nix`). Since `noxi` gained its `noxi-system` dependency on 2026-11-12, its normal and build dependency closure on `x86_64-unknown-linux-gnu` contains `noxi-commands`, `noxi-daemon`, `noxi-store`, `noxi-build`, `noxi-flake` and their closures. `cargo tree` on 2026-11-20 found no crate in the `noxi-commands` or `noxi-daemon` closure that is missing from `noxi`'s, so one notice generated from `noxi` covers all three.
 
-[THIRD_PARTY.md](../THIRD_PARTY.md), regenerated on 2026-11-26, lists 206 crates including `noxi-cli`. cargo-about assigns each crate one license from its expression: Apache-2.0 131, MIT 31, Unicode-3.0 19, GPL-3.0-only 14 (the workspace crates), BSD-3-Clause 6, ISC 3, 0BSD 1, CDLA-Permissive-2.0 1, Zlib 1, and bzip2-1.0.6 1.
+[THIRD_PARTY.md](../THIRD_PARTY.md), regenerated on 2026-12-02, lists 206 crates including `noxi`. cargo-about assigns each crate one license from its expression: Apache-2.0 131, MIT 31, Unicode-3.0 19, GPL-3.0-only 14 (the workspace crates), BSD-3-Clause 6, ISC 3, 0BSD 1, CDLA-Permissive-2.0 1, Zlib 1, and bzip2-1.0.6 1.
 
 Every term in that list is compatible with distributing a GPL-3.0-only binary. None of these crates is GPL-2.0-only, LGPL, AGPL, SSPL, BUSL, non-commercial, or unlicensed. Dual-licensed entries are satisfied by their MIT or Apache option. `CDLA-Permissive-2.0` is `webpki-roots`, a bundled root-certificate data crate, and `ISC` covers `ring`, `rustls-webpki` and `untrusted`; they enter through `ureq` in `noxi-store` and now ship in every packaged executable. `webpki-roots` is accepted as permissive, but a reviewer should confirm its terms before a qualified release. The embedded CppNix files are not Cargo dependencies, so they are absent from that listing and are recorded in [THIRD_PARTY.md](../THIRD_PARTY.md#bundled-upstream-sources) and [NOTICE](../NOTICE) instead.
 
@@ -68,7 +68,7 @@ Every term in that list is compatible with distributing a GPL-3.0-only binary. N
 
 ## Conflicts
 
-### noxi-cli license, resolved 2026-11-26
+### noxi license, resolved 2026-11-26
 
 `crates/noxi-cli` declared `Apache-2.0` while linking `GPL-3.0-only` crates, so its manifest understated the terms of the distributed executables. The maintainer chose to relicense it as `GPL-3.0-only`, and a root `LICENSE` was added. The crates.io metadata changes with the next published version, which needs a patch bump under AGENTS.md.
 
@@ -90,14 +90,14 @@ Current gaps for release artifacts:
 
 ## Open items
 
-1. Decide the `noxi-cli` license (see [Conflicts](#conflicts)).
+1. Decide the `noxi` license (see [Conflicts](#conflicts)).
 2. Add a root `LICENSE` file that states the project license. This depends on item 1 and is the maintainer's decision.
 3. Confirm whether any file in `crates/noxi-build` or `crates/noxi-daemon` translates CppNix C++ code. If one does, it needs a file-level LGPL-2.1-or-later notice with the CppNix revision, as the copied files already have. The `PROVENANCE.md` wording does not settle it.
 4. `crates/noxi-glue/src/derivation.nix` keeps the LGPL header of the Nix file it wraps, while Snix's copy is GPL-3.0-only. The GPL notice does not relicense the Nix expression. Keep both notices; the file's `PROVENANCE.md` already says so. Its content equals CppNix 2.35.2's `src/libexpr/primops/derivation.nix` with tabs and a leading newline.
 5. Find the origin of `crates/noxi/eval/src/tests/nix_tests/eval-fail-tail-call-1.nix`, which matches no file in Nix 2.3.16 or CppNix 2.35.2.
 6. Confirm the terms of `webpki-roots` (`CDLA-Permissive-2.0`) before a qualified release.
 
-Resolved on 2026-11-20: notices for every packaged executable (one `noxi-cli` notice covers them), the root `NOTICE`, the Nix 2.3.16 commit, `PROVENANCE.md` for `noxi-eval-builtin-macros`, `noxi-daemon` and `noxi-flake`, a `LICENSE` for `noxi-flake`, a `COPYING` for `noxi-commands`, and `license` fields for the two test crates.
+Resolved on 2026-11-20: notices for every packaged executable (one `noxi` notice covers them), the root `NOTICE`, the Nix 2.3.16 commit, `PROVENANCE.md` for `noxi-eval-builtin-macros`, `noxi-daemon` and `noxi-flake`, a `LICENSE` for `noxi-flake`, a `COPYING` for `noxi-commands`, and `license` fields for the two test crates.
 
 ## Regenerating
 

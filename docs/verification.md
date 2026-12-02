@@ -922,7 +922,7 @@ The `mvp-fixes` and `formats` histories were merged into `default`, preserving t
 
 ## Modern command inventory and qualification
 
-The TODO section 6 audit on 2026-10-25 found no `nix` executable in either CLI crate. `noxi-cli` installs only `noxi`, with pure `eval --expr` and `eval --file`. `noxi-commands` installs `nix-instantiate`, `nix-build`, `nix-store`, `nix-env`, and `nix-collect-garbage`. Those commands already expose evaluation, realization, roots, queries, garbage collection and optimisation through Rust libraries. They do not establish modern command compatibility.
+The TODO section 6 audit on 2026-10-25 found no `nix` executable in either CLI crate. The `noxi` crate installs only the `noxi` binary, with pure `eval --expr` and `eval --file`. `noxi-commands` installs `nix-instantiate`, `nix-build`, `nix-store`, `nix-env`, and `nix-collect-garbage`. Those commands already expose evaluation, realization, roots, queries, garbage collection and optimisation through Rust libraries. They do not establish modern command compatibility.
 
 The initial gap list is `eval` with raw/JSON/file/expression/application output, `build` with link/output/JSON flags, `path-info`, `store ls/cat/dump-path/add-path/add-file/delete/gc/verify/optimise/info/ping`, `derivation show`, `log`, file-cache `copy`, local `nix-copy-closure`, and non-flake `nix-shell`, `shell`, `run`, and `develop`. Modern argument parsing, global flag precedence and `nix-command` gating are also missing. The pinned source is `/nix/store/6arc56hjiqr025xg1k4hyc05x22w7x4q-source/src/nix`; comparisons use CppNix 2.35.2 and diverted `local?root=` stores. Flakes, diagnostics rendering and store internals belong to separate work.
 
@@ -1385,7 +1385,7 @@ The package-manager MVP is not complete. This inventory lists every gate from TO
 | Packaged-artifact compatibility suite (§8) | VM gates and the layout check use the packaged executables | run the full applicable differential suite against the packaged release-profile executables and record hashes | system |
 | Performance baselines (§8) | development-tree benchmarks only | packaged-artifact baselines for evaluation, substitution, builds, daemon startup and memory | unowned |
 | Security checks (§8) | focused malformed-wire and untrusted-client cases | sandbox escape attempts, untrusted caches and signatures, secret handling, daemon authorization review | system |
-| Licensing (§8) | audit, `THIRD_PARTY.md`, root `LICENSE`; `noxi-cli` relicensed GPL-3.0-only on 2026-11-26 | generate commands/daemon dependency notices | unowned |
+| Licensing (§8) | audit, `THIRD_PARTY.md`, root `LICENSE`; `noxi` relicensed GPL-3.0-only on 2026-11-26 | generate commands/daemon dependency notices | unowned |
 | Reproducible clean-clone release and publication (§8) | clean-clone and `--rebuild` checks recorded at `44d9bd7` | repeat for the release revision; publish binaries, sources, signatures, reports, known limits and the migration/rollback procedure | system |
 
 ## Profile and nix-env follow-up, 2026-11-09

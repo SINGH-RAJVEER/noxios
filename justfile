@@ -105,7 +105,7 @@ third-party:
 
 # Compare the preview evaluator with an explicitly selected CppNix executable.
 eval-compare reference report="/tmp/noxi-eval-comparison.json":
-	cargo build -p noxi-cli --bin noxi
+	cargo build -p noxi --bin noxi
 	cargo build -p noxi-compat-tests --bin differential-eval
 	target/debug/differential-eval "{{reference}}" target/debug/noxi "{{report}}"
 
@@ -127,7 +127,7 @@ reference:
 
 # Build portable release executables before collecting timings.
 bench-build:
-	cargo build --release -p noxi-cli -p noxi-commands -p noxi-daemon
+	cargo build --release -p noxi -p noxi-commands -p noxi-daemon
 
 # Validate benchmark oracles, process accounting, and timeout cleanup.
 bench-test:
