@@ -32,6 +32,17 @@ impl Error {
 		}
 	}
 
+	/// CppNix's `SysError`: the context and the C library's message,
+	/// without the ` (os error N)` Rust appends.
+	pub fn sys(context: impl fmt::Display, error: &std::io::Error) -> Self {
+		let text = error.to_string();
+		let text = error
+			.raw_os_error()
+			.and_then(|code| text.strip_suffix(&format!(" (os error {code})")))
+			.unwrap_or(&text);
+		Self::new(format!("{context}: {text}"))
+	}
+
 	pub fn bad_url(message: impl Into<String>) -> Self {
 		Self {
 			kind: ErrorKind::BadUrl,

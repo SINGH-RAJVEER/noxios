@@ -42,6 +42,29 @@ fn completing_flake_inputs_and_attributes() {
 		fs::write(directory.join("flake.nix"), contents).unwrap();
 	}
 	let scratch = noxi_test_support::tempdir().unwrap();
+	let complete = |engine: usize, bin: &Path, cwd: &Path, index: &str, args: &[&str]| {
+		let store = scratch.path().join(format!("store{engine}"));
+		fs::create_dir_all(&store).unwrap();
+		Command::new(bin)
+			.current_dir(cwd)
+			.env_clear()
+			.env("HOME", fixture.path())
+			.env(
+				"XDG_CACHE_HOME",
+				scratch.path().join(format!("cache{engine}")),
+			)
+			.env("NIX_CONF_DIR", scratch.path())
+			.env(
+				"NIX_CONFIG",
+				"experimental-features = nix-command flakes\nsubstituters =\nflake-registry =",
+			)
+			.env("NIX_REMOTE", format!("local?root={}", store.display()))
+			.env("NIX_GET_COMPLETIONS", index)
+			.args(args)
+			.output()
+			.unwrap()
+	};
+	let engines = [reference.as_path(), Path::new(env!("CARGO_BIN_EXE_nix"))];
 	for (index, args, wanted) in [
 		(
 			"3",
@@ -76,30 +99,8 @@ fn completing_flake_inputs_and_attributes() {
 			"attrs\n./unlocked#sampleOutput\t\n",
 		),
 	] {
-		for (engine, bin) in [&reference, Path::new(env!("CARGO_BIN_EXE_nix"))]
-			.into_iter()
-			.enumerate()
-		{
-			let store = scratch.path().join(format!("store{engine}"));
-			fs::create_dir_all(&store).unwrap();
-			let result = Command::new(bin)
-				.current_dir(fixture.path())
-				.env_clear()
-				.env("HOME", fixture.path())
-				.env(
-					"XDG_CACHE_HOME",
-					scratch.path().join(format!("cache{engine}")),
-				)
-				.env("NIX_CONF_DIR", scratch.path())
-				.env(
-					"NIX_CONFIG",
-					"experimental-features = nix-command flakes\nsubstituters =\nflake-registry =",
-				)
-				.env("NIX_REMOTE", format!("local?root={}", store.display()))
-				.env("NIX_GET_COMPLETIONS", index)
-				.args(&args)
-				.output()
-				.unwrap();
+		for (engine, bin) in engines.into_iter().enumerate() {
+			let result = complete(engine, bin, fixture.path(), index, &args);
 			assert!(result.status.success(), "{bin:?} {args:?}: {:?}", result);
 			assert_eq!(result.stdout, wanted.as_bytes(), "{bin:?} {args:?}");
 			assert!(result.stderr.is_empty(), "{bin:?} {args:?}: {:?}", result);
@@ -108,6 +109,71 @@ fn completing_flake_inputs_and_attributes() {
 				"{bin:?} {args:?} wrote a lockfile"
 			);
 		}
+	}
+	// Input names fail as `completeFlakeInputAttrPath` does: every reference
+	// is parsed before any flake is read, and the error follows the names
+	// found before it. `/` has no flake to find above it.
+	let path = |name: &str| fixture.path().join(name).display().to_string();
+	for (index, args, wanted, status) in [
+		("3", vec!["build", "--override-input", ""], "normal\n", 1),
+		(
+			"3",
+			vec![
+				"build",
+				"--override-input",
+				"",
+				"",
+				&path("foo"),
+				&path("missing"),
+			],
+			"normal\n",
+			1,
+		),
+		(
+			"3",
+			vec![
+				"build",
+				"--override-input",
+				"",
+				"",
+				&path("foo"),
+				"nosuchflake",
+			],
+			"normal\na\t\nimplied\t\n",
+			1,
+		),
+		(
+			"5",
+			vec![
+				"flake",
+				"update",
+				"--flake",
+				&format!("{}#x", path("foo")),
+				"",
+			],
+			"normal\n",
+			1,
+		),
+		("3", vec!["repl", "--override-input", ""], "normal\n", 0),
+	] {
+		let [reference_result, result] =
+			[0, 1].map(|engine| complete(engine, engines[engine], Path::new("/"), index, &args));
+		assert_eq!(result.status.code(), Some(status), "{args:?}: {result:?}");
+		assert_eq!(result.stdout, wanted.as_bytes(), "{args:?}");
+		assert_eq!(
+			result.stderr.is_empty(),
+			status == 0,
+			"{args:?}: {result:?}"
+		);
+		assert_eq!(
+			(result.status.code(), &result.stdout, &result.stderr),
+			(
+				reference_result.status.code(),
+				&reference_result.stdout,
+				&reference_result.stderr
+			),
+			"{args:?}"
+		);
 	}
 }
 

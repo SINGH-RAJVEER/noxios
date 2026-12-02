@@ -173,18 +173,16 @@ mod operations {
 			));
 		}
 		if request.operation == "complete-inputs" {
-			use noxi_flakeref::registry::UseRegistries;
-			use noxi_glue::fetch::flake::{fetch_source, parse_reference};
+			use noxi_glue::fetch::flake::{input_names, parse_reference};
 			let reference = parse_reference(store, &reference)?;
-			let source = fetch_source(store, &reference, UseRegistries::All)?;
-			let import = noxi_eval::generators::request_builtin(&co, "import").await;
-			let value = noxi_eval::generators::request_call_with(
-				&co,
-				import,
-				[Value::Path(Box::new(source.out_path.join("flake.nix")))],
-			)
-			.await;
-			return Ok(value);
+			let names = input_names(store, &co, &reference).await?;
+			return Ok(Value::List(
+				names
+					.into_iter()
+					.map(Value::from)
+					.collect::<Vec<_>>()
+					.into(),
+			));
 		}
 		let mut flake = if request.operation == "update" {
 			noxi_flake::update(store, &co, &reference, &request.locks).await?
@@ -461,16 +459,66 @@ pub fn builtins(request: Request, store: Rc<EvaluatorStore>) -> Vec<(&'static st
 	operations::builtins(Rc::new(State { request, store }))
 }
 
+/// `getFlakeRefsForCompletion`, with `~/` expanded: the reference of a flake
+/// command, in which a fragment is an error; the first installable of a
+/// command taking one, or `.`; the installables of a command taking several,
+/// or `.` unless `--all` is given or `repl` has neither `--file` nor
+/// `--expr`; and none for other commands. Installables lose their fragment,
+/// as `parseFlakeRefWithFragment` separates it.
+fn completion_refs(parsed: &Parsed) -> Vec<String> {
+	let expand = |reference: &str| {
+		reference
+			.strip_prefix("~/")
+			.and_then(|suffix| {
+				std::env::var_os("HOME").map(|home| PathBuf::from(home).join(suffix))
+			})
+			.map_or_else(
+				|| reference.to_owned(),
+				|path| path.to_string_lossy().into_owned(),
+			)
+	};
+	let command = parsed.command;
+	if command.starts_with("flake ") {
+		let reference = if command == "flake update" {
+			parsed.value("flake")
+		} else {
+			parsed.operands.first().map(String::as_str)
+		};
+		return vec![expand(reference.unwrap_or("."))];
+	}
+	let label = super::args::Command::find(command)
+		.and_then(|command| command.args.first())
+		.map(|arg| arg.label);
+	let (installables, default) = match label {
+		Some("installable") => (&parsed.operands[..parsed.operands.len().min(1)], true),
+		Some("installables") => (
+			&parsed.operands[..],
+			!parsed.has("all") && (command != "repl" || parsed.has("file") || parsed.has("expr")),
+		),
+		_ => return Vec::new(),
+	};
+	let dot = [".".to_owned()];
+	let installables = if installables.is_empty() && default {
+		&dot[..]
+	} else {
+		installables
+	};
+	installables
+		.iter()
+		.map(|installable| expand(installable.split('#').next().unwrap_or(installable)))
+		.collect()
+}
+
+/// `completeFlakeInputAttrPath`: the inputs of each flake starting with
+/// `prefix`, added to `names`. Every reference is parsed before any flake is
+/// read, and the first error, which `evaluate` prints, ends the completion
+/// with its status and the names found before it.
 pub(super) fn complete_inputs(
 	parsed: &Parsed,
 	prefix: &str,
-) -> Result<Vec<(String, String)>, Failure> {
-	let default = [parsed.value("flake").unwrap_or(".").to_owned()];
-	let refs = if parsed.command == "flake update" || parsed.operands.is_empty() {
-		&default[..]
-	} else {
-		&parsed.operands
-	};
+	names: &mut Vec<(String, String)>,
+) -> Result<std::process::ExitCode, Failure> {
+	let refs = completion_refs(parsed);
 	let mut options = Options {
 		eval: true,
 		strict: true,
@@ -488,35 +536,41 @@ pub(super) fn complete_inputs(
 		.set("pure-eval", "false")
 		.map_err(|e| e.to_string())?;
 	let cwd = std::env::current_dir()?;
-	let mut result = Vec::new();
-	for reference in refs {
-		let reference = reference.split(['#', '^']).next().unwrap_or(reference);
-		let reference = reference
-			.strip_prefix("~/")
-			.and_then(|suffix| {
-				std::env::var_os("HOME").map(|home| PathBuf::from(home).join(suffix))
+	// A single reference fails to parse in the read below just as here.
+	if refs.len() > 1 {
+		options.inputs = refs
+			.iter()
+			.map(|reference| {
+				format!(
+					"__noxi_flake_label {}",
+					instantiate::nix_string_literal(reference)
+				)
 			})
-			.map_or_else(
-				|| reference.to_owned(),
-				|path| path.to_string_lossy().into_owned(),
-			);
-		let reference = instantiate::nix_string_literal(&reference);
+			.collect();
+		if let Err(status) = instantiate::evaluate(&options, &cwd) {
+			return Ok(status);
+		}
+	}
+	for reference in &refs {
 		options.inputs = vec![format!(
-			"let f = __noxi_flake {reference}; in builtins.filter (n: n != \"self\") (builtins.attrNames ((builtins.functionArgs f.outputs) // (f.inputs or {{}})))"
+			"__noxi_flake {}",
+			instantiate::nix_string_literal(reference)
 		)];
-		if let Ok(evaluated) = instantiate::evaluate(&options, &cwd)
-			&& let Some(Value::List(names)) = evaluated.results.first()
-		{
-			for name in names.iter() {
+		let evaluated = match instantiate::evaluate(&options, &cwd) {
+			Ok(evaluated) => evaluated,
+			Err(status) => return Ok(status),
+		};
+		if let Some(Value::List(found)) = evaluated.results.first() {
+			for name in found.iter() {
 				let name = name.to_str().map_err(|e| e.to_string())?;
 				let name = name.to_str_lossy();
 				if name.starts_with(prefix) {
-					result.push((name.into_owned(), String::new()));
+					names.push((name.into_owned(), String::new()));
 				}
 			}
 		}
 	}
-	Ok(result)
+	Ok(std::process::ExitCode::SUCCESS)
 }
 
 fn render_text(operation: &str, value: &serde_json::Value) -> Result<(), Failure> {

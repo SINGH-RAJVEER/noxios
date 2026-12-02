@@ -259,7 +259,7 @@ fn parse_path_flake_ref_with_fragment(
 		path = abs_path(&path, base_dir, true);
 		if options.is_flake {
 			let is_dir = std::fs::symlink_metadata(&path)
-				.map_err(|e| Error::new(format!("getting status of '{}': {e}", path.display())))?
+				.map_err(|e| Error::sys(format!("getting status of \"{}\"", path.display()), &e))?
 				.is_dir();
 			if !is_dir {
 				if path.file_name().is_some_and(|name| name == "flake.nix") {

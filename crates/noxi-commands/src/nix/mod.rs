@@ -765,10 +765,17 @@ fn complete(mut program: Program, mut args: Vec<String>, index: &str) -> Result<
 		.and_then(|value| value.checked_sub(1))
 		.filter(|value| *value < args.len())
 		.ok_or_else(|| Failure::Usage("invalid NIX_GET_COMPLETIONS index".into()))?;
+	// `RootArgs::parseCmdline` lowers the verbosity to `lvlError` for
+	// completion, which silences the fetchers' notices and warnings too.
+	nix_compat::log::set_verbosity(nix_compat::log::VerbosityLevel::Error as u64);
+	noxi_flakeref::error::set_notice_handler(|_| {});
+	noxi_flakeref::error::set_warning_handler(|_| {});
 	let prefix = args.remove(index);
 	let settings = program.settings.clone();
 	let mut kind = "normal";
 	let mut candidates = Vec::new();
+	// A completer's error is reported after the completions found before it.
+	let mut status = ExitCode::SUCCESS;
 	let before = &args[..index];
 	let input_flag = before
 		.last()
@@ -781,7 +788,7 @@ fn complete(mut program: Program, mut args: Vec<String>, index: &str) -> Result<
 			args.remove(index - 1);
 		}
 		if let Some(parsed) = completion_command(&mut program, args) {
-			candidates = flakes::complete_inputs(&parsed, &prefix)?;
+			status = flakes::complete_inputs(&parsed, &prefix, &mut candidates)?;
 		}
 	} else if let Ok(parsed) = args::parse_prefix(&mut program, before.to_vec()) {
 		let level = parsed.levels.last();
@@ -806,11 +813,11 @@ fn complete(mut program: Program, mut args: Vec<String>, index: &str) -> Result<
 				flags: BTreeMap::new(),
 			};
 			if let Some(parsed) = completion_command(&mut full_program, args) {
-				candidates = if parsed.command == "flake update" {
-					flakes::complete_inputs(&parsed, &prefix)?
+				if parsed.command == "flake update" {
+					status = flakes::complete_inputs(&parsed, &prefix, &mut candidates)?;
 				} else {
-					profile::complete(&parsed, &prefix)?
-				};
+					candidates = profile::complete(&parsed, &prefix)?;
+				}
 			}
 		} else if level.and_then(args::Level::next_arg).is_some_and(|arg| {
 			matches!(
@@ -847,7 +854,7 @@ fn complete(mut program: Program, mut args: Vec<String>, index: &str) -> Result<
 	for (name, description) in candidates {
 		println!("{name}\t{description}");
 	}
-	Ok(ExitCode::SUCCESS)
+	Ok(status)
 }
 
 fn completion_command(program: &mut Program, args: Vec<String>) -> Option<Parsed> {
