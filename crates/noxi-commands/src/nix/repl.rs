@@ -7,6 +7,7 @@
 //! forces them lazily inside the evaluation, as CppNix's printer does.
 //! Interactive line editing is not provided: on a terminal the prompt is
 //! printed and lines are read as typed.
+use std::collections::HashSet;
 use std::future::Future;
 use std::io::{BufRead, IsTerminal, Write};
 use std::path::Path;
@@ -141,6 +142,8 @@ impl Out {
 
 struct Printer {
 	out: Out,
+	seen_attrs: HashSet<*const ()>,
+	seen_lists: HashSet<*const ()>,
 	indent: String,
 	max_depth: usize,
 	/// Multi-line sets and lists, as the REPL prints them.
@@ -185,17 +188,17 @@ impl Printer {
 	fn print<'a>(
 		&'a mut self,
 		co: &'a GenCo,
-		value: Value,
+		cell: &'a Value,
 		depth: usize,
 	) -> LocalFuture<'a, Result<(), Value>> {
 		Box::pin(async move {
-			// Infinitely deep values fail before they overflow the stack.
+			// Respect the configured print depth for lazily generated values.
 			if depth > MAX_PRINT_DEPTH.with(std::cell::Cell::get) {
 				return Err(ErrorKind::EvalError(
 					"stack overflow; max-call-depth exceeded".into(),
 				));
 			}
-			let value = generators::request_force(co, value).await;
+			let value = generators::request_force(co, cell.clone()).await;
 			if let Value::Catchable(caught) = &value {
 				if depth == 0 && self.throw_top {
 					return Ok(Err(value));
@@ -203,6 +206,24 @@ impl Printer {
 				let message = caught_message(caught);
 				self.out
 					.push_str(&format!("{RED}«error: {message}»{NORMAL}"));
+				return Ok(Ok(()));
+			}
+			// CppNix tracks sets by shared storage and nonempty lists by
+			// value cell. Keep the original cells borrowed while we descend.
+			// Record repeats even when the display depth would elide them.
+			let repeated = match &value {
+				Value::Attrs(attrs) => !self.seen_attrs.insert(attrs.as_ptr()),
+				Value::List(list) if depth > 0 && !list.is_empty() => {
+					let identity = match cell {
+						Value::Thunk(thunk) => thunk.as_ptr(),
+						_ => std::ptr::from_ref(cell).cast(),
+					};
+					!self.seen_lists.insert(identity)
+				}
+				_ => false,
+			};
+			if repeated {
+				self.out.push_str(&format!("{MAGENTA}«repeated»{NORMAL}"));
 				return Ok(Ok(()));
 			}
 			match self.print_forced(co, value, depth).await? {
@@ -265,14 +286,11 @@ impl Printer {
 				}
 				self.indent.push_str("  ");
 				self.out.push('{');
-				let items: Vec<(String, Value)> = attrs
-					.iter_sorted()
-					.map(|(name, value)| (name.to_str_lossy().into_owned(), value.clone()))
-					.collect();
+				let items: Vec<_> = attrs.iter_sorted().collect();
 				let pretty = self.pretty
 					&& match items.as_slice() {
 						[] => false,
-						[(_, only)] => match Self::nested(co, only.clone()).await? {
+						[(_, only)] => match Self::nested(co, (*only).clone()).await? {
 							Ok(nested) => nested,
 							Err(caught) => return Ok(Err(caught)),
 						},
@@ -280,7 +298,7 @@ impl Printer {
 					};
 				for (name, child) in items {
 					self.space(pretty);
-					self.out.push_str(&attribute_name(&name));
+					self.out.push_str(&attribute_name(&name.to_str_lossy()));
 					self.out.push_str(" = ");
 					if let Err(caught) = self.print(co, child, depth + 1).await? {
 						return Ok(Err(caught));
@@ -298,9 +316,9 @@ impl Printer {
 				}
 				self.indent.push_str("  ");
 				self.out.push('[');
-				let items: Vec<Value> = list.iter().cloned().collect();
+				let items = list.iter().as_slice();
 				let pretty = self.pretty
-					&& match items.as_slice() {
+					&& match items {
 						[] => false,
 						[only] => match Self::nested(co, only.clone()).await? {
 							Ok(nested) => nested,
@@ -346,6 +364,8 @@ pub async fn print_builtin(co: GenCo, value: Value, depth: Value) -> Result<Valu
 		}
 	}
 	let mut printer = Printer {
+		seen_attrs: HashSet::new(),
+		seen_lists: HashSet::new(),
 		out: Out {
 			buffer: None,
 			plain: false,
@@ -355,7 +375,7 @@ pub async fn print_builtin(co: GenCo, value: Value, depth: Value) -> Result<Valu
 		pretty: true,
 		throw_top: true,
 	};
-	match printer.print(&co, value, 0).await? {
+	match printer.print(&co, &value, 0).await? {
 		Err(caught) => Ok(caught),
 		Ok(()) => Ok(Value::Null),
 	}
@@ -788,15 +808,19 @@ impl Session {
 	}
 }
 
-/// Whether rnix reports only a premature end of input.
+/// Whether rnix reports only a premature end of input, including inside a string.
 fn incomplete(code: &str) -> bool {
+	use rnix::SyntaxKind::{TOKEN_ERROR, TOKEN_STRING_CONTENT};
+
 	let parsed = rnix::Root::parse(code);
 	!parsed.errors().is_empty()
-		&& parsed.errors().iter().all(|error| {
-			matches!(
-				error,
-				rnix::ParseError::UnexpectedEOF | rnix::ParseError::UnexpectedEOFWanted(_)
-			)
+		&& parsed.errors().iter().all(|error| match error {
+			rnix::ParseError::UnexpectedEOF | rnix::ParseError::UnexpectedEOFWanted(_) => true,
+			// rnix lexes the unfinished tail of a string as TOKEN_ERROR.
+			rnix::ParseError::UnexpectedWanted(TOKEN_ERROR, range, expected) => {
+				usize::from(range.end()) == code.len() && expected.contains(&TOKEN_STRING_CONTENT)
+			}
+			_ => false,
 		})
 }
 
@@ -1006,6 +1030,11 @@ fn process(session: &mut Session, input: &str) -> Result<Line, Failure> {
 						.push(layer.replace("{index}", &index.to_string()));
 				}
 				None => {
+					// Probe the binding grammar without a closing brace so it
+					// can reach EOF inside an unfinished binding.
+					if incomplete(&format!("{{ {line};")) {
+						return Ok(Line::Incomplete);
+					}
 					let fragment = session.fragment(line);
 					if let Outcome::Value(value) =
 						session.evaluate(&format!("__noxi_repl_print {fragment} 1"))?
@@ -1147,6 +1176,8 @@ pub(super) fn run(mut parsed: Parsed) -> Result<ExitCode, Failure> {
 /// pretty printing and thrown errors shown as `«error: ...»` at every depth.
 pub async fn eval_print_builtin(co: GenCo, value: Value) -> Result<Value, ErrorKind> {
 	let mut printer = Printer {
+		seen_attrs: HashSet::new(),
+		seen_lists: HashSet::new(),
 		out: Out {
 			buffer: Some(String::new()),
 			plain: true,
@@ -1157,7 +1188,7 @@ pub async fn eval_print_builtin(co: GenCo, value: Value) -> Result<Value, ErrorK
 		// The installable is forced before it is printed.
 		throw_top: true,
 	};
-	match printer.print(&co, value, 0).await? {
+	match printer.print(&co, &value, 0).await? {
 		Err(caught) => Ok(caught),
 		Ok(()) => Ok(Value::from(printer.out.buffer.unwrap_or_default())),
 	}

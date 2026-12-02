@@ -148,7 +148,7 @@ pass:upstream_functional tests/functional/ca/nix-run.sh
 pass:upstream_functional tests/functional/ca/nix-shell.sh
 pass:upstream_functional tests/functional/ca/post-hook.sh
 pass:upstream_functional tests/functional/ca/recursive.sh
-gap tests/functional/ca/repl.sh # source in repl.sh:334: REPL characterisation cases differ: debugger, :doc, multi-line string bindings, printing aborts on a cyclic value
+gap tests/functional/ca/repl.sh # source in repl.sh:334: REPL characterisation cases differ: debugger, :doc (including load-and-reload), :ll order
 pass:upstream_functional tests/functional/ca/selfref-gc.sh
 pass:upstream_functional tests/functional/ca/signatures.sh
 pass:upstream_functional tests/functional/ca/substitute.sh
@@ -299,7 +299,7 @@ pass:upstream_functional tests/functional/recursive.sh
 pass:upstream_functional tests/functional/referrers.sh
 pass:upstream_functional tests/functional/remote-store.sh
 pass:upstream_functional tests/functional/repair.sh
-gap tests/functional/repl.sh # main in repl.sh:334: REPL characterisation cases differ: debugger, :doc, multi-line string bindings, printing aborts on a cyclic value
+gap tests/functional/repl.sh # main in repl.sh:334: REPL characterisation cases differ: debugger, :doc (including load-and-reload), :ll order
 pass:upstream_functional tests/functional/restricted.sh
 pass:upstream_functional tests/functional/search.sh
 pass:upstream_functional tests/functional/secure-drv-outputs.sh

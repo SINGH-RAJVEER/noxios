@@ -118,6 +118,47 @@ fn repl_rejects_a_non_flake_startup_installable() {
 }
 
 #[test]
+fn repl_prints_repeated_values_and_keeps_reading() {
+	same(
+		&["repl", "--offline"],
+		concat!(
+			"let x = { inherit x; }; in x\n",
+			":p rec { x = { inherit x; }; }\n",
+			":p let x = [ x ]; in x\n",
+			":p let x = [ 1 ]; in [ x x (builtins.seq true x) [ 1 ] [] [] ]\n",
+			":p let x = { a = 1; }; in [ x x { a = 1; } ]\n",
+			// CppNix shares one empty set unless a builder had room for bindings.
+			":p [ {} (builtins.listToAttrs []) (removeAttrs { a = 1; } [ \"a\" ]) { ${null} = 1; } ]\n",
+			"42\n",
+		)
+		.as_bytes(),
+	);
+	same(&["eval", "--offline", "--expr", "let x = [ x ]; in x"], b"");
+}
+
+#[test]
+fn repl_continues_multiline_string_bindings() {
+	same(
+		&["repl", "--offline"],
+		concat!(
+			"x = ''\n",
+			"  hello\n",
+			"''\n",
+			"x\n",
+			"f = x: x\n",
+			"y = f ''\n",
+			"  world\n",
+			"''\n",
+			"y\n",
+			"z = \"first\n",
+			"second\"\n",
+			"z\n",
+		)
+		.as_bytes(),
+	);
+}
+
+#[test]
 fn repl_edit_opens_sources_like_the_reference() {
 	// `repl.sh` runs `:e derivation` and `:e <nix/fetchurl.nix>` with
 	// `EDITOR=cat`; built-in sources are shown from read-only copies.

@@ -5,6 +5,7 @@ Changes to each crate in this workspace, grouped by crate and version, newest fi
 Changes that have not reached a version yet go under an `Unreleased` heading for that crate.
 
 ## Repository - Unreleased
+- `nix repl` and `nix eval` print `«repeated»` for sets and lists they have already printed, as CppNix 2.35.2 does, instead of failing on a cycle. Empty sets count as one set. `nix repl` continues a binding whose string is unfinished on the next line.
 - `nix repl` supports `:e` and `:edit` as CppNix 2.35.2 does: files, functions (including the `derivation` builtin) and packages with `meta.position` open in `$EDITOR`, sources without a physical path open as read-only temporary copies, and the REPL reloads after a real file is edited. The embedded `<nix/fetchurl.nix>` starts with the reference's leading newline, so its positions match.
 - `nix log` finds local logs for resolved content-addressed derivations. Parallel keep-going builds count failed dependencies. `nix-store --restore` reports unordered NAR entries and rejects empty destinations and destinations ending in `/.` or `/..`.
 - `noxi-cli` is licensed GPL-3.0-only, the license of every crate it links, and the repository has a root `LICENSE` with the GPLv3 text. Published `noxi-cli` versions keep their Apache-2.0 metadata (2026-11-26).
@@ -199,6 +200,7 @@ Nix language parser, compiler and bytecode VM with the pure builtins, imported f
 
 ### Unreleased
 
+- Empty attribute sets share one identity, like CppNix's `Bindings::emptyBindings`, so printed values show a second empty set as `«repeated»`. `removeAttrs` and `intersectAttrs` that leave nothing of nonempty sets, and literals whose dynamic names are all `null`, make sets of their own, as CppNix's nonzero-capacity builders do. `NixAttrs::as_ptr` and `Thunk::as_ptr` are public (2026-12-02).
 - String coercion through `__toString`, `outPath` and nested lists is limited by `max-call-depth`; an endless chain looped forever before. The upstream `eval.sh` functional script passes (2026-11-25).
 - `builtins.appendContext` prints a context key that is not a store path as CppNix prints the symbol, quoted unless it is a plain identifier (`context key '"/bad"' is not a store path`) (2026-11-21).
 - Avoid recursive JSON conversion, serialization and release, and release long attribute-set chains iteratively. The two recorded deep-value crashes now return controlled errors (2026-10-03).

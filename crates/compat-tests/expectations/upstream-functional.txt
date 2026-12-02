@@ -62,7 +62,7 @@ tests/functional/ca/nondeterministic.nix support
 tests/functional/ca/post-hook.sh pass pass pass
 tests/functional/ca/racy.nix support
 tests/functional/ca/recursive.sh pass pass pass
-tests/functional/ca/repl.sh gap fail pass # source in repl.sh:334: REPL characterisation cases differ: debugger, :doc, multi-line string bindings, printing aborts on a cyclic value
+tests/functional/ca/repl.sh gap fail pass # source in repl.sh:334: REPL characterisation cases differ: debugger, :doc (including load-and-reload), :ll order
 tests/functional/ca/selfref-gc.sh pass pass pass
 tests/functional/ca/signatures.sh pass pass pass
 tests/functional/ca/substitute.sh pass pass pass
@@ -435,7 +435,7 @@ tests/functional/recursive.sh pass pass pass
 tests/functional/referrers.sh pass pass pass
 tests/functional/remote-store.sh pass pass pass
 tests/functional/repair.sh pass pass pass
-tests/functional/repl.sh gap fail pass # main in repl.sh:334: REPL characterisation cases differ: debugger, :doc, multi-line string bindings, printing aborts on a cyclic value
+tests/functional/repl.sh gap fail pass # main in repl.sh:334: REPL characterisation cases differ: debugger, :doc (including load-and-reload), :ll order
 tests/functional/repl/add-lots-of-variables.expected support
 tests/functional/repl/add-lots-of-variables.in support
 tests/functional/repl/add-overwritten-symbol-env.expected support

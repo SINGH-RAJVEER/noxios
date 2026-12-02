@@ -687,7 +687,7 @@ impl Thunk {
 	}
 
 	/// The identity of the thunk, for detecting repeated values.
-	pub(super) fn as_ptr(&self) -> *const () {
+	pub fn as_ptr(&self) -> *const () {
 		RcCell::as_ptr(&self.0).cast()
 	}
 
