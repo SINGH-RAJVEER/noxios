@@ -5,6 +5,7 @@ Changes to each crate in this workspace, grouped by crate and version, newest fi
 Changes that have not reached a version yet go under an `Unreleased` heading for that crate.
 
 ## Repository - Unreleased
+- `nix flake check` accepts `--impure` and evaluates in pure mode by default. On a local store it builds the checks in one parallel worker run and reports each failed check by attribute. It prints the reference's evaluation progress. Without `--keep-going`, it omits checks that were cancelled or never started from the failure list (2026-12-02).
 - `nix log` finds local logs for resolved content-addressed derivations. Parallel keep-going builds count failed dependencies. `nix-store --restore` reports unordered NAR entries and rejects empty destinations and destinations ending in `/.` or `/..`.
 - `noxi-cli` is licensed GPL-3.0-only, the license of every crate it links, and the repository has a root `LICENSE` with the GPLv3 text. Published `noxi-cli` versions keep their Apache-2.0 metadata (2026-11-26).
 - The deliberate differences from CppNix 2.35.2 that are kept, because matching would expose a secret, weaken isolation or damage the store, are listed in `docs/compatibility-matrix.md` (2026-11-26).

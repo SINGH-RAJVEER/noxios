@@ -165,7 +165,7 @@ Flake reference parsing warns about nonempty URI query fields without an equals 
 
 `nix flake check` reports the actual value type for a non-function overlay. It forces the outer value of each NixOS module and propagates failures from that force. With `--all-systems --keep-going`, schema validation can report multiple invalid package derivations in a single invocation.
 
-`nix flake check` evaluates in pure mode unless `--impure` is given. It builds every check that is not yet valid in a single worker run, so checks build in parallel up to `max-jobs`. A failure without `--keep-going` cancels the other checks, which are not reported as failures. Each failed check is reported as `failed to build attribute 'ATTR', build of 'DRV^*' failed: ...`. [Verification](verification.md#flake-check-builds-and-cancelled-goals-2026-12-02) records the comparison with the reference.
+`nix flake check` evaluates in pure mode unless `--impure` is given. On a local store, missing checks build in one worker run and can run in parallel up to `max-jobs`. A failure without `--keep-going` cancels the remaining checks. Each failed check is reported as `failed to build attribute 'ATTR', build of 'DRV^*' failed: ...`. A noxi daemon currently runs the requests in sequence. [Verification](verification.md#flake-check-builds-and-cancelled-goals-2026-12-02) records the comparison with the reference.
 
 `nix flake lock --commit-lock-file` uses the subject supplied by `--commit-lock-file-summary` or its configuration alias `commit-lockfile-summary`. The lock diff remains in the commit body.
 

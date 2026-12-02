@@ -724,12 +724,19 @@ impl Worker<'_> {
 						failed_targets.push((path.clone(), String::new()));
 						continue;
 					}
-					// `Goal::amDone` logs a failure another goal waits on.
-					let waited = wanted.as_ref().is_some_and(|wanted| {
-						waited_on
-							.get(path)
-							.is_some_and(|sets| sets.iter().any(|set| set == wanted))
-					});
+					// `Goal::amDone` logs a failure another goal waits on. Under
+					// `keep-going` any waiter counts; without it the reference logs
+					// only when the request is the goal a waiter shares, the same
+					// outputs, so `nix build DRV^out` logs and `DRV^*` does not.
+					let waited = if self.settings.keep_going {
+						waited_on.contains_key(path)
+					} else {
+						wanted.as_ref().is_some_and(|wanted| {
+							waited_on
+								.get(path)
+								.is_some_and(|sets| sets.iter().any(|set| set == wanted))
+						})
+					};
 					if waited {
 						log_error(&error.to_string());
 					}

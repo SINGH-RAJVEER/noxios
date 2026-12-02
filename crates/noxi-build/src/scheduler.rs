@@ -55,6 +55,21 @@ struct Goal {
 	target: bool,
 }
 
+fn dependency_failure(path: &StorePath, count: usize) -> BuildError {
+	let reason = if count == 1 {
+		"dependency"
+	} else {
+		"dependencies"
+	};
+	BuildError::failed(
+		FailureStatus::DependencyFailed,
+		format!(
+			"Cannot build '{}'.\nReason: {count} {reason} failed.",
+			print(path)
+		),
+	)
+}
+
 enum Message {
 	PathChecked(StorePath, StorePath, bool),
 	Started(StorePath, BuildMode),
@@ -219,21 +234,9 @@ impl LocalBuilder<'_> {
 						.filter(|input| batch.failures.contains_key(*input))
 						.count();
 					if failed > 0 {
-						let reason = if failed == 1 {
-							"dependency"
-						} else {
-							"dependencies"
-						};
-						batch.failures.insert(
-							path.clone(),
-							BuildError::failed(
-								FailureStatus::DependencyFailed,
-								format!(
-									"Cannot build '{}'.\nReason: {failed} {reason} failed.",
-									print(&path)
-								),
-							),
-						);
+						batch
+							.failures
+							.insert(path.clone(), dependency_failure(&path, failed));
 						if let Some(parents) = dependents.get(&path) {
 							for parent in parents {
 								let count = waiting.get_mut(parent).unwrap();
@@ -369,8 +372,28 @@ impl LocalBuilder<'_> {
 							}
 							Err(error) => {
 								batch.failures.insert(path.clone(), error);
-								if !self.settings.keep_going {
-									stop.store(true, Ordering::Relaxed);
+								if !self.settings.keep_going
+									&& !stop.swap(true, Ordering::Relaxed)
+									&& !self.is_cancelled()
+									&& !goals[&path].target
+								{
+									// A failed input wakes its waiters even while other
+									// inputs are still running. Finish those dependency
+									// failures up to the first failed requested goal.
+									let mut failed_waiters: BTreeSet<_> =
+										dependents[&path].iter().map(key).collect();
+									while let Some((_, waiter)) = failed_waiters.pop_first() {
+										if batch.failures.contains_key(&waiter) {
+											continue;
+										}
+										batch
+											.failures
+											.insert(waiter.clone(), dependency_failure(&waiter, 1));
+										if goals[&waiter].target {
+											break;
+										}
+										failed_waiters.extend(dependents[&waiter].iter().map(key));
+									}
 								}
 							}
 						}
@@ -395,17 +418,9 @@ impl LocalBuilder<'_> {
 					let error = if self.is_cancelled() {
 						BuildError::Cancelled
 					} else {
-						BuildError::failed(
-							FailureStatus::DependencyFailed,
-							format!(
-								"Cannot build '{}'.\nReason: 1 dependency failed.",
-								print(path)
-							),
-						)
-					};
-					if !self.is_cancelled() {
 						batch.unstarted.insert(path.clone());
-					}
+						dependency_failure(path, 1)
+					};
 					batch.failures.insert(path.clone(), error);
 				}
 			}
