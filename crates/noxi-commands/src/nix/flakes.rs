@@ -1130,6 +1130,7 @@ fn adapter_frame(hint: &str) -> bool {
 		"while calling the 'repl_print' builtin",
 		"while calling the 'repl_get' builtin",
 		"while calling the 'eval_print' builtin",
+		"while calling the 'eval_json' builtin",
 		"while calling the 'repl_type' builtin",
 		"while calling the 'repl_names' builtin",
 		"while calling the 'flake_select' builtin",

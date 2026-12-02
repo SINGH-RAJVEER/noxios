@@ -167,6 +167,7 @@ pub fn options(parsed: &Parsed, eval: bool) -> Result<Options, Failure> {
 		options.inputs.push(expression);
 	}
 	options.json = eval && parsed.has("json") && !parsed.has("write-to");
+	options.json_display_paths = options.json;
 	Ok(options)
 }
 
