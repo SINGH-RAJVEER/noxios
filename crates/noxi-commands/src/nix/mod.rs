@@ -531,6 +531,8 @@ fn supported_flags(command: &str) -> &'static [&'static str] {
 			"recreate-lock-file",
 			"update-input",
 		],
+		// The check evaluates in pure mode unless told otherwise.
+		"flake check" => &["impure"],
 		"flake init" | "flake new" => &["template"],
 		"flake clone" => &["dest"],
 		"edit" => &[

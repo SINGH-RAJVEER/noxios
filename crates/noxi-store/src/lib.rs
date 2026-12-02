@@ -35,7 +35,7 @@ mod quick_ack;
 pub mod unix_socket;
 mod xz;
 
-pub use api::{BuildMode, DerivedPath, ImpureOutputs, Missing, Store};
+pub use api::{BuildMode, DerivedPath, ImpureOutputs, KeyedBuildResults, Missing, Store};
 pub use capture::{CapturedSource, SourceCapture};
 pub use config::LocalStoreConfig;
 pub use error::{Error, Result};

@@ -430,6 +430,7 @@ mod operations {
 						all_systems: request.all_systems,
 						build: false,
 						keep_going: request.keep_going,
+						diagnostic: Some(show_diagnostic),
 					},
 				)
 				.await?;
@@ -747,9 +748,14 @@ pub(super) fn run(mut parsed: Parsed) -> Result<std::process::ExitCode, Failure>
 		parsed.operands.first().map(String::as_str).unwrap_or(".")
 	};
 
+	// `nix flake check` evaluates the flake in pure mode, as CppNix's
+	// `EvalCommand` does, unless `--impure` or `pure-eval = false` says
+	// otherwise.
+	let pure = operation == "check" && parsed.settings.get_bool("pure-eval", true);
 	let mut options = Options {
 		eval: true,
 		strict: true,
+		modern_pure: pure,
 		read_write_mode: !parsed.has("dry-run"),
 		from_args: true,
 		store: parsed.value("store").map(str::to_owned),
@@ -759,7 +765,7 @@ pub(super) fn run(mut parsed: Parsed) -> Result<std::process::ExitCode, Failure>
 	};
 	options
 		.settings
-		.set("pure-eval", "false")
+		.set("pure-eval", if pure { "true" } else { "false" })
 		.map_err(|e| e.to_string())?;
 	options.inputs.push(format!(
 		"__noxi_flake {}",
@@ -863,13 +869,11 @@ fn finish_checks(
 	}
 	let store = store
 		.ok_or_else(|| Failure::Error("flake check builds require a writable store".into()))?;
-	let targets = derivations
-		.keys()
-		.map(|drv| DerivedPath::Built {
-			drv: drv.clone(),
-			outputs: BTreeSet::new(),
-		})
-		.collect::<Vec<_>>();
+	let built = |drv: &StorePath| DerivedPath::Built {
+		drv: drv.clone(),
+		outputs: BTreeSet::new(),
+	};
+	let targets = derivations.keys().map(built).collect::<Vec<_>>();
 	let missing = store.query_missing(&targets)?;
 	let print_paths = parsed.has("print-out-paths");
 	let out_link = parsed.value("out-link");
@@ -877,37 +881,59 @@ fn finish_checks(
 	let mut failed = false;
 	let mut all_outputs = Vec::new();
 	{
+		// Every derivation that will be built, the checks' dependencies
+		// included, goes to one worker, so that checks build in parallel
+		// and a failure cancels the rest as in CppNix.
+		let mut to_build: Vec<&StorePath> = missing.will_build.iter().collect();
+		to_build.sort_by_key(|drv| drv.to_absolute_path());
+		let to_build = to_build.into_iter().map(built).collect::<Vec<_>>();
 		let _activity = logger::Activity::new(
 			VerbosityLevel::Info,
 			nix_compat::log::ActivityType::Unknown,
-			format!("running {} flake checks", missing.will_build.len()),
+			format!("running {} flake checks", to_build.len()),
 			Vec::new(),
 			0,
 		);
-		for (drv, target) in derivations.keys().zip(&targets) {
-			if out_link.is_none() && !print_paths && !missing.will_build.contains(drv) {
-				continue;
-			}
-			match store.build_paths_with_results(std::slice::from_ref(target), BuildMode::Normal) {
-				Ok(resolved) => {
-					if print_paths || out_link.is_some() {
-						all_outputs
-							.push(super::expression::built_outputs(store, target, &resolved)?);
-					}
-				}
-				Err(error) => {
-					for attr in &derivations[drv] {
-						let message = format!(
+		let requests = if print_paths || out_link.is_some() {
+			&targets
+		} else {
+			&to_build
+		};
+		let results = store.build_paths_keyed(requests, BuildMode::Normal)?;
+		// Failed results name the attributes that evaluated to them; a
+		// failed dependency has none. Without `--keep-going` the first
+		// failure ends the check.
+		for (drv, error) in &results.failures {
+			let messages = match derivations.get(drv) {
+				Some(attrs) => attrs
+					.iter()
+					.map(|attr| {
+						format!(
 							"failed to build attribute '{attr}', build of '{}^*' failed: {error}",
 							drv.to_absolute_path()
-						);
-						if !keep_going {
-							return Err(Failure::Error(message));
-						}
-						crate::cli::print_error(&message);
-					}
-					failed = true;
+						)
+					})
+					.collect(),
+				None => vec![format!(
+					"build of '{}^*' failed: {error}",
+					drv.to_absolute_path()
+				)],
+			};
+			for message in messages {
+				if !keep_going {
+					return Err(Failure::Error(message));
 				}
+				crate::cli::print_error(&message);
+			}
+			failed = true;
+		}
+		if !failed && (print_paths || out_link.is_some()) {
+			for target in &targets {
+				all_outputs.push(super::expression::built_outputs(
+					store,
+					target,
+					&results.outputs,
+				)?);
 			}
 		}
 	}

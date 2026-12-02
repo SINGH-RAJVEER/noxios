@@ -11,6 +11,9 @@ use super::*;
 pub struct BuildBatch {
 	pub outputs: BTreeMap<StorePath, BTreeMap<String, StorePath>>,
 	pub failures: BTreeMap<StorePath, BuildError>,
+	/// Goals the worker never started because a failure without
+	/// `keep-going` stopped it: CppNix leaves them `ecBusy`, without a result.
+	pub unstarted: BTreeSet<StorePath>,
 }
 
 impl BuildBatch {
@@ -400,6 +403,9 @@ impl LocalBuilder<'_> {
 							),
 						)
 					};
+					if !self.is_cancelled() {
+						batch.unstarted.insert(path.clone());
+					}
 					batch.failures.insert(path.clone(), error);
 				}
 			}
