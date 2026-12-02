@@ -28,6 +28,13 @@ fn completing_flake_inputs_and_attributes() {
 			"attrs",
 			r#"{ outputs = _: { packages.x86_64-linux = { hello = 1; help = 2; }; lib.foo = 1; num = 1; }; }"#,
 		),
+		(
+			"unlocked",
+			&format!(
+				r#"{{ inputs.dep.url = "path:{}"; outputs = _: {{ sampleOutput = 1; }}; }}"#,
+				fixture.path().join("attrs").display()
+			),
+		),
 		("broken", r#"throw "broken""#),
 	] {
 		let directory = fixture.path().join(directory);
@@ -63,6 +70,11 @@ fn completing_flake_inputs_and_attributes() {
 			"attrs\noutputs\t\n",
 		),
 		("2", vec!["eval", "./broken#"], "attrs\n"),
+		(
+			"3",
+			vec!["eval", "--no-write-lock-file", "./unlocked#sam"],
+			"attrs\n./unlocked#sampleOutput\t\n",
+		),
 	] {
 		for (engine, bin) in [&reference, Path::new(env!("CARGO_BIN_EXE_nix"))]
 			.into_iter()
@@ -91,6 +103,10 @@ fn completing_flake_inputs_and_attributes() {
 			assert!(result.status.success(), "{bin:?} {args:?}: {:?}", result);
 			assert_eq!(result.stdout, wanted.as_bytes(), "{bin:?} {args:?}");
 			assert!(result.stderr.is_empty(), "{bin:?} {args:?}: {:?}", result);
+			assert!(
+				!fixture.path().join("unlocked/flake.lock").exists(),
+				"{bin:?} {args:?} wrote a lockfile"
+			);
 		}
 	}
 }
