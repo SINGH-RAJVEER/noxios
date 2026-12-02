@@ -236,6 +236,23 @@ fn dirty_git_tree_does_not_warn_and_can_still_be_rejected() {
 		cold.stdout
 	});
 	assert_eq!(results[0], results[1]);
+	let metadata = [&reference, candidate].map(|bin| {
+		let store = noxi_test_support::tempdir().unwrap();
+		let result = run(
+			bin,
+			store.path(),
+			&["flake", "metadata", "--json", repo.to_str().unwrap()],
+		);
+		assert!(result.status.success(), "{bin:?}: {result:?}");
+		let metadata: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+		assert!(metadata["fingerprint"].is_string(), "{bin:?}: {metadata}");
+		[
+			metadata["fingerprint"].clone(),
+			metadata["dirtyRevision"].clone(),
+			metadata["locked"]["dirtyShortRev"].clone(),
+		]
+	});
+	assert_eq!(metadata[0], metadata[1]);
 	let root = noxi_test_support::tempdir().unwrap();
 	let url = format!("{}#answer", repo.display());
 	let bin = Path::new(env!("CARGO_BIN_EXE_nix"));

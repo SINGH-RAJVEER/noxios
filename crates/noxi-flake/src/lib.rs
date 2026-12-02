@@ -92,8 +92,7 @@ pub fn metadata(store: &EvaluatorStore, flake: &LockedFlake) -> Result<Json, Err
 	Ok(result)
 }
 
-/// Stable metadata fingerprint for revision-locked Git/forge and hashed tarball
-/// sources. Dirty Git worktree fingerprints are not yet exposed by this library.
+/// Stable metadata fingerprint for sources with a fingerprinted accessor.
 pub fn fingerprint(
 	store: &EvaluatorStore,
 	flake: &LockedFlake,
@@ -116,18 +115,23 @@ pub fn fingerprint(
 			format!("path:{}", hash.to_sri_string())
 		}
 		Some(Scheme::Git) => {
-			let Some(mut rev) = rev else {
-				return Ok(None);
-			};
-			for (flag, suffix) in [("submodules", ";s"), ("exportIgnore", ";e"), ("lfs", ";l")] {
-				if maybe_get_bool_attr(&input.attrs, flag)
-					.map_err(error)?
-					.unwrap_or(false)
+			if let Some(mut rev) = rev {
+				for (flag, suffix) in [("submodules", ";s"), ("exportIgnore", ";e"), ("lfs", ";l")]
 				{
-					rev.push_str(suffix);
+					if maybe_get_bool_attr(&input.attrs, flag)
+						.map_err(error)?
+						.unwrap_or(false)
+					{
+						rev.push_str(suffix);
+					}
 				}
+				rev
+			} else {
+				let Some(fingerprint) = flake.git_worktree_fingerprint()? else {
+					return Ok(None);
+				};
+				fingerprint
 			}
-			rev
 		}
 		Some(Scheme::GitHub | Scheme::GitLab | Scheme::SourceHut) => {
 			let Some(rev) = rev else {

@@ -12,6 +12,10 @@ Full `devenv shell -- just ci` passed 2,726 nextest tests with five skipped and 
 
 The 2026-10-11 implementation passed ten runner tests, the targeted build/glue unit tests, fifteen command/evaluator/daemon integration tests against the pinned reference, and all seven repaired evaluator benchmark checks. Two Nixpkgs/NixOS path tests remained ignored because their qualification inputs were not selected. The native ordering diagnostic ran 360 samples with exact-order checks. The [initial local results](performance-benchmarks.md#initial-local-results) record 30-block comparisons and their limits; component success does not qualify package usability or system activation.
 
+## Flake functional gaps on 2026-12-02
+
+The pinned CppNix 2.35.2 reference passed all five selected scripts. The dirty Git metadata differential compared the exact fingerprint and dirty revision attributes against the reference. The unchanged `flakes.sh` advanced from the missing fingerprint at line 76 to the `dirOf` JSON assertion at line 131.
+
 ## Flake and channel follow-up on 2026-11-09
 
 This follow-up starts at prepared bookmark `noxi-command-flake-round3`, commit `9f0aeda9`, atop the earlier `e3698faa` integration. The implementation is committed as `d8091744`. It adds text show and diagnostics, command registry rewrites, inputs-from, native input prefetch, archive destination copies and dry runs, prefetch roots, semantic lock-change comparisons, selective flake updates, Git lock intent-to-add/commit behavior, channel download-cache integration and successful selective channel updates. The [command inventory](flakes.md#command-inventory-follow-up-2026-11-09) lists implemented behavior, unqualified combinations and explicit remaining command failures. The owned inventory is not complete and the overall x86_64-linux MVP gate remains open.

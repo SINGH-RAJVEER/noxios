@@ -49,6 +49,11 @@ pub struct LockedFlake {
 }
 
 impl LockedFlake {
+	/// Accessor fingerprint for an unpinned Git worktree.
+	pub fn git_worktree_fingerprint(&self) -> Result<Option<String>, ErrorKind> {
+		super::git::worktree_fingerprint(&self.locked_ref.input).map_err(error)
+	}
+
 	pub fn source_info(&self) -> &Value {
 		&self.sources[&ROOT].0
 	}
