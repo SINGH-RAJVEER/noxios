@@ -69,6 +69,18 @@ unsafe extern "C" {
 	fn archive_entry_free(entry: *mut ArchiveEntry);
 
 	fn archive_read_new() -> *mut Archive;
+	fn archive_read_support_format_zip_seekable(archive: *mut Archive) -> c_int;
+	fn archive_read_open_memory(archive: *mut Archive, data: *const c_void, len: usize) -> c_int;
+	fn archive_read_extract(archive: *mut Archive, entry: *mut ArchiveEntry, flags: c_int)
+	-> c_int;
+	fn archive_entry_pathname(entry: *mut ArchiveEntry) -> *const c_char;
+	fn archive_entry_copy_pathname(entry: *mut ArchiveEntry, path: *const c_char);
+	fn archive_entry_filetype(entry: *mut ArchiveEntry) -> libc::mode_t;
+	fn archive_entry_mode(entry: *mut ArchiveEntry) -> libc::mode_t;
+	fn archive_entry_set_perm(entry: *mut ArchiveEntry, mode: libc::mode_t);
+	fn archive_entry_hardlink(entry: *mut ArchiveEntry) -> *const c_char;
+	fn archive_entry_mtime(entry: *mut ArchiveEntry) -> libc::time_t;
+
 	fn archive_read_support_filter_by_code(archive: *mut Archive, code: c_int) -> c_int;
 	fn archive_read_support_format_raw(archive: *mut Archive) -> c_int;
 	fn archive_read_support_format_empty(archive: *mut Archive) -> c_int;
@@ -142,6 +154,78 @@ fn check(archive: *mut Archive, status: c_int, reason: &str) -> io::Result<()> {
 		_ => Err(io::Error::other(
 			reason.replace("%s", &error_string(archive)),
 		)),
+	}
+}
+
+/// Extract a ZIP into a caller-owned temporary directory and return its latest entry time.
+pub fn unpack_zip(bytes: &[u8], destination: &std::path::Path) -> io::Result<u64> {
+	use std::os::unix::ffi::OsStrExt;
+	use std::path::{Component, Path};
+
+	struct Reader(*mut Archive);
+	impl Drop for Reader {
+		fn drop(&mut self) {
+			// SAFETY: this guard owns the reader initialized below.
+			unsafe { archive_read_free(self.0) };
+		}
+	}
+
+	// SAFETY: the reader is freed before this function returns, while bytes
+	// remains borrowed. Each entry is owned by the reader until the next header.
+	unsafe {
+		let archive = archive_read_new();
+		if archive.is_null() {
+			return Err(io::Error::other("failed to initialize libarchive"));
+		}
+		let _reader = Reader(archive);
+		check(
+			archive,
+			archive_read_support_format_zip_seekable(archive),
+			"cannot enable ZIP: %s",
+		)?;
+		check(
+			archive,
+			archive_read_open_memory(archive, bytes.as_ptr().cast(), bytes.len()),
+			"cannot open ZIP: %s",
+		)?;
+		let mut last_modified = 0;
+		loop {
+			let mut entry = std::ptr::null_mut();
+			let status = archive_read_next_header(archive, &mut entry);
+			if status == ARCHIVE_EOF {
+				return Ok(last_modified as u64);
+			}
+			check(archive, status, "cannot read ZIP entry: %s")?;
+			let name = archive_entry_pathname(entry);
+			if name.is_null() {
+				return Err(io::Error::other("ZIP entry has no name"));
+			}
+			let path = Path::new(std::ffi::OsStr::from_bytes(CStr::from_ptr(name).to_bytes()));
+			let path = path.strip_prefix("/").unwrap_or(path);
+			if path.components().any(|part| part == Component::ParentDir) {
+				return Err(io::Error::other("ZIP entry is outside its destination"));
+			}
+			if !archive_entry_hardlink(entry).is_null() {
+				return Err(io::Error::other("unexpected hard link in ZIP"));
+			}
+			let mode = match archive_entry_filetype(entry) {
+				libc::S_IFDIR => 0o700,
+				libc::S_IFREG => 0o600 | (archive_entry_mode(entry) & 0o100),
+				libc::S_IFLNK => 0o777,
+				_ => return Err(io::Error::other("unsupported ZIP entry type")),
+			};
+			let path = CString::new(destination.join(path).as_os_str().as_bytes())?;
+			archive_entry_copy_pathname(entry, path.as_ptr());
+			archive_entry_set_perm(entry, mode);
+			last_modified = last_modified.max(archive_entry_mtime(entry));
+			const SECURE_SYMLINKS: c_int = 0x0100;
+			const SECURE_NODOTDOT: c_int = 0x0200;
+			check(
+				archive,
+				archive_read_extract(archive, entry, SECURE_SYMLINKS | SECURE_NODOTDOT),
+				"cannot extract ZIP entry: %s",
+			)?;
+		}
 	}
 }
 

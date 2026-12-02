@@ -499,6 +499,19 @@ fn flake_text_metadata_prefetch_and_archive_match_reference() {
 		assert_eq!(a.stdout, b.stdout, "{operation}");
 		assert_eq!(a.stderr, b.stderr, "{operation}");
 	}
+	let zip = Path::new(env!("CARGO_MANIFEST_DIR"))
+		.join("../../tests/nix/tests/functional/flakes/tree.zip")
+		.canonicalize()
+		.unwrap();
+	let url = format!("file://{}", zip.display());
+	let args = ["flake", "prefetch", "--json", &url];
+	let a = run(&reference, roots[0].path(), &args);
+	let b = run(Path::new(env!("CARGO_BIN_EXE_nix")), roots[1].path(), &args);
+	assert!(a.status.success(), "{}", String::from_utf8_lossy(&a.stderr));
+	assert!(b.status.success(), "{}", String::from_utf8_lossy(&b.stderr));
+	let json =
+		|output: &Output| serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap();
+	assert_eq!(json(&a), json(&b));
 }
 #[test]
 fn modern_flake_metadata_lock_and_installable_selection() {

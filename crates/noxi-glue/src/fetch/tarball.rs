@@ -162,31 +162,12 @@ pub(crate) fn get_file_accessor(store: &EvaluatorStore, input: &Input) -> Result
 }
 
 pub fn unpack(bytes: Vec<u8>) -> Result<(Mount, u64)> {
-	let reader: Box<dyn Read> = if bytes.starts_with(&[0x1f, 0x8b]) {
-		Box::new(flate2::read::GzDecoder::new(Cursor::new(bytes)))
-	} else if bytes.starts_with(b"BZh") {
-		Box::new(bzip2::read::BzDecoder::new(Cursor::new(bytes)))
-	} else if bytes.starts_with(&[0xfd, b'7', b'z', b'X', b'Z', 0]) {
-		Box::new(lzma_rust2::XzReader::new(Cursor::new(bytes), false))
-	} else if bytes.starts_with(&[0x28, 0xb5, 0x2f, 0xfd]) {
-		Box::new(zstd::stream::read::Decoder::new(Cursor::new(bytes))?)
-	} else {
-		Box::new(Cursor::new(bytes))
-	};
 	let keep = Rc::new(tempfile::tempdir()?);
-	let mut archive = tar::Archive::new(reader);
-	// Never preserve owner IDs, setuid bits or directory modes from an archive.
-	archive.set_preserve_permissions(false);
-	let mut last_modified = 0;
-	for entry in archive.entries()? {
-		let mut entry = entry?;
-		last_modified = last_modified.max(entry.header().mtime()?);
-		if !entry.unpack_in(keep.path())? {
-			return Err(Error::new(
-				"tarball contains an entry outside its destination",
-			));
-		}
-	}
+	let last_modified = if bytes.starts_with(b"PK\x03\x04") || bytes.starts_with(b"PK\x05\x06") {
+		noxi_store::unpack_zip(&bytes, keep.path())?
+	} else {
+		unpack_tar(bytes, keep.path())?
+	};
 	// `dereferenceSingletonDirectory`: a single top-level directory becomes the
 	// root; any other layout keeps the archive root.
 	let entries: Vec<PathBuf> = fs::read_dir(keep.path())?
@@ -204,6 +185,34 @@ pub fn unpack(bytes: Vec<u8>) -> Result<(Mount, u64)> {
 		},
 		last_modified,
 	))
+}
+
+fn unpack_tar(bytes: Vec<u8>, destination: &std::path::Path) -> Result<u64> {
+	let reader: Box<dyn Read> = if bytes.starts_with(&[0x1f, 0x8b]) {
+		Box::new(flate2::read::GzDecoder::new(Cursor::new(bytes)))
+	} else if bytes.starts_with(b"BZh") {
+		Box::new(bzip2::read::BzDecoder::new(Cursor::new(bytes)))
+	} else if bytes.starts_with(&[0xfd, b'7', b'z', b'X', b'Z', 0]) {
+		Box::new(lzma_rust2::XzReader::new(Cursor::new(bytes), false))
+	} else if bytes.starts_with(&[0x28, 0xb5, 0x2f, 0xfd]) {
+		Box::new(zstd::stream::read::Decoder::new(Cursor::new(bytes))?)
+	} else {
+		Box::new(Cursor::new(bytes))
+	};
+	let mut archive = tar::Archive::new(reader);
+	// Never preserve owner IDs, setuid bits or directory modes from an archive.
+	archive.set_preserve_permissions(false);
+	let mut last_modified = 0;
+	for entry in archive.entries()? {
+		let mut entry = entry?;
+		last_modified = last_modified.max(entry.header().mtime()?);
+		if !entry.unpack_in(destination)? {
+			return Err(Error::new(
+				"tarball contains an entry outside its destination",
+			));
+		}
+	}
+	Ok(last_modified)
 }
 
 pub(crate) fn get_tarball_accessor(
