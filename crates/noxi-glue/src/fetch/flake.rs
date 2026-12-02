@@ -449,6 +449,10 @@ async fn fetch_flake_source(
 	if updated == *locked {
 		return Ok(source);
 	}
+	nix_compat::log::logger::log(
+		nix_compat::log::VerbosityLevel::Debug,
+		&format!("refetching input '{updated}' due to self attribute"),
+	);
 	updated.input.attrs.remove("narHash");
 	let updated = fetch_source(store, &updated, UseRegistries::No)?;
 	Ok(FetchedSource {

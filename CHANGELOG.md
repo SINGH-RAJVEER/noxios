@@ -5,6 +5,7 @@ Changes to each crate in this workspace, grouped by crate and version, newest fi
 Changes that have not reached a version yet go under an `Unreleased` heading for that crate.
 
 ## Repository - Unreleased
+- Verbose flake commands report when `inputs.self.submodules` causes a source to be fetched again.
 - Archive fetching supports ZIP files and preserves their symlinks and executable bits in the prefetched source.
 - Flake metadata includes a dirty Git fingerprint derived from changed and deleted tracked files when the repository has no submodules.
 - `nix log` finds local logs for resolved content-addressed derivations. Parallel keep-going builds count failed dependencies. `nix-store --restore` reports unordered NAR entries and rejects empty destinations and destinations ending in `/.` or `/..`.

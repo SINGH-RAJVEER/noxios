@@ -18,6 +18,8 @@ The pinned CppNix 2.35.2 reference passed all five selected scripts. The dirty G
 
 A direct comparison of `nix flake prefetch --json` on the upstream ZIP fixture produced identical JSON against CppNix 2.35.2. Both stores contained the same file contents and symlink target.
 
+The unchanged `flake-in-submodule.sh` passed on both engines. It exercises the initial refetch, the recorded submodule flag, reuse after clearing caches and relative lock URLs.
+
 ## Flake and channel follow-up on 2026-11-09
 
 This follow-up starts at prepared bookmark `noxi-command-flake-round3`, commit `9f0aeda9`, atop the earlier `e3698faa` integration. The implementation is committed as `d8091744`. It adds text show and diagnostics, command registry rewrites, inputs-from, native input prefetch, archive destination copies and dry runs, prefetch roots, semantic lock-change comparisons, selective flake updates, Git lock intent-to-add/commit behavior, channel download-cache integration and successful selective channel updates. The [command inventory](flakes.md#command-inventory-follow-up-2026-11-09) lists implemented behavior, unqualified combinations and explicit remaining command failures. The owned inventory is not complete and the overall x86_64-linux MVP gate remains open.

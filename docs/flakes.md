@@ -171,6 +171,8 @@ An override of an implicit input records the input's indirect reference in `orig
 
 `builtins.getFlake` can take a path value pointing to an evaluator-visible directory inside a store object, including a subdirectory. It uses that object as the source and still checks access to its `flake.nix`. For Git sources, `revCount` is lazy. Selecting it on a shallow checkout fails when the fetch expects full history. A fetch explicitly marked `shallow = true` omits the attribute.
 
+Verbose commands report a refetch when `inputs.self.submodules` or `inputs.self.lfs` changes a fetched input. Subsequent invocations can use the flag from the lock file. Relative Git URLs for submodule inputs keep their relative path in that file.
+
 The lock resolver in `crates/noxi-glue/src/fetch/flake.rs` and the lock-writing step of `nix flake lock|update|metadata` in `crates/noxi-commands/src/nix/flakes.rs` follow `computeLocks` and `lockFlake` in the pinned `src/libflake/flake.cc`:
 
 - An input kept from the old lock is not fetched. Its edges are rebuilt from the old lock as the reference's "fake inputs", so new overrides still apply. A follows edge whose override has disappeared refetches the input, except below an input kept this way. Changing a locked `path:` input's contents therefore no longer fails with a NAR hash mismatch while the input carries a declared follows override, and removing such an override relocks the followed input.
