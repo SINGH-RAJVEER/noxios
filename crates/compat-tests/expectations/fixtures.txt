@@ -159,7 +159,7 @@ pass:upstream_functional tests/functional/check-reqs.sh
 pass:upstream_functional tests/functional/check.sh
 pass:upstream_functional tests/functional/chroot-store.sh
 gap tests/functional/cli-characterisation.sh # : error:
-gap tests/functional/completions.sh # main in completions.sh:65: --log-format flag completion is missing
+pass:upstream_functional tests/functional/completions.sh
 pass:upstream_functional tests/functional/compression-levels.sh
 pass:upstream_functional tests/functional/config.sh
 anomaly tests/functional/db-migration.sh # reference skip: not using the Nix daemon, skipping this test...

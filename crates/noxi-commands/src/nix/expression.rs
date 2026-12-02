@@ -478,9 +478,9 @@ pub fn build(mut parsed: Parsed) -> Result<ExitCode, Failure> {
 	Ok(ExitCode::SUCCESS)
 }
 
-/// `InstallableFlake::getActualAttrPaths` with the command's
-/// `getDefaultFlakeAttrPaths` and `getDefaultFlakeAttrPathPrefixes`.
-pub fn flake_attr_paths(command: &str, fragment: &str, system: &str) -> Vec<String> {
+/// The command's `getDefaultFlakeAttrPaths` and
+/// `getDefaultFlakeAttrPathPrefixes`.
+pub fn flake_attr_defaults(command: &str, system: &str) -> (Vec<String>, Vec<String>) {
 	let mut defaults = Vec::new();
 	let mut prefixes = Vec::new();
 	match command {
@@ -508,6 +508,13 @@ pub fn flake_attr_paths(command: &str, fragment: &str, system: &str) -> Vec<Stri
 		format!("packages.{system}."),
 		format!("legacyPackages.{system}."),
 	]);
+	(defaults, prefixes)
+}
+
+/// `InstallableFlake::getActualAttrPaths` with the command's
+/// `getDefaultFlakeAttrPaths` and `getDefaultFlakeAttrPathPrefixes`.
+pub fn flake_attr_paths(command: &str, fragment: &str, system: &str) -> Vec<String> {
+	let (defaults, prefixes) = flake_attr_defaults(command, system);
 	if fragment.is_empty() {
 		return defaults;
 	}

@@ -158,7 +158,7 @@ fn config_show_checks_the_feature_of_a_named_setting() {
 }
 
 #[test]
-fn completes_command_prefixes_and_installable_directories() {
+fn completes_commands_flags_and_paths() {
 	let f = Fixture::new();
 	let root = f.dir.path();
 	fs::create_dir(root.join("food")).unwrap();
@@ -168,6 +168,28 @@ fn completes_command_prefixes_and_installable_directories() {
 		(&["flake", "metad"][..], "4", "normal\nmetadata\t\n"),
 		(&["build", "./fo"][..], "4", "filenames\n./food\t\n"),
 		(&["build", "./missing"][..], "4", "filenames\n"),
+		(
+			&["-"][..],
+			"3",
+			"normal\n--\t\n-L\tPrint full build logs on standard error\n-j\tThe maximum number of parallel builds\n-v\tIncrease the logging verbosity level\n",
+		),
+		(
+			&["build", "--log-form"][..],
+			"4",
+			"normal\n--log-format\tSet the format of log output; one of `raw`, `internal-json`, `bar` or `bar-with-logs`\n",
+		),
+		(&["build", "--allow-import-from"][..], "4", "normal\n"),
+		(
+			&["build", "--option", "allow-import-from"][..],
+			"5",
+			"normal\nallow-import-from-derivation\tSet the `allow-import-from-derivation` setting\n",
+		),
+		(
+			&["build", "--out-link", "./fo"][..],
+			"5",
+			"filenames\n./food\t\n./fool\t\n",
+		),
+		(&["why-depends", "--file", "./fo"][..], "5", "normal\n"),
 	] {
 		let run = |binary: &Path| {
 			Command::new(binary)

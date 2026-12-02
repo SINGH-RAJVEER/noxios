@@ -54,6 +54,11 @@ pub struct SettingInfo {
 }
 
 impl SettingInfo {
+	/// Every setting CppNix knows, sorted by name.
+	pub fn all() -> &'static [SettingInfo] {
+		SETTINGS
+	}
+
 	/// The setting called `name` or with `name` as an alias.
 	pub fn find(name: &str) -> Option<&'static SettingInfo> {
 		SETTINGS

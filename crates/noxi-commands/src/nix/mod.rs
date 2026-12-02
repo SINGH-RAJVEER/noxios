@@ -2,6 +2,7 @@
 mod archive;
 mod args;
 mod command_store;
+mod completion;
 mod config;
 mod develop;
 mod edit;
@@ -783,8 +784,11 @@ fn complete(mut program: Program, mut args: Vec<String>, index: &str) -> Result<
 			candidates = flakes::complete_inputs(&parsed, &prefix)?;
 		}
 	} else if let Ok(parsed) = args::parse_prefix(&mut program, before.to_vec()) {
-		let command = parsed.levels.last().map(|level| level.command);
-		if command.is_none_or(args::Command::is_multi) && !prefix.starts_with('-') {
+		let level = parsed.levels.last();
+		let command = level.map(|level| level.command);
+		if prefix.starts_with('-') {
+			candidates = completion::flags(&parsed.levels, &program.settings, &prefix);
+		} else if command.is_none_or(args::Command::is_multi) {
 			let parent = command.map_or("", |command| command.path);
 			candidates.extend(
 				args::Command::subcommands(parent)
@@ -796,8 +800,7 @@ fn complete(mut program: Program, mut args: Vec<String>, index: &str) -> Result<
 				command.path,
 				"profile remove" | "profile upgrade" | "flake update"
 			)
-		}) && !prefix.starts_with('-')
-		{
+		}) {
 			let mut full_program = Program {
 				settings,
 				flags: BTreeMap::new(),
@@ -809,28 +812,33 @@ fn complete(mut program: Program, mut args: Vec<String>, index: &str) -> Result<
 					profile::complete(&parsed, &prefix)?
 				};
 			}
-		} else if command.is_some_and(|command| command.path == "build") && !prefix.starts_with('-')
-		{
-			kind = "filenames";
-			let (parent, name) = prefix.rsplit_once('/').unwrap_or(("", &prefix));
-			let directory = if parent.is_empty() {
-				if prefix.starts_with('/') { "/" } else { "." }
-			} else {
-				parent
+		} else if level.and_then(args::Level::next_arg).is_some_and(|arg| {
+			matches!(
+				arg.label,
+				"installable" | "installables" | "package" | "dependency"
+			)
+		}) {
+			let mut full_program = Program {
+				settings,
+				flags: BTreeMap::new(),
 			};
-			if let Ok(entries) = std::fs::read_dir(directory) {
-				for entry in entries.flatten() {
-					let name_on_disk = entry.file_name();
-					if let Some(text) = name_on_disk.to_str()
-						&& text.starts_with(name)
-						&& (!text.starts_with('.') || name.starts_with('.'))
-						&& entry.path().is_dir()
-					{
-						let stem = &prefix[..prefix.len() - name.len()];
-						candidates.push((format!("{stem}{text}"), String::new()));
-					}
-				}
-			}
+			// The completed word fills its argument, so a command still
+			// missing one completes nothing.
+			args.insert(index, prefix.clone());
+			let parsed = completion_command(&mut full_program, args);
+			(kind, candidates) = completion::installable(parsed, &prefix);
+		}
+	} else if let Some((value_kind, values, missing)) =
+		completion::flag_value(&mut program, before, &prefix)
+	{
+		let given = args.len() - index;
+		args.insert(index, prefix.clone());
+		args.extend(std::iter::repeat_n(
+			String::new(),
+			missing.saturating_sub(given),
+		));
+		if !completion::rejects_line(&settings, args) {
+			(kind, candidates) = (value_kind, values);
 		}
 	}
 	candidates.sort();

@@ -89,7 +89,9 @@ run_nix __dump-cli | jq -S '
 	def flags: (.flags // {}) | with_entries(.value |= {
 		shortName: (.shortName // null),
 		arity: (.arity // null),
-		experimentalFeature: (.["experimental-feature"] // null)
+		experimentalFeature: (.["experimental-feature"] // null),
+		description: (.description // ""),
+		hiddenCategory: (.hiddenCategory // false)
 	});
 	def walk_commands($prefix):
 		(.commands // {}) | to_entries[] |

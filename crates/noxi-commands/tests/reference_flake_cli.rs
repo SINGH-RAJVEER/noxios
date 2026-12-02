@@ -9,7 +9,7 @@ fn run(bin: &Path, root: &Path, args: &[&str]) -> Output {
 }
 
 #[test]
-fn completing_flake_inputs_reads_all_local_installables() {
+fn completing_flake_inputs_and_attributes() {
 	let reference = PathBuf::from(std::env::var_os("NOXI_REFERENCE_BIN").unwrap()).join("nix");
 	let fixture = noxi_test_support::tempdir().unwrap();
 	for (directory, input) in [("foo", "a"), ("bar", "b")] {
@@ -23,6 +23,17 @@ fn completing_flake_inputs_reads_all_local_installables() {
 		)
 		.unwrap();
 	}
+	for (directory, contents) in [
+		(
+			"attrs",
+			r#"{ outputs = _: { packages.x86_64-linux = { hello = 1; help = 2; }; lib.foo = 1; num = 1; }; }"#,
+		),
+		("broken", r#"throw "broken""#),
+	] {
+		let directory = fixture.path().join(directory);
+		fs::create_dir(&directory).unwrap();
+		fs::write(directory.join("flake.nix"), contents).unwrap();
+	}
 	let scratch = noxi_test_support::tempdir().unwrap();
 	for (index, args, wanted) in [
 		(
@@ -35,6 +46,23 @@ fn completing_flake_inputs_reads_all_local_installables() {
 			vec!["flake", "update", "--flake", "~/foo", "imp"],
 			"normal\nimplied\t\n",
 		),
+		(
+			"2",
+			vec!["eval", "./attrs#he"],
+			"attrs\n./attrs#hello\t\n./attrs#help\t\n",
+		),
+		(
+			"2",
+			vec!["eval", "./attrs#.lib."],
+			"attrs\n./attrs#.lib.foo\t\n",
+		),
+		("2", vec!["eval", "./attrs#num."], "attrs\n"),
+		(
+			"4",
+			vec!["eval", "--file", "./attrs/flake.nix", "outp"],
+			"attrs\noutputs\t\n",
+		),
+		("2", vec!["eval", "./broken#"], "attrs\n"),
 	] {
 		for (engine, bin) in [&reference, Path::new(env!("CARGO_BIN_EXE_nix"))]
 			.into_iter()

@@ -7,7 +7,9 @@ each command its gating experimental feature, flags and positional arguments.
 
 The dump leaves out flag aliases, which CppNix registers under both names, and
 the `-j` short name of `--max-jobs`, whose long entry the `max-jobs` setting's
-flag replaces; ALIASES and SHORT_NAMES add them back. Run `cargo fmt` afterwards.
+flag replaces; ALIASES and SHORT_NAMES add them back. Each flag keeps its
+description as CppNix shell completion shows it, and whether its category is
+hidden from completion. Run `cargo fmt` afterwards.
 """
 
 import json
@@ -26,8 +28,10 @@ ALIASES = {
 	"skip-alive": ["skip-live"],
 }
 
-# Global flags whose short name the dump loses.
-SHORT_NAMES = {"max-jobs": "j"}
+# Global flags whose short name the dump loses, with the description of the
+# replaced flag, which completion shows for the short name. The long name is in
+# a hidden category and never completed.
+SHORT_NAMES = {"max-jobs": ("j", "The maximum number of parallel builds.")}
 
 
 def rust_str(value):
@@ -38,22 +42,36 @@ def rust_option(value, render=rust_str):
 	return "None" if value is None else f"Some({render(value)})"
 
 
+def summary(description):
+	"""`Completions::add`: the description up to its first `.` or newline, with
+	` [...]` when that cuts off more than the final character."""
+	description = description.strip()
+	cuts = [i for i in (description.find("."), description.find("\n")) if i != -1]
+	if cuts:
+		end = min(cuts)
+		ellipsis = end != len(description) - 1
+		description = description[:end] + (" [...]" if ellipsis else "")
+	return description
+
+
 def flag_entries(flags, short_names):
 	entries = []
 	for name, flag in flags.items():
-		short = flag["shortName"] or short_names.get(name)
+		short, description = short_names.get(name, (flag["shortName"], flag["description"]))
 		for alias in [name] + ALIASES.get(name, []):
 			# An alias has no short name of its own.
-			entries.append((alias, short if alias == name else None, flag))
+			entries.append((alias, short if alias == name else None, flag, description))
 	entries.sort(key=lambda entry: entry[0])
 	lines = []
-	for name, short, flag in entries:
+	for name, short, flag, description in entries:
 		lines.append(
 			"\t\tFlag {\n"
 			f"\t\t\tname: {rust_str(name)},\n"
 			f"\t\t\tshort: {rust_option(short, lambda c: repr(c))},\n"
 			f"\t\t\tarity: {rust_option(flag['arity'], str)},\n"
 			f"\t\t\tfeature: {rust_option(flag['experimentalFeature'])},\n"
+			f"\t\t\tsummary: {rust_str(summary(description))},\n"
+			f"\t\t\thidden: {'true' if flag['hiddenCategory'] else 'false'},\n"
 			"\t\t},\n"
 		)
 	return "".join(lines)
