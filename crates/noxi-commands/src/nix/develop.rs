@@ -272,6 +272,7 @@ fn make_rc_script(
 					.collect(),
 				sequence: Vec::new(),
 				operands: vec![pair[0].clone()],
+				command_base: parsed.command_base.clone(),
 			};
 			let target = match expression::targets(&request)? {
 				Ok(v) => v,
@@ -565,6 +566,7 @@ fn interactive_shell(parsed: &Parsed, nixpkgs: Option<&str>) -> Result<Option<St
 		flags,
 		sequence: Vec::new(),
 		operands: vec![format!("{nixpkgs}#bashInteractive")],
+		command_base: parsed.command_base.clone(),
 	};
 	let Ok(targets) = expression::targets(&request)? else {
 		return Ok(None);

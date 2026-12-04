@@ -946,7 +946,7 @@ pub(super) fn run(mut parsed: Parsed) -> Result<std::process::ExitCode, Failure>
 		"__noxi_flake {}",
 		instantiate::nix_string_literal(reference)
 	));
-	match instantiate::evaluate(&options, &std::env::current_dir()?) {
+	match instantiate::evaluate(&options, &parsed.eval_dir()?) {
 		Ok(result) => {
 			if let Some(Value::Bool(false)) = result.results.first() {
 				return Ok(std::process::ExitCode::FAILURE);

@@ -23,6 +23,7 @@ pub(crate) mod pure;
 mod registry;
 pub(crate) mod repl;
 mod search;
+mod shebang;
 mod store_extra;
 mod table;
 mod transfer;
@@ -44,8 +45,17 @@ pub(super) struct Parsed {
 	/// The command's own flags in the order they were given.
 	pub sequence: Vec<(String, Vec<String>)>,
 	pub operands: Vec<String>,
+	/// Source argument base directory for commands invoked through a shebang.
+	pub command_base: Option<std::path::PathBuf>,
 }
 impl Parsed {
+	pub fn eval_dir(&self) -> std::io::Result<std::path::PathBuf> {
+		match &self.command_base {
+			Some(path) => Ok(path.clone()),
+			None => std::env::current_dir(),
+		}
+	}
+
 	pub fn has(&self, name: &str) -> bool {
 		self.flags.contains_key(name)
 	}
@@ -646,6 +656,7 @@ pub fn main(mut settings: Settings, mut args: Vec<String>) -> Result<ExitCode, F
 	if let Ok(index) = std::env::var("NIX_GET_COMPLETIONS") {
 		return complete(program, args, &index);
 	}
+	let (args, command_base) = shebang::expand(args)?;
 	// CppNix ignores usage errors when help was requested.
 	let parsed = match args::parse(&mut program, args) {
 		Err(Failure::Usage(_)) if program.flags.contains_key("help") => None,
@@ -762,6 +773,7 @@ pub fn main(mut settings: Settings, mut args: Vec<String>) -> Result<ExitCode, F
 		flags,
 		sequence: level.handler.sequence,
 		operands: level.handler.operands,
+		command_base,
 	};
 	// The narinfo disk cache reads its lifetimes from the global settings.
 	noxi_store::narinfo_disk_cache::configure(&parsed.settings);
@@ -918,6 +930,7 @@ fn completion_command(program: &mut Program, args: Vec<String>) -> Option<Parsed
 		flags: std::mem::take(&mut program.flags),
 		sequence: level.handler.sequence,
 		operands: level.handler.operands,
+		command_base: None,
 	})
 }
 

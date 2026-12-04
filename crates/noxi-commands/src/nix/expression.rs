@@ -111,7 +111,7 @@ pub fn options(parsed: &Parsed, eval: bool) -> Result<Options, Failure> {
 		} else if file == "-" {
 			std::io::read_to_string(std::io::stdin())?
 		} else {
-			let absolute = instantiate::absolute_path(&std::env::current_dir()?, Path::new(file));
+			let absolute = instantiate::absolute_path(&parsed.eval_dir()?, Path::new(file));
 			format!("import {}", nix_string_literal(&absolute.to_string_lossy()))
 		}
 	} else {
@@ -218,7 +218,7 @@ pub fn eval(parsed: Parsed) -> Result<ExitCode, Failure> {
 			options.flake = Some(super::flakes::Request::default());
 		}
 	}
-	let evaluated = match instantiate::evaluate(&options, &std::env::current_dir()?) {
+	let evaluated = match instantiate::evaluate(&options, &parsed.eval_dir()?) {
 		Ok(value) => value,
 		Err(code) => return Ok(code),
 	};
@@ -292,7 +292,7 @@ pub fn targets(parsed: &Parsed) -> Result<Result<Targets, ExitCode>, Failure> {
 				request.nixpkgs = Some(std::rc::Rc::clone(&input));
 				input
 			});
-		let evaluated = match instantiate::evaluate(&options, &std::env::current_dir()?) {
+		let evaluated = match instantiate::evaluate(&options, &parsed.eval_dir()?) {
 			Ok(value) => value,
 			Err(code) => return Ok(Err(code)),
 		};
