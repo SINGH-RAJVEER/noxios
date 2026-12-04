@@ -28,6 +28,10 @@ The library returns `ErrorKind`; the command owner renders it and chooses exit s
 
 The current differential tests cover path and pinned Git metadata/prefetch JSON, repeated registry metadata, initial/selective/full locks, archive JSON with relative/follows/non-flake inputs, show JSON with system omission and conventional output types, a realized check derivation, and selected schema error messages. Path, clean revision and dirty Git worktree fingerprints match the differential fixtures. A dirty worktree fingerprint hashes changed tracked files as NARs and records deleted paths. CppNix omits the fingerprint for dirty worktrees with submodules. Every legacy/Hydra/overlay edge case, contextual-string rejection, source positions, malformed JSON types and the full upstream flake suite remain open. See [verification](verification.md) and the [compatibility matrix](compatibility-matrix.md); this API does not close the overall flake compatibility gate.
 
+## Import from derivation in flake output inspection
+
+`nix flake show` defaults to disabling import from derivation. When a package, check, development shell, Hydra job or legacy package needs a disabled import, inspection reports the omission and continues with sibling outputs. JSON records that output as `{}`. An explicit `--allow-import-from-derivation` lets the evaluation build the import.
+
 ## Root flake configuration
 
 Modern flake commands read `nixConfig` from the root flake before resolving its inputs. Settings such as `flake-registry` and the lock commit summary apply by default. Other settings require `--accept-flake-config`, a saved trust decision, or approval at an interactive prompt. In noninteractive use, an untrusted setting emits a warning. Path-valued settings are copied individually to the store. This gives an accepted `post-build-hook` a stable path for local builds even when unrelated files in the flake change.

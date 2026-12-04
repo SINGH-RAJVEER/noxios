@@ -126,6 +126,10 @@ pub enum CatchableErrorKind {
 	#[error("{0}")]
 	NixPathResolution(Box<str>),
 
+	/// Deferred only for flake output inspection. Nix code cannot catch it.
+	#[error("{0}")]
+	ImportFromDerivationDisabled(Box<str>),
+
 	/// A catchable error with the CppNix trace of where it was raised.
 	#[error("{kind}")]
 	Traced {
@@ -974,6 +978,9 @@ impl Error {
 			ErrorKind::TypeError { .. } => "E006",
 			ErrorKind::Incomparable { .. } => "E007",
 			ErrorKind::CatchableError(CatchableErrorKind::NixPathResolution(_)) => "E008",
+			ErrorKind::CatchableError(CatchableErrorKind::ImportFromDerivationDisabled(_)) => {
+				"E029"
+			}
 			ErrorKind::DynamicKeyInScope(_) => "E009",
 			ErrorKind::UnknownStaticVariable(_) => "E010",
 			ErrorKind::UnknownDynamicVariable(_) => "E011",

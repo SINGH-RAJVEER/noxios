@@ -27,6 +27,7 @@ Changes that have not reached a version yet go under an `Unreleased` heading for
 - Verbose flake commands report when `inputs.self.submodules` causes a source to be fetched again.
 - Archive fetching supports ZIP files and preserves their symlinks and executable bits in the prefetched source.
 - Flake metadata includes a dirty Git fingerprint derived from changed and deleted tracked files when the repository has no submodules.
+- `nix flake show` omits individual outputs that require disabled import-from-derivation. JSON retains an empty object for each omitted output and continues with sibling outputs.
 - Modern `nix` accepts script shebang arguments, including double-backtick quotes. Relative expression files and flake references resolve from the script directory.
 - `nix develop` resolves `bashInteractive` from the flake's locked `nixpkgs` input, or from the registry when the flake has no such input.
 - Modern flake commands apply accepted root-flake settings. Local builds run an accepted `post-build-hook`, and a path-valued hook keeps its store path when unrelated flake files change.

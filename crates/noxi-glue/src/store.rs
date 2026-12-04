@@ -49,6 +49,7 @@ pub struct EvaluatorStore {
 	read_access: RefCell<Option<Rc<dyn Store>>>,
 	opener: Option<Box<dyn Fn() -> io::Result<Option<Rc<dyn Store>>>>>,
 	allow_ifd: std::cell::Cell<Option<bool>>,
+	defer_ifd_error: std::cell::Cell<bool>,
 	/// `EvalState::repair`: write derivations, texts and sources again even
 	/// when they are valid.
 	repair: std::cell::Cell<bool>,
@@ -226,6 +227,11 @@ impl EvaluatorStore {
 	/// Whether output-context access may build during evaluation.
 	pub fn allow_import_from_derivation(&self, enabled: bool) {
 		self.allow_ifd.set(Some(enabled));
+	}
+
+	/// Let flake output inspection omit outputs that need a denied IFD.
+	pub fn defer_import_from_derivation_errors(&self) {
+		self.defer_ifd_error.set(true);
 	}
 
 	/// `EvalState::repair`.
@@ -1461,13 +1467,18 @@ impl EvalIO for StoreIO {
 		}
 		if !self.store.allow_ifd.get().unwrap_or(true) {
 			let (drv, outputs) = requests.first_key_value().unwrap();
-			return Err(io::Error::other(format!(
+			let message = format!(
 				"cannot build '{}^{}' during evaluation because the option 'allow-import-from-derivation' is disabled",
 				drv.to_absolute_path(),
 				outputs
 					.first()
 					.expect("context requests at least one output")
-			)));
+			);
+			return Err(if self.store.defer_ifd_error.get() {
+				io::Error::other(noxi_eval::DeferredIfdError(message.into()))
+			} else {
+				io::Error::other(message)
+			});
 		}
 		if self.store.trace_ifd.get()
 			&& nix_compat::log::log_enabled(nix_compat::log::VerbosityLevel::Warn)

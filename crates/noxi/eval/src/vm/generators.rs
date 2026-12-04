@@ -812,10 +812,19 @@ where
 						}
 
 						VMRequest::RealisePath(path) => {
-							let realised = self
-								.io_handle
-								.as_ref()
-								.realise_path(&path)
+							let realised = self.io_handle.as_ref().realise_path(&path);
+							if let Err(error) = &realised
+								&& let Some(ifd) = error.get_ref().and_then(|error| {
+									error.downcast_ref::<crate::DeferredIfdError>()
+								}) {
+								let value =
+									CatchableErrorKind::ImportFromDerivationDisabled(ifd.0.clone())
+										.into();
+								message =
+									VMResponse::Value(self.trace_catchable(value, None, None));
+								continue;
+							}
+							let realised = realised
 								// CppNix's `realisePath` names the path whose context failed.
 								.map_err(|e| ErrorKind::WithContext {
 									context: format!(
@@ -1368,9 +1377,13 @@ pub(crate) async fn request_resolve_import_path(
 }
 
 /// Realize a path's string context before reading its file.
-pub async fn request_realise_path(co: &GenCo, path: NixString) -> PathBuf {
+pub async fn request_realise_path(
+	co: &GenCo,
+	path: NixString,
+) -> Result<PathBuf, CatchableErrorKind> {
 	match co.yield_(VMRequest::RealisePath(path)).await {
-		VMResponse::Path(path) => path,
+		VMResponse::Path(path) => Ok(path),
+		VMResponse::Value(Value::Catchable(error)) => Err(*error),
 		msg => panic!("noxi bug: VM responded with incorrect generator message: {msg}"),
 	}
 }
