@@ -44,8 +44,8 @@ Modern CLI inventory and the initial section 6 gaps are recorded in [verificatio
 
 | Modern CLI group | Measured coverage | Remaining |
 |---|---|---|
-| `hash`, `nix-hash` | Every subcommand, format and algorithm flag, NAR and flat path hashing, malformed input, BLAKE3 gate order, aliases and legacy `nix-hash` flags | `--mode git`, `--help` pages |
-| Dispatcher | `nix-command` and flag feature gates in CppNix's order, suggestions, sub-command lists, aliases, `--option` warnings, multi-call legacy names | `--help`, `--refresh`, verbose `--version`, shebang scripts, prefixed `bar` build logs (`-L`), unrun: Internet check, `--help` hiding usage errors |
+| `hash`, `nix-hash` | Every subcommand, format and algorithm flag, NAR and flat path hashing, malformed input, BLAKE3 gate order, aliases and legacy `nix-hash` flags | `--mode git`, legacy `nix-hash --help` |
+| Dispatcher | `nix-command` and flag feature gates in CppNix's order, suggestions, sub-command lists, aliases, `--option` warnings, multi-call legacy names, modern `--help` with flag gates and usage-error suppression | `--refresh`, verbose `--version`, shebang scripts, prefixed `bar` build logs (`-L`), unrun: Internet check |
 | `eval` | Expression/file, raw/JSON, selection/apply, pure defaults and flag precedence | Pure filesystem policy, evaluator diagnostics, flakes and other flags |
 | `build` | Fresh expression builds and logs; cached JSON, dry-run JSON, printed paths, link order | Fresh-build JSON timing/resource metadata, complete installable selection |
 | `path-info` | JSON formats 1/2/3, recursive/closure-size output | All-store selection, nonlocal stores, expression installables |
@@ -65,7 +65,7 @@ Modern CLI inventory and the initial section 6 gaps are recorded in [verificatio
 | `upgrade-nix` | `--dry-run`, profile discovery and its errors | A real upgrade |
 | `bundle` | Local `path:` bundler: build, links and errors | Remote default bundler |
 | `eval` printing | Forcing printer: derivation paths, lambdas, inline thrown errors, `--expr`/`--apply` positions, standalone syntax errors | `«repeated»`, inline non-thrown errors |
-| `help`, `help-stores` | Alias substitution, page lookup and the `Nix has no subcommand` usage error; argument and flag errors | Rendering manual pages, which noxi does not embed (explicit failure) |
+| `help`, `help-stores` | Bundled CppNix 2.35.2 pages in redirected terminal format or raw Markdown, alias substitution, page lookup, argument and flag errors | Interactive line wrapping, colors and paging |
 | `flake:` lookup-path entries | Registry resolution for `nix eval -I`, `nix-instantiate --eval` and `--find-file`; unresolvable entries and the `flakes` feature gate fail with the reference's message | The `findFile` trace frame above the error |
 | `nar ls`, `cat`, `pack`, `dump-path` | Text, long, recursive, directory and JSON listings with content offsets, canonical inner paths, parser and missing-path errors, file extraction, packing errors, deprecation warning, no store root created (`reference_store_archive`) | Trailing-corruption behavior of `nar cat` (noxi validates before writing) |
 | `key generate-secret`, `convert-secret-to-public` | Key format, cross-engine conversion, corrupt and short keys with the reference's trace, libsodium's copied public half | Required-flag check runs after the feature gate |

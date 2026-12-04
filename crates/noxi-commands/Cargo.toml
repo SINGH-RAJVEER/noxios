@@ -71,6 +71,7 @@ rustc-hash.workspace = true
 smol_str.workspace = true
 tempfile.workspace = true
 serde_json.workspace = true
+zstd.workspace = true
 
 [dev-dependencies]
 noxi-test-support = { path = "../noxi-test-support" }

@@ -1496,6 +1496,7 @@ dependencies = [
  "smol_str",
  "tempfile",
  "url",
+ "zstd",
 ]
 
 [[package]]

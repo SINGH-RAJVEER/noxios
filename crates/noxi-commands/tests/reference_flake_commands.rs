@@ -617,25 +617,36 @@ fn help_page_lookup_and_errors_match() {
 	] {
 		pair.same(&args, &[]);
 	}
-	// Existing pages, including aliases and dash-joined paths, are rendered
-	// from CppNix's embedded manual; noxi fails explicitly instead.
 	for args in [
+		vec!["--help"],
+		vec!["doctor", "--help"],
+		vec!["repl", "--help"],
+		vec!["upgrade-nix", "--help"],
+		vec!["formatter", "--help"],
+		vec!["formatter", "build", "--help"],
+		vec!["fmt", "run", "--help"],
+		vec!["eval", "--help", "--unknown-flag"],
+		vec!["store", "--help"],
 		vec!["help"],
 		vec!["help", "eval"],
 		vec!["help", "flake-lock"],
 		vec!["help", "shell"],
 		vec!["help-stores"],
 	] {
-		let [a, b] = [
-			pair.engines[0].run(&args, &[]),
-			pair.engines[1].run(&args, &[]),
-		];
-		assert!(a.status.success(), "{args:?}");
-		assert!(
-			String::from_utf8_lossy(&b.stderr).contains("is not supported by noxi yet"),
-			"{args:?}"
-		);
+		assert!(pair.same(&args, &[]).status.success(), "{args:?}");
 	}
+	for flag in ["--print-build-logs", "--offline", "--refresh"] {
+		let args = ["--experimental-features", "", flag, "--help"];
+		assert_eq!(pair.same(&args, &[]).status.code(), Some(1));
+	}
+	assert!(
+		pair.same(
+			&["formatter", "run", "--help"],
+			&[("_NIX_TEST_RAW_MARKDOWN", "1")]
+		)
+		.status
+		.success()
+	);
 }
 
 #[test]
