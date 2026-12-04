@@ -5,6 +5,7 @@ Changes to each crate in this workspace, grouped by crate and version, newest fi
 Changes that have not reached a version yet go under an `Unreleased` heading for that crate.
 
 ## Repository - Unreleased
+- Flake lock resolution enforces pure-path access for relative inputs and honors `--impure`.
 - Git flakes report worktree and pinned source names and distinguish missing paths from untracked paths. `__curPos.file` retains the logical store path.
 - `nix eval --json` prints path values directly, including paths in lists and attribute sets.
 - Verbose flake commands report when `inputs.self.submodules` causes a source to be fetched again.

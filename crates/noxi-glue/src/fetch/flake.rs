@@ -284,11 +284,21 @@ async fn read_inputs(
 	prefix: &[String],
 ) -> Result<BTreeMap<String, InputSpec>, ErrorKind> {
 	// Report a missing flake.nix as `readFlake` does, so the caller's trace frames apply.
-	let physical = store.physical_path(&base.join("flake.nix"));
+	let flake_file = base.join("flake.nix");
+	store.check_visible(&flake_file).map_err(error)?;
+	let physical = store.physical_path(&flake_file);
 	if std::fs::symlink_metadata(&physical).is_err() {
+		if let Some(err) = store.git_source_missing(&flake_file) {
+			return Err(error(err));
+		}
+		let display = if StorePath::from_absolute_path_full(&flake_file).is_ok() {
+			&physical
+		} else {
+			&flake_file
+		};
 		return Err(error(format!(
 			"path '{}' does not exist",
-			physical.display()
+			display.display()
 		)));
 	}
 	let import = generators::request_builtin(co, "import").await;

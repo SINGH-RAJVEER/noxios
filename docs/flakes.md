@@ -179,6 +179,7 @@ The lock resolver in `crates/noxi-glue/src/fetch/flake.rs` and the lock-writing 
 
 - An input kept from the old lock is not fetched. Its edges are rebuilt from the old lock as the reference's "fake inputs", so new overrides still apply. A follows edge whose override has disappeared refetches the input, except below an input kept this way. Changing a locked `path:` input's contents therefore no longer fails with a NAR hash mismatch while the input carries a declared follows override, and removing such an override relocks the followed input.
 - The warning `input 'X' has an override for a non-existent input 'Y'` covers declared and `--override-input` overrides. `'--override-input'` and `update` input paths count as used only when the resolver reached them. `nix flake update a/c` on a follows edge therefore reports `'a/c' does not match any input of this flake`.
+- Relative flake inputs may traverse their containing source tree. If an input escapes the tree to an inaccessible path, pure evaluation reports the access refusal. With `--impure`, a missing path reports that it does not exist.
 - Git flake diagnostics display checkout paths for worktrees and `«git+URL»` paths for pinned revisions. Missing paths and untracked worktree paths have distinct errors. Path literals and `__curPos.file` still use the logical store location.
 - Errors carry the reference's trace frames: `while updating the lock file of flake '<locked>'` around the whole lock step, including the write refusals, and `while updating the flake input '<path>'` around each input. A missing `flake.nix` is reported before evaluation, in the accessor's wording: the store path for `path:` inputs, `Path 'D/flake.nix' does not exist in Git repository "R".` for Git inputs, and `path '«URL»/flake.nix' does not exist` for tarball and file inputs.
 - A missing `--reference-lock-file` reads as an empty lock. With `allow-dirty = false`, a reference lock file is rejected.
@@ -194,7 +195,7 @@ The lock resolver in `crates/noxi-glue/src/fetch/flake.rs` and the lock-writing 
 
 An exploratory sweep matched `builtins.parseFlakeRef` and `flakeRefToString` with the reference for 70 references across every scheme, including query parameters, `dir`, `rev`, `ref`, `narHash`, `lastModified`, repeated parameters and invalid forms. The existing `reference_flakeref` test keeps a subset of them.
 
-Still open: the JSON parser's wording for malformed lock files (nlohmann `parse_error`/`type_error` text), libgit2 wording for Git object errors, source positions in flake input attribute errors (`unexpected flake input attribute 'foo', at FILE:L:C`), the pure-mode access error for a relative input that leaves its source tree, the `unpacking ... into the Git cache` line for forge archives, `«…»` display paths for other accessors, and the dirty-tree warning, which stays suppressed by design.
+Still open: the JSON parser's wording for malformed lock files (nlohmann `parse_error`/`type_error` text), libgit2 wording for Git object errors, source positions in flake input attribute errors (`unexpected flake input attribute 'foo', at FILE:L:C`), the `unpacking ... into the Git cache` line for forge archives, `«…»` display paths for other accessors, and the dirty-tree warning, which stays suppressed by design.
 
 ## SSH commit verification
 

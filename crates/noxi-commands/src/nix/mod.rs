@@ -674,6 +674,7 @@ pub fn main(mut settings: Settings, args: Vec<String>) -> Result<ExitCode, Failu
 			&& !(level.command.path.starts_with("flake ")
 				&& [
 					"flake",
+					"impure",
 					"all-systems",
 					"commit-lock-file",
 					"pretty",

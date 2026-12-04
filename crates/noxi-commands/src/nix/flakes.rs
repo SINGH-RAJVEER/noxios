@@ -757,10 +757,12 @@ pub(super) fn run(mut parsed: Parsed) -> Result<std::process::ExitCode, Failure>
 		flake: Some(request),
 		..Default::default()
 	};
-	options
-		.settings
-		.set("pure-eval", "false")
-		.map_err(|e| e.to_string())?;
+	if options.settings.get("pure-eval").is_none() {
+		options
+			.settings
+			.set("pure-eval", "true")
+			.map_err(|e| e.to_string())?;
+	}
 	options.inputs.push(format!(
 		"__noxi_flake {}",
 		instantiate::nix_string_literal(reference)
