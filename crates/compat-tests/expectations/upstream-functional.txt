@@ -254,7 +254,7 @@ tests/functional/external-builders.sh pass pass pass
 tests/functional/extra-sandbox-profile.nix support
 tests/functional/extra-sandbox-profile.sh anomaly skip skip # reference skip: Need Darwin, skipping this test...
 tests/functional/failing.nix support
-tests/functional/fetchClosure.sh gap fail pass # main in fetchClosure.sh:32: error: attribute 'fetchClosure' missing
+tests/functional/fetchClosure.sh pass pass pass
 tests/functional/fetchGit.sh pass pass pass
 tests/functional/fetchGitRefs.sh pass pass pass
 tests/functional/fetchGitShallow.sh pass pass pass

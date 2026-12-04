@@ -16,6 +16,7 @@ use noxi_eval::{EvalIO, EvaluationBuilder};
 mod derivation;
 pub mod errors;
 pub mod fetch;
+mod fetch_closure;
 mod import;
 pub mod known_paths;
 mod mount;
@@ -50,6 +51,7 @@ pub fn configure<'co, 'ro, 'env>(
 	// which `flakes` implies.
 	let fetch_tree = builder.experimental_feature_enabled("fetch-tree");
 	let flakes = builder.experimental_feature_enabled("flakes");
+	let fetch_closure = builder.experimental_feature_enabled("fetch-closure");
 	store.fetch_config.borrow_mut().settings.flakes = flakes;
 	builder
 		// CppNix looks up `<nix/...>` in its built-in files after the search path.
@@ -72,9 +74,14 @@ pub fn configure<'co, 'ro, 'env>(
 			&store,
 		)))
 		.add_builtins(
-			fetch::builtins::fetch_builtins::builtins(store)
+			fetch::builtins::fetch_builtins::builtins(store.clone())
 				.into_iter()
 				.filter(move |(name, _)| fetch_tree || *name != "fetchTree"),
+		)
+		.add_builtins(
+			fetch_closure::closure_builtins::builtins(store)
+				.into_iter()
+				.filter(move |_| fetch_closure),
 		)
 		.add_builtins(context_builtins::builtins())
 		.add_builtins(flake_builtins::builtins(flakes))

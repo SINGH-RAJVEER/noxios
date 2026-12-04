@@ -9,8 +9,7 @@ use std::fs;
 use std::io::{self, BufReader, Write};
 use std::process::ExitCode;
 
-use nix_compat::nixhash::{CAHash, HashAlgo, NixHash};
-use nix_compat::store_path::{StorePath, build_ca_path};
+use nix_compat::store_path::StorePath;
 use noxi_store::keys::SecretKey;
 use noxi_store::{LocalStore, Store, ValidPathInfo};
 use serde_json::json;
@@ -322,114 +321,11 @@ fn diff_closures(parsed: &Parsed) -> Result<ExitCode, Failure> {
 	Ok(ExitCode::SUCCESS)
 }
 
-/// `makeContentAddressed`: copy the closure of `roots` from `source` to
-/// `destination` as NAR-hashed content-addressed paths, rewriting the
-/// references between them. Returns the old and new path of each member.
-fn content_address(
-	source: &LocalStore,
-	destination: &LocalStore,
-	roots: &BTreeSet<StorePath>,
-) -> Result<BTreeMap<StorePath, StorePath>, Failure> {
-	let closure = source.compute_closure(roots)?;
-	let mut remappings = BTreeMap::new();
-	for path in crate::paths::topo_sort(source, &closure)?.into_iter().rev() {
-		let old = info(source, &path)?;
-		let old_hash = path.to_string()[..32].to_owned();
-		let mut nar = Vec::new();
-		source.nar_from_path(&path, &mut nar)?;
-		let mut references = BTreeSet::new();
-		let mut self_reference = false;
-		let mut rewrites = BTreeMap::new();
-		for reference in &old.references {
-			if *reference == path {
-				self_reference = true;
-				continue;
-			}
-			let replacement = remappings
-				.get(reference)
-				.cloned()
-				.unwrap_or_else(|| reference.clone());
-			if replacement != *reference {
-				rewrites.insert(reference.to_absolute_path(), replacement.to_absolute_path());
-			}
-			references.insert(replacement);
-		}
-		// `rewriteStrings`: each rewrite in turn, over the whole NAR.
-		for (from, to) in &rewrites {
-			nar = replace_all(&nar, from.as_bytes(), to.as_bytes());
-		}
-		let NixHash::Sha256(digest) =
-			noxi_store::ca::hash_modulo_bytes(&nar, HashAlgo::Sha256, old_hash.as_bytes())
-		else {
-			unreachable!("SHA-256 was requested");
-		};
-		let hash = NixHash::Sha256(digest);
-		let new_path = build_ca_path(
-			path.name(),
-			true,
-			&hash,
-			references.iter().map(StorePath::as_ref),
-			self_reference,
-		)
-		.map_err(|e| e.to_string())?
-		.to_owned();
-		info_log(&format!(
-			"rewriting '{}' to '{}'",
-			path.to_absolute_path(),
-			new_path.to_absolute_path()
-		));
-		let new_hash = new_path.to_string()[..32].to_owned();
-		let rewritten =
-			noxi_store::ca::rewrite_bytes(&nar, old_hash.as_bytes(), new_hash.as_bytes());
-		let mut digester = nix_compat::nixhash::NixHashDigester::new(HashAlgo::Sha256);
-		digester.update(&rewritten);
-		let NixHash::Sha256(nar_hash) = digester.finalize() else {
-			unreachable!()
-		};
-		let mut new_info = ValidPathInfo::new(new_path.clone(), nar_hash);
-		new_info.nar_size = nar.len() as u64;
-		new_info.ca = Some(CAHash::Nar(hash));
-		new_info.references = references;
-		if self_reference {
-			new_info.references.insert(new_path.clone());
-		}
-		if !destination.is_valid_path(&new_path)? {
-			destination.add_to_store(
-				&new_info,
-				&mut BufReader::new(rewritten.as_slice()),
-				false,
-				true,
-			)?;
-		}
-		remappings.insert(path, new_path);
-	}
-	Ok(remappings)
-}
-
-fn replace_all(data: &[u8], from: &[u8], to: &[u8]) -> Vec<u8> {
-	if from.is_empty() {
-		return data.to_vec();
-	}
-	let mut out = Vec::with_capacity(data.len());
-	let mut rest = data;
-	while let Some(at) = memfind(rest, from) {
-		out.extend_from_slice(&rest[..at]);
-		out.extend_from_slice(to);
-		rest = &rest[at + from.len()..];
-	}
-	out.extend_from_slice(rest);
-	out
-}
-
-fn memfind(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-	haystack.windows(needle.len()).position(|w| w == needle)
-}
-
 fn make_content_addressed(parsed: &Parsed) -> Result<ExitCode, Failure> {
 	let source = local(parsed, parsed.value("from"), "store make-content-addressed")?;
 	let destination = local(parsed, parsed.value("to"), "store make-content-addressed")?;
 	let roots = paths(parsed, &source)?;
-	let remappings = content_address(&source, &destination, &roots)?;
+	let remappings = noxi_store::closure::make_content_addressed(&source, &destination, &roots)?;
 	if parsed.has("json") {
 		let rewrites: serde_json::Map<String, serde_json::Value> = roots
 			.iter()

@@ -183,7 +183,7 @@ pass:upstream_functional tests/functional/export-graph.sh
 pass:upstream_functional tests/functional/export.sh
 pass:upstream_functional tests/functional/external-builders.sh
 anomaly tests/functional/extra-sandbox-profile.sh # reference skip: Need Darwin, skipping this test...
-gap tests/functional/fetchClosure.sh # main in fetchClosure.sh:32: error: attribute 'fetchClosure' missing
+pass:upstream_functional tests/functional/fetchClosure.sh
 pass:upstream_functional tests/functional/fetchGit.sh
 pass:upstream_functional tests/functional/fetchGitRefs.sh
 pass:upstream_functional tests/functional/fetchGitShallow.sh

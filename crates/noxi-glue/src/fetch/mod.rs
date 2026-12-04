@@ -38,6 +38,7 @@ use crate::store::EvaluatorStore;
 /// references are resolved against.
 #[derive(Clone, Debug, Default)]
 pub struct FetchConfig {
+	pub transfer: noxi_store::binary_cache::TransferSettings,
 	pub settings: FetchSettings,
 	pub pure_eval: bool,
 	pub restrict_eval: bool,

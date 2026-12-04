@@ -1707,6 +1707,7 @@ fn evaluator_store(
 			.get_bool("trace-import-from-derivation", false),
 	);
 	let mut fetch = noxi_glue::fetch::FetchConfig {
+		transfer: noxi_store::binary_cache::TransferSettings::from_settings(&options.settings),
 		pure_eval: options.settings.get_bool("pure-eval", false),
 		restrict_eval: options.settings.get_bool("restrict-eval", false),
 		allowed_uris: options

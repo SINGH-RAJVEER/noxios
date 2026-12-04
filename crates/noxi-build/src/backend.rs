@@ -413,19 +413,8 @@ impl Store for LocalBackend {
 		repair: bool,
 		check_sigs: bool,
 	) -> Result<()> {
-		use std::io::Seek;
-		for info in paths {
-			let mut file = tempfile::tempfile()?;
-			nar(&info.path, &mut file)?;
-			file.rewind()?;
-			self.store.add_to_store(
-				info,
-				&mut std::io::BufReader::new(file),
-				repair,
-				check_sigs,
-			)?;
-		}
-		Ok(())
+		self.store
+			.add_multiple_to_store(paths, nar, repair, check_sigs)
 	}
 
 	fn add_to_store_from_dump(

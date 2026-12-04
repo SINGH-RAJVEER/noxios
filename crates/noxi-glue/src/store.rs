@@ -190,7 +190,7 @@ impl EvaluatorStore {
 		})
 	}
 
-	fn access_store(&self) -> io::Result<Option<Rc<dyn Store>>> {
+	pub(crate) fn access_store(&self) -> io::Result<Option<Rc<dyn Store>>> {
 		if let Some(store) = &self.store {
 			return Ok(Some(store.clone()));
 		}
