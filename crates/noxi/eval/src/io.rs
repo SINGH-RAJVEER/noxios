@@ -75,6 +75,11 @@ impl From<std::fs::FileType> for FileType {
 /// level of the language. All internal implementation details are not part of
 /// this trait.
 pub trait EvalIO {
+	/// The source accessor name to use in expression positions and diagnostics.
+	fn source_display_path(&self, path: &Path) -> PathBuf {
+		path.to_owned()
+	}
+
 	/// Verify whether the file at the specified path exists.
 	///
 	/// This is used for the following language evaluation cases:

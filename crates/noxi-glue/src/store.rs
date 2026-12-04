@@ -28,7 +28,7 @@ use sha2::{Digest, Sha256};
 
 use crate::errors::ImportError;
 use crate::known_paths::KnownPaths;
-use crate::mount::Mount;
+use crate::mount::{Mount, TreeFilter};
 use crate::nar::{self, EntryType, Filter};
 
 /// State shared by the store-aware builtins of one evaluation.
@@ -55,8 +55,14 @@ pub struct EvaluatorStore {
 	mounts: RefCell<BTreeMap<PathBuf, Mount>>,
 	/// Mounts that are accessible only once their path is allowed.
 	hidden_mounts: RefCell<BTreeSet<PathBuf>>,
+	git_sources: RefCell<BTreeMap<StorePath, GitSource>>,
 	pub(crate) fetch_config: RefCell<crate::fetch::FetchConfig>,
 	pub(crate) fetch_state: RefCell<crate::fetch::FetchState>,
+}
+
+struct GitSource {
+	display: PathBuf,
+	filter: Option<Rc<TreeFilter>>,
 }
 
 /// Source roots visible to pure or restricted evaluation.
@@ -741,6 +747,54 @@ impl EvaluatorStore {
 		}
 	}
 
+	/// Preserve Git accessor names and diagnostics after assigning a store path.
+	pub(crate) fn register_git_source(
+		&self,
+		path: StorePath,
+		display: PathBuf,
+		filter: Option<Rc<TreeFilter>>,
+	) {
+		self.git_sources
+			.borrow_mut()
+			.insert(path, GitSource { display, filter });
+	}
+
+	fn source_display_path(&self, path: &Path) -> PathBuf {
+		if let Ok((root, rel)) = StorePath::from_absolute_path_full(path)
+			&& let Some(source) = self.git_sources.borrow().get(&root)
+		{
+			return source.display.join(rel);
+		}
+		path.to_owned()
+	}
+
+	pub(crate) fn git_source_missing(&self, path: &Path) -> Option<io::Error> {
+		let (root, rel) = StorePath::from_absolute_path_full(path).ok()?;
+		let sources = self.git_sources.borrow();
+		let source = sources.get(&root)?;
+		Some(match &source.filter {
+			Some(filter) => filter.not_allowed(rel),
+			None => io::Error::new(
+				io::ErrorKind::NotFound,
+				format!("'{}' does not exist", source.display.join(rel).display()),
+			),
+		})
+	}
+
+	fn check_git_source_visibility(&self, path: &Path) -> io::Result<()> {
+		if let Ok((root, rel)) = StorePath::from_absolute_path_full(path)
+			&& let Some(filter) = self
+				.git_sources
+				.borrow()
+				.get(&root)
+				.and_then(|source| source.filter.as_ref())
+			&& !filter.allows(rel)
+		{
+			return Err(filter.not_allowed(rel));
+		}
+		Ok(())
+	}
+
 	/// Whether evaluation access is restricted by an allow list.
 	pub(crate) fn is_restricted(&self) -> bool {
 		self.access.borrow().is_some()
@@ -772,6 +826,7 @@ impl EvaluatorStore {
 
 	fn check_visibility(&self, path: &Path, follow_final: bool) -> io::Result<()> {
 		self.check_access(path, follow_final)?;
+		self.check_git_source_visibility(path)?;
 		if let Some((mount, rel)) = self.mount_of(path)
 			&& let Some(filter) = &mount.filter
 			&& !filter.allows(&rel)
@@ -1274,7 +1329,20 @@ impl StoreIO {
 	}
 }
 
+impl StoreIO {
+	fn source_io_error(&self, path: &Path, error: io::Error) -> io::Error {
+		if error.kind() == io::ErrorKind::NotFound {
+			return self.store.git_source_missing(path).unwrap_or(error);
+		}
+		error
+	}
+}
+
 impl EvalIO for StoreIO {
+	fn source_display_path(&self, path: &Path) -> PathBuf {
+		self.store.source_display_path(path)
+	}
+
 	fn resolve_lookup_path(&self, value: &str) -> io::Result<Option<PathBuf>> {
 		crate::fetch::lookup::resolve(&self.store, value).map(Some)
 	}
@@ -1304,7 +1372,10 @@ impl EvalIO for StoreIO {
 				None => Err(io::ErrorKind::NotFound.into()),
 			};
 		}
-		let real = StdIO.canonicalize(&self.store.physical_path(path))?;
+		self.store.check_git_source_visibility(path)?;
+		let real = StdIO
+			.canonicalize(&self.store.physical_path(path))
+			.map_err(|err| self.source_io_error(path, err))?;
 		Ok(self.store.logical_path(&real))
 	}
 
@@ -1557,7 +1628,9 @@ impl EvalIO for StoreIO {
 		self.store.check_visible(path)?;
 		match corepkg(path) {
 			Some(Corepkg::File(contents)) => Ok(Box::new(contents.as_bytes())),
-			_ => StdIO.open(&self.store.physical_path(path)),
+			_ => StdIO
+				.open(&self.store.physical_path(path))
+				.map_err(|err| self.source_io_error(path, err)),
 		}
 	}
 
@@ -1566,7 +1639,9 @@ impl EvalIO for StoreIO {
 		match corepkg(path) {
 			Some(Corepkg::Root) => Ok(FileType::Directory),
 			Some(Corepkg::File(_)) => Ok(FileType::Regular),
-			None => StdIO.file_type(&self.store.physical_path(path)),
+			None => StdIO
+				.file_type(&self.store.physical_path(path))
+				.map_err(|err| self.source_io_error(path, err)),
 		}
 	}
 

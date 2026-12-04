@@ -43,6 +43,10 @@ fn is_store_dir(path: &Path) -> bool {
 }
 
 impl EvalIO for PureIO {
+	fn source_display_path(&self, path: &Path) -> PathBuf {
+		self.io().source_display_path(path)
+	}
+
 	fn resolve_lookup_path(&self, value: &str) -> io::Result<Option<PathBuf>> {
 		self.io().resolve_lookup_path(value)
 	}

@@ -802,13 +802,19 @@ fn get_local_accessor(
 			}
 			None => None,
 		};
-		if let Some(stored) = stored {
+		let filter = Rc::new(TreeFilter {
+			tracked,
+			ignored,
+			repo: repo.clone(),
+		});
+		if let Some(mut stored) = stored {
+			stored.filter = Some(filter);
 			mount = stored;
 		} else {
 			// Materialise only visible files so directory listings and hashing agree, including empty gitlinks.
 			let keep = Rc::new(tempfile::tempdir()?);
 			for rel in &visible {
-				if rel.ancestors().any(|p| ignored.contains(p)) {
+				if rel.ancestors().any(|p| filter.ignored.contains(p)) {
 					continue;
 				}
 				let from = repo.join(rel);
@@ -835,11 +841,7 @@ fn get_local_accessor(
 			}
 			mount = Mount {
 				root: keep.path().to_owned(),
-				filter: Some(Rc::new(TreeFilter {
-					tracked,
-					ignored,
-					repo: repo.clone(),
-				})),
+				filter: Some(filter),
 				keep: Some(keep),
 			};
 			if let Some(entry) = source {

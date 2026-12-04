@@ -361,6 +361,14 @@ pub fn fetch_source(
 	let fetched = input.clone();
 	let path = super::mount_input(store, &mut input, &original.input, &mount)
 		.map_err(super::builtins::fetch_error)?;
+	if input.scheme == Some(noxi_flakeref::input::Scheme::Git) {
+		let display = if let Some(filter) = &mount.filter {
+			filter.repo.clone()
+		} else {
+			PathBuf::from(format!("«{input}»"))
+		};
+		store.register_git_source(path.clone(), display, mount.filter.clone());
+	}
 	let subdir = if original.subdir.is_empty() {
 		noxi_flakeref::input::maybe_get_str_attr(&extra, "dir")
 			.map_err(error)?
@@ -386,9 +394,14 @@ fn require_flake_file(
 	base: &Path,
 ) -> Result<(), ErrorKind> {
 	use noxi_flakeref::input::Scheme;
-	let physical = store.physical_path(&base.join("flake.nix"));
+	let flake_file = base.join("flake.nix");
+	store.check_visible(&flake_file).map_err(error)?;
+	let physical = store.physical_path(&flake_file);
 	if std::fs::symlink_metadata(&physical).is_ok() {
 		return Ok(());
+	}
+	if let Some(err) = store.git_source_missing(&flake_file) {
+		return Err(error(err));
 	}
 	let relative = Path::new(&locked.subdir).join("flake.nix");
 	let url = noxi_flakeref::input::get_str_attr(&locked.input.attrs, "url").ok();

@@ -129,6 +129,9 @@ pub enum VMRequest {
 	/// Request that the VM opens the specified file and provides a reader.
 	OpenFile(PathBuf),
 
+	/// Get the source accessor name for a file without changing how it is opened.
+	SourceDisplayPath(PathBuf),
+
 	/// Read a contextual Nix string from a file.
 	ReadFile(PathBuf),
 
@@ -244,6 +247,9 @@ impl Display for VMRequest {
 			VMRequest::PathImport(p) => write!(f, "path_import({})", p.to_string_lossy()),
 			VMRequest::OpenFile(p) => {
 				write!(f, "open_file({})", p.to_string_lossy())
+			}
+			VMRequest::SourceDisplayPath(p) => {
+				write!(f, "source_display_path({})", p.display())
 			}
 			VMRequest::ResolveImportPath { path: p, .. } => {
 				write!(f, "resolve_import_path({})", p.to_string_lossy())
@@ -745,6 +751,11 @@ where
 							message = VMResponse::Reader(reader)
 						}
 
+						VMRequest::SourceDisplayPath(path) => {
+							message = VMResponse::Path(
+								self.io_handle.as_ref().source_display_path(&path),
+							);
+						}
 						VMRequest::ResolveImportPath { path, memoize } => {
 							let cached = memoize
 								.then(|| self.import_resolution_cache.get(&path))
@@ -1319,6 +1330,13 @@ pub(crate) async fn request_read_file(co: &GenCo, path: PathBuf) -> Value {
 pub async fn request_open_file(co: &GenCo, path: PathBuf) -> Box<dyn std::io::Read> {
 	match co.yield_(VMRequest::OpenFile(path)).await {
 		VMResponse::Reader(value) => value,
+		msg => panic!("noxi bug: VM responded with incorrect generator message: {msg}"),
+	}
+}
+
+pub(crate) async fn request_source_display_path(co: &GenCo, path: PathBuf) -> PathBuf {
+	match co.yield_(VMRequest::SourceDisplayPath(path)).await {
+		VMResponse::Path(path) => path,
 		msg => panic!("noxi bug: VM responded with incorrect generator message: {msg}"),
 	}
 }
