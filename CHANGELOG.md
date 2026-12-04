@@ -5,6 +5,7 @@ Changes to each crate in this workspace, grouped by crate and version, newest fi
 Changes that have not reached a version yet go under an `Unreleased` heading for that crate.
 
 ## Repository - Unreleased
+- Flake expression installables decode percent escapes in output selectors, including names with spaces.
 - A command-line override keeps the child input's original declaration even when an ancestor supplies a second override.
 - Flake lock resolution enforces pure-path access for relative inputs and honors `--impure`.
 - Git flakes report worktree and pinned source names and distinguish missing paths from untracked paths. `__curPos.file` retains the logical store path.

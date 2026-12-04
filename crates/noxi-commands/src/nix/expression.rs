@@ -126,8 +126,10 @@ pub fn options(parsed: &Parsed, eval: bool) -> Result<Options, Failure> {
 				},
 				"",
 			));
+			let attr = noxi_flakeref::url::percent_decode(attr)
+				.map_err(|err| Failure::Usage(err.to_string()))?;
 			let system = parsed.settings.get("system").unwrap_or("x86_64-linux");
-			let candidates: Vec<String> = flake_attr_paths(parsed.command, attr, system)
+			let candidates: Vec<String> = flake_attr_paths(parsed.command, &attr, system)
 				.iter()
 				.map(|c| nix_string_literal(c))
 				.collect();

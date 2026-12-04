@@ -531,7 +531,7 @@ fn modern_flake_metadata_lock_and_installable_selection() {
 		"{ outputs = { self }: { answer = 42; }; }",
 	)
 	.unwrap();
-	fs::write(project.join("flake.nix"), "{ inputs.dep.url = \"path:./dep\"; outputs = { self, dep }: { answer = dep.answer; paths = [ ./. (builtins.dirOf ./.) ]; packages.x86_64-linux.default = dep.answer; }; }").unwrap();
+	fs::write(project.join("flake.nix"), "{ inputs.dep.url = \"path:./dep\"; outputs = { self, dep }: { answer = dep.answer; \"with space\" = dep.answer; \"with%20space\" = 43; paths = [ ./. (builtins.dirOf ./.) ]; packages.x86_64-linux.default = dep.answer; }; }").unwrap();
 	let url = format!("path:{}", project.display());
 	let roots = [
 		noxi_test_support::tempdir().unwrap(),
@@ -571,7 +571,14 @@ fn modern_flake_metadata_lock_and_installable_selection() {
 	);
 	assert!(b.status.success(), "{}", String::from_utf8_lossy(&b.stderr));
 	assert_eq!(lock, fs::read(project.join("flake.lock")).unwrap());
-	for suffix in ["#answer", "#paths", ""] {
+	for suffix in [
+		"#answer",
+		"#paths",
+		"#with space",
+		"#with%20space",
+		"#with%2520space",
+		"",
+	] {
 		let selection = format!("{url}{suffix}");
 		let args = ["eval", "--json", &selection, "--no-write-lock-file"];
 		let a = run(&reference, roots[0].path(), &args);
