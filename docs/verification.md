@@ -24,6 +24,8 @@ The unchanged `source-paths.sh` passed on both engines. Candidate diagnostics id
 
 The unchanged `follow-paths.sh` passed on both engines after resolving relative paths under the correct evaluation mode and preserving the original child declaration under command-line overrides.
 
+On 2026-12-04, the five-script rerun measured four passes on both engines. `flakes.sh` passed the dirty fingerprint, root path JSON, encoded output selector and dummy evaluation store checks, then failed at the `path-info path:…` assertion at line 437.
+
 ## Flake and channel follow-up on 2026-11-09
 
 This follow-up starts at prepared bookmark `noxi-command-flake-round3`, commit `9f0aeda9`, atop the earlier `e3698faa` integration. The implementation is committed as `d8091744`. It adds text show and diagnostics, command registry rewrites, inputs-from, native input prefetch, archive destination copies and dry runs, prefetch roots, semantic lock-change comparisons, selective flake updates, Git lock intent-to-add/commit behavior, channel download-cache integration and successful selective channel updates. The [command inventory](flakes.md#command-inventory-follow-up-2026-11-09) lists implemented behavior, unqualified combinations and explicit remaining command failures. The owned inventory is not complete and the overall x86_64-linux MVP gate remains open.
