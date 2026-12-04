@@ -5,6 +5,7 @@ use std::cell::{Cell, OnceCell};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
 use nix_compat::derivation::UnverifiedDerivation;
 use nix_compat::nixhash::HashAlgo;
@@ -22,6 +23,7 @@ use crate::settings::BuildSettings;
 /// A [`LocalStore`] with the settings and substituters to realise paths.
 pub struct LocalBackend {
 	pub store: LocalStore,
+	eval_store: Option<Rc<dyn Store>>,
 	pub settings: BuildSettings,
 	/// The `substituters` setting, opened when a path is first realised.
 	substituter_uris: Vec<String>,
@@ -34,6 +36,7 @@ impl LocalBackend {
 	pub fn new(store: LocalStore, settings: BuildSettings, substituters: Vec<String>) -> Self {
 		Self {
 			store,
+			eval_store: None,
 			settings,
 			substituter_uris: substituters,
 			substituters: OnceCell::new(),
@@ -41,10 +44,29 @@ impl LocalBackend {
 		}
 	}
 
+	/// Keep the evaluation owner alive for this build store's requests.
+	pub fn with_eval_store(mut self, store: Rc<dyn Store>) -> Result<Self> {
+		if store.local_store().is_none() {
+			return Err(Error::Other(
+				"a separate evaluation store must be local".to_owned(),
+			));
+		}
+		self.eval_store = Some(store);
+		Ok(self)
+	}
+
+	fn derivation_stores(&self) -> DerivationStores<'_> {
+		DerivationStores {
+			build: &self.store,
+			eval: self.eval_store.as_deref().and_then(Store::local_store),
+		}
+	}
+
 	/// The worker that realises paths in this store.
 	fn worker(&self) -> Worker<'_> {
 		Worker {
 			store: &self.store,
+			eval_store: self.derivation_stores().eval,
 			settings: &self.settings,
 			substituters: self.substituters(),
 			cancelled: None,
@@ -83,6 +105,7 @@ impl LocalBackend {
 /// report the progress.
 pub struct Worker<'a> {
 	pub store: &'a LocalStore,
+	pub eval_store: Option<&'a LocalStore>,
 	pub settings: &'a BuildSettings,
 	/// The opened substituters, in priority order; empty when substitution
 	/// is off.
@@ -139,7 +162,48 @@ pub fn open_substituters<'a>(
 	caches
 }
 
+/// A derivation is read from the evaluation store when it is valid there.
+#[derive(Clone, Copy)]
+pub(crate) struct DerivationStores<'a> {
+	pub build: &'a LocalStore,
+	pub eval: Option<&'a LocalStore>,
+}
+
+impl<'a> DerivationStores<'a> {
+	pub fn owner(self, drv: &StorePath) -> Result<&'a LocalStore> {
+		if let Some(eval) = self.eval
+			&& eval.is_valid_path(drv)?
+		{
+			return Ok(eval);
+		}
+		Ok(self.build)
+	}
+
+	pub fn read(self, drv: &StorePath) -> Result<noxi_store::build_derivation::BuildDerivation> {
+		self.owner(drv)?.read_build_derivation(drv)
+	}
+
+	pub fn outputs(self, drv: &StorePath) -> Result<BTreeMap<String, Option<StorePath>>> {
+		let mut outputs = self.owner(drv)?.query_partial_derivation_output_map(drv)?;
+		if self.eval.is_some() && self.build.config().ca_derivations {
+			for (name, path) in &mut outputs {
+				if let Some(realisation) = self.build.query_realisation(drv, name)? {
+					*path = Some(realisation.out_path);
+				}
+			}
+		}
+		Ok(outputs)
+	}
+}
+
 impl Worker<'_> {
+	fn derivation_stores(&self) -> DerivationStores<'_> {
+		DerivationStores {
+			build: self.store,
+			eval: self.eval_store,
+		}
+	}
+
 	/// The derivations realising `paths` builds, each after its inputs and
 	/// otherwise in order of name and path.
 	fn build_order(
@@ -149,8 +213,8 @@ impl Worker<'_> {
 		let mut inputs: BTreeMap<StorePath, BTreeSet<StorePath>> = BTreeMap::new();
 		for drv in will_build {
 			let drv_inputs = self
-				.store
-				.read_build_derivation(drv)?
+				.derivation_stores()
+				.read(drv)?
 				.basic
 				.input_derivations()
 				.keys()
@@ -174,7 +238,7 @@ impl Worker<'_> {
 			drv.to_absolute_path()
 		);
 		// Floating outputs have no paths to list.
-		let derivation = self.store.read_build_derivation(drv)?;
+		let derivation = self.derivation_stores().read(drv)?;
 		let mut outputs: Vec<String> = derivation
 			.basic
 			.outputs()
@@ -239,6 +303,14 @@ fn order_builds(
 }
 
 impl Store for LocalBackend {
+	fn local_store(&self) -> Option<&LocalStore> {
+		Some(&self.store)
+	}
+
+	fn is_valid_derivation(&self, drv: &StorePath) -> Result<bool> {
+		self.derivation_stores().owner(drv)?.is_valid_path(drv)
+	}
+
 	fn verify_store(
 		&self,
 		check_contents: bool,
@@ -361,24 +433,26 @@ impl Store for LocalBackend {
 	}
 
 	fn query_derivation_outputs(&self, drv: &StorePath) -> Result<BTreeMap<String, StorePath>> {
-		self.store.query_derivation_outputs(drv)
+		self.derivation_stores()
+			.owner(drv)?
+			.query_derivation_outputs(drv)
 	}
 
 	fn query_partial_derivation_output_map(
 		&self,
 		drv: &StorePath,
 	) -> Result<BTreeMap<String, Option<StorePath>>> {
-		self.store.query_partial_derivation_output_map(drv)
+		self.derivation_stores().outputs(drv)
 	}
 
 	fn deep_query_partial_derivation_output_map(
 		&self,
 		drv: &StorePath,
 	) -> Result<BTreeMap<String, Option<StorePath>>> {
-		let mut outputs = self.store.query_partial_derivation_output_map(drv)?;
+		let mut outputs = self.derivation_stores().outputs(drv)?;
 		for (name, path) in &mut outputs {
 			if path.is_none() {
-				*path = crate::local::deep_query_output(&self.store, drv, name, &mut |_, _, _| {})
+				*path = crate::local::deep_query_output(self, drv, name, &mut |_, _, _| {})
 					.map_err(|e| Error::Other(e.to_string()))?;
 			}
 		}
@@ -386,14 +460,14 @@ impl Store for LocalBackend {
 	}
 
 	fn read_derivation(&self, drv: &StorePath) -> Result<UnverifiedDerivation> {
-		self.store.read_derivation(drv)
+		self.derivation_stores().owner(drv)?.read_derivation(drv)
 	}
 
 	fn read_build_derivation(
 		&self,
 		drv: &StorePath,
 	) -> Result<noxi_store::build_derivation::BuildDerivation> {
-		self.store.read_build_derivation(drv)
+		self.derivation_stores().read(drv)
 	}
 
 	fn add_text_to_store(
@@ -480,7 +554,13 @@ impl Store for LocalBackend {
 			vec![],
 			0,
 		);
-		let missing = self.worker().query_missing_quietly(paths)?;
+		// The CLI's pre-build query describes the build store. The worker
+		// below plans the actual goals using both owners.
+		let missing = Worker {
+			eval_store: None,
+			..self.worker()
+		}
+		.query_missing_quietly(paths)?;
 		for drv in &missing.ignored_dynamic {
 			nix_compat::log::logger::warn(&format!(
 				"Ignoring dynamic derivation {drv} while querying missing paths; not yet implemented"
@@ -532,8 +612,8 @@ impl Worker<'_> {
 			})
 			.collect();
 		let substituters = self.substituters;
-		missing::query_missing(
-			self.store,
+		missing::query_missing_with_eval(
+			self.derivation_stores(),
 			substituters,
 			!substituters.is_empty(),
 			self.settings.always_allow_substitutes,
@@ -557,7 +637,11 @@ impl Worker<'_> {
 				targets.push(drv.clone());
 			}
 		}
-		announce_goals(self.store, &targets, will_build)
+		announce_goals_with(
+			|drv| self.derivation_stores().read(drv),
+			&targets,
+			will_build,
+		)
 	}
 
 	/// Realise `paths`, reporting the progress of the running worker.
@@ -566,8 +650,9 @@ impl Worker<'_> {
 	}
 
 	fn builder(&self) -> LocalBuilder<'_> {
-		let builder =
-			LocalBuilder::new(self.store, self.settings).with_substituters(self.substituters);
+		let builder = LocalBuilder::new(self.store, self.settings)
+			.with_eval_store(self.eval_store)
+			.with_substituters(self.substituters);
 		match self.cancelled {
 			Some(cancelled) => builder.with_cancellation(cancelled),
 			None => builder,
@@ -646,7 +731,7 @@ impl Worker<'_> {
 			let mut waited_on = BTreeSet::new();
 			let mut failed_inputs = BTreeMap::new();
 			for drv in batch.failures.keys() {
-				let derivation = self.store.read_build_derivation(drv)?;
+				let derivation = self.derivation_stores().read(drv)?;
 				let inputs = derivation.basic.input_derivations();
 				waited_on.extend(inputs.keys().cloned());
 				failed_inputs.insert(
@@ -717,7 +802,7 @@ impl Worker<'_> {
 			BuildMode::Repair | BuildMode::Check => Vec::new(),
 		};
 		for (drv, _) in &order {
-			let derivation = self.store.read_build_derivation(drv)?;
+			let derivation = self.derivation_stores().read(drv)?;
 			if let Some(error) = builder.impure_input(drv, &derivation)? {
 				return Err(error.into());
 			}
@@ -737,7 +822,7 @@ impl Worker<'_> {
 			}
 		}
 		for (drv, _) in order.iter().rev() {
-			let derivation = self.store.read_build_derivation(drv)?;
+			let derivation = self.derivation_stores().read(drv)?;
 			for (input, names) in derivation.basic.input_derivations() {
 				let Some((input, _)) = order.iter().find(|(other, _)| other == input) else {
 					continue;
@@ -1097,6 +1182,14 @@ pub fn announce_goals(
 	targets: &[StorePath],
 	will_build: &BTreeSet<StorePath>,
 ) -> Result<()> {
+	announce_goals_with(|drv| store.read_build_derivation(drv), targets, will_build)
+}
+
+fn announce_goals_with(
+	read: impl Fn(&StorePath) -> Result<noxi_store::build_derivation::BuildDerivation>,
+	targets: &[StorePath],
+	will_build: &BTreeSet<StorePath>,
+) -> Result<()> {
 	use nix_compat::log::logger::worker_update;
 	for _ in targets {
 		worker_update(|_| {});
@@ -1113,8 +1206,7 @@ pub fn announce_goals(
 		}
 	}
 	while let Some(drv) = queue.pop_front() {
-		let inputs: Vec<StorePath> = store
-			.read_build_derivation(&drv)?
+		let inputs: Vec<StorePath> = read(&drv)?
 			.basic
 			.input_derivations()
 			.keys()

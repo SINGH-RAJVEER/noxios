@@ -29,7 +29,10 @@ pub fn options(parsed: &Parsed, eval: bool) -> Result<Options, Failure> {
 			.set("use-registries", "false")
 			.map_err(|e| e.to_string())?;
 	}
-	parsed.unsupported(&["eval-store", "debugger", "inputs-from"])?;
+	parsed.unsupported(&["debugger", "inputs-from"])?;
+	if !matches!(parsed.command, "build" | "eval") {
+		parsed.unsupported(&["eval-store"])?;
+	}
 	let mut options = Options {
 		modern_pure: pure,
 		generated: true,
@@ -39,6 +42,7 @@ pub fn options(parsed: &Parsed, eval: bool) -> Result<Options, Failure> {
 		strict: true,
 		settings,
 		store: parsed.value("store").map(str::to_owned),
+		eval_store: parsed.value("eval-store").map(str::to_owned),
 		..Options::default()
 	};
 	options
@@ -265,12 +269,23 @@ pub fn targets(parsed: &Parsed) -> Result<Result<Targets, ExitCode>, Failure> {
 		let paths =
 			instantiate::installables(&evaluated.results, &specs, evaluated.store.as_deref())?;
 		let store = evaluated
-			.store
+			.build_store
+			.or(evaluated.store)
 			.ok_or_else(|| unsupported("building with this store"))?;
 		return Ok(Ok(Targets { store, paths }));
 	}
-	let uri = crate::store::store_uri(parsed.value("store"), &parsed.settings);
-	let opened = crate::store::open(&uri, &parsed.settings)?
+	let options = Options {
+		store: parsed.value("store").map(str::to_owned),
+		eval_store: (parsed.command == "build")
+			.then(|| parsed.value("eval-store"))
+			.flatten()
+			.map(str::to_owned),
+		settings: parsed.settings.clone(),
+		..Options::default()
+	};
+	let (evaluation, build) = instantiate::open_evaluation_stores(&options)?;
+	let opened = build
+		.or(evaluation)
 		.ok_or_else(|| unsupported("installables in this store"))?;
 	let mut paths = Vec::new();
 	if parsed.operands.is_empty() {

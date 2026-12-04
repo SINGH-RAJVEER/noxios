@@ -1642,3 +1642,9 @@ The profile upgrade differential test pins the source file and directory timesta
 ## Closure fetching
 
 The unchanged `tests/functional/fetchClosure.sh` passes with noxi and pinned CppNix 2.35.2. The baseline noxi binary stopped at line 32 because the builtin was missing. `reference_cache_store` also compares feature gating, refusal of an unsigned input-addressed cache path, and acceptance with a trusted key or an explicit `--no-require-sigs`. `reference_modern_extra` covers the shared content-addressed rewrite through the store command.
+
+## Separate local evaluation and build stores
+
+The unchanged `tests/functional/eval-store.sh` and `tests/functional/ca/eval-store.sh` pass under both engines. At the baseline, noxi refused `nix build --eval-store` at line 14 of the shared script. Both scripts check derivation placement, the build result, import from derivation and dummy store instantiation. The CA variant allows the resolved derivations that building creates in the build store. The `reference_installables` comparison also builds a derivation directly from the evaluation store, selects two CA outputs with parallel builds enabled and builds with a text source from the evaluation store.
+
+The filtered functional run recorded three passes per engine. The `reference_cache_store`, `reference_installables` and `reference_modern_extra` suites passed 30 tests in the same run.

@@ -137,7 +137,7 @@ pass:upstream_functional tests/functional/ca/concurrent-builds.sh
 pass:upstream_functional tests/functional/ca/derivation-advanced-attributes.sh
 pass:upstream_functional tests/functional/ca/derivation-json.sh
 anomaly tests/functional/ca/duplicate-realisation-in-closure.sh # reference skip: temporarily broken because dependent realisations are removed, skipping this test...
-gap tests/functional/ca/eval-store.sh # source in eval-store.sh:14: error: nix build --eval-store is not supported by noxi yet
+pass:upstream_functional tests/functional/ca/eval-store.sh
 pass:upstream_functional tests/functional/ca/gc.sh
 pass:upstream_functional tests/functional/ca/import-from-derivation.sh
 pass:upstream_functional tests/functional/ca/issue-13247.sh
@@ -176,7 +176,7 @@ pass:upstream_functional tests/functional/dyn-drv/failing-outer.sh
 anomaly tests/functional/dyn-drv/old-daemon-error-hack.sh # reference skip: Daemon is too new, skipping this test...
 pass:upstream_functional tests/functional/dyn-drv/recursive-mod-json.sh
 pass:upstream_functional tests/functional/dyn-drv/text-hashed-output.sh
-gap tests/functional/eval-store.sh # main in eval-store.sh:14: error: nix build --eval-store is not supported by noxi yet
+pass:upstream_functional tests/functional/eval-store.sh
 pass:upstream_functional tests/functional/eval.sh
 gap tests/functional/experimental-features.sh # main in experimental-features.sh:78: nix --help is unsupported
 pass:upstream_functional tests/functional/export-graph.sh

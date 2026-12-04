@@ -5,6 +5,7 @@ Changes to each crate in this workspace, grouped by crate and version, newest fi
 Changes that have not reached a version yet go under an `Unreleased` heading for that crate.
 
 ## Repository - Unreleased
+- `nix build`, `nix eval`, `nix-build`, and `nix-instantiate` accept a separate local `--eval-store`. The evaluator writes derivations there, and the build store realises outputs.
 - `builtins.fetchClosure` fetches signed input-addressed and content-addressed closures, and shares the recursive rewriting used by `nix store make-content-addressed`. Enable the `fetch-closure` experimental feature.
 - `nix log` finds local logs for resolved content-addressed derivations. Parallel keep-going builds count failed dependencies. `nix-store --restore` reports unordered NAR entries and rejects empty destinations and destinations ending in `/.` or `/..`.
 - `noxi-cli` is licensed GPL-3.0-only, the license of every crate it links, and the repository has a root `LICENSE` with the GPLv3 text. Published `noxi-cli` versions keep their Apache-2.0 metadata (2026-11-26).

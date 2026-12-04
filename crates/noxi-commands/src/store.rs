@@ -442,6 +442,19 @@ pub fn open_remote(uri: &str, settings: &Settings) -> Result<Option<RemoteStore>
 
 /// Open the store named by `uri`. `dummy://` yields `None`.
 pub fn open(uri: &str, settings: &Settings) -> Result<Option<OpenStore>, String> {
+	open_with_eval_store(uri, settings, None)
+}
+
+/// Open the build owner with an optional separate owner for the derivations.
+pub fn open_with_eval_store(
+	uri: &str,
+	settings: &Settings,
+	eval_store: Option<Rc<dyn Store>>,
+) -> Result<Option<OpenStore>, String> {
+	if eval_store.is_some() && !resolves_to_local(uri)? {
+		return Err("a separate evaluation store requires a local build store".to_owned());
+	}
+
 	if let Some((store, real_store_dir)) = remote_store(resolve(uri)?, settings)? {
 		return Ok(Some(OpenStore {
 			store: store.into_store(),
@@ -487,10 +500,26 @@ pub fn open(uri: &str, settings: &Settings) -> Result<Option<OpenStore>, String>
 	build_settings.show_log_tail = !nix_compat::log::print_build_logs();
 	build_settings.store_uri = rendered_reference(uri);
 	let backend = LocalBackend::new(store, build_settings, substituters);
+	let backend = match eval_store {
+		Some(eval) => backend.with_eval_store(eval).map_err(|e| e.to_string())?,
+		None => backend,
+	};
 	Ok(Some(OpenStore {
 		store: Rc::new(backend),
 		real_store_dir,
 	}))
+}
+
+/// The dummy evaluation store holds computed derivations in memory only.
+pub(crate) fn dummy_read_only(uri: &str) -> Option<bool> {
+	let (scheme, query) = uri.split_once('?').unwrap_or((uri, ""));
+	matches!(scheme, "dummy" | "dummy://").then(|| {
+		query
+			.split('&')
+			.filter_map(|p| p.strip_prefix("read-only="))
+			.next_back()
+			!= Some("false")
+	})
 }
 
 /// The store setting as CppNix prints it.

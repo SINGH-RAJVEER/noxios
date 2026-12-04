@@ -48,6 +48,8 @@ pub struct Options {
 	pub parse: bool,
 	/// `--store`: the store URI, overriding the `store` setting.
 	pub store: Option<String>,
+	/// Store used to evaluate expressions and write their derivations.
+	pub eval_store: Option<String>,
 	/// `--add-root`: make the derivations GC roots with this name.
 	pub gc_root: Option<String>,
 	/// Warn about results that are not GC roots (`--no-gc-warning` clears).
@@ -162,6 +164,7 @@ pub fn parse_args_with(
 				options.override_flakes.push((from, to));
 			}
 			"--store" => options.store = Some(value(&mut args, &arg)?),
+			"--eval-store" => options.eval_store = Some(value(&mut args, &arg)?),
 			"--add-root" => options.gc_root = Some(value(&mut args, &arg)?),
 			"--indirect" => {}
 			"--no-gc-warning" => options.gc_warning = false,
@@ -315,7 +318,7 @@ pub fn search_path(options: &Options) -> Vec<String> {
 fn lookup_io(options: &Options) -> Box<dyn noxi_eval::EvalIO> {
 	let cwd = std::env::current_dir().unwrap_or_default();
 	match evaluator_store(options, &cwd, true) {
-		Ok((store, _)) => Box::new(noxi_glue::StoreIO::new(store)),
+		Ok((store, _, _)) => Box::new(noxi_glue::StoreIO::new(store)),
 		Err(_) => Box::new(noxi_eval::StdIO),
 	}
 }
@@ -450,7 +453,7 @@ pub(crate) fn import_file_url(
 		return Ok(None);
 	}
 	// The archive must be in the selected store even for a read-only query.
-	let (store, _) = evaluator_store(options, cwd, true).map_err(io::Error::other)?;
+	let (store, _, _) = evaluator_store(options, cwd, true).map_err(io::Error::other)?;
 	let io = noxi_glue::StoreIO::new(store);
 	let source = noxi_eval::EvalIO::resolve_lookup_path(&io, input)?
 		.ok_or_else(|| io::Error::other(format!("could not resolve archive URL {input}")))?;
@@ -970,6 +973,7 @@ fn evaluation_exit_status(error: &(dyn std::error::Error + 'static)) -> Option<u
 /// selection, in command-line order.
 pub struct Evaluated {
 	pub store: Option<Rc<dyn Store>>,
+	pub build_store: Option<Rc<dyn Store>>,
 	pub results: Vec<Value>,
 }
 
@@ -1031,7 +1035,8 @@ pub fn evaluate(options: &Options, cwd: &Path) -> Result<Evaluated, ExitCode> {
 	})?;
 
 	let writable = !options.dry_run && (!options.eval || options.read_write_mode);
-	let (evaluator_store, store) = evaluator_store(options, cwd, writable).map_err(|e| fail(&e))?;
+	let (evaluator_store, store, build_store) =
+		evaluator_store(options, cwd, writable).map_err(|e| fail(&e))?;
 	// The overrides are parsed even if no flake is looked up.
 	if !options.override_flakes.is_empty() {
 		evaluator_store.registries().map_err(|e| fail(&e))?;
@@ -1159,6 +1164,7 @@ pub fn evaluate(options: &Options, cwd: &Path) -> Result<Evaluated, ExitCode> {
 	};
 	Ok(Evaluated {
 		store,
+		build_store,
 		results: results.iter().map(forced).collect(),
 	})
 }
@@ -1642,15 +1648,41 @@ pub fn main(settings: Settings, args: Vec<String>) -> Result<ExitCode, crate::cl
 	Ok(run(&options, &cwd, &mut io::stdout().lock()))
 }
 
+/// Open the shared owner once, or open an evaluation owner and a build owner.
+pub(crate) fn open_evaluation_stores(
+	options: &Options,
+) -> Result<(Option<store::OpenStore>, Option<store::OpenStore>), String> {
+	let uri = store::store_uri(options.store.as_deref(), &options.settings);
+	let eval_uri = options.eval_store.as_deref().unwrap_or(&uri);
+	let evaluation = store::open(eval_uri, &options.settings)?;
+	let build = if eval_uri != uri {
+		match &evaluation {
+			Some(eval) => {
+				store::open_with_eval_store(&uri, &options.settings, Some(eval.store.clone()))?
+			}
+			None => None,
+		}
+	} else {
+		None
+	};
+	Ok((evaluation, build))
+}
+
 /// The evaluator store and the store it registers paths in, with fetching
 /// configured from the settings, as an evaluation and `--find-file` use them.
 fn evaluator_store(
 	options: &Options,
 	cwd: &Path,
 	writable: bool,
-) -> Result<(Rc<noxi_glue::EvaluatorStore>, Option<Rc<dyn Store>>), String> {
-	let uri = store::store_uri(options.store.as_deref(), &options.settings);
-	let opened = store::open(&uri, &options.settings)?;
+) -> Result<
+	(
+		Rc<noxi_glue::EvaluatorStore>,
+		Option<Rc<dyn Store>>,
+		Option<Rc<dyn Store>>,
+	),
+	String,
+> {
+	let (opened, build) = open_evaluation_stores(options)?;
 	if let Ok(mut dir) = REAL_STORE_DIR.lock() {
 		*dir = opened
 			.as_ref()
@@ -1669,6 +1701,19 @@ fn evaluator_store(
 		),
 		None => (noxi_glue::ReadOnlyStore::new(), None),
 	};
+	let build = build.map(|opened| opened.store);
+	if let Some(build) = &build {
+		evaluator_store.set_build_store(build.clone());
+	}
+	if writable
+		&& options
+			.eval_store
+			.as_deref()
+			.and_then(store::dummy_read_only)
+			== Some(true)
+	{
+		evaluator_store.set_read_only_dummy();
+	}
 	// Pure and restricted evaluation see only the paths CppNix's `allowPath`
 	// admits. Modern pure evaluation has no search path, so it starts with
 	// none and admits what the evaluation fetches, copies, writes or builds.
@@ -1749,5 +1794,5 @@ fn evaluator_store(
 		})
 		.collect();
 	evaluator_store.configure_fetching(fetch);
-	Ok((evaluator_store, store))
+	Ok((evaluator_store, store, build))
 }

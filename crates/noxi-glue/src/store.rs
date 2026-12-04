@@ -39,6 +39,9 @@ pub struct EvaluatorStore {
 	/// The store that registers text, imports and derivations; `None`
 	/// evaluates read-only, computing paths without writing them.
 	store: Option<Rc<dyn Store>>,
+	/// A different owner for IFD builds, when one was requested.
+	build_store: RefCell<Option<Rc<dyn Store>>>,
+	read_only_dummy: std::cell::Cell<bool>,
 	/// Derivations this evaluation registered. Each holds a temporary root
 	/// for the life of the process, so a repeat needs no store request.
 	registered_derivations: RefCell<HashSet<StorePath>>,
@@ -205,6 +208,14 @@ impl EvaluatorStore {
 		Ok(store)
 	}
 
+	pub fn set_build_store(&self, store: Rc<dyn Store>) {
+		*self.build_store.borrow_mut() = Some(store);
+	}
+
+	pub fn set_read_only_dummy(&self) {
+		self.read_only_dummy.set(true);
+	}
+
 	/// Whether output-context access may build during evaluation.
 	pub fn allow_import_from_derivation(&self, enabled: bool) {
 		self.allow_ifd.set(Some(enabled));
@@ -266,6 +277,11 @@ impl EvaluatorStore {
 			return store
 				.add_text_to_store(name, contents, references)
 				.map_err(io::Error::other);
+		}
+		if self.read_only_dummy.get() {
+			return Err(io::Error::other(
+				"operation 'addToStoreFromDump' is not supported by store 'dummy://'",
+			));
 		}
 		store_path::build_text_path(name, contents, references.iter().map(StorePath::as_ref))
 			.map(|p| p.to_owned())
@@ -408,6 +424,11 @@ impl EvaluatorStore {
 		references: impl FnOnce() -> BTreeSet<StorePath>,
 	) -> io::Result<()> {
 		let Some(store) = &self.store else {
+			if self.read_only_dummy.get() {
+				return Err(io::Error::other(
+					"operation 'writeDerivation' is not supported by store 'dummy://'",
+				));
+			}
 			return Ok(());
 		};
 		if self.registered_derivations.borrow().contains(path) {
@@ -1400,14 +1421,18 @@ impl EvalIO for StoreIO {
 					}
 				}
 			}
-		} else {
-			store.build_paths(&targets).map_err(io::Error::other)?;
 		}
+		let build_store = self.store.build_store.borrow();
+		let build = build_store.as_deref().unwrap_or(store.as_ref());
+		if self.store.store.is_some() {
+			build.build_paths(&targets).map_err(io::Error::other)?;
+		}
+		let mut to_copy = BTreeSet::new();
 		let mut bytes = path.as_os_str().as_bytes().to_vec();
 		for (drv, names) in requests {
 			// `resolveDerivedPath`: content-addressed outputs resolve through
 			// their realisations.
-			let outputs = store
+			let outputs = build
 				.deep_query_partial_derivation_output_map(&drv)
 				.map_err(io::Error::other)?;
 			for name in names {
@@ -1428,10 +1453,24 @@ impl EvalIO for StoreIO {
 					})?;
 				let placeholder = store_path::downstream_placeholder(&drv, name.as_bytes());
 				bytes = bytes.replace(placeholder.as_bytes(), output.to_absolute_path().as_bytes());
-				store.add_temp_root(output).map_err(io::Error::other)?;
-				// CppNix allows the closure of each output built for import.
-				self.store.allow_closure(output)?;
+				build.add_temp_root(output).map_err(io::Error::other)?;
+				to_copy.insert(output.clone());
 			}
+		}
+		if build_store.is_some() {
+			let uri = store
+				.local_store()
+				.map_or("local", |local| local.config().human_uri());
+			noxi_store::closure::copy_closure(
+				build,
+				store.as_ref(),
+				&to_copy,
+				&format!("to '{uri}'"),
+			)
+			.map_err(io::Error::other)?;
+		}
+		for output in &to_copy {
+			self.store.allow_closure(output)?;
 		}
 		Ok(PathBuf::from(OsString::from_vec(bytes)))
 	}

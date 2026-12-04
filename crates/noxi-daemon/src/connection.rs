@@ -1246,6 +1246,7 @@ impl<R: Read + Send, W: Write + Send + 'static> Connection<'_, R, W> {
 					self.with_log(|store, log| {
 						noxi_build::backend::Worker {
 							store,
+							eval_store: None,
 							settings: &settings.build,
 							substituters: if settings.build.use_substitutes {
 								&caches
@@ -1683,6 +1684,7 @@ impl<R: Read + Send, W: Write + Send + 'static> Connection<'_, R, W> {
 			let worker = logger::WorkerGuard::new();
 			let result = noxi_build::backend::Worker {
 				store,
+				eval_store: None,
 				settings: &settings.build,
 				substituters: if settings.build.use_substitutes {
 					caches
