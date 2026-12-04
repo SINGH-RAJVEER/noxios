@@ -29,7 +29,10 @@ pub fn options(parsed: &Parsed, eval: bool) -> Result<Options, Failure> {
 			.set("use-registries", "false")
 			.map_err(|e| e.to_string())?;
 	}
-	parsed.unsupported(&["eval-store", "debugger", "inputs-from"])?;
+	parsed.unsupported(&["eval-store", "debugger"])?;
+	if parsed.has("expr") || parsed.has("file") {
+		parsed.unsupported(&["inputs-from"])?;
+	}
 	let mut options = Options {
 		modern_pure: pure,
 		generated: true,

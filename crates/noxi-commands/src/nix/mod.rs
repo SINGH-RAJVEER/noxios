@@ -457,6 +457,7 @@ fn supported_flags(command: &str) -> &'static [&'static str] {
 			"include",
 			"impure",
 			"override-flake",
+			"inputs-from",
 			"raw",
 			"json",
 			"pretty",

@@ -151,6 +151,8 @@ These limits remain:
 
 Flake installables of `eval`, `build`, `shell`, `run`, `develop`, `print-dev-env`, `edit`, `search`, `profile add`, `fmt` and `formatter` use the reference's candidate attribute paths. Without a fragment they are `packages.SYSTEM.default` and `defaultPackage.SYSTEM`, preceded by `apps.SYSTEM.default` and `defaultApp.SYSTEM` for `run`, and by `devShells.SYSTEM.default` and `devShell.SYSTEM` for the development commands. A fragment is tried under the prefixes `packages.SYSTEM.` and `legacyPackages.SYSTEM.` (and `apps.SYSTEM.` or `devShells.SYSTEM.`), then as given; `#.PATH` is exact. `search` uses `packages.SYSTEM` and `legacyPackages.SYSTEM`, the formatter commands only `formatter.SYSTEM`. When no candidate exists, the error is `flake 'REF' does not provide attribute 'A', 'B' or 'C'`.
 
+`nix eval --inputs-from REF OTHER#ATTR` can resolve `OTHER` from `REF`'s lock graph, including inputs whose flake is in a subdirectory.
+
 `nix flake metadata --eval-store` selects the store used to evaluate the flake. A dummy evaluation store serves fetched trees for the duration of metadata evaluation without registering them in the primary store.
 
 Flake output selectors accept literal spaces and percent escapes, so `REF#name%20with%20spaces` selects the same output as `REF#name with spaces`. Encode a literal percent as `%25`.

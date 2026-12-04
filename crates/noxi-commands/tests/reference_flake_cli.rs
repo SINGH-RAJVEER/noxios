@@ -1443,7 +1443,11 @@ fn command_registry_overrides_and_inputs_from_resolve_locally() {
 	let fixture = noxi_test_support::tempdir().unwrap();
 	let dep = fixture.path().join("dep");
 	fs::create_dir(&dep).unwrap();
-	fs::write(dep.join("flake.nix"), "{ outputs = { self }: {}; }").unwrap();
+	fs::write(
+		dep.join("flake.nix"),
+		"{ outputs = { self }: { answer = 42; }; }",
+	)
+	.unwrap();
 	let dep_url = format!("path:{}", dep.display());
 	let provider = fixture.path().join("provider");
 	fs::create_dir(&provider).unwrap();
@@ -1456,6 +1460,23 @@ fn command_registry_overrides_and_inputs_from_resolve_locally() {
 	let root = noxi_test_support::tempdir().unwrap();
 	let locked = run(&reference, root.path(), &["flake", "lock", &provider_url]);
 	assert!(locked.status.success());
+	for bin in [reference.as_path(), Path::new(env!("CARGO_BIN_EXE_nix"))] {
+		let store = noxi_test_support::tempdir().unwrap();
+		let result = run(
+			bin,
+			store.path(),
+			&[
+				"eval",
+				"--json",
+				"--inputs-from",
+				&provider_url,
+				"demo#answer",
+			],
+		);
+		assert!(result.status.success(), "{bin:?}: {result:?}");
+		assert_eq!(result.stdout, b"42\n");
+	}
+
 	let prefetch_roots = [
 		noxi_test_support::tempdir().unwrap(),
 		noxi_test_support::tempdir().unwrap(),
