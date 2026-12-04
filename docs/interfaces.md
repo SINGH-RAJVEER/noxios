@@ -78,6 +78,8 @@ Legacy `nix-store --init` now opens and initializes the selected store database 
 
 `nix --help`, `nix COMMAND --help`, `nix help [COMMAND]` and `nix help-stores` display the embedded CppNix 2.35.2 pages. They use the reference format for redirected output. The environment variable `_NIX_TEST_RAW_MARKDOWN=1` selects raw Markdown. Interactive wrapping, color and paging are open.
 
+Available-package queries with `nix-env --query --description` read only the description field. JSON metadata queries report invalid entries and print them as `null`. Installs report invalid `meta.outputsToInstall` and `outputSpecified` selections after the component build.
+
 The command store opener accepts `local://?root=ROOT` alongside `local?root=ROOT`. Modern dispatch creates a missing diverted root for either spelling. This does not qualify other URL parameters or remote backends.
 
 On Linux the `auto` store falls back to a per-user chroot store, as CppNix 2.35.2's `resolveStoreConfig` does. This happens when all of the following hold:

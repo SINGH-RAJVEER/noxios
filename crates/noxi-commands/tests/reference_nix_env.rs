@@ -213,7 +213,7 @@ fn available_packages_skip_failed_candidates() {
 			(assert false; null)
 			(throw "unavailable")
 			{ type = "derivation"; name = assert false; "broken"; }
-			{ type = "derivation"; name = "working-1"; }
+			{ type = "derivation"; name = "working-1"; meta.invalid = value: value; }
 		]"#,
 	)
 	.unwrap();
@@ -240,7 +240,7 @@ fn available_packages_skip_failed_candidates() {
 		);
 		output
 	};
-	for format in [&[][..], &["--json"][..]] {
+	for format in [&[][..], &["--json"][..], &["--xml", "--meta"][..]] {
 		let expected = run(&reference_bin().join("nix-env"), "reference", format);
 		let actual = run(
 			Path::new(env!("CARGO_BIN_EXE_nix-env")),
@@ -250,9 +250,14 @@ fn available_packages_skip_failed_candidates() {
 		assert_eq!(expected.status.code(), Some(0));
 		if format.is_empty() {
 			assert_eq!(expected.stdout, b"working-1\n");
-		} else {
+		} else if format == ["--json"] {
 			let json: serde_json::Value = serde_json::from_slice(&expected.stdout).unwrap();
 			assert_eq!(json["3"]["name"], "working-1");
+		} else {
+			assert_eq!(
+				expected.stderr,
+				b"derivation 'working-1' has invalid meta attribute 'invalid'\n"
+			);
 		}
 		assert_eq!(actual.status.code(), expected.status.code());
 		assert_eq!(actual.stdout, expected.stdout);

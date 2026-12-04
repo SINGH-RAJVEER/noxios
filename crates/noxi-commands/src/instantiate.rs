@@ -816,7 +816,10 @@ mod driver_builtins {
 		use noxi_eval::{AddContext, generators};
 		let attrs = derivation.to_attrs()?;
 		let span = attrs.get_attr_pos("drvPath");
-		let path = generators::request_force(&co, attrs.select_required("drvPath")?.clone()).await;
+		let path = attrs.select("drvPath").ok_or_else(|| {
+			ErrorKind::EvalError("derivation does not contain a 'drvPath' attribute".into())
+		})?;
+		let path = generators::request_force(&co, path.clone()).await;
 		if path.is_catchable() {
 			return Ok(path);
 		}
@@ -977,6 +980,14 @@ pub struct Evaluated {
 /// is returned. Unless `options.eval`, each result is a list of
 /// `[ drvPath outputName ]` pairs, as CppNix's `getDerivations` finds them.
 pub fn evaluate(options: &Options, cwd: &Path) -> Result<Evaluated, ExitCode> {
+	evaluate_with_builtins(options, cwd, |_| Vec::new())
+}
+
+pub(crate) fn evaluate_with_builtins(
+	options: &Options,
+	cwd: &Path,
+	builtins: impl FnOnce(noxi_eval::SourceCode) -> Vec<(&'static str, Value)>,
+) -> Result<Evaluated, ExitCode> {
 	// A syntax error in an expression given on the command line is reported
 	// for that expression alone, as CppNix parses it, not for the generated
 	// code around it.
@@ -1036,8 +1047,10 @@ pub fn evaluate(options: &Options, cwd: &Path) -> Result<Evaluated, ExitCode> {
 	if !options.override_flakes.is_empty() {
 		evaluator_store.registries().map_err(|e| fail(&e))?;
 	}
+	let source_map = lints.source_map();
 	let mut env: FxHashMap<SmolStr, Value> = driver_builtins::builtins()
 		.into_iter()
+		.chain(builtins(source_map.clone()))
 		.map(|(name, value)| (SmolStr::new(format!("__noxi_{name}")), value))
 		.collect();
 	if let Some(path) = &options.write_to {
@@ -1063,7 +1076,7 @@ pub fn evaluate(options: &Options, cwd: &Path) -> Result<Evaluated, ExitCode> {
 		options.settings.get_int("max-call-depth", 10000).max(0) as usize
 	);
 	let builder = Evaluation::builder_pure()
-		.with_source_map(lints.source_map())
+		.with_source_map(source_map)
 		.experimental_features(options.settings.experimental_features())
 		.trace_verbose(options.settings.get_bool("trace-verbose", false))
 		.message_output(|bytes| {

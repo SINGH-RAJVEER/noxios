@@ -1173,9 +1173,19 @@ fn op_query(globals: &Globals, flags: &[String], args: &[String]) -> Result<Exit
 			&options,
 			&globals.cwd,
 			&source,
-			print_out_path || print_status || globals.prebuilt_only,
-			print_drv_path,
-			print_meta || print_description,
+			user_env::QueryFields {
+				paths: print_out_path,
+				out_path: print_status || globals.prebuilt_only,
+				drv_path: print_drv_path,
+				meta: if print_meta && (json_output || xml_output) {
+					user_env::Metadata::All
+				} else if print_description && !json_output {
+					user_env::Metadata::Description
+				} else {
+					user_env::Metadata::None
+				},
+				install: false,
+			},
 		)? {
 			Ok(mut v) => {
 				if let Some(prefix) = &attr {
@@ -1260,7 +1270,15 @@ fn op_query(globals: &Globals, flags: &[String], args: &[String]) -> Result<Exit
 				value["drvPath"] = serde_json::json!(p.to_absolute_path());
 			}
 			if print_meta {
-				value["meta"] = meta_json(&e.meta);
+				let meta = meta_json(&e.meta);
+				if let Some(attributes) = meta.as_object() {
+					for (name, value) in attributes {
+						if value.is_null() {
+							print_invalid_meta(&e.name, name);
+						}
+					}
+				}
+				value["meta"] = meta;
 			}
 			result.insert(e.attr_path.clone(), value);
 		}
@@ -1408,6 +1426,10 @@ fn op_query(globals: &Globals, flags: &[String], args: &[String]) -> Result<Exit
 			if print_meta {
 				if let serde_json::Value::Object(meta) = meta_json(&element.meta) {
 					for (name, value) in meta {
+						if value.is_null() {
+							print_invalid_meta(&element.name, &name);
+							continue;
+						}
 						let mut attrs = std::collections::BTreeMap::from([("name".into(), name)]);
 						match value {
 							serde_json::Value::Array(values) => {
@@ -1477,6 +1499,12 @@ fn op_query(globals: &Globals, flags: &[String], args: &[String]) -> Result<Exit
 		print_table(&table);
 	}
 	Ok(ExitCode::SUCCESS)
+}
+
+fn print_invalid_meta(package: &str, name: &str) {
+	crate::cli::print_message(&format!(
+		"derivation '{package}' has invalid meta attribute '{name}'"
+	));
 }
 
 fn meta_json(value: &noxi_eval::Value) -> serde_json::Value {

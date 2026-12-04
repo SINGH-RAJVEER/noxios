@@ -78,7 +78,7 @@ tests/functional/check-reqs.sh pass pass pass
 tests/functional/check.nix support
 tests/functional/check.sh pass pass pass
 tests/functional/chroot-store.sh pass pass pass
-tests/functional/cli-characterisation.sh gap fail pass # : error:
+tests/functional/cli-characterisation.sh pass pass pass
 tests/functional/cli-characterisation/assert-fail.nix support
 tests/functional/cli-characterisation/bad-drvpath.nix support
 tests/functional/cli-characterisation/bad-output-specified-type.nix support
