@@ -25,6 +25,8 @@ pub(crate) struct ProjectLock {
 pub struct Request {
 	pub operation: String,
 	pub(crate) project_lock: Option<ProjectLock>,
+	/// The resolved nixpkgs input of the develop installable, if it has one.
+	pub nixpkgs: Option<Rc<std::cell::RefCell<Option<String>>>>,
 	pub locks: LockOptions,
 	pub no_write: bool,
 	pub no_update: bool,
@@ -488,7 +490,19 @@ mod operations {
 			}
 			"metadata" => noxi_flake::metadata(store, &flake)?,
 			"archive" => noxi_flake::archive(store, &flake)?,
-			"outputs" => return flake.evaluate(store, &co).await,
+			"outputs" => {
+				if let Some(nixpkgs) = &request.nixpkgs {
+					let node = flake
+						.lock_file
+						.find_input(&["nixpkgs".into()])
+						.map_err(|error| ErrorKind::EvalError(error.to_string()))?;
+					*nixpkgs.borrow_mut() = node
+						.and_then(|node| flake.lock_file.nodes[node].locked.as_ref())
+						.filter(|node| node.is_flake)
+						.map(|node| node.locked_ref.to_string());
+				}
+				return flake.evaluate(store, &co).await;
+			}
 			"show" => {
 				let report = noxi_flake::show(
 					store,
@@ -789,6 +803,7 @@ pub(super) fn request(parsed: &Parsed, operation: &str) -> Result<Request, Failu
 	Ok(Request {
 		operation: operation.into(),
 		project_lock: None,
+		nixpkgs: None,
 		commit_lock: parsed.has("commit-lock-file"),
 		commit_summary: parsed
 			.settings

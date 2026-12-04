@@ -262,6 +262,7 @@ pub fn eval(parsed: Parsed) -> Result<ExitCode, Failure> {
 pub struct Targets {
 	pub store: std::rc::Rc<dyn Store>,
 	pub paths: Vec<DerivedPath>,
+	pub nixpkgs: Option<String>,
 }
 
 pub fn targets(parsed: &Parsed) -> Result<Result<Targets, ExitCode>, Failure> {
@@ -282,6 +283,15 @@ pub fn targets(parsed: &Parsed) -> Result<Result<Targets, ExitCode>, Failure> {
 			.collect::<Result<Vec<_>, String>>()?;
 		let mut options = options(parsed, false)?;
 		options.installables = true;
+		let nixpkgs = options
+			.flake
+			.as_mut()
+			.filter(|_| parsed.command == "develop")
+			.map(|request| {
+				let input = std::rc::Rc::default();
+				request.nixpkgs = Some(std::rc::Rc::clone(&input));
+				input
+			});
 		let evaluated = match instantiate::evaluate(&options, &std::env::current_dir()?) {
 			Ok(value) => value,
 			Err(code) => return Ok(Err(code)),
@@ -292,7 +302,11 @@ pub fn targets(parsed: &Parsed) -> Result<Result<Targets, ExitCode>, Failure> {
 			.build_store
 			.or(evaluated.store)
 			.ok_or_else(|| unsupported("building with this store"))?;
-		return Ok(Ok(Targets { store, paths }));
+		return Ok(Ok(Targets {
+			store,
+			paths,
+			nixpkgs: nixpkgs.and_then(|input| input.take()),
+		}));
 	}
 	let options = Options {
 		store: parsed.value("store").map(str::to_owned),
@@ -349,6 +363,7 @@ pub fn targets(parsed: &Parsed) -> Result<Result<Targets, ExitCode>, Failure> {
 	Ok(Ok(Targets {
 		store: opened.store,
 		paths,
+		nixpkgs: None,
 	}))
 }
 
@@ -549,6 +564,12 @@ pub fn flake_attr_defaults(command: &str, system: &str) -> (Vec<String>, Vec<Str
 /// `InstallableFlake::getActualAttrPaths` with the command's
 /// `getDefaultFlakeAttrPaths` and `getDefaultFlakeAttrPathPrefixes`.
 pub fn flake_attr_paths(command: &str, fragment: &str, system: &str) -> Vec<String> {
+	if command == "develop-bash" {
+		return vec![
+			format!("legacyPackages.{system}.{fragment}"),
+			fragment.to_owned(),
+		];
+	}
 	let (defaults, prefixes) = flake_attr_defaults(command, system);
 	if fragment.is_empty() {
 		return defaults;
