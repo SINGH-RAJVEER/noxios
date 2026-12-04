@@ -529,8 +529,8 @@ impl Resolver<'_> {
 	fn compute<'a>(
 		&'a mut self,
 		node: NodeId,
-		mut inputs: BTreeMap<String, InputSpec>,
-		overrides: BTreeMap<String, InputSpec>,
+		inputs: BTreeMap<String, InputSpec>,
+		mut overrides: BTreeMap<String, InputSpec>,
 		prefix: InputAttrPath,
 		old: LockFile,
 		old_node: NodeId,
@@ -557,17 +557,6 @@ impl Resolver<'_> {
 			for name in &missing {
 				noxi_flakeref::lockfile::warn_override_for_missing(&prefix, name);
 			}
-			for (name, spec) in overrides {
-				if let Some(input) = inputs.get_mut(&name) {
-					if spec.reference.is_some() || spec.follows.is_some() {
-						input.reference = spec.reference;
-						input.follows = spec.follows;
-						input.base = spec.base;
-						input.parent = spec.parent;
-					}
-					input.overrides.extend(spec.overrides);
-				}
-			}
 			for (name, mut spec) in inputs {
 				let path_s = noxi_flakeref::lockfile::print_input_attr_path(
 					&prefix
@@ -579,7 +568,17 @@ impl Resolver<'_> {
 				let result: Result<(), ErrorKind> = async {
 					let mut path = prefix.clone();
 					path.push(name.clone());
+					// CLI overrides keep the child flake's declaration in the lock.
 					let mut declared = spec.reference.clone();
+					if let Some(override_spec) = overrides.remove(&name) {
+						if override_spec.reference.is_some() || override_spec.follows.is_some() {
+							spec.reference = override_spec.reference;
+							spec.follows = override_spec.follows;
+							spec.base = override_spec.base;
+							spec.parent = override_spec.parent;
+						}
+						spec.overrides.extend(override_spec.overrides);
+					}
 					let cli_override = self.options.override_inputs.get(&path);
 					if let Some(replacement) = cli_override {
 						let cwd = self.store.fetch_config.borrow().cwd.clone();
