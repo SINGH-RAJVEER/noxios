@@ -423,9 +423,9 @@ mod operations {
 					}
 					if request.commit_lock {
 						use std::io::Write;
-						let summary = request
-							.commit_summary
-							.clone()
+						let summary = store
+							.flake_setting("commit-lock-file-summary")
+							.or_else(|| request.commit_summary.clone())
 							.filter(|s| !s.is_empty())
 							.unwrap_or_else(|| {
 								format!(
@@ -766,6 +766,7 @@ pub(super) fn request(parsed: &Parsed, operation: &str) -> Result<Request, Failu
 	}
 
 	let mut locks = LockOptions {
+		apply_nix_config: true,
 		allow_unlocked: Some(true),
 		recreate: parsed.has("recreate-lock-file"),
 		reference_lock_file: parsed.value("reference-lock-file").map(PathBuf::from),

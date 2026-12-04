@@ -1,7 +1,7 @@
 //! A local store that builds and substitutes the paths it is asked to
 //! realise, as CppNix's `LocalStore` does.
 
-use std::cell::{Cell, OnceCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -25,11 +25,18 @@ pub struct LocalBackend {
 	pub store: LocalStore,
 	eval_store: Option<Rc<dyn Store>>,
 	pub settings: BuildSettings,
-	/// The `substituters` setting, opened when a path is first realised.
 	substituter_uris: Vec<String>,
 	substituters: OnceCell<Vec<BinaryCache>>,
+	/// The CLI can apply root-flake settings after opening the backend.
+	flake_settings: RefCell<Option<BackendSettings>>,
 	/// Write added paths again even when they are valid.
 	repair_additions: Cell<bool>,
+}
+
+struct BackendSettings {
+	build: BuildSettings,
+	substituter_uris: Vec<String>,
+	substituters: OnceCell<Vec<BinaryCache>>,
 }
 
 impl LocalBackend {
@@ -40,6 +47,7 @@ impl LocalBackend {
 			settings,
 			substituter_uris: substituters,
 			substituters: OnceCell::new(),
+			flake_settings: RefCell::new(None),
 			repair_additions: Cell::new(false),
 		}
 	}
@@ -62,34 +70,48 @@ impl LocalBackend {
 		}
 	}
 
-	/// The worker that realises paths in this store.
-	fn worker(&self) -> Worker<'_> {
-		Worker {
-			store: &self.store,
-			eval_store: self.derivation_stores().eval,
-			settings: &self.settings,
-			substituters: self.substituters(),
-			cancelled: None,
-		}
-	}
-
-	/// The substituters, if they are used.
+	/// The substituters for a served connection, if enabled.
 	pub fn open_substituters(&self) -> &[BinaryCache] {
-		if self.settings.use_substitutes {
-			self.substituters()
-		} else {
-			&[]
-		}
+		self.substituters(&self.settings, &self.substituter_uris, &self.substituters)
 	}
 
-	/// The substituters that could be opened, in priority order.
-	fn substituters(&self) -> &[BinaryCache] {
-		self.substituters.get_or_init(|| {
+	fn substituters<'a>(
+		&self,
+		settings: &BuildSettings,
+		uris: &[String],
+		caches: &'a OnceCell<Vec<BinaryCache>>,
+	) -> &'a [BinaryCache] {
+		if !settings.use_substitutes {
+			return &[];
+		}
+		caches.get_or_init(|| {
 			open_substituters(
-				self.substituter_uris.iter().map(String::as_str),
-				self.settings.transfer,
+				uris.iter().map(String::as_str),
+				settings.transfer,
 				self.store.config(),
 			)
+		})
+	}
+
+	fn with_worker<T>(&self, run: impl FnOnce(Worker<'_>) -> T) -> T {
+		let config = self.flake_settings.borrow();
+		let (settings, substituters) = match config.as_ref() {
+			Some(config) => (
+				&config.build,
+				self.substituters(
+					&config.build,
+					&config.substituter_uris,
+					&config.substituters,
+				),
+			),
+			None => (&self.settings, self.open_substituters()),
+		};
+		run(Worker {
+			store: &self.store,
+			eval_store: self.derivation_stores().eval,
+			settings,
+			substituters,
+			cancelled: None,
 		})
 	}
 }
@@ -311,13 +333,28 @@ impl Store for LocalBackend {
 		self.derivation_stores().owner(drv)?.is_valid_path(drv)
 	}
 
+	fn apply_build_settings(&self, settings: &nix_compat::nixcpp::settings::Settings) {
+		let mut build = BuildSettings::from_settings(settings);
+		build.show_log_tail = self.settings.show_log_tail;
+		build.store_uri = self.settings.store_uri.clone();
+		*self.flake_settings.borrow_mut() = Some(BackendSettings {
+			build,
+			substituter_uris: settings
+				.get_list("substituters", &["https://cache.nixos.org/"])
+				.into_iter()
+				.map(str::to_owned)
+				.collect(),
+			substituters: OnceCell::new(),
+		});
+	}
+
 	fn verify_store(
 		&self,
 		check_contents: bool,
 		repair: bool,
 		log: &mut dyn FnMut(nix_compat::log::VerbosityLevel, &str),
 	) -> Result<bool> {
-		self.worker().verify_store(check_contents, repair, log)
+		self.with_worker(|worker| worker.verify_store(check_contents, repair, log))
 	}
 
 	fn query_valid_paths(&self, paths: &BTreeSet<StorePath>) -> Result<BTreeSet<StorePath>> {
@@ -329,14 +366,19 @@ impl Store for LocalBackend {
 		paths: &BTreeSet<StorePath>,
 		substitute: bool,
 	) -> Result<BTreeSet<StorePath>> {
-		if substitute && self.settings.use_substitutes {
-			let valid = self.store.query_valid_paths(paths)?;
-			for path in paths
-				.difference(&valid)
-				.filter(|path| !path.name().ends_with(".drv"))
-			{
-				let _ = self.store.substitute(self.substituters(), path);
-			}
+		if substitute {
+			self.with_worker(|worker| {
+				if !worker.substituters.is_empty() {
+					let valid = self.store.query_valid_paths(paths)?;
+					for path in paths
+						.difference(&valid)
+						.filter(|path| !path.name().ends_with(".drv"))
+					{
+						let _ = self.store.substitute(worker.substituters, path);
+					}
+				}
+				Ok::<_, Error>(())
+			})?;
 		}
 		self.store.query_valid_paths(paths)
 	}
@@ -345,9 +387,9 @@ impl Store for LocalBackend {
 		&self,
 		paths: &BTreeSet<StorePath>,
 	) -> Result<BTreeSet<StorePath>> {
-		let mut found = BTreeSet::new();
-		if self.settings.use_substitutes {
-			for cache in self.substituters() {
+		self.with_worker(|worker| {
+			let mut found = BTreeSet::new();
+			for cache in worker.substituters {
 				if !cache.info().want_mass_query {
 					continue;
 				}
@@ -357,8 +399,8 @@ impl Store for LocalBackend {
 					}
 				}
 			}
-		}
-		Ok(found)
+			Ok(found)
+		})
 	}
 
 	fn query_all_valid_paths(&self) -> Result<BTreeSet<StorePath>> {
@@ -556,11 +598,13 @@ impl Store for LocalBackend {
 		);
 		// The CLI's pre-build query describes the build store. The worker
 		// below plans the actual goals using both owners.
-		let missing = Worker {
-			eval_store: None,
-			..self.worker()
-		}
-		.query_missing_quietly(paths)?;
+		let missing = self.with_worker(|worker| {
+			Worker {
+				eval_store: None,
+				..worker
+			}
+			.query_missing_quietly(paths)
+		})?;
 		for drv in &missing.ignored_dynamic {
 			nix_compat::log::logger::warn(&format!(
 				"Ignoring dynamic derivation {drv} while querying missing paths; not yet implemented"
@@ -575,12 +619,12 @@ impl Store for LocalBackend {
 		// CppNix's `Worker` reports its build and substitution counts
 		// through these activities while it runs.
 		let _worker = nix_compat::log::logger::WorkerGuard::new();
-		self.worker().build_paths_in_worker(paths)
+		self.with_worker(|worker| worker.build_paths_in_worker(paths))
 	}
 
 	fn build_paths_with_mode(&self, paths: &[DerivedPath], mode: BuildMode) -> Result<()> {
 		let _worker = nix_compat::log::logger::WorkerGuard::new();
-		self.worker().build_paths_in_mode(paths, mode)
+		self.with_worker(|worker| worker.build_paths_in_mode(paths, mode))
 	}
 
 	fn build_paths_with_results(
@@ -589,8 +633,7 @@ impl Store for LocalBackend {
 		mode: BuildMode,
 	) -> Result<noxi_store::ImpureOutputs> {
 		let _worker = nix_compat::log::logger::WorkerGuard::new();
-		self.worker()
-			.build_paths_reporting(paths, mode, FailureReport::Results)
+		self.with_worker(|worker| worker.build_paths_reporting(paths, mode, FailureReport::Results))
 	}
 
 	fn build_paths_keyed(
@@ -599,7 +642,7 @@ impl Store for LocalBackend {
 		mode: BuildMode,
 	) -> Result<noxi_store::KeyedBuildResults> {
 		let _worker = nix_compat::log::logger::WorkerGuard::new();
-		match self.worker().build_paths_collecting(paths, mode)? {
+		match self.with_worker(|worker| worker.build_paths_collecting(paths, mode))? {
 			Ok(outputs) => Ok(noxi_store::KeyedBuildResults {
 				outputs,
 				failures: Vec::new(),
@@ -612,7 +655,7 @@ impl Store for LocalBackend {
 	}
 
 	fn repair_path(&self, path: &StorePath) -> Result<()> {
-		self.worker().repair_path(path)
+		self.with_worker(|worker| worker.repair_path(path))
 	}
 }
 

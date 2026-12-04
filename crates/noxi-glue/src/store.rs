@@ -61,6 +61,7 @@ pub struct EvaluatorStore {
 	git_sources: RefCell<BTreeMap<StorePath, GitSource>>,
 	pub(crate) fetch_config: RefCell<crate::fetch::FetchConfig>,
 	pub(crate) fetch_state: RefCell<crate::fetch::FetchState>,
+	pub(crate) flake_config: RefCell<crate::fetch::FlakeConfig>,
 }
 
 struct GitSource {
