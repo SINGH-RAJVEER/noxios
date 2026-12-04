@@ -107,6 +107,9 @@ fn diagnostic_contexts_and_failed_thunks_match_the_reference() {
 		r#"let a = throw "failure"; b = builtins.addErrorContext "first" a; c = builtins.addErrorContext "second" a; in builtins.seq (builtins.tryEval b) c"#,
 		r#"builtins.fromTOML "x = 9223372036854775808""#,
 		r#"1 |> 2"#,
+		// Each functor counts as a call, so both stop at `max-call-depth`.
+		r#"let f = x: f (x + 1); in f 0"#,
+		r#"let f = x: { __functor = self: f (x + 1); }; in (f null) 1"#,
 	] {
 		for flags in [vec![], vec!["--show-trace"]] {
 			let expected = message_evaluation(&reference, dir.path(), expression, "", &flags, "");

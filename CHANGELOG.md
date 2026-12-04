@@ -202,6 +202,7 @@ Nix language parser, compiler and bytecode VM with the pure builtins, imported f
 
 ### Unreleased
 
+- Calling a functor counts toward `max-call-depth`, as CppNix's `callFunction` does, so a functor that returns a new functor each time fails with `stack overflow; max-call-depth exceeded` and CppNix's trace frames instead of running forever (2026-12-04).
 - Doc comments (RFC 145) are attached as CppNix's lexer and parser attach them, and `generators::request_doc_comment` returns one for a lambda or attribute position in a file source. `strip_indentation` is CppNix's `stripIndentation` and `Lambda::name` is public. Builtins can count a call with `request_add_call_depth` and set a repeated context frame with `request_builtin_context_repeated` (2026-12-03).
 - `NixString::intern_order` gives the order in which short strings were first interned, which the REPL uses as CppNix's symbol order (2026-12-02).
 - Empty attribute sets share one identity, like CppNix's `Bindings::emptyBindings`, so printed values show a second empty set as `«repeated»`. `removeAttrs` and `intersectAttrs` that leave nothing of nonempty sets, and literals whose dynamic names are all `null`, make sets of their own, as CppNix's nonzero-capacity builders do. `NixAttrs::as_ptr` and `Thunk::as_ptr` are public (2026-12-02).
