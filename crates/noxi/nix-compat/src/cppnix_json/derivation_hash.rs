@@ -371,8 +371,10 @@ impl Derivation {
 		list(&mut s, self.args.iter().map(String::as_str), escaped);
 
 		s.push_str(",[");
+		// Bound before `env`, which borrows from it.
+		let structured_attrs = self.structured_attrs_json();
 		let mut env: BTreeMap<&str, &str> = BTreeMap::new();
-		if let Some(json) = &self.structured_attrs_json() {
+		if let Some(json) = &structured_attrs {
 			if self.env.contains_key("__json") {
 				return Err(Error(
 					"Cannot have an environment variable named '__json'. This key is reserved for encoding structured attrs".into(),
