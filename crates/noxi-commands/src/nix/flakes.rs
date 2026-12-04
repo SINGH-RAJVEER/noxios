@@ -752,7 +752,10 @@ pub(super) fn run(mut parsed: Parsed) -> Result<std::process::ExitCode, Failure>
 		strict: true,
 		read_write_mode: !parsed.has("dry-run"),
 		from_args: true,
-		store: parsed.value("store").map(str::to_owned),
+		store: parsed
+			.value("eval-store")
+			.or_else(|| parsed.value("store"))
+			.map(str::to_owned),
 		settings: parsed.settings.clone(),
 		flake: Some(request),
 		..Default::default()

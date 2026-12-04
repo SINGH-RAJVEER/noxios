@@ -531,6 +531,7 @@ fn supported_flags(command: &str) -> &'static [&'static str] {
 			"recreate-lock-file",
 			"update-input",
 		],
+		"flake metadata" | "flake info" => &["eval-store"],
 		"flake init" | "flake new" => &["template"],
 		"flake clone" => &["dest"],
 		"edit" => &[
