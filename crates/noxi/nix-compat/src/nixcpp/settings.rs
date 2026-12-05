@@ -154,6 +154,7 @@ struct Entry {
 /// Settings read so far, with the warnings CppNix printed while reading them.
 #[derive(Clone, Debug, Default)]
 pub struct Settings {
+	native_cli: bool,
 	/// Values of the settings that were set, by canonical name.
 	values: BTreeMap<&'static str, Entry>,
 	/// Settings given while their experimental feature was disabled. CppNix
@@ -169,7 +170,25 @@ impl Settings {
 	/// Read the configuration files and `NIX_CONFIG` from the environment
 	/// `env`, as CppNix's `loadConfFile` does at startup.
 	pub fn load(env: impl Fn(&str) -> Option<String>) -> Result<Settings, Error> {
-		let mut settings = Settings::default();
+		Self::load_with_mode(env, false)
+	}
+
+	pub fn load_native(env: impl Fn(&str) -> Option<String>) -> Result<Self, Error> {
+		Self::load_with_mode(env, true)
+	}
+
+	pub fn native_cli(&self) -> bool {
+		self.native_cli
+	}
+
+	fn load_with_mode(
+		env: impl Fn(&str) -> Option<String>,
+		native_cli: bool,
+	) -> Result<Self, Error> {
+		let mut settings = Settings {
+			native_cli,
+			..Self::default()
+		};
 		let conf_dir = env("NIX_CONF_DIR").unwrap_or_else(|| "/etc/nix".to_owned());
 		settings.apply_file(&Path::new(&conf_dir).join("nix.conf"))?;
 		// Only user files, NIX_CONFIG and flags are overrides for the daemon.
@@ -447,6 +466,9 @@ impl Settings {
 			.into_iter()
 			.filter_map(|word| EXPERIMENTAL_FEATURES.iter().copied().find(|f| *f == word))
 			.collect();
+		if self.native_cli {
+			features.extend(["nix-command", "flakes"]);
+		}
 		if features.contains("flakes") {
 			features.insert("fetch-tree");
 		}

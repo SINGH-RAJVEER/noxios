@@ -433,6 +433,15 @@ impl Derivation {
 		mask_outputs: bool,
 		read: ReadDerivation<'_>,
 	) -> Result<HashModulo, Error> {
+		self.hash_modulo_with_inputs(mask_outputs, read, &mut BTreeMap::new())
+	}
+
+	fn hash_modulo_with_inputs(
+		&self,
+		mask_outputs: bool,
+		read: ReadDerivation<'_>,
+		input_hashes: &mut BTreeMap<StorePath, HashModulo>,
+	) -> Result<HashModulo, Error> {
 		let ty = self.derivation_type()?;
 		if let DerivationType::ContentAddressed { fixed: true, .. } = ty {
 			let mut hashes = BTreeMap::new();
@@ -463,13 +472,22 @@ impl Derivation {
 			if !node.dynamic_outputs.is_empty() {
 				return Ok(HashModulo::Deferred);
 			}
-			let input = read(drv_path).ok_or_else(|| {
-				Error(format!(
-					"path '{}' is not valid",
-					drv_path.to_absolute_path()
-				))
-			})?;
-			match input.hash_modulo(false, read)? {
+			// Different inputs can depend on the same derivation. Its unmasked
+			// hash is independent of the current parent and requested outputs.
+			let hash = if let Some(hash) = input_hashes.get(drv_path) {
+				hash.clone()
+			} else {
+				let input = read(drv_path).ok_or_else(|| {
+					Error(format!(
+						"path '{}' is not valid",
+						drv_path.to_absolute_path()
+					))
+				})?;
+				let hash = input.hash_modulo_with_inputs(false, read, input_hashes)?;
+				input_hashes.insert(drv_path.clone(), hash.clone());
+				hash
+			};
+			match hash {
 				HashModulo::Deferred => return Ok(HashModulo::Deferred),
 				HashModulo::DrvHash(hash) => {
 					inputs.insert(format!("{hash:x}"), node.clone());

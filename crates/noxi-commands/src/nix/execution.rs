@@ -288,7 +288,7 @@ pub(super) fn environment(parsed: &Parsed, program: &str) -> Result<Command, Fai
 
 pub(super) fn exec_store(parsed: &Parsed, mut child: Command) -> Result<ExitCode, Failure> {
 	let uri = crate::store::store_uri(parsed.value("store"), &parsed.settings);
-	let Some((_, real)) = crate::store::open_local(&uri, &parsed.settings)? else {
+	let Some(real) = crate::store::execution_store_dir(&uri, &parsed.settings)? else {
 		return Err(unsupported("execution with non-local stores"));
 	};
 	if let Some(real) = real {

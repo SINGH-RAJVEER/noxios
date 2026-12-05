@@ -52,12 +52,12 @@ fn reports_its_preview_version() {
 #[test]
 fn rejects_extra_arguments_without_evaluating() {
 	let output = Command::new(env!("CARGO_BIN_EXE_noxi"))
-		.args(["eval", "--expr", "1 + 2", "unexpected"])
+		.args(["eval", "--expr", "1 + 2", "one", "two"])
 		.output()
 		.expect("run noxi");
-	assert_eq!(output.status.code(), Some(2));
+	assert_eq!(output.status.code(), Some(1));
 	assert!(output.stdout.is_empty());
-	assert!(output.stderr.starts_with(b"usage:"));
+	assert!(String::from_utf8_lossy(&output.stderr).contains("unexpected argument"));
 }
 
 #[test]
@@ -87,7 +87,7 @@ fn rejects_non_utf8_input_file() {
 		.expect("run noxi");
 	assert_eq!(output.status.code(), Some(1));
 	assert!(output.stdout.is_empty());
-	assert!(output.stderr.starts_with(b"error: cannot read"));
+	assert!(String::from_utf8_lossy(&output.stderr).contains(path.to_str().unwrap()));
 }
 
 #[test]
@@ -99,7 +99,7 @@ fn reports_a_missing_file() {
 		.output()
 		.expect("run noxi");
 	assert_eq!(output.status.code(), Some(1));
-	assert!(output.stderr.starts_with(b"error: cannot read"));
+	assert!(String::from_utf8_lossy(&output.stderr).contains(path.to_str().unwrap()));
 }
 
 #[test]
@@ -117,14 +117,103 @@ fn reports_evaluation_errors() {
 	);
 }
 
+fn project_command(root: &std::path::Path) -> Command {
+	let config = root.join("config");
+	let store = root.join("store");
+	std::fs::create_dir_all(&config).unwrap();
+	std::fs::create_dir_all(&store).unwrap();
+	let mut command = Command::new(env!("CARGO_BIN_EXE_noxi"));
+	command
+		.current_dir(root)
+		.env_remove("NIX_REMOTE")
+		.env("NIX_CONF_DIR", config)
+		.env("NIX_USER_CONF_FILES", "")
+		.env("NIX_CONFIG", format!(
+			"store = local?root={}\nexperimental-features =\nsubstituters =\nflake-registry =\nbuild-users-group =\n",
+			store.display(),
+		));
+	command
+}
+
 #[test]
-fn rejects_unimplemented_commands() {
-	let output = Command::new(env!("CARGO_BIN_EXE_noxi"))
-		.args(["build", ".#hello"])
+fn evaluates_an_ordinary_flake_without_feature_flags() {
+	let directory = tempdir().unwrap();
+	let root = directory.path();
+	std::fs::write(
+		root.join("flake.nix"),
+		"{ outputs = { self }: { answer = 42; }; }",
+	)
+	.unwrap();
+	let output = project_command(root)
+		.args([
+			"eval",
+			"--option",
+			"experimental-features",
+			"",
+			"path:.#answer",
+		])
 		.output()
-		.expect("run noxi");
-	assert_eq!(output.status.code(), Some(2));
-	assert!(output.stderr.starts_with(b"usage:"));
+		.unwrap();
+	assert!(
+		output.status.success(),
+		"{}",
+		String::from_utf8_lossy(&output.stderr)
+	);
+	assert_eq!(output.stdout, b"42\n");
+}
+
+#[test]
+fn initializes_and_locks_a_standalone_devenv_project() {
+	let directory = tempdir().unwrap();
+	let root = directory.path();
+	let output = project_command(root)
+		.args(["flake", "init"])
+		.output()
+		.unwrap();
+	assert!(
+		output.status.success(),
+		"{}",
+		String::from_utf8_lossy(&output.stderr)
+	);
+	assert!(root.join("devenv.nix").is_file());
+	let output = project_command(root)
+		.args(["flake", "init"])
+		.output()
+		.unwrap();
+	assert!(!output.status.success());
+	std::fs::create_dir(root.join("source")).unwrap();
+	std::fs::write(root.join("source/README"), "local input").unwrap();
+	std::fs::write(
+		root.join("devenv.yaml"),
+		concat!(
+			"inputs:\n",
+			"  nixpkgs: { url: 'path:./source', flake: false }\n",
+			"  devenv: { follows: nixpkgs }\n",
+		),
+	)
+	.unwrap();
+	let output = project_command(root)
+		.args(["env", "show"])
+		.output()
+		.unwrap();
+	assert!(!output.status.success());
+	assert!(String::from_utf8_lossy(&output.stderr).contains("missing devenv.lock"));
+	let output = project_command(root)
+		.args(["flake", "lock"])
+		.output()
+		.unwrap();
+	assert!(
+		output.status.success(),
+		"{}",
+		String::from_utf8_lossy(&output.stderr)
+	);
+	let lock = std::fs::read_to_string(root.join("devenv.lock")).unwrap();
+	assert!(
+		lock.contains("\"devenv\": [\n          \"nixpkgs\""),
+		"{lock}"
+	);
+	assert!(!root.join("flake.nix").exists());
+	assert!(!root.join("flake.lock").exists());
 }
 
 #[test]

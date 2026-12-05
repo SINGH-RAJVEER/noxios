@@ -15,6 +15,9 @@ overrides:
 # This is `prim_fetchFinalTree`.
 fetchTreeFinal:
 
+# A standalone project declares inputs without a root flake.nix.
+inputsOnly:
+
 let
 	inherit (builtins) mapAttrs;
 
@@ -99,9 +102,9 @@ let
 				else
 					sourceInfo // { inherit sourceInfo outPath; };
 
-			inherit outPath sourceInfo;
+			inherit inputs outPath sourceInfo;
 		}
 	) lockFile.nodes;
 
 in
-allNodes.${lockFile.root}.result
+if inputsOnly then allNodes.${lockFile.root}.inputs else allNodes.${lockFile.root}.result

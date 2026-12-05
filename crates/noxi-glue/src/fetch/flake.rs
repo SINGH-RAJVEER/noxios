@@ -86,6 +86,23 @@ impl LockedFlake {
 		store: &Rc<EvaluatorStore>,
 		co: &GenCo,
 	) -> Result<Value, ErrorKind> {
+		self.call(store, co, false).await
+	}
+
+	pub async fn evaluate_inputs(
+		&self,
+		store: &Rc<EvaluatorStore>,
+		co: &GenCo,
+	) -> Result<Value, ErrorKind> {
+		self.call(store, co, true).await
+	}
+
+	async fn call(
+		&self,
+		store: &Rc<EvaluatorStore>,
+		co: &GenCo,
+		inputs_only: bool,
+	) -> Result<Value, ErrorKind> {
 		let (lock, keys) = self.lock_file.to_string_with_keys().map_err(error)?;
 		let overrides: Vec<(String, Value)> = self
 			.sources
@@ -115,6 +132,7 @@ impl LockedFlake {
 				Value::from(lock),
 				Value::attrs(NixAttrs::from_iter(overrides)),
 				final_fetch,
+				Value::Bool(inputs_only),
 			],
 		)
 		.await)
@@ -324,7 +342,11 @@ async fn read_inputs(
 }
 
 fn read_lock(store: &EvaluatorStore, base: &Path) -> Result<LockFile, ErrorKind> {
-	let path = store.physical_path(&base.join("flake.lock"));
+	read_lock_file(store, &base.join("flake.lock"))
+}
+
+fn read_lock_file(store: &EvaluatorStore, path: &Path) -> Result<LockFile, ErrorKind> {
+	let path = store.physical_path(path);
 	match std::fs::read_to_string(&path) {
 		Ok(contents) => {
 			LockFile::parse(&store.fetch_settings(), &contents, &path.to_string_lossy())
@@ -935,14 +957,7 @@ async fn lock_source(
 	source: FetchedSource,
 	options: &LockOptions,
 ) -> Result<LockedFlake, ErrorKind> {
-	let settings = store.fetch_settings();
-	let FetchedSource {
-		resolved_ref,
-		locked_ref,
-		out_path,
-		source_info: source,
-		..
-	} = source;
+	let out_path = &source.out_path;
 	let import = generators::request_builtin(co, "import").await;
 	let flake = generators::request_call_with(
 		co,
@@ -955,7 +970,77 @@ async fn lock_source(
 		Some(value) => Some(string(co, value.clone()).await?),
 		None => None,
 	};
-	let inputs = read_inputs(store, co, &out_path, &[]).await?;
+	let inputs = read_inputs(store, co, out_path, &[]).await?;
+	let manifest = RootManifest {
+		inputs,
+		description,
+		lock_name: "flake.lock",
+	};
+	resolve_source(store, co, original, source, options, manifest).await
+}
+
+/// Lock declarations for a live local project without requiring a synthetic flake.
+pub async fn lock_project(
+	store: &EvaluatorStore,
+	co: &GenCo,
+	root: &Path,
+	inputs: Value,
+	options: &LockOptions,
+) -> Result<LockedFlake, ErrorKind> {
+	let root_str = root
+		.to_str()
+		.ok_or_else(|| error("project directory is not UTF-8"))?;
+	let input = Input::from_attrs(
+		&store.fetch_settings(),
+		[
+			("type".into(), "path".into()),
+			("path".into(), root_str.into()),
+		]
+		.into(),
+	)
+	.map_err(error)?;
+	let reference = FlakeRef::new(input, "");
+	let source = FetchedSource {
+		resolved_ref: reference.clone(),
+		fetched_ref: reference.clone(),
+		locked_ref: reference.clone(),
+		out_path: root.to_owned(),
+		source_info: Value::attrs(NixAttrs::from_iter([(
+			"outPath",
+			Value::Path(Box::new(root.to_owned())),
+		)])),
+	};
+	let inputs = parse_inputs(store, co, inputs, root, &[]).await?;
+	let manifest = RootManifest {
+		inputs,
+		description: None,
+		lock_name: "devenv.lock",
+	};
+	resolve_source(store, co, reference, source, options, manifest).await
+}
+
+struct RootManifest {
+	inputs: BTreeMap<String, InputSpec>,
+	description: Option<String>,
+	lock_name: &'static str,
+}
+
+async fn resolve_source(
+	store: &EvaluatorStore,
+	co: &GenCo,
+	original: FlakeRef,
+	source: FetchedSource,
+	options: &LockOptions,
+	manifest: RootManifest,
+) -> Result<LockedFlake, ErrorKind> {
+	let settings = store.fetch_settings();
+	let FetchedSource {
+		resolved_ref,
+		locked_ref,
+		out_path,
+		source_info: source,
+		..
+	} = source;
 	let (original_lock_file, resolver) = async {
 		if !settings.allow_dirty && options.reference_lock_file.is_some() {
 			return Err(error(
@@ -969,7 +1054,7 @@ async fn lock_source(
 				let text = std::fs::read_to_string(path).map_err(error)?;
 				LockFile::parse(&settings, &text, &path.to_string_lossy()).map_err(error)?
 			}
-			None => read_lock(store, &out_path)?,
+			None => read_lock_file(store, &out_path.join(manifest.lock_name))?,
 		};
 		let original_lock_file = old.clone();
 		let mut resolver = Resolver {
@@ -983,7 +1068,7 @@ async fn lock_source(
 		resolver
 			.compute(
 				ROOT,
-				inputs,
+				manifest.inputs,
 				BTreeMap::new(),
 				Vec::new(),
 				old,
@@ -1033,7 +1118,7 @@ async fn lock_source(
 		resolved_ref,
 		locked_ref,
 		out_path,
-		description,
+		description: manifest.description,
 		sources: resolver.sources,
 	})
 }

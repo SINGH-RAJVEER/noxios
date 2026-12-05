@@ -10,11 +10,21 @@ use noxi_eval::{
 	generators::{Gen, GenCo},
 };
 use noxi_glue::{EvaluatorStore, fetch::flake::LockOptions};
-use std::{path::PathBuf, rc::Rc};
+use std::{
+	path::{Path, PathBuf},
+	rc::Rc,
+};
+
+#[derive(Clone, Debug)]
+pub(crate) struct ProjectLock {
+	pub root: PathBuf,
+	pub write: bool,
+}
 
 #[derive(Clone, Debug, Default)]
 pub struct Request {
 	pub operation: String,
+	pub(crate) project_lock: Option<ProjectLock>,
 	pub locks: LockOptions,
 	pub no_write: bool,
 	pub no_update: bool,
@@ -131,6 +141,60 @@ mod operations {
 		Ok(Value::from(
 			noxi_glue::fetch::flake::parse_reference(&state.store, &reference)?.to_string(),
 		))
+	}
+	#[builtin("devenv_inputs")]
+	async fn builtin_devenv_inputs(
+		state: Rc<State>,
+		co: GenCo,
+		inputs: Value,
+	) -> Result<Value, ErrorKind> {
+		let ProjectLock { root, write } = state
+			.request
+			.project_lock
+			.as_ref()
+			.expect("registered only for a standalone project");
+		let write = *write;
+		let path = root.join("devenv.lock");
+		let fail = |e: std::io::Error| ErrorKind::EvalError(format!("{}: {e}", path.display()));
+		if !write && !path.try_exists().map_err(fail)? {
+			return Err(ErrorKind::EvalError(
+				"missing devenv.lock; run 'noxi env lock'".into(),
+			));
+		}
+		let options = LockOptions {
+			allow_unlocked: Some(write),
+			..state.request.locks.clone()
+		};
+		let project =
+			noxi_glue::fetch::flake::lock_project(&state.store, &co, root, inputs, &options)
+				.await
+				.map_err(|error| {
+					if write {
+						error
+					} else {
+						error.context(
+							"loading frozen devenv inputs; run 'noxi env lock' after changing input declarations",
+						)
+					}
+				})?;
+		if write {
+			project.write_lock_file(&path).map_err(fail)?;
+			return Ok(Value::Null);
+		}
+		if project
+			.lock_file
+			.render()
+			.map_err(|e| ErrorKind::EvalError(e.to_string()))?
+			!= project
+				.original_lock_file
+				.render()
+				.map_err(|e| ErrorKind::EvalError(e.to_string()))?
+		{
+			return Err(ErrorKind::EvalError(
+				"stale devenv.lock; run 'noxi env lock'".into(),
+			));
+		}
+		project.evaluate_inputs(&state.store, &co).await
 	}
 	#[builtin("flake")]
 	async fn builtin_flake(
@@ -458,7 +522,10 @@ mod operations {
 	}
 }
 pub fn builtins(request: Request, store: Rc<EvaluatorStore>) -> Vec<(&'static str, Value)> {
-	operations::builtins(Rc::new(State { request, store }))
+	let project = request.project_lock.is_some();
+	let mut builtins = operations::builtins(Rc::new(State { request, store }));
+	builtins.retain(|(name, _)| project || *name != "devenv_inputs");
+	builtins
 }
 
 pub(super) fn complete_inputs(
@@ -637,6 +704,7 @@ pub(super) fn request(parsed: &Parsed, operation: &str) -> Result<Request, Failu
 	}
 	Ok(Request {
 		operation: operation.into(),
+		project_lock: None,
 		commit_lock: parsed.has("commit-lock-file"),
 		commit_summary: parsed
 			.settings
@@ -683,6 +751,10 @@ pub(super) fn run(mut parsed: Parsed) -> Result<std::process::ExitCode, Failure>
 		operation
 	};
 	if matches!(operation, "init" | "new") {
+		if parsed.settings.native_cli() && !parsed.has("template") {
+			let dest = parsed.operands.first().map_or(Path::new("."), Path::new);
+			return super::devenv::init(dest);
+		}
 		return super::flake_init::init(parsed, operation);
 	}
 	if operation == "clone" {

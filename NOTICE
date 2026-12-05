@@ -32,3 +32,8 @@ Nix 2.3.16, https://github.com/NixOS/nix
 Rust dependencies are listed, with their license texts, in THIRD_PARTY.md.
 The license review and the provenance of every copied file are in
 docs/licensing.md and in each crate's PROVENANCE.md.
+
+devenv, https://github.com/cachix/devenv
+	Revision 50b339bab7c7cfefd7786c2ee9f31b2afd6d486c.
+	Apache-2.0. Compiled in: the adapted module bootstrap in
+	crates/noxi-commands/src/nix/devenv.nix. See THIRD_PARTY.md.

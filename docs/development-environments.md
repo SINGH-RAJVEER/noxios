@@ -1,14 +1,38 @@
 # Native projects and development environments specification
 
-## Decision and status
+## Standalone projects
 
-The requirement for noxi to be a 100% drop-in replacement for the supported CppNix reference remains unchanged. Every applicable behavior must pass the complete [compatibility gate](compatibility.md) before that claim is made. Standard flakes must retain full support for project inputs, outputs, and development shells. Existing flake projects must work without conversion to another manifest or lock format, including their reference commands, options, output selection, shell hooks, and environment effects.
+Use `devenv.nix` for a new Noxi development project. It is a Nix module evaluated with the upstream devenv module definitions and package set. Noxi reads `devenv.yaml` in Rust, resolves dependencies with its flake lock engine, and evaluates the modules and realizes the shell in-process. Shell entry uses Bash. A separate devenv installation is unnecessary.
 
-The dedicated way to define and run development environments is a built-in devenv equivalent on the native `noxi env` interface. It defines tools, shells, tasks, and supervised servers directly, or consumes inputs from an existing flake. Flakes may also export native environment definitions for that interface. Optional native project manifests add a native way to declare inputs and outputs; they are not required to use flakes or the dedicated environment interface. These routes share the evaluator, input resolver, store, build engine, and environment supervisor. Normal operation must not require an installed `devenv` executable, an external process manager, or a subprocess invoking CppNix.
+```sh
+noxi flake init
+noxi env lock
+noxi env show
+noxi develop --command hello
+```
 
-This is specified, not implemented. The current `noxi` preview only evaluates pure Nix expressions. The repository's existing `devenv.nix` remains its development tooling until the native implementation is qualified. This capability follows the package-manager MVP and depends on qualified input resolution, flake evaluation, store realization. It can ship on supported existing systems without requiring the later OS installer or fleet capability.
+`noxi flake init` creates `devenv.nix` in the current directory, and `noxi flake new DIR` creates it in `DIR`. Both refuse to overwrite an existing file. Use `--template` to initialize from a conventional flake template.
 
-The design follows the useful separation in the upstream tools. Flakes declare inputs and outputs with a dependency lock graph. Devenv describes tools and shell settings, then explicitly starts supervised processes with readiness and dependency rules. The contracts below are noxi requirements, not a promise of compatibility with every devenv option or command. [Nix 2.35 flake reference](https://nix.dev/manual/nix/2.35/command-ref/new-cli/nix3-flake.html), [Devenv environment basics](https://devenv.sh/basics/), [Devenv processes](https://devenv.sh/processes/)
+```nix
+{ pkgs, ... }:
+{
+	packages = [ pkgs.hello ];
+	env.APP_ENV = "development";
+	enterShell = "echo Entering the development shell";
+	scripts.greet.exec = "hello";
+}
+```
+
+- `noxi env lock` creates or completes `devenv.lock`. `noxi env update [INPUT...]` refreshes selected inputs or the whole graph. The corresponding bare `noxi flake lock` and `noxi flake update` commands also select a discovered standalone project. The lock uses the version-7 flake graph encoding.
+- `noxi env show` prints the system, package names, and script names as JSON. `noxi develop`, `noxi env shell`, and `noxi print-dev-env` select a standalone project when called without an installable. These commands require an up-to-date lock and leave it untouched.
+- Discovery walks up to the closest project directory. `devenv.nix` wins when both project files are in that directory. An explicit reference such as `noxi develop .#default` selects a standard flake and uses its `flake.lock`.
+- The loader supports `devenv.local.nix`, ordinary Nix module imports, YAML module imports, input URLs, follows, source-only inputs, nested overrides, and overlays. YAML imports select Nix modules only. The default sources are the upstream devenv modules and `cachix/devenv-nixpkgs/rolling`, pinned by `devenv.lock`.
+
+The shell integration covers packages, environment variables, scripts, and `enterShell`. The devenv CLI's profile selection, startup tasks, process supervision, and CLI-managed integrations are outside this implementation. Module evaluation reads the live checkout and can access the environment in the same way as impure Nix evaluation. The lock freezes dependency resolution. [Upstream devenv bootstrap](https://github.com/cachix/devenv/blob/50b339bab7c7cfefd7786c2ee9f31b2afd6d486c/devenv-nix-backend/bootstrap/bootstrapLib.nix)
+
+## Further design
+
+The rest of this document records the proposed environment runtime and optional project interfaces. The provisional `environment.nix` examples reflect the earlier design. The implemented standalone entry is `devenv.nix` with `devenv.lock`, as described above. The [compatibility gate](compatibility.md) still applies to conventional flakes and CppNix commands.
 
 ## Environment entries and shared inputs
 

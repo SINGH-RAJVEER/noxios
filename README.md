@@ -4,7 +4,7 @@ The [root plan](PLAN.md) states the sole product direction: qualify the drop-in 
 
 ## Try the preview
 
-The `noxi` preview evaluates pure expressions and does not replace `nix`. It also carries the native `noxi flake update`, `noxi system` and `noxi snapshot` commands ([flakes](docs/flakes.md#native-noxi-flake-update), [system commands](docs/system-commands.md), [snapshots](docs/snapshots.md)), which drive the compatibility engine in-process and are tested offline but not yet qualified in VMs. [Distribution](docs/distribution.md) lists what it can and cannot do.
+The `noxi` preview exposes the supported modern commands with flakes enabled by default. Create a standalone project with `noxi flake init` and define its development shell in [devenv.nix](docs/development-environments.md#standalone-projects). Existing `flake.nix` projects use the standard flake interface. See [distribution](docs/distribution.md) for packaging and qualification status.
 
 ```sh
 cargo install --path crates/noxi-cli --locked

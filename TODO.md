@@ -196,7 +196,7 @@ Profile/nix-env follow-up, 2026-11-09: Rust expression selection, upgrade and qu
 
 ## After the package-manager MVP: development environments
 
-[Native projects and development environments](docs/development-environments.md) specifies standard flake environments and a dedicated built-in devenv equivalent, with optional native input/output manifests. The 100% drop-in gate remains unchanged; native manifest conversion is never required for flakes or dedicated environments. This extension depends on the qualified engine; it can ship on supported existing systems before the OS installer.
+[Native projects and development environments](docs/development-environments.md) records the implemented standalone `devenv.nix` loader and the planned task and supervisor runtime. Standard flakes keep their input and output format. The complete drop-in compatibility gate still applies.
 
 - [ ] Settle dedicated environment entry names, schema versions, selector syntax, library packaging, and environment helper APIs.
 - [ ] Implement dedicated environment discovery and direct evaluation, named environments, existing flake input sources, and flake-exported environments; support selecting the MVP-qualified ordinary development shells without manifest conversion.

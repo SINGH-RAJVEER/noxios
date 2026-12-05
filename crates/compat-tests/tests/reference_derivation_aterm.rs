@@ -221,3 +221,53 @@ fn fixed_output_paths_match_reference_invariant_messages() {
 	}
 	assert_eq!(checked, 3, "nix32, base-64 and upper-case hex hashes");
 }
+
+#[test]
+fn hash_modulo_reads_shared_inputs_once() {
+	use nix_compat::cppnix_json::derivation::InputNode;
+	use std::{cell::RefCell, collections::BTreeSet};
+
+	let cases = cases();
+	let case = cases["json_cases"]
+		.as_array()
+		.unwrap()
+		.iter()
+		.find(|case| case["name"] == "input-addressed")
+		.unwrap();
+	let mut leaf = Derivation::from_json(&case["input"], ALL.derivation).unwrap();
+	leaf.input_derivations.clear();
+	let leaf_path = leaf.path().unwrap();
+	let input = InputNode {
+		outputs: BTreeSet::from([OutputName::out()]),
+		dynamic_outputs: BTreeMap::new(),
+	};
+
+	let mut left = leaf.clone();
+	left.name = "left".into();
+	left.input_derivations
+		.insert(leaf_path.clone(), input.clone());
+	let mut right = left.clone();
+	right.name = "right".into();
+	let mut root = leaf.clone();
+	root.input_derivations = [
+		(left.path().unwrap(), input.clone()),
+		(right.path().unwrap(), input),
+	]
+	.into();
+	let inputs = BTreeMap::from([
+		(leaf_path, leaf),
+		(left.path().unwrap(), left),
+		(right.path().unwrap(), right),
+	]);
+
+	let reads = RefCell::new(BTreeSet::new());
+	root.hash_modulo(true, &|path| {
+		assert!(
+			reads.borrow_mut().insert(path.clone()),
+			"duplicate read of {path}"
+		);
+		inputs.get(path).cloned()
+	})
+	.unwrap();
+	assert_eq!(reads.into_inner().len(), 3);
+}

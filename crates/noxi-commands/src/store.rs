@@ -506,6 +506,19 @@ fn rendered_reference(uri: &str) -> Option<String> {
 	.map(|reference| reference.render(true))
 }
 
+/// A local daemon serves paths on this host, including a diverted root.
+pub(crate) fn execution_store_dir(
+	uri: &str,
+	settings: &Settings,
+) -> Result<Option<Option<PathBuf>>, String> {
+	if settings.native_cli()
+		&& let Target::Daemon { root, .. } = resolve(uri)?
+	{
+		return Ok(Some(root.map(|root| root.join("nix/store"))));
+	}
+	Ok(open_local(uri, settings)?.map(|(_, real)| real))
+}
+
 /// Open the local store named by `uri`, and where its paths are visible to
 /// this process if that is not `/nix/store`. `dummy://` yields `None`.
 pub fn open_local(

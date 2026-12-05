@@ -591,7 +591,9 @@ pub(super) fn develop(parsed: Parsed) -> Result<ExitCode, Failure> {
 			}
 		}
 	}
-	let shell = if parsed.settings.experimental_features().contains("flakes") {
+	let shell = if super::devenv::implicit_project(&parsed)?.is_some() {
+		"bash".into()
+	} else if parsed.settings.experimental_features().contains("flakes") {
 		let mut shell_flags = BTreeMap::from([("no-write-lock-file".into(), vec![vec![]])]);
 		if let Some(uri) = parsed.value("store") {
 			shell_flags.insert("store".into(), vec![vec![uri.to_owned()]]);

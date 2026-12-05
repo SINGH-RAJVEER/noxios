@@ -4,6 +4,7 @@ mod args;
 mod command_store;
 mod config;
 mod develop;
+mod devenv;
 mod edit;
 pub mod execution;
 mod expression;
@@ -578,7 +579,7 @@ fn supported_flags(command: &str) -> &'static [&'static str] {
 	}
 }
 
-pub fn main(mut settings: Settings, args: Vec<String>) -> Result<ExitCode, Failure> {
+pub fn main(mut settings: Settings, mut args: Vec<String>) -> Result<ExitCode, Failure> {
 	// `main.cc` selects the progress bar, without build logs, before
 	// parsing; the verbosity is `lvlNotice` when its bar is drawn.
 	nix_compat::log::logger::set_log_format(nix_compat::log::logger::LogFormat::Bar);
@@ -589,6 +590,44 @@ pub fn main(mut settings: Settings, args: Vec<String>) -> Result<ExitCode, Failu
 		settings
 			.set("nix-path", &noxi_eval::parse_nix_path(&path).join(" "))
 			.map_err(|e| e.to_string())?;
+	}
+	if settings.native_cli() && std::env::var_os("NIX_GET_COMPLETIONS").is_none() {
+		match args.as_slice() {
+			_ if args.is_empty() || args == ["--help"] || args == ["-h"] => {
+				println!(
+					"Usage: noxi <command>\n\nProject commands: flake, develop, print-dev-env, env\nPackage commands: build, eval, run, shell, search, profile, store\nSystem commands: system, install, snapshot, settings, explain"
+				);
+				return Ok(ExitCode::SUCCESS);
+			}
+			[group, action, rest @ ..] if group == "env" => match action.as_str() {
+				"init" if rest.is_empty() => return devenv::init(std::path::Path::new(".")),
+				"show" | "lock" if rest.is_empty() => {
+					return devenv::command(settings, action, rest);
+				}
+				"update" if rest.iter().all(|arg| !arg.starts_with('-')) => {
+					return devenv::command(settings, action, rest);
+				}
+				"shell"
+					if rest.is_empty()
+						|| rest
+							.first()
+							.is_some_and(|arg| arg == "--command" || arg == "-c") =>
+				{
+					args.splice(..2, ["develop".into()]);
+				}
+				_ => {}
+			},
+			[group, action, rest @ ..]
+				if group == "flake"
+					&& matches!(action.as_str(), "lock" | "update")
+					&& (rest.is_empty()
+						|| action == "update" && rest.iter().all(|arg| !arg.starts_with('-')))
+					&& devenv::discover(&std::env::current_dir()?).is_some() =>
+			{
+				return devenv::command(settings, action, rest);
+			}
+			_ => {}
+		}
 	}
 	let mut program = Program {
 		settings,

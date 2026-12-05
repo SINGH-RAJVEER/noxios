@@ -1,5 +1,7 @@
 # Flake operation library
 
+The `noxi` command enables the modern interface and standard flakes by default. Existing `flake.nix` projects keep their ordinary `flake.lock` and installable syntax. `noxi flake init` and `noxi flake new DIR` default to [standalone `devenv.nix` projects](development-environments.md#standalone-projects). The separate `nix` compatibility executable keeps its reference feature gates and template defaults.
+
 Noxi does not emit dirty Git tree warnings, including when `warn-dirty` is enabled. Dirty source contents and revision metadata are still recorded, and `allow-dirty = false` still rejects dirty trees. The `warn-dirty` setting remains accepted for command compatibility.
 
 `noxi-flake` provides operations for the `nix` command owner. It adds no executable or command-line parser. Its evaluator operations run inside an existing evaluator generator and take that generator's `GenCo`; the caller owns the evaluator, feature settings, fetch configuration and store. Use `noxi_glue::configure` with `flakes` enabled before evaluating. The `operations.rs` integration tests show a builtin callback that invokes each operation.
@@ -62,11 +64,11 @@ For Opus's packaged guest qualification, reproduce this same two-channel scenari
 
 ## Native noxi flake update
 
-`noxi flake update` and `noxi flake lock` are the native counterparts of `nix flake update` and `nix flake lock`. They live in `crates/noxi-system/src/flake.rs`. They do not reimplement locking: each call runs the same in-process `nix flake update|lock` implementation in `crates/noxi-commands/src/nix/flakes.rs`, so there is one lock algorithm, one atomic lock-file write and one `--commit-lock-file` path. The native command reads the lock file before and after the call and reports the difference by input.
+For conventional flakes, `noxi flake update --flake PATH` and `noxi flake lock --flake PATH` use the report interface in `noxi-system`. It runs the shared lock implementation in-process and compares the lock file before and after. The default modern interface uses the same resolver. In a standalone project, the implicit commands update `devenv.lock`.
 
 ```text
-noxi flake update [INPUT...] [--flake PATH] [--commit-lock-file] [--override-input NAME REF]... [--json]
-noxi flake lock [--flake PATH] [--override-input NAME REF]... [--json]
+noxi flake update [INPUT...] --flake PATH [--commit-lock-file] [--override-input NAME REF]... [--json]
+noxi flake lock --flake PATH [--override-input NAME REF]... [--json]
 ```
 
 `update` re-resolves the named inputs, or every input when none are named. Input names are input paths such as `nixpkgs` or `home-manager/nixpkgs`. `lock` creates or completes the lock without changing existing entries and takes no input names. `PATH` defaults to the current directory. It must be a local directory that contains `flake.nix`, and it is canonicalized before use. A directory inside a Git work tree resolves as a `git+file` flake, as it does for `nix`. `--commit-lock-file` (update only) and `--override-input` are passed through to the shared implementation unchanged. The command enables the `nix-command` and `flakes` experimental features itself, so `--extra-experimental-features` is not needed. It enables them ahead of `NIX_CONFIG`, so flake settings given there, such as `flake-registry`, take effect.

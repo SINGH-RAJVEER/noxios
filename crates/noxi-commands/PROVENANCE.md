@@ -16,3 +16,7 @@ Two files in this package are copied from CppNix 2.35.2, revision `2c73b59da2960
 
 - `src/nix/get-env.sh` is a byte-for-byte copy of `src/nix/get-env.sh`. It carries no notice of its own because `nix develop` adds its exact text to the store, and any change would change the resulting store paths.
 - The setting metadata that `nix config show` prints is in `noxi-build` (`src/config-settings.json`); see its `PROVENANCE.md`.
+
+## Devenv bootstrap
+
+`src/nix/devenv.nix` adapts the module bootstrap from [cachix/devenv](https://github.com/cachix/devenv/blob/50b339bab7c7cfefd7786c2ee9f31b2afd6d486c/devenv-nix-backend/bootstrap/bootstrapLib.nix) at revision `50b339bab7c7cfefd7786c2ee9f31b2afd6d486c`, under Apache-2.0. Noxi supplies configuration and resolved inputs from Rust and invokes the upstream module definitions directly. The Apache-2.0 text is included in the repository's third-party notices.

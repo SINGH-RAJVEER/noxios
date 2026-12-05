@@ -22,7 +22,9 @@ pub fn options(parsed: &Parsed, eval: bool) -> Result<Options, Failure> {
 			"'--file' is not compatible with '--pure-eval'".into(),
 		));
 	}
-	let pure = !parsed.has("file") && parsed.settings.get_bool("pure-eval", true);
+	let project = super::devenv::implicit_project(parsed)?;
+	let pure =
+		project.is_none() && !parsed.has("file") && parsed.settings.get_bool("pure-eval", true);
 	let mut settings = parsed.settings.clone();
 	if parsed.has("no-registries") {
 		settings
@@ -82,7 +84,17 @@ pub fn options(parsed: &Parsed, eval: bool) -> Result<Options, Failure> {
 		options.auto_args.retain(|(existing, _)| *existing != name);
 		options.auto_args.push((name, value));
 	}
-	let root = if let Some(expression) = parsed.value("expr") {
+	let root = if let Some(project) = project {
+		let expression = super::devenv::expression(&project, "shell")?;
+		options.flake = Some(super::flakes::Request {
+			project_lock: Some(super::flakes::ProjectLock {
+				root: project,
+				write: false,
+			}),
+			..Default::default()
+		});
+		expression
+	} else if let Some(expression) = parsed.value("expr") {
 		// The expression is its own `«string»` source, as CppNix parses it.
 		options.fragments.push(expression.to_owned());
 		format!("@@noxi-frag-{}@@", options.fragments.len() - 1)
@@ -117,7 +129,7 @@ pub fn options(parsed: &Parsed, eval: bool) -> Result<Options, Failure> {
 	options.from_args = true;
 	for selection in selections {
 		let selection = instantiate::extended_outputs_spec(&selection)?.0.to_owned();
-		let (root, selection) = if options.flake.is_some() {
+		let (root, selection) = if root.is_empty() && options.flake.is_some() {
 			let (reference, attr) = selection.split_once('#').unwrap_or((
 				if selection.is_empty() {
 					"."
@@ -185,7 +197,7 @@ pub fn eval(parsed: Parsed) -> Result<ExitCode, Failure> {
 		for input in &mut options.inputs {
 			*input = format!("__noxi_write_eval ({input}\n)");
 		}
-	} else if !parsed.has("raw") && !parsed.has("json") {
+	} else if !parsed.settings.native_cli() && !parsed.has("raw") && !parsed.has("json") {
 		// CppNix's `ValuePrinter` forces the value as it prints it, showing
 		// derivations by path and thrown errors as `«error: ...»`.
 		options.strict = false;
@@ -225,6 +237,8 @@ pub fn eval(parsed: Parsed) -> Result<ExitCode, Failure> {
 			if parsed.has("json") {
 				writeln!(stdout)?;
 			}
+		} else if parsed.settings.native_cli() {
+			writeln!(stdout, "{value}")?;
 		} else if let Value::String(text) = &value {
 			stdout.write_all(text.as_bytes())?;
 			writeln!(stdout)?;

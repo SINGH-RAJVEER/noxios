@@ -100,6 +100,18 @@ pub fn main(
 	default_name: &'static str,
 	command: fn(Settings, Vec<String>) -> Result<ExitCode, Failure>,
 ) -> ExitCode {
+	main_with_mode(default_name, command, false)
+}
+
+pub fn main_native(command: fn(Settings, Vec<String>) -> Result<ExitCode, Failure>) -> ExitCode {
+	main_with_mode("noxi", command, true)
+}
+
+fn main_with_mode(
+	default_name: &'static str,
+	command: fn(Settings, Vec<String>) -> Result<ExitCode, Failure>,
+	native: bool,
+) -> ExitCode {
 	#[cfg(feature = "eval-allocation-diagnostics")]
 	let _allocation_diagnostics = crate::allocation_diagnostics::ReportGuard::new();
 	noxi_build::interrupt::install();
@@ -111,7 +123,13 @@ pub fn main(
 			let program = std::env::args()
 				.next()
 				.unwrap_or_else(|| default_name.to_owned());
-			let result = match Settings::load(|name| std::env::var(name).ok()) {
+			let env = |name: &str| std::env::var(name).ok();
+			let settings = if native {
+				Settings::load_native(env)
+			} else {
+				Settings::load(env)
+			};
+			let result = match settings {
 				Ok(settings) => command(settings, std::env::args().skip(1).collect()),
 				Err(error) if error.is_usage() => Err(Failure::Usage(error.to_string())),
 				Err(error) => Err(Failure::Error(error.to_string())),
