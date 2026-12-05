@@ -1944,6 +1944,7 @@ dependencies = [
 name = "noxi-store-link"
 version = "0.0.1"
 dependencies = [
+ "object",
  "tempfile",
 ]
 
@@ -2011,6 +2012,15 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 2.0.119",
+]
+
+[[package]]
+name = "object"
+version = "0.37.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ff76201f031d8863c38aa7f905eca4f53abbfa15f609db4277d44cd8938f33fe"
+dependencies = [
+ "memchr",
 ]
 
 [[package]]

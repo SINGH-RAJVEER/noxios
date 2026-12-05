@@ -1,6 +1,9 @@
 //! Build-time call stub generation for store-path-linked Linux executables.
 #![forbid(unsafe_code)]
 
+mod elf;
+pub use elf::resolve_functions;
+
 use std::collections::BTreeMap;
 use std::fmt::Write;
 use std::path::{Path, PathBuf};
