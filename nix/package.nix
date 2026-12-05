@@ -5,7 +5,7 @@
 # `rust-overlay` may be a flake input or a plain store path string: the
 # qualification guest evaluates this file from a copied source tree and must
 # reach the same derivation as the host.
-{ pkgs, rust-overlay, replacement ? false }:
+{ pkgs, rust-overlay, replacement ? false, packRelativeRelocs ? false }:
 let
 	lib = pkgs.lib;
 	rustPkgs = pkgs.extend (import rust-overlay);
@@ -42,6 +42,9 @@ let
 		cargoBuildFlags = flags;
 		cargoTestFlags = flags;
 		cargoInstallFlags = flags;
+		preBuild = lib.optionalString packRelativeRelocs ''
+			export NIX_LDFLAGS="''${NIX_LDFLAGS-} -z pack-relative-relocs"
+		'';
 		postInstall = ''
 			mkdir -p "$out/share/doc/noxi"
 			cp -r ${notices}/. "$out/share/doc/noxi/"

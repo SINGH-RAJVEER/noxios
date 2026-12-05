@@ -19,3 +19,37 @@ On 2026-12-05, the installed noxi 0.0.5 preview on an AMD Ryzen AI 9 HX 370 used
 | `noxi eval --expr "builtins.foldl' (a: b: a + b) 0 (builtins.genList (x: x) 10000)"` | 10.467 ms | 11.985 ms |
 
 The matched comparison needs conventional and store-path-linked binaries built from the same revision and run in the same session. The installed preview provides an initial baseline only.
+
+## Packed relative relocations experiment
+
+The experimental `noxi-relr` flake package uses the conventional glibc loader with `-z pack-relative-relocs`. This packs the executable's relative relocation table. The loader still applies the relocations. Compare it with `noxi` from the same revision to isolate the linker change.
+
+```sh
+devenv shell -- bash -e -c '
+	mkdir -p target
+	regular=$(nix build --no-link --no-write-lock-file --print-out-paths .#noxi)/bin/noxi
+	packed=$(nix build --no-link --no-write-lock-file --print-out-paths .#noxi-relr)/bin/noxi
+	readelf -d "$regular" | rg "RELA|RELR"
+	readelf -d "$packed" | rg "RELA|RELR"
+	uv run --no-project --no-config --no-managed-python --python python3 python benchmarks/noxi-startup.py "$regular" "$packed" > target/noxi-relr-startup.json
+'
+```
+
+The runner checks stdout and stderr on each invocation. It measures elapsed time from spawn through exit, randomizes the order within each pair, and retains raw samples, binary hashes, medians, p95, and the paired geometric speedup with a bootstrap interval. It reports launch and small-evaluator timing on the active host. Run with the machine idle, and use the NixOS evaluation benchmark separately when assessing evaluator performance.
+
+### Matched result on 2026-12-05
+
+Both flake packages built on the AMD Ryzen AI 9 HX 370 with the same glibc interpreter, dynamic library names, and eager binding. Each build passed 14 package tests. The packed executable contained `DT_RELR`. Its `DT_RELA` and `DT_RELR` tables totaled 13,752 bytes, compared with 506,640 bytes in the regular executable's `DT_RELA` table. The executable shrank from 23,968,008 to 23,476,632 bytes, a reduction of 491,376 bytes (2.05%).
+
+Both timing rounds used 20 warmup pairs and 300 measured pairs per command. All outputs matched. Speedup is regular divided by packed, computed from the paired geometric mean. Each 95% bootstrap interval included parity.
+
+| Command | Seed | Regular median | Packed median | Paired speedup and 95% interval |
+| --- | ---: | ---: | ---: | ---: |
+| `--version` | 0 | 2.331 ms | 2.329 ms | 0.999× [0.984, 1.017] |
+| `--version` | 1 | 2.352 ms | 2.340 ms | 1.015× [0.996, 1.036] |
+| `eval` with `6 * 7` | 0 | 2.651 ms | 2.634 ms | 1.002× [0.985, 1.020] |
+| `eval` with `6 * 7` | 1 | 2.674 ms | 2.689 ms | 0.992× [0.971, 1.014] |
+| Sum 10,000 integers | 0 | 10.943 ms | 11.031 ms | 0.999× [0.982, 1.018] |
+| Sum 10,000 integers | 1 | 11.234 ms | 11.211 ms | 1.013× [0.998, 1.030] |
+
+The measurements establish a smaller executable. Startup performance remains inconclusive, so the packed build is available as a separate package.
