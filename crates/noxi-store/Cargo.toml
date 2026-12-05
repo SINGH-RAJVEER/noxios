@@ -19,6 +19,7 @@ flate2 = "1.1"
 ureq = "3"
 libc.workspace = true
 memchr = "2.8"
+ml-dsa = { version = "0.1.2", features = ["zeroize"] }
 lzma-rust2 = { version = "0.15", default-features = false, features = ["std", "xz"] }
 nix-compat = { package = "noxi-compat", path = "../noxi/nix-compat", version = "0.0.5", features = ["serde"] }
 path-clean.workspace = true
@@ -28,6 +29,7 @@ sha2.workspace = true
 tempfile.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
+zeroize = "1.8"
 zstd = { workspace = true, features = ["zstdmt"] }
 
 [build-dependencies]

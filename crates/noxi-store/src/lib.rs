@@ -9,6 +9,7 @@ pub mod api;
 mod archive;
 mod auto_gc;
 pub mod binary_cache;
+mod cache_mldsa;
 pub mod build_derivation;
 pub mod ca;
 pub mod canonicalise;

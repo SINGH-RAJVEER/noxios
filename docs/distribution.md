@@ -25,6 +25,8 @@ Run `devenv shell -- just cache-push` to build and upload both `.#noxi` and `.#n
 
 Cachix stores Nix build outputs and their runtime dependencies. It does not cache Cargo's local `target/` directory, and publishing the replacement package does not qualify it for host installation. The Nix package version follows `crates/noxi-cli/Cargo.toml`; changing that crate's version also changes the Nix output names.
 
+For a dedicated Noxi-controlled filesystem cache, see the [local ML-DSA signing pilot](cache-mldsa.md).
+
 The shared package definition supplies `pkg-config` as a native build input and zstd and SQLite as build inputs for both package variants. SQLite must be available to the Nix linker environment when dependencies select system SQLite; otherwise the final link can fail with `unable to find library -lsqlite3`.
 
 Since 2026-11-21 `noxi-store` also links the system liblzma, which compresses xz and lzma binary cache uploads with the same encoder CppNix uses through libarchive. Its build script finds `liblzma` with pkg-config and otherwise asks the linker for `-llzma`, so building the crate from crates.io needs liblzma and its pkg-config file; the shared package definition adds xz to the build inputs. The package build with this input has not yet been run.

@@ -25,6 +25,7 @@ use nix_compat::nixhash::NixHash;
 use nix_compat::store_path::{StorePath, store_dir};
 use tempfile::NamedTempFile;
 
+use crate::cache_mldsa;
 use crate::error::{Error, Result};
 use crate::local::LocalStore;
 use crate::lock::PathLocks;
@@ -168,6 +169,7 @@ impl std::fmt::Debug for Transport {
 /// (`HttpBinaryCacheStore`).
 #[derive(Clone, Debug)]
 pub struct BinaryCache {
+	mldsa: Option<cache_mldsa::Policy>,
 	upload: UploadSettings,
 	uri: String,
 	transport: Transport,
@@ -210,6 +212,8 @@ impl BinaryCache {
 		let local = matches!(base, "auto" | "local" | "local://") || path.is_some();
 		let mut root = path;
 		let mut local_nar_cache = None;
+		let mut mldsa_public_key = None;
+		let mut mldsa_secret_key = None;
 		for param in query.split('&').filter(|p| !p.is_empty()) {
 			let (name, value) = param.split_once('=').unwrap_or((param, ""));
 			let invalid = || Error::Other(format!("option '{name}' has invalid value '{value}'"));
@@ -232,6 +236,17 @@ impl BinaryCache {
 				}
 				"index-debug-info" => {
 					upload.write_debug_info = parse_bool(value).ok_or_else(invalid)?
+				}
+				"mldsa-public-key" | "mldsa-secret-key" => {
+					let slot = if name == "mldsa-public-key" {
+						&mut mldsa_public_key
+					} else {
+						&mut mldsa_secret_key
+					};
+					let path = Path::new(value);
+					if !path.is_absolute() || slot.replace(path).is_some() {
+						return Err(invalid());
+					}
 				}
 				"secret-key" => upload.secret_key_files.insert(0, value.to_owned()),
 				"secret-keys" => upload
@@ -275,6 +290,17 @@ impl BinaryCache {
 				}
 			}
 		}
+		let mldsa = match (mldsa_public_key, mldsa_secret_key) {
+			(None, None) => None,
+			(Some(public), secret) if base.starts_with("file://") && !force_http() => {
+				Some(cache_mldsa::Policy::load(public, secret)?)
+			}
+			_ => {
+				return Err(Error::Other(
+					"ML-DSA requires a local file:// cache and mldsa-public-key".into(),
+				));
+			}
+		};
 		let transport = if let Some(path) = base.strip_prefix("file://") {
 			Transport::File(PathBuf::from(path))
 		} else if base.starts_with("http://") || base.starts_with("https://") {
@@ -314,6 +340,7 @@ impl BinaryCache {
 			)));
 		};
 		let mut cache = Self {
+			mldsa,
 			upload,
 			uri: base.trim_end_matches('/').to_owned(),
 			transport,
@@ -617,7 +644,8 @@ impl BinaryCache {
 			.signatures
 			.sort_by(|a, b| a.name().cmp(b.name()).then(a.bytes().cmp(b.bytes())));
 		narinfo.signatures.dedup();
-		write_atomic(&file, narinfo.to_string().as_bytes())
+		let metadata = self.sign_narinfo(narinfo.to_string(), Some(&text))?;
+		write_atomic(&file, metadata.as_bytes())
 	}
 
 	/// `LocalBinaryCacheStore::queryAllValidPaths`, with the names the narinfo
@@ -637,7 +665,7 @@ impl BinaryCache {
 			if name.len() != 40 || !name.ends_with(".narinfo") {
 				continue;
 			}
-			if let Some(bytes) = self.get_file(&name)? {
+			if let Some(bytes) = self.get_narinfo(&name)? {
 				let narinfo = cppnix::NarInfo::parse(&bytes, &name)
 					.map_err(|e| Error::Other(e.to_string()))?;
 				paths.insert(narinfo.path);
@@ -666,7 +694,7 @@ impl BinaryCache {
 	/// The parsed narinfo file of `path`.
 	pub fn nar_info(&self, path: &StorePath) -> Result<Option<cppnix::NarInfo>> {
 		let name = format!("{}.narinfo", nix_compat::nixbase32::encode(path.digest()));
-		self.get_file(&name)?
+		self.get_narinfo(&name)?
 			.map(|bytes| {
 				cppnix::NarInfo::parse(&bytes, &name).map_err(|e| Error::Other(e.to_string()))
 			})
@@ -677,7 +705,11 @@ impl BinaryCache {
 	/// copy in the `local-nar-cache` directory if there is one. The copy is
 	/// only used if it still has the recorded hash.
 	pub fn copy_nar(&self, cached: &CachedPath, sink: &mut dyn Write) -> Result<()> {
-		let Some(dir) = &self.local_nar_cache else {
+		let Some(dir) = self
+			.local_nar_cache
+			.as_ref()
+			.filter(|_| self.mldsa.is_none())
+		else {
 			io::copy(&mut self.nar(cached)?, sink)?;
 			return Ok(());
 		};
@@ -816,6 +848,9 @@ impl BinaryCache {
 	where
 		S: ed25519::signature::Signer<ed25519::Signature>,
 	{
+		if let Some(policy) = &self.mldsa {
+			policy.require_signer()?;
+		}
 		let path = &info.path;
 		let Transport::File(dir) = &self.transport else {
 			unreachable!()
@@ -919,8 +954,9 @@ impl BinaryCache {
 				})
 			})
 			.collect::<Result<Vec<_>>>()?;
-		if let Some(text) = self.narinfo_text(path)? {
-			let existing = NarInfo::parse(&text).map_err(|e| {
+		let existing_text = self.narinfo_text(path)?;
+		if let Some(text) = &existing_text {
+			let existing = NarInfo::parse(text).map_err(|e| {
 				Error::Other(format!("invalid cache metadata for '{}': {e}", print(path)))
 			})?;
 			if existing.store_path != info.path.as_ref()
@@ -982,13 +1018,14 @@ impl BinaryCache {
 			.signatures
 			.sort_by(|a, b| a.name().cmp(b.name()).then(a.bytes().cmp(b.bytes())));
 		narinfo.signatures.dedup();
+		let metadata = self.sign_narinfo(narinfo.to_string(), existing_text.as_deref())?;
 		let nar_path = local_cache_path(dir, &url)?;
 		// `uploadData` keeps an existing NAR of the same file hash; anything
 		// but a regular file there fails publication.
 		if !nar_path.is_file() {
 			persist_atomic(temporary, &nar_path)?;
 		}
-		write_atomic(&metadata_path, narinfo.to_string().as_bytes())?;
+		write_atomic(&metadata_path, metadata.as_bytes())?;
 		Ok(())
 	}
 
@@ -1071,11 +1108,41 @@ impl BinaryCache {
 		Ok(Some(bytes))
 	}
 
+	fn sign_narinfo(&self, mut text: String, existing: Option<&str>) -> Result<String> {
+		if let Some(policy) = &self.mldsa {
+			policy.sign(&mut text)?;
+		} else if existing.is_some_and(cache_mldsa::has_signature) {
+			return Err(Error::Other(
+				"updating signed ML-DSA metadata requires the pilot signing keys".into(),
+			));
+		}
+		Ok(text)
+	}
+
+	fn get_narinfo(&self, name: &str) -> Result<Option<Vec<u8>>> {
+		let bytes = self.get_file(name)?;
+		if let (Some(policy), Some(bytes)) = (&self.mldsa, &bytes) {
+			policy.verify(bytes, name)?;
+			let info =
+				cppnix::NarInfo::parse(bytes, name).map_err(|e| Error::Other(e.to_string()))?;
+			let expected = format!(
+				"{}.narinfo",
+				nix_compat::nixbase32::encode(info.path.digest())
+			);
+			if name != expected {
+				return Err(Error::Other(format!(
+					"ML-DSA narinfo path does not match '{name}'"
+				)));
+			}
+		}
+		Ok(bytes)
+	}
+
 	/// The text of `HASH.narinfo` for `path`, if the cache has it.
 	pub fn narinfo_text(&self, path: &StorePath) -> Result<Option<String>> {
 		let name = format!("{}.narinfo", nix_compat::nixbase32::encode(path.digest()));
 		Ok(self
-			.get_file(&name)?
+			.get_narinfo(&name)?
 			.map(|bytes| String::from_utf8_lossy(&bytes).into_owned()))
 	}
 
@@ -1184,6 +1251,11 @@ impl BinaryCache {
 		let Some(bytes) = self.get_file(&name)? else {
 			return Ok(None);
 		};
+		if self.mldsa.is_some() {
+			return Err(Error::Other(
+				"ML-DSA cache pilot does not support build traces".into(),
+			));
+		}
 		let context = || {
 			format!(
 				"\n… while parsing file '{name}' as a build trace value for key '{}^{output}'",
@@ -1215,6 +1287,11 @@ impl BinaryCache {
 		output: &str,
 		realisation: &crate::local::Realisation,
 	) -> Result<()> {
+		if self.mldsa.is_some() {
+			return Err(Error::Other(
+				"ML-DSA cache pilot does not support build traces".into(),
+			));
+		}
 		let Transport::File(dir) = &self.transport else {
 			return Err(Error::Other(
 				"binary cache uploads require a file:// cache".into(),
@@ -1348,7 +1425,7 @@ impl BinaryCache {
 				)
 			});
 		let name = format!("{}.narinfo", nix_compat::nixbase32::encode(path.digest()));
-		let Some(bytes) = self.get_file(&name)? else {
+		let Some(bytes) = self.get_narinfo(&name)? else {
 			return Ok(None);
 		};
 		let narinfo =
@@ -1450,10 +1527,35 @@ impl BinaryCache {
 				),
 			})
 		})?;
-		decompress(
+		let nar = decompress(
 			cached.compression.as_deref(),
 			Box::new(BufReader::new(file)),
-		)
+		)?;
+		if self.mldsa.is_none() {
+			return Ok(nar);
+		}
+		// Verify the signed size and hash before exposing any bytes to callers.
+		let mut file = tempfile::tempfile()?;
+		let (hash, size) = {
+			let mut sink = UploadSink {
+				file: BufWriter::new(&mut file),
+				hash: HashSink::new(),
+			};
+			io::copy(
+				&mut nar.take(cached.info.nar_size.saturating_add(1)),
+				&mut sink,
+			)?;
+			sink.flush()?;
+			sink.hash.finish()
+		};
+		if hash != cached.info.nar_hash || size != cached.info.nar_size {
+			return Err(Error::Other(format!(
+				"ML-DSA cache NAR hash or size mismatch for '{}'",
+				print(&cached.info.path)
+			)));
+		}
+		file.rewind()?;
+		Ok(Box::new(BufReader::new(file)))
 	}
 }
 
