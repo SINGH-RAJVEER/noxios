@@ -1941,6 +1941,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "noxi-store-link"
+version = "0.0.1"
+
+[[package]]
 name = "noxi-system"
 version = "0.0.5"
 dependencies = [

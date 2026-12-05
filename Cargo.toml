@@ -10,6 +10,7 @@ members = [
 	"crates/noxi-flake",
 	"crates/noxi-glue",
 	"crates/noxi-store",
+	"crates/noxi-store-link",
 	"crates/noxi-build",
 	"crates/noxi-daemon",
 	"crates/noxi-commands",
