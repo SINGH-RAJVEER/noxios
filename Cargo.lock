@@ -1943,6 +1943,9 @@ dependencies = [
 [[package]]
 name = "noxi-store-link"
 version = "0.0.1"
+dependencies = [
+ "tempfile",
+]
 
 [[package]]
 name = "noxi-system"
