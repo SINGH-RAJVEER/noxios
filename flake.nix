@@ -30,9 +30,9 @@
 		let
 			systems = [ "x86_64-linux" ];
 			forAllSystems = f: nixpkgs.lib.genAttrs systems f;
-			preview = system: import ./nix/package.nix {
+			preview = system: packRelativeRelocs: import ./nix/package.nix {
 				pkgs = nixpkgs.legacyPackages.${system};
-				inherit rust-overlay;
+				inherit rust-overlay packRelativeRelocs;
 			};
 			replacement = import ./tests/qualification/replacement/test.nix {
 				inherit self rust-overlay noxi-previous;
@@ -81,8 +81,9 @@
 			# Uses noxi as the engine and installs the built-in settings interfaces.
 			nixosModules.noxios = noxios.module;
 			packages = forAllSystems (system: {
-				default = preview system;
-				noxi = preview system;
+				default = preview system false;
+				noxi = preview system false;
+				noxi-relr = preview system true;
 				# Built against the qualification row's Nixpkgs.
 				noxi-replacement = replacement.candidate;
 				# The NixOS minimal installation ISO with noxi as `nix.package`.
