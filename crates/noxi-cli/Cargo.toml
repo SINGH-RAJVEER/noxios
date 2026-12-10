@@ -1,5 +1,5 @@
 [package]
-name = "noxi-cli"
+name = "noxi"
 version = "0.0.5"
 rust-version.workspace = true
 edition = "2024"
@@ -14,7 +14,7 @@ path = "src/main.rs"
 [dependencies]
 noxi-eval = { path = "../noxi/eval", version = "0.0.5", default-features = false }
 noxi-events = { path = "../noxi-events", version = "0.0.1" }
-noxi-system = { path = "../noxi-system", version = "0.0.4" }
+noxi-system = { path = "../noxi-system", version = "0.0.5" }
 
 [dev-dependencies]
 noxi-test-support = { path = "../noxi-test-support" }

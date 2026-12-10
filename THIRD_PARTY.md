@@ -1,6 +1,6 @@
 # Third-party notices for noxi
 
-This file accompanies the noxi executables the flake packages: `noxi` from `crates/noxi-cli`, and in the replacement package the `nix`, legacy `nix-*` and `nix-daemon` executables from `crates/noxi-commands` and `crates/noxi-daemon`. The dependency graph of `noxi-cli` contains both of those crates, so the license list below covers every packaged executable. It lists the upstream projects whose code is compiled in, their revisions, and the full text of every license in the dependency graph. Regenerate it with `just third-party` whenever `Cargo.lock` or a bundled source changes; the policy and the review of each license are in [docs/licensing.md](docs/licensing.md), and [NOTICE](NOTICE) summarizes the attribution.
+This file accompanies the noxi executables the flake packages: `noxi` from `crates/noxi-cli`, and in the replacement package the `nix`, legacy `nix-*` and `nix-daemon` executables from `crates/noxi-commands` and `crates/noxi-daemon`. The dependency graph of `noxi` contains both of those crates, so the license list below covers every packaged executable. It lists the upstream projects whose code is compiled in, their revisions, and the full text of every license in the dependency graph. Regenerate it with `just third-party` whenever `Cargo.lock` or a bundled source changes; the policy and the review of each license are in [docs/licensing.md](docs/licensing.md), and [NOTICE](NOTICE) summarizes the attribution.
 
 The executables are distributed under GPL-3.0-only, the license of every workspace crate they are built from. The full text is in [LICENSE](LICENSE).
 
@@ -4638,7 +4638,7 @@ insights.
 
 Used by:
 - noxi-build 0.0.4
-- noxi-cli 0.0.5
+- noxi 0.0.5
 - noxi-commands 0.0.5
 - noxi-daemon 0.0.5
 - noxi-events 0.0.1
@@ -4647,7 +4647,7 @@ Used by:
 - noxi-glue 0.0.4
 - noxi-hash 0.0.3
 - noxi-store 0.0.5
-- noxi-system 0.0.4
+- noxi-system 0.0.5
 - noxi-eval 0.0.5
 - noxi-eval-builtin-macros 0.0.4
 - noxi-compat 0.0.5
