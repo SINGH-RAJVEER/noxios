@@ -309,7 +309,8 @@ pub(crate) fn position(source: &SourceCode, span: Span) -> String {
 	let span = source.original_span(span);
 	let file = source.get_file(span);
 	let pos = file.find_line_col(span.low());
-	let name = match file.name() {
+	let display = source.display_name(&file);
+	let name = match display.as_ref() {
 		crate::REPL_LOCATION => "«string»",
 		name => name,
 	};

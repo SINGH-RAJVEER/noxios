@@ -31,9 +31,12 @@ pub fn options(parsed: &Parsed, eval: bool) -> Result<Options, Failure> {
 			.set("use-registries", "false")
 			.map_err(|e| e.to_string())?;
 	}
-	parsed.unsupported(&["debugger", "inputs-from"])?;
+	parsed.unsupported(&["debugger"])?;
 	if !matches!(parsed.command, "build" | "eval") {
 		parsed.unsupported(&["eval-store"])?;
+	}
+	if parsed.has("expr") || parsed.has("file") {
+		parsed.unsupported(&["inputs-from"])?;
 	}
 	let mut options = Options {
 		modern_pure: pure,
@@ -142,8 +145,10 @@ pub fn options(parsed: &Parsed, eval: bool) -> Result<Options, Failure> {
 				},
 				"",
 			));
+			let attr = noxi_flakeref::url::percent_decode(attr)
+				.map_err(|err| Failure::Usage(err.to_string()))?;
 			let system = parsed.settings.get("system").unwrap_or("x86_64-linux");
-			let candidates: Vec<String> = flake_attr_paths(parsed.command, attr, system)
+			let candidates: Vec<String> = flake_attr_paths(parsed.command, &attr, system)
 				.iter()
 				.map(|c| nix_string_literal(c))
 				.collect();
@@ -183,6 +188,7 @@ pub fn options(parsed: &Parsed, eval: bool) -> Result<Options, Failure> {
 		options.inputs.push(expression);
 	}
 	options.json = eval && parsed.has("json") && !parsed.has("write-to");
+	options.json_display_paths = options.json;
 	Ok(options)
 }
 

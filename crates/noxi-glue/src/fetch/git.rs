@@ -410,6 +410,84 @@ fn fingerprint(rev: &str, export_ignore: bool) -> String {
 	}
 }
 
+/// CppNix's dirty fingerprint hashes changed files as NARs and records deletions separately.
+pub(super) fn worktree_fingerprint(input: &Input) -> Result<Option<String>> {
+	use sha2::{Digest, Sha512};
+
+	let Some(repo) = input.get_source_path() else {
+		return Ok(None);
+	};
+	if repo.join(".gitmodules").exists()
+		&& run(
+			&repo,
+			&[
+				"config",
+				"--file",
+				".gitmodules",
+				"--get-regexp",
+				r"^submodule\..*\.path$",
+			],
+		)
+		.is_ok_and(|paths| !paths.is_empty())
+	{
+		return Ok(None);
+	}
+	let status = run(
+		&repo,
+		&[
+			"status",
+			"--porcelain=v1",
+			"-z",
+			"--no-renames",
+			"--untracked-files=no",
+			"--ignore-submodules=all",
+		],
+	)?;
+	let mut modified = BTreeSet::new();
+	let mut deleted = BTreeSet::new();
+	for entry in status
+		.split(|byte| *byte == 0)
+		.filter(|entry| !entry.is_empty())
+	{
+		let path = &entry[3..];
+		if entry[..2].contains(&b'D') {
+			deleted.insert(path);
+		} else {
+			modified.insert(path);
+		}
+	}
+	let mut hash = Sha512::new();
+	fn hash_string(hash: &mut Sha512, bytes: &[u8], prefix: &[u8]) {
+		let len = bytes.len() + prefix.len();
+		hash.update((len as u64).to_le_bytes());
+		hash.update(prefix);
+		hash.update(bytes);
+		hash.update(&[0; 7][..(8 - len % 8) % 8]);
+	}
+	for path in modified {
+		hash_string(&mut hash, b"modified:", b"");
+		hash_string(&mut hash, path, b"/");
+		crate::nar::dump_path(
+			&mut hash,
+			&repo.join(std::ffi::OsStr::from_bytes(path)),
+			None,
+		)?;
+	}
+	for path in deleted {
+		hash_string(&mut hash, b"deleted:", b"");
+		hash_string(&mut hash, path, b"/");
+	}
+	let rev = text(&repo, &["rev-parse", "--verify", "HEAD"]).unwrap_or_else(|_| "0".repeat(40));
+	let mut result = rev;
+	for (flag, suffix) in [("submodules", ";s"), ("exportIgnore", ";e"), ("lfs", ";l")] {
+		if boolean(input, flag)? {
+			result.push_str(suffix);
+		}
+	}
+	result.push_str(&format!(";d={:x}", hash.finalize()));
+	Ok(Some(result))
+}
+
 /// The commit time of `rev`, through CppNix's `gitLastModified` cache.
 fn last_modified(store: &EvaluatorStore, repo: &Path, rev: &str) -> Result<u64> {
 	let cache = store.fetch_cache()?;
@@ -724,13 +802,19 @@ fn get_local_accessor(
 			}
 			None => None,
 		};
-		if let Some(stored) = stored {
+		let filter = Rc::new(TreeFilter {
+			tracked,
+			ignored,
+			repo: repo.clone(),
+		});
+		if let Some(mut stored) = stored {
+			stored.filter = Some(filter);
 			mount = stored;
 		} else {
 			// Materialise only visible files so directory listings and hashing agree, including empty gitlinks.
 			let keep = Rc::new(tempfile::tempdir()?);
 			for rel in &visible {
-				if rel.ancestors().any(|p| ignored.contains(p)) {
+				if rel.ancestors().any(|p| filter.ignored.contains(p)) {
 					continue;
 				}
 				let from = repo.join(rel);
@@ -757,11 +841,7 @@ fn get_local_accessor(
 			}
 			mount = Mount {
 				root: keep.path().to_owned(),
-				filter: Some(Rc::new(TreeFilter {
-					tracked,
-					ignored,
-					repo: repo.clone(),
-				})),
+				filter: Some(filter),
 				keep: Some(keep),
 			};
 			if let Some(entry) = source {

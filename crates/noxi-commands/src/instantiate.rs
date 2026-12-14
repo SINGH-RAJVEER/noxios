@@ -44,6 +44,7 @@ pub struct Options {
 	pub write_to: Option<PathBuf>,
 	/// Apply the modern command's pure builtins and explicit filesystem limit.
 	pub modern_pure: bool,
+	pub json_display_paths: bool,
 	pub eval: bool,
 	pub parse: bool,
 	/// `--store`: the store URI, overriding the `store` setting.
@@ -687,7 +688,11 @@ in __noxi_forceEach [\n",
 			if !options.eval {
 				selection = format!("(__noxi_forceEach (__noxi_installable {selection}))");
 			} else if options.json {
-				selection = format!("(builtins.toJSON {selection})");
+				selection = if options.json_display_paths {
+					format!("(__noxi_eval_json {selection})")
+				} else {
+					format!("(builtins.toJSON {selection})")
+				};
 			} else if options.raw {
 				selection = format!("(__noxi_raw_output \"nix-instantiate\" {selection})");
 			}
@@ -905,6 +910,11 @@ mod driver_builtins {
 	/// `coerceToString` of a command's raw output, with the command's
 	/// `while generating the ... output` frame: `"eval"` for `nix eval`,
 	/// anything else for `nix-instantiate`.
+	#[builtin("eval_json")]
+	async fn builtin_eval_json(co: GenCo, value: Value) -> Result<Value, ErrorKind> {
+		Ok(value.into_eval_json(&co).await?.into())
+	}
+
 	#[builtin("raw_output")]
 	async fn builtin_raw_output(
 		co: GenCo,

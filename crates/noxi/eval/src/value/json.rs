@@ -106,6 +106,20 @@ impl Value {
 	/// Convert values in reference evaluation order, preserving contexts and
 	/// limiting depth before Rust's call stack can overflow.
 	pub async fn into_contextful_json(self, co: &GenCo) -> Result<(Json, NixContext), ErrorKind> {
+		self.into_json(co, true).await
+	}
+
+	/// Serialize command output without copying path values into the store.
+	pub async fn into_eval_json(self, co: &GenCo) -> Result<String, ErrorKind> {
+		let (json, _) = self.into_json(co, false).await?;
+		into_json_string(json)
+	}
+
+	async fn into_json(
+		self,
+		co: &GenCo,
+		copy_paths: bool,
+	) -> Result<(Json, NixContext), ErrorKind> {
 		let mut work = vec![Work::Value(self, 0, None)];
 		let mut results = Results(Vec::new());
 		let mut context = NixContext::new();
@@ -162,6 +176,9 @@ impl Value {
 									)));
 								}
 							})
+						}
+						Value::Path(path) if !copy_paths => {
+							Json::String(path.to_string_lossy().into_owned())
 						}
 						Value::Path(path) => {
 							let path = generators::request_path_import(co, *path)

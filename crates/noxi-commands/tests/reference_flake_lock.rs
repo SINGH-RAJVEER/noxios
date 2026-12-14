@@ -334,6 +334,20 @@ fn cases() -> Vec<Case> {
 			args: &["flake", "lock", "./root"],
 		},
 		Case {
+			name: "relative input outside its source in pure mode",
+			setup: r#"root 'inputs.t.url = "path:../outside-noxi-flake";'"#,
+			after_lock: None,
+			conf: "",
+			args: &["flake", "lock", "./root"],
+		},
+		Case {
+			name: "relative input outside its source in impure mode",
+			setup: r#"root 'inputs.t.url = "path:../outside-noxi-flake";'"#,
+			after_lock: None,
+			conf: "",
+			args: &["flake", "lock", "--impure", "./root"],
+		},
+		Case {
 			name: "global registry inputs",
 			setup: REGISTRY,
 			after_lock: None,

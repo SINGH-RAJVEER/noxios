@@ -130,7 +130,9 @@ async fn compile_contents(
 
 	let parsed = rnix::ast::Root::parse(&contents);
 	let errors = parsed.errors();
+	let display = generators::request_source_display_path(co, path.clone()).await;
 	let file = source.add_file(path.to_string_lossy().into_owned(), contents);
+	source.set_display_name(&file, display.to_string_lossy().into_owned());
 	source.set_byte_encoding(file.span, encoding);
 
 	if !errors.is_empty() {

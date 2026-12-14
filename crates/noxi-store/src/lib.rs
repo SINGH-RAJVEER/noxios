@@ -7,6 +7,7 @@
 
 pub mod api;
 mod archive;
+pub use archive::unpack_zip;
 mod auto_gc;
 pub mod binary_cache;
 mod cache_mldsa;

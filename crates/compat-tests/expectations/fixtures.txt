@@ -209,23 +209,23 @@ gap tests/functional/flakes/develop.sh # main in develop.sh:148: error: cannot f
 pass:upstream_functional tests/functional/flakes/dubious-query.sh
 pass:upstream_functional tests/functional/flakes/edit.sh
 pass:upstream_functional tests/functional/flakes/eval-cache.sh
-gap tests/functional/flakes/flake-in-submodule.sh # main in flake-in-submodule.sh:108: Initialized empty Git repository in $ROOT/tmp/nix-test/flakes/flake-in-submodule/otherRepo/.git/
-gap tests/functional/flakes/flakes.sh # main in flakes.sh:76: dirty Git metadata is missing its fingerprint
-gap tests/functional/flakes/follow-paths.sh # main in follow-paths.sh:133: foobar
+pass tests/functional/flakes/flake-in-submodule.sh
+gap tests/functional/flakes/flakes.sh # main in flakes.sh:437: error: path "flakes/path:$ROOT/tmp/nix-test/flakes/flakes/store/HASH-flake1" is not in the Nix store
+pass tests/functional/flakes/follow-paths.sh
 pass:upstream_functional tests/functional/flakes/get-flake.sh
 pass:upstream_functional tests/functional/flakes/init.sh
 pass:upstream_functional tests/functional/flakes/inputs.sh
 pass:upstream_functional tests/functional/flakes/mercurial.sh
 pass:upstream_functional tests/functional/flakes/non-flake-inputs.sh
 pass:upstream_functional tests/functional/flakes/old-lockfiles.sh
-gap tests/functional/flakes/prefetch.sh # main in prefetch.sh:6: error: failed to read entire block
+pass tests/functional/flakes/prefetch.sh
 pass:upstream_functional tests/functional/flakes/relative-paths-lockfile.sh
 pass:upstream_functional tests/functional/flakes/relative-paths.sh
 pass:upstream_functional tests/functional/flakes/run.sh
 pass:upstream_functional tests/functional/flakes/search-root.sh
 gap tests/functional/flakes/shebang.sh # main in shebang.sh:103: error: '$ROOT/tmp/nix-test/flakes/shebang/nonFlake/shebang.sh' is not a recognised command
 gap tests/functional/flakes/show.sh # main in show.sh:102: error: cannot build '$ROOT/tmp/nix-test/flakes/show/store/HASH-foo.drv^out' during evaluation because the option 'allow-import-from-derivation' is disabled
-gap tests/functional/flakes/source-paths.sh # main in source-paths.sh:23: Initialized empty Git repository in $ROOT/tmp/nix-test/flakes/source-paths/repo/.git/
+pass tests/functional/flakes/source-paths.sh
 pass:upstream_functional tests/functional/flakes/symlink-paths.sh
 pass:upstream_functional tests/functional/flakes/trace-ifd.sh
 pass:upstream_functional tests/functional/flakes/type-error-fallback.sh

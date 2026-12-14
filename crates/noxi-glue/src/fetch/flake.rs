@@ -49,6 +49,11 @@ pub struct LockedFlake {
 }
 
 impl LockedFlake {
+	/// Accessor fingerprint for an unpinned Git worktree.
+	pub fn git_worktree_fingerprint(&self) -> Result<Option<String>, ErrorKind> {
+		super::git::worktree_fingerprint(&self.locked_ref.input).map_err(error)
+	}
+
 	pub fn source_info(&self) -> &Value {
 		&self.sources[&ROOT].0
 	}
@@ -297,11 +302,21 @@ async fn read_inputs(
 	prefix: &[String],
 ) -> Result<BTreeMap<String, InputSpec>, ErrorKind> {
 	// Report a missing flake.nix as `readFlake` does, so the caller's trace frames apply.
-	let physical = store.physical_path(&base.join("flake.nix"));
+	let flake_file = base.join("flake.nix");
+	store.check_visible(&flake_file).map_err(error)?;
+	let physical = store.physical_path(&flake_file);
 	if std::fs::symlink_metadata(&physical).is_err() {
+		if let Some(err) = store.git_source_missing(&flake_file) {
+			return Err(error(err));
+		}
+		let display = if StorePath::from_absolute_path_full(&flake_file).is_ok() {
+			&physical
+		} else {
+			&flake_file
+		};
 		return Err(error(format!(
 			"path '{}' does not exist",
-			physical.display()
+			display.display()
 		)));
 	}
 	let import = generators::request_builtin(co, "import").await;
@@ -378,6 +393,14 @@ pub fn fetch_source(
 	let fetched = input.clone();
 	let path = super::mount_input(store, &mut input, &original.input, &mount)
 		.map_err(super::builtins::fetch_error)?;
+	if input.scheme == Some(noxi_flakeref::input::Scheme::Git) {
+		let display = if let Some(filter) = &mount.filter {
+			filter.repo.clone()
+		} else {
+			PathBuf::from(format!("«{input}»"))
+		};
+		store.register_git_source(path.clone(), display, mount.filter.clone());
+	}
 	let subdir = if original.subdir.is_empty() {
 		noxi_flakeref::input::maybe_get_str_attr(&extra, "dir")
 			.map_err(error)?
@@ -403,9 +426,14 @@ fn require_flake_file(
 	base: &Path,
 ) -> Result<(), ErrorKind> {
 	use noxi_flakeref::input::Scheme;
-	let physical = store.physical_path(&base.join("flake.nix"));
+	let flake_file = base.join("flake.nix");
+	store.check_visible(&flake_file).map_err(error)?;
+	let physical = store.physical_path(&flake_file);
 	if std::fs::symlink_metadata(&physical).is_ok() {
 		return Ok(());
+	}
+	if let Some(err) = store.git_source_missing(&flake_file) {
+		return Err(error(err));
 	}
 	let relative = Path::new(&locked.subdir).join("flake.nix");
 	let url = noxi_flakeref::input::get_str_attr(&locked.input.attrs, "url").ok();
@@ -466,6 +494,10 @@ async fn fetch_flake_source(
 	if updated == *locked {
 		return Ok(source);
 	}
+	nix_compat::log::logger::log(
+		nix_compat::log::VerbosityLevel::Debug,
+		&format!("refetching input '{updated}' due to self attribute"),
+	);
 	updated.input.attrs.remove("narHash");
 	let updated = fetch_source(store, &updated, UseRegistries::No)?;
 	Ok(FetchedSource {
@@ -532,8 +564,8 @@ impl Resolver<'_> {
 	fn compute<'a>(
 		&'a mut self,
 		node: NodeId,
-		mut inputs: BTreeMap<String, InputSpec>,
-		overrides: BTreeMap<String, InputSpec>,
+		inputs: BTreeMap<String, InputSpec>,
+		mut overrides: BTreeMap<String, InputSpec>,
 		prefix: InputAttrPath,
 		old: LockFile,
 		old_node: NodeId,
@@ -560,17 +592,6 @@ impl Resolver<'_> {
 			for name in &missing {
 				noxi_flakeref::lockfile::warn_override_for_missing(&prefix, name);
 			}
-			for (name, spec) in overrides {
-				if let Some(input) = inputs.get_mut(&name) {
-					if spec.reference.is_some() || spec.follows.is_some() {
-						input.reference = spec.reference;
-						input.follows = spec.follows;
-						input.base = spec.base;
-						input.parent = spec.parent;
-					}
-					input.overrides.extend(spec.overrides);
-				}
-			}
 			for (name, mut spec) in inputs {
 				let path_s = noxi_flakeref::lockfile::print_input_attr_path(
 					&prefix
@@ -582,7 +603,17 @@ impl Resolver<'_> {
 				let result: Result<(), ErrorKind> = async {
 					let mut path = prefix.clone();
 					path.push(name.clone());
+					// CLI overrides keep the child flake's declaration in the lock.
 					let mut declared = spec.reference.clone();
+					if let Some(override_spec) = overrides.remove(&name) {
+						if override_spec.reference.is_some() || override_spec.follows.is_some() {
+							spec.reference = override_spec.reference;
+							spec.follows = override_spec.follows;
+							spec.base = override_spec.base;
+							spec.parent = override_spec.parent;
+						}
+						spec.overrides.extend(override_spec.overrides);
+					}
 					let cli_override = self.options.override_inputs.get(&path);
 					if let Some(replacement) = cli_override {
 						let cwd = self.store.fetch_config.borrow().cwd.clone();

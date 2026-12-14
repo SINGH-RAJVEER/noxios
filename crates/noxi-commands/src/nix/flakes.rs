@@ -912,15 +912,20 @@ pub(super) fn run(mut parsed: Parsed) -> Result<std::process::ExitCode, Failure>
 		modern_pure: pure,
 		read_write_mode: !parsed.has("dry-run"),
 		from_args: true,
-		store: parsed.value("store").map(str::to_owned),
+		store: parsed
+			.value("eval-store")
+			.or_else(|| parsed.value("store"))
+			.map(str::to_owned),
 		settings: parsed.settings.clone(),
 		flake: Some(request),
 		..Default::default()
 	};
-	options
-		.settings
-		.set("pure-eval", if pure { "true" } else { "false" })
-		.map_err(|e| e.to_string())?;
+	if options.settings.get("pure-eval").is_none() {
+		options
+			.settings
+			.set("pure-eval", "true")
+			.map_err(|e| e.to_string())?;
+	}
 	options.inputs.push(format!(
 		"__noxi_flake {}",
 		instantiate::nix_string_literal(reference)
@@ -1310,6 +1315,7 @@ fn adapter_frame(hint: &str) -> bool {
 		"while calling the 'repl_print' builtin",
 		"while calling the 'repl_get' builtin",
 		"while calling the 'eval_print' builtin",
+		"while calling the 'eval_json' builtin",
 		"while calling the 'repl_type' builtin",
 		"while calling the 'repl_names' builtin",
 		"while calling the 'repl_edit' builtin",

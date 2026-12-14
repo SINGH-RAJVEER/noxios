@@ -346,6 +346,23 @@ fn dirty_git_tree_does_not_warn_and_can_still_be_rejected() {
 		cold.stdout
 	});
 	assert_eq!(results[0], results[1]);
+	let metadata = [&reference, candidate].map(|bin| {
+		let store = noxi_test_support::tempdir().unwrap();
+		let result = run(
+			bin,
+			store.path(),
+			&["flake", "metadata", "--json", repo.to_str().unwrap()],
+		);
+		assert!(result.status.success(), "{bin:?}: {result:?}");
+		let metadata: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+		assert!(metadata["fingerprint"].is_string(), "{bin:?}: {metadata}");
+		[
+			metadata["fingerprint"].clone(),
+			metadata["dirtyRevision"].clone(),
+			metadata["locked"]["dirtyShortRev"].clone(),
+		]
+	});
+	assert_eq!(metadata[0], metadata[1]);
 	let root = noxi_test_support::tempdir().unwrap();
 	let url = format!("{}#answer", repo.display());
 	let bin = Path::new(env!("CARGO_BIN_EXE_nix"));
@@ -592,6 +609,33 @@ fn flake_text_metadata_prefetch_and_archive_match_reference() {
 		assert_eq!(a.stdout, b.stdout, "{operation}");
 		assert_eq!(a.stderr, b.stderr, "{operation}");
 	}
+	let args = [
+		"flake",
+		"metadata",
+		"--json",
+		"--eval-store",
+		"dummy://?read-only=false",
+		&url,
+	];
+	let a = run(&reference, roots[0].path(), &args);
+	let b = run(Path::new(env!("CARGO_BIN_EXE_nix")), roots[1].path(), &args);
+	assert!(a.status.success(), "{}", String::from_utf8_lossy(&a.stderr));
+	assert!(b.status.success(), "{}", String::from_utf8_lossy(&b.stderr));
+	let json =
+		|output: &Output| serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap();
+	assert_eq!(json(&a), json(&b));
+
+	let zip = Path::new(env!("CARGO_MANIFEST_DIR"))
+		.join("../../tests/nix/tests/functional/flakes/tree.zip")
+		.canonicalize()
+		.unwrap();
+	let url = format!("file://{}", zip.display());
+	let args = ["flake", "prefetch", "--json", &url];
+	let a = run(&reference, roots[0].path(), &args);
+	let b = run(Path::new(env!("CARGO_BIN_EXE_nix")), roots[1].path(), &args);
+	assert!(a.status.success(), "{}", String::from_utf8_lossy(&a.stderr));
+	assert!(b.status.success(), "{}", String::from_utf8_lossy(&b.stderr));
+	assert_eq!(json(&a), json(&b));
 }
 #[test]
 fn modern_flake_metadata_lock_and_installable_selection() {
@@ -611,7 +655,7 @@ fn modern_flake_metadata_lock_and_installable_selection() {
 		"{ outputs = { self }: { answer = 42; }; }",
 	)
 	.unwrap();
-	fs::write(project.join("flake.nix"), "{ inputs.dep.url = \"path:./dep\"; outputs = { self, dep }: { answer = dep.answer; packages.x86_64-linux.default = dep.answer; }; }").unwrap();
+	fs::write(project.join("flake.nix"), "{ inputs.dep.url = \"path:./dep\"; outputs = { self, dep }: { answer = dep.answer; \"with space\" = dep.answer; \"with%20space\" = 43; paths = [ ./. (builtins.dirOf ./.) ]; packages.x86_64-linux.default = dep.answer; }; }").unwrap();
 	let url = format!("path:{}", project.display());
 	let roots = [
 		noxi_test_support::tempdir().unwrap(),
@@ -651,7 +695,14 @@ fn modern_flake_metadata_lock_and_installable_selection() {
 	);
 	assert!(b.status.success(), "{}", String::from_utf8_lossy(&b.stderr));
 	assert_eq!(lock, fs::read(project.join("flake.lock")).unwrap());
-	for suffix in ["#answer", ""] {
+	for suffix in [
+		"#answer",
+		"#paths",
+		"#with space",
+		"#with%20space",
+		"#with%2520space",
+		"",
+	] {
 		let selection = format!("{url}{suffix}");
 		let args = ["eval", "--json", &selection, "--no-write-lock-file"];
 		let a = run(&reference, roots[0].path(), &args);
@@ -1502,7 +1553,11 @@ fn command_registry_overrides_and_inputs_from_resolve_locally() {
 	let fixture = noxi_test_support::tempdir().unwrap();
 	let dep = fixture.path().join("dep");
 	fs::create_dir(&dep).unwrap();
-	fs::write(dep.join("flake.nix"), "{ outputs = { self }: {}; }").unwrap();
+	fs::write(
+		dep.join("flake.nix"),
+		"{ outputs = { self }: { answer = 42; }; }",
+	)
+	.unwrap();
 	let dep_url = format!("path:{}", dep.display());
 	let provider = fixture.path().join("provider");
 	fs::create_dir(&provider).unwrap();
@@ -1515,6 +1570,23 @@ fn command_registry_overrides_and_inputs_from_resolve_locally() {
 	let root = noxi_test_support::tempdir().unwrap();
 	let locked = run(&reference, root.path(), &["flake", "lock", &provider_url]);
 	assert!(locked.status.success());
+	for bin in [reference.as_path(), Path::new(env!("CARGO_BIN_EXE_nix"))] {
+		let store = noxi_test_support::tempdir().unwrap();
+		let result = run(
+			bin,
+			store.path(),
+			&[
+				"eval",
+				"--json",
+				"--inputs-from",
+				&provider_url,
+				"demo#answer",
+			],
+		);
+		assert!(result.status.success(), "{bin:?}: {result:?}");
+		assert_eq!(result.stdout, b"42\n");
+	}
+
 	let prefetch_roots = [
 		noxi_test_support::tempdir().unwrap(),
 		noxi_test_support::tempdir().unwrap(),

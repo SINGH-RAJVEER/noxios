@@ -462,6 +462,7 @@ fn supported_flags(command: &str) -> &'static [&'static str] {
 			"include",
 			"impure",
 			"override-flake",
+			"inputs-from",
 			"raw",
 			"json",
 			"pretty",
@@ -539,6 +540,7 @@ fn supported_flags(command: &str) -> &'static [&'static str] {
 		],
 		// The check evaluates in pure mode unless told otherwise.
 		"flake check" => &["impure"],
+		"flake metadata" | "flake info" => &["eval-store"],
 		"flake init" | "flake new" => &["template"],
 		"flake clone" => &["dest"],
 		"edit" => &[
@@ -721,6 +723,7 @@ pub fn main(mut settings: Settings, mut args: Vec<String>) -> Result<ExitCode, F
 			&& !(level.command.path.starts_with("flake ")
 				&& [
 					"flake",
+					"impure",
 					"all-systems",
 					"commit-lock-file",
 					"pretty",

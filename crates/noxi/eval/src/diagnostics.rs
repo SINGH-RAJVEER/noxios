@@ -119,7 +119,7 @@ pub fn position(source: &SourceCode, span: Span) -> Option<Pos> {
 	};
 	let line_start = lines.get(index).copied().unwrap_or(0);
 	Some(Pos {
-		origin: origin(file.name()),
+		origin: origin(source.display_name(&file).as_ref()),
 		line: index + 1,
 		column: source
 			.decode_literal(&file, &file.source()[line_start..offset])
@@ -737,6 +737,11 @@ fn kind_message(error: &Error) -> (String, Option<Span>, Vec<String>) {
 				&& error
 					.to_string()
 					.ends_with("' cannot be represented as a Nix string") =>
+		{
+			(error.to_string(), None, vec![])
+		}
+		ErrorKind::IO { error, .. }
+			if error.kind() == std::io::ErrorKind::NotFound && error.get_ref().is_some() =>
 		{
 			(error.to_string(), None, vec![])
 		}

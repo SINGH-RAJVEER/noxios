@@ -6,6 +6,7 @@
 //! places instead of copying the codemap structures directly.
 
 use std::{
+	borrow::Cow,
 	cell::{Ref, RefCell, RefMut},
 	rc::Rc,
 	sync::Arc,
@@ -26,6 +27,8 @@ pub struct SourceCode(
 	/// The line start offsets of each file positions were requested in, by
 	/// the file's starting position.
 	Rc<RefCell<rustc_hash::FxHashMap<codemap::Pos, Rc<[usize]>>>>,
+	/// Accessor names used in diagnostics, keyed by the file's starting position.
+	Rc<RefCell<rustc_hash::FxHashMap<codemap::Pos, String>>>,
 );
 
 type SourceCheck = dyn Fn(&rnix::ast::Expr, &codemap::File) -> Result<(), crate::ErrorKind>;
@@ -130,7 +133,7 @@ impl SourceCode {
 				encoding = encodings.iter().find_map(|(span, base)| {
 					let file = self.get_file(*span);
 					location
-						.strip_prefix(file.name())
+						.strip_prefix(self.display_name(&file).as_ref())
 						.is_some_and(|suffix| suffix.starts_with(':'))
 						.then_some(*base)
 				});
@@ -184,6 +187,19 @@ impl SourceCode {
 	/// codemap internally and can be used like a normal reference.
 	pub fn add_file(&self, name: String, code: String) -> Arc<codemap::File> {
 		self.codemap_mut().add_file(name, code)
+	}
+
+	pub(crate) fn set_display_name(&self, file: &codemap::File, display: String) {
+		if display != file.name() {
+			self.7.borrow_mut().insert(file.span.low(), display);
+		}
+	}
+
+	pub(crate) fn display_name<'a>(&self, file: &'a codemap::File) -> Cow<'a, str> {
+		match self.7.borrow().get(&file.span.low()) {
+			Some(display) => Cow::Owned(display.clone()),
+			None => Cow::Borrowed(file.name()),
+		}
 	}
 
 	/// Retrieve the line number of the given span. If it spans
@@ -265,6 +281,7 @@ impl Default for SourceCode {
 			None,
 			Rc::new(RefCell::new(vec![])),
 			Rc::new(RefCell::new(vec![])),
+			Rc::new(RefCell::new(Default::default())),
 			Rc::new(RefCell::new(Default::default())),
 			Rc::new(RefCell::new(Default::default())),
 		)
