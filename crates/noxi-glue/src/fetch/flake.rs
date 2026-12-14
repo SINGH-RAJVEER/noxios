@@ -474,6 +474,19 @@ async fn fetch_flake_source(
 	})
 }
 
+/// The input names of `getFlake` with every registry, as shell completion
+/// reads them: those `flake.nix` declares and the arguments of `outputs`,
+/// without locking.
+pub async fn input_names(
+	store: &EvaluatorStore,
+	co: &GenCo,
+	reference: &FlakeRef,
+) -> Result<Vec<String>, ErrorKind> {
+	let source = fetch_flake_source(store, co, reference, UseRegistries::All).await?;
+	let inputs = read_inputs(store, co, &source.out_path, &[]).await?;
+	Ok(inputs.into_keys().collect())
+}
+
 struct Resolver<'a> {
 	store: &'a EvaluatorStore,
 	co: &'a GenCo,

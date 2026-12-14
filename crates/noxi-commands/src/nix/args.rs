@@ -24,6 +24,10 @@ pub struct Flag {
 	pub arity: Option<usize>,
 	/// The experimental feature that must be enabled once the flag is used.
 	pub feature: Option<&'static str>,
+	/// The description as CppNix shell completion shows it.
+	pub summary: &'static str,
+	/// Whether the flag's category is hidden from completion.
+	pub hidden: bool,
 }
 
 /// A positional argument a command expects.
@@ -171,6 +175,28 @@ pub struct Level<H> {
 	pub command: &'static Command,
 	pub handler: H,
 	expected: VecDeque<&'static Arg>,
+}
+
+impl<H> Level<H> {
+	/// The positional argument the command expects next.
+	pub fn next_arg(&self) -> Option<&'static Arg> {
+		self.expected.front().copied()
+	}
+}
+
+/// The flag `arg` names among the global flags, their setting aliases and
+/// the flags of the selected commands, with the index of the command whose
+/// flag it is.
+pub fn lookup_flag<H>(levels: &[Level<H>], arg: &str) -> Option<(&'static Flag, Option<usize>)> {
+	match find_flag(GLOBAL_FLAGS, arg)
+		.or_else(|| find_flag(GLOBAL_FLAGS, &setting_alias_flag(arg)?))
+	{
+		Some(flag) => Some((flag, None)),
+		None => levels
+			.iter()
+			.enumerate()
+			.find_map(|(i, level)| Some((find_flag(level.command.flags, arg)?, Some(i)))),
+	}
 }
 
 /// The result of parsing: the selected commands from the outermost, and
@@ -329,19 +355,8 @@ impl<H> Parser<H> {
 	where
 		H: Handler<P>,
 	{
-		let (flag, level) = match find_flag(GLOBAL_FLAGS, arg)
-			.or_else(|| find_flag(GLOBAL_FLAGS, &setting_alias_flag(arg)?))
-		{
-			Some(flag) => (flag, None),
-			None => match self
-				.levels
-				.iter()
-				.enumerate()
-				.find_map(|(i, level)| Some((find_flag(level.command.flags, arg)?, Some(i))))
-			{
-				Some(found) => found,
-				None => return Ok(false),
-			},
+		let Some((flag, level)) = lookup_flag(&self.levels, arg) else {
+			return Ok(false);
 		};
 		let shown = if arg.starts_with("--") {
 			format!("--{}", flag.name)

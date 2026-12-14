@@ -2,6 +2,7 @@
 mod archive;
 mod args;
 mod command_store;
+mod completion;
 mod config;
 mod develop;
 mod devenv;
@@ -806,10 +807,17 @@ fn complete(mut program: Program, mut args: Vec<String>, index: &str) -> Result<
 		.and_then(|value| value.checked_sub(1))
 		.filter(|value| *value < args.len())
 		.ok_or_else(|| Failure::Usage("invalid NIX_GET_COMPLETIONS index".into()))?;
+	// `RootArgs::parseCmdline` lowers the verbosity to `lvlError` for
+	// completion, which silences the fetchers' notices and warnings too.
+	nix_compat::log::set_verbosity(nix_compat::log::VerbosityLevel::Error as u64);
+	noxi_flakeref::error::set_notice_handler(|_| {});
+	noxi_flakeref::error::set_warning_handler(|_| {});
 	let prefix = args.remove(index);
 	let settings = program.settings.clone();
 	let mut kind = "normal";
 	let mut candidates = Vec::new();
+	// A completer's error is reported after the completions found before it.
+	let mut status = ExitCode::SUCCESS;
 	let before = &args[..index];
 	let input_flag = before
 		.last()
@@ -822,11 +830,14 @@ fn complete(mut program: Program, mut args: Vec<String>, index: &str) -> Result<
 			args.remove(index - 1);
 		}
 		if let Some(parsed) = completion_command(&mut program, args) {
-			candidates = flakes::complete_inputs(&parsed, &prefix)?;
+			status = flakes::complete_inputs(&parsed, &prefix, &mut candidates)?;
 		}
 	} else if let Ok(parsed) = args::parse_prefix(&mut program, before.to_vec()) {
-		let command = parsed.levels.last().map(|level| level.command);
-		if command.is_none_or(args::Command::is_multi) && !prefix.starts_with('-') {
+		let level = parsed.levels.last();
+		let command = level.map(|level| level.command);
+		if prefix.starts_with('-') {
+			candidates = completion::flags(&parsed.levels, &program.settings, &prefix);
+		} else if command.is_none_or(args::Command::is_multi) {
 			let parent = command.map_or("", |command| command.path);
 			candidates.extend(
 				args::Command::subcommands(parent)
@@ -838,42 +849,46 @@ fn complete(mut program: Program, mut args: Vec<String>, index: &str) -> Result<
 				command.path,
 				"profile remove" | "profile upgrade" | "flake update"
 			)
-		}) && !prefix.starts_with('-')
-		{
+		}) {
 			let mut full_program = Program {
 				settings,
 				command_path: "",
 				flags: BTreeMap::new(),
 			};
 			if let Some(parsed) = completion_command(&mut full_program, args) {
-				candidates = if parsed.command == "flake update" {
-					flakes::complete_inputs(&parsed, &prefix)?
+				if parsed.command == "flake update" {
+					status = flakes::complete_inputs(&parsed, &prefix, &mut candidates)?;
 				} else {
-					profile::complete(&parsed, &prefix)?
-				};
-			}
-		} else if command.is_some_and(|command| command.path == "build") && !prefix.starts_with('-')
-		{
-			kind = "filenames";
-			let (parent, name) = prefix.rsplit_once('/').unwrap_or(("", &prefix));
-			let directory = if parent.is_empty() {
-				if prefix.starts_with('/') { "/" } else { "." }
-			} else {
-				parent
-			};
-			if let Ok(entries) = std::fs::read_dir(directory) {
-				for entry in entries.flatten() {
-					let name_on_disk = entry.file_name();
-					if let Some(text) = name_on_disk.to_str()
-						&& text.starts_with(name)
-						&& (!text.starts_with('.') || name.starts_with('.'))
-						&& entry.path().is_dir()
-					{
-						let stem = &prefix[..prefix.len() - name.len()];
-						candidates.push((format!("{stem}{text}"), String::new()));
-					}
+					candidates = profile::complete(&parsed, &prefix)?;
 				}
 			}
+		} else if level.and_then(args::Level::next_arg).is_some_and(|arg| {
+			matches!(
+				arg.label,
+				"installable" | "installables" | "package" | "dependency"
+			)
+		}) {
+			let mut full_program = Program {
+				settings,
+				flags: BTreeMap::new(),
+			};
+			// The completed word fills its argument, so a command still
+			// missing one completes nothing.
+			args.insert(index, prefix.clone());
+			let parsed = completion_command(&mut full_program, args);
+			(kind, candidates) = completion::installable(parsed, &prefix);
+		}
+	} else if let Some((value_kind, values, missing)) =
+		completion::flag_value(&mut program, before, &prefix)
+	{
+		let given = args.len() - index;
+		args.insert(index, prefix.clone());
+		args.extend(std::iter::repeat_n(
+			String::new(),
+			missing.saturating_sub(given),
+		));
+		if !completion::rejects_line(&settings, args) {
+			(kind, candidates) = (value_kind, values);
 		}
 	}
 	candidates.sort();
@@ -882,7 +897,7 @@ fn complete(mut program: Program, mut args: Vec<String>, index: &str) -> Result<
 	for (name, description) in candidates {
 		println!("{name}\t{description}");
 	}
-	Ok(ExitCode::SUCCESS)
+	Ok(status)
 }
 
 fn completion_command(program: &mut Program, args: Vec<String>) -> Option<Parsed> {

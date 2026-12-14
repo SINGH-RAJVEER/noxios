@@ -195,7 +195,7 @@ tests/functional/common/paths.sh support
 tests/functional/common/subst-vars.sh.in support
 tests/functional/common/test-root.sh support
 tests/functional/common/vars.sh support
-tests/functional/completions.sh gap fail pass # main in completions.sh:65: --log-format flag completion is missing
+tests/functional/completions.sh pass pass pass
 tests/functional/compression-levels.sh pass pass pass
 tests/functional/compute-levels.sh support
 tests/functional/config.nix support
