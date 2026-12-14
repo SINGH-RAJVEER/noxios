@@ -133,6 +133,7 @@ pub fn rejects_line(settings: &Settings, args: Vec<String>) -> bool {
 	let _quiet = Quiet::new();
 	let mut program = super::Program {
 		settings: settings.clone(),
+		command_path: "",
 		flags: BTreeMap::new(),
 	};
 	args::parse(&mut program, args).is_err()

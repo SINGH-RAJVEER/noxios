@@ -872,6 +872,7 @@ fn complete(mut program: Program, mut args: Vec<String>, index: &str) -> Result<
 		}) {
 			let mut full_program = Program {
 				settings,
+				command_path: "",
 				flags: BTreeMap::new(),
 			};
 			// The completed word fills its argument, so a command still
