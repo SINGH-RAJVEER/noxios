@@ -512,18 +512,35 @@ impl NixAttrs {
 		Rc::ptr_eq(&self.0, &other.0)
 	}
 
-	/// The identity of the shared set, for detecting repeated values.
-	pub(crate) fn as_ptr(&self) -> *const () {
-		Rc::as_ptr(&self.0).cast()
+	/// The identity of the shared set, for detecting repeated values. Every
+	/// `Empty` set has one identity, like CppNix's `Bindings::emptyBindings`.
+	pub fn as_ptr(&self) -> *const () {
+		static EMPTY: u8 = 0;
+		match self.0.as_ref() {
+			AttrsRep::Empty => std::ptr::from_ref(&EMPTY).cast(),
+			_ => Rc::as_ptr(&self.0).cast(),
+		}
+	}
+
+	/// An empty set with an identity of its own, as CppNix builds from a
+	/// nonzero capacity that no binding fills.
+	fn distinct_empty() -> Self {
+		AttrsRep::Map {
+			attrs: Box::new([]),
+			index: OnceCell::new(),
+			lookups: Cell::new(0),
+			pos: None,
+		}
+		.into()
 	}
 
 	/// Return an attribute set containing the merge of the two
 	/// provided sets. Keys from the `other` set have precedence.
 	pub fn update(self, other: Self) -> Self {
-		if matches!(self.0.as_ref(), AttrsRep::Empty) {
+		if self.is_empty() {
 			return other;
 		}
-		if matches!(other.0.as_ref(), AttrsRep::Empty) {
+		if other.is_empty() {
 			return self;
 		}
 		if matches!(
@@ -870,6 +887,10 @@ impl NixAttrs {
 			Some(pos)
 		};
 
+		// Dynamic names that are all `null` leave a set of its own.
+		if attrs_map.is_empty() {
+			return Ok(Ok(Self::distinct_empty()));
+		}
 		attrs_map.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
 		Ok(Ok(Self::from_sorted(attrs_map, pos)))
 	}
@@ -883,8 +904,7 @@ impl NixAttrs {
 	/// Calculate the intersection of the attribute sets.
 	/// The right side value is used when the keys match.
 	pub(crate) fn intersect(&self, other: &Self) -> NixAttrs {
-		if matches!(self.0.as_ref(), AttrsRep::Empty) || matches!(other.0.as_ref(), AttrsRep::Empty)
-		{
+		if self.is_empty() || other.is_empty() {
 			return Self::empty();
 		}
 		let mut attrs = Vec::with_capacity(self.len().min(other.len()));
@@ -900,6 +920,9 @@ impl NixAttrs {
 					attrs.push((key.clone(), value.clone()));
 				}
 			}
+		}
+		if attrs.is_empty() {
+			return Self::distinct_empty();
 		}
 		Self::from_sorted(attrs, None)
 	}
@@ -943,6 +966,9 @@ impl NixAttrs {
 	/// The names of this set, in order, each bound to `f` of its name and
 	/// value. The result shares this set's lookup index; it has no positions.
 	pub(crate) fn map_values(&self, mut f: impl FnMut(&NixString, &Value) -> Value) -> NixAttrs {
+		if self.is_empty() {
+			return Self::empty();
+		}
 		let attrs: Vec<_> = self
 			.iter()
 			.map(|(key, value)| (key.clone(), f(key, value)))
@@ -961,12 +987,17 @@ impl NixAttrs {
 	}
 
 	/// The bindings of this set whose names satisfy `keep`, without positions.
+	/// Like CppNix's `removeAttrs`, a nonempty set filtered to nothing is a
+	/// new empty set.
 	pub(crate) fn filter_names(&self, mut keep: impl FnMut(&NixString) -> bool) -> NixAttrs {
-		let attrs = self
+		let attrs: Vec<_> = self
 			.iter()
 			.filter(|(key, _)| keep(key))
 			.map(|(key, value)| (key.clone(), value.clone()))
 			.collect();
+		if attrs.is_empty() && !self.is_empty() {
+			return Self::distinct_empty();
+		}
 		Self::from_sorted(attrs, None)
 	}
 
@@ -981,7 +1012,11 @@ impl NixAttrs {
 	}
 
 	/// Build a compact set from unique bindings already in lexical order.
+	/// No bindings give the shared empty set.
 	fn from_sorted(attrs: Vec<(NixString, Value)>, pos: Option<AttrPositions>) -> Self {
+		if attrs.is_empty() {
+			return Self::empty();
+		}
 		let index = pos
 			.as_ref()
 			.and_then(|pos| pos.layout.as_ref())

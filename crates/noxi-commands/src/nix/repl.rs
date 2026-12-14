@@ -7,6 +7,7 @@
 //! forces them lazily inside the evaluation, as CppNix's printer does.
 //! Interactive line editing is not provided: on a terminal the prompt is
 //! printed and lines are read as typed.
+use std::collections::HashSet;
 use std::future::Future;
 use std::io::{BufRead, IsTerminal, Write};
 use std::path::Path;
@@ -15,7 +16,8 @@ use std::process::ExitCode;
 
 use bstr::ByteSlice;
 use noxi_eval::{
-	CatchableErrorKind, ErrorKind, NixAttrs, PrintOptions, Value,
+	AddContext, CatchableErrorKind, CoercionKind, ErrorKind, NixAttrs, NixString, PrintOptions,
+	Value,
 	generators::{self, GenCo},
 };
 
@@ -53,6 +55,44 @@ fn print_error(message: &str) {
 	if nix_compat::log::log_enabled(nix_compat::log::VerbosityLevel::Error) {
 		eprintln!("error: {message}");
 	}
+}
+
+/// `logger->cout(trim(renderMarkdownToTerminal(markdown)))`. The Markdown
+/// source is printed as it is, as CppNix prints it with
+/// `_NIX_TEST_RAW_MARKDOWN=1`; noxi has no terminal renderer.
+fn print_markdown(markdown: &str) {
+	println!("{}", markdown.trim_matches([' ', '\n', '\r', '\t']));
+}
+
+/// For `:doc E.a.b`, the code of the set `E.a` and an expression for the
+/// name `b`, as `evalExceptFinalSelect` splits a selection without a
+/// default.
+fn selection(code: &str) -> Option<(String, String)> {
+	use rnix::ast::{Attr, Expr};
+	use rowan::ast::AstNode;
+
+	let mut expr = rnix::Root::parse(code).ok().ok()?.expr()?;
+	while let Expr::Paren(paren) = expr {
+		expr = paren.expr()?;
+	}
+	let Expr::Select(select) = expr else {
+		return None;
+	};
+	if select.or_token().is_some() {
+		return None;
+	}
+	let attrs: Vec<Attr> = select.attrpath()?.attrs().collect();
+	let end = match attrs.as_slice() {
+		[.., before, _] => before.syntax().text_range().end(),
+		_ => select.expr()?.syntax().text_range().end(),
+	};
+	let set = code[select.syntax().text_range().start().into()..end.into()].to_owned();
+	let name = match attrs.last()? {
+		Attr::Ident(ident) => nix_string_literal(&ident.syntax().text().to_string()),
+		Attr::Str(name) => name.syntax().text().to_string(),
+		Attr::Dynamic(name) => format!("({})", name.expr()?.syntax().text()),
+	};
+	Some((set, name))
 }
 
 /// `isVarName`: printed without quotes.
@@ -141,6 +181,8 @@ impl Out {
 
 struct Printer {
 	out: Out,
+	seen_attrs: HashSet<*const ()>,
+	seen_lists: HashSet<*const ()>,
 	indent: String,
 	max_depth: usize,
 	/// Multi-line sets and lists, as the REPL prints them.
@@ -185,17 +227,17 @@ impl Printer {
 	fn print<'a>(
 		&'a mut self,
 		co: &'a GenCo,
-		value: Value,
+		cell: &'a Value,
 		depth: usize,
 	) -> LocalFuture<'a, Result<(), Value>> {
 		Box::pin(async move {
-			// Infinitely deep values fail before they overflow the stack.
+			// Respect the configured print depth for lazily generated values.
 			if depth > MAX_PRINT_DEPTH.with(std::cell::Cell::get) {
 				return Err(ErrorKind::EvalError(
 					"stack overflow; max-call-depth exceeded".into(),
 				));
 			}
-			let value = generators::request_force(co, value).await;
+			let value = generators::request_force(co, cell.clone()).await;
 			if let Value::Catchable(caught) = &value {
 				if depth == 0 && self.throw_top {
 					return Ok(Err(value));
@@ -203,6 +245,24 @@ impl Printer {
 				let message = caught_message(caught);
 				self.out
 					.push_str(&format!("{RED}«error: {message}»{NORMAL}"));
+				return Ok(Ok(()));
+			}
+			// CppNix tracks sets by shared storage and nonempty lists by
+			// value cell. Keep the original cells borrowed while we descend.
+			// Record repeats even when the display depth would elide them.
+			let repeated = match &value {
+				Value::Attrs(attrs) => !self.seen_attrs.insert(attrs.as_ptr()),
+				Value::List(list) if depth > 0 && !list.is_empty() => {
+					let identity = match cell {
+						Value::Thunk(thunk) => thunk.as_ptr(),
+						_ => std::ptr::from_ref(cell).cast(),
+					};
+					!self.seen_lists.insert(identity)
+				}
+				_ => false,
+			};
+			if repeated {
+				self.out.push_str(&format!("{MAGENTA}«repeated»{NORMAL}"));
 				return Ok(Ok(()));
 			}
 			match self.print_forced(co, value, depth).await? {
@@ -265,14 +325,11 @@ impl Printer {
 				}
 				self.indent.push_str("  ");
 				self.out.push('{');
-				let items: Vec<(String, Value)> = attrs
-					.iter_sorted()
-					.map(|(name, value)| (name.to_str_lossy().into_owned(), value.clone()))
-					.collect();
+				let items: Vec<_> = attrs.iter_sorted().collect();
 				let pretty = self.pretty
 					&& match items.as_slice() {
 						[] => false,
-						[(_, only)] => match Self::nested(co, only.clone()).await? {
+						[(_, only)] => match Self::nested(co, (*only).clone()).await? {
 							Ok(nested) => nested,
 							Err(caught) => return Ok(Err(caught)),
 						},
@@ -280,7 +337,7 @@ impl Printer {
 					};
 				for (name, child) in items {
 					self.space(pretty);
-					self.out.push_str(&attribute_name(&name));
+					self.out.push_str(&attribute_name(&name.to_str_lossy()));
 					self.out.push_str(" = ");
 					if let Err(caught) = self.print(co, child, depth + 1).await? {
 						return Ok(Err(caught));
@@ -298,9 +355,9 @@ impl Printer {
 				}
 				self.indent.push_str("  ");
 				self.out.push('[');
-				let items: Vec<Value> = list.iter().cloned().collect();
+				let items = list.iter().as_slice();
 				let pretty = self.pretty
-					&& match items.as_slice() {
+					&& match items {
 						[] => false,
 						[only] => match Self::nested(co, only.clone()).await? {
 							Ok(nested) => nested,
@@ -346,6 +403,8 @@ pub async fn print_builtin(co: GenCo, value: Value, depth: Value) -> Result<Valu
 		}
 	}
 	let mut printer = Printer {
+		seen_attrs: HashSet::new(),
+		seen_lists: HashSet::new(),
 		out: Out {
 			buffer: None,
 			plain: false,
@@ -355,7 +414,7 @@ pub async fn print_builtin(co: GenCo, value: Value, depth: Value) -> Result<Valu
 		pretty: true,
 		throw_top: true,
 	};
-	match printer.print(&co, value, 0).await? {
+	match printer.print(&co, &value, 0).await? {
 		Err(caught) => Ok(caught),
 		Ok(()) => Ok(Value::Null),
 	}
@@ -393,16 +452,328 @@ pub async fn type_builtin(co: GenCo, value: Value) -> Result<Value, ErrorKind> {
 	Ok(Value::from(text))
 }
 
-/// The names of a set added to the scope, in lexicographic order.
+/// A position as CppNix prints a `Pos`, or `None` for a missing one.
+fn shown_position(shown: NixString) -> Option<String> {
+	let shown = shown.to_str_lossy();
+	(shown != "«none»:0").then(|| shown.into_owned())
+}
+
+/// What `EvalState::getDoc` finds for a value.
+enum Doc {
+	Text(String),
+	/// CppNix documents its primops from its own sources, which noxi lacks.
+	Builtin,
+	None,
+}
+
+/// `EvalState::getDoc` for a forced value. A functor is applied to itself
+/// first, so the documentation of what it returns is shown.
+async fn get_doc(co: &GenCo, mut value: Value) -> Result<Result<Doc, Value>, ErrorKind> {
+	let mut levels = 0;
+	loop {
+		let functor = match &value {
+			Value::Closure(closure) => {
+				let lambda = closure.lambda();
+				let (pos, doc) = match lambda.span() {
+					Some(span) => (
+						shown_position(generators::request_position(co, span).await),
+						generators::request_doc_comment(co, span, true)
+							.await
+							.map(|doc| doc.to_str_lossy().into_owned())
+							.unwrap_or_default(),
+					),
+					None => (None, String::new()),
+				};
+				let mut text = String::new();
+				match lambda.name() {
+					None | Some("") => text.push_str("Function "),
+					Some(name) => {
+						text.push_str(&format!("Function `{name}`"));
+						text.push_str(if pos.is_some() { "\\\n  … " } else { "\\\n" });
+					}
+				}
+				if let Some(pos) = pos {
+					text.push_str(&format!("defined at {pos}"));
+				}
+				if !doc.is_empty() {
+					text.push_str("\n\n");
+				}
+				text.push_str(&doc);
+				return Ok(Ok(Doc::Text(text)));
+			}
+			Value::Attrs(attrs) => match attrs.select("__functor") {
+				Some(functor) => functor.clone(),
+				None => return Ok(Ok(Doc::None)),
+			},
+			Value::Builtin(_) => return Ok(Ok(Doc::Builtin)),
+			_ => return Ok(Ok(Doc::None)),
+		};
+		// A failure gets a frame for each functor level it passes.
+		levels += 1;
+		generators::request_builtin_context_repeated(
+			co,
+			"while partially calling '__functor' to retrieve documentation",
+			levels,
+		)
+		.await;
+		// The first argument is not the user's, so the documentation is that
+		// of the partially applied functor.
+		let applied = generators::request_call_with(co, functor, [value]).await;
+		value = generators::request_force(co, applied).await;
+		if value.is_catchable() {
+			return Ok(Err(value));
+		}
+		// Like CppNix, each level holds a call, so a functor that returns a
+		// new functor each time stops at `max-call-depth`.
+		generators::request_add_call_depth(co).await;
+	}
+}
+
+/// The documentation `:doc` prints for a value, as `{ doc; }`,
+/// `{ builtin = true; }` for a builtin noxi has none for, or `{ }` when it
+/// has none.
+pub async fn doc_builtin(co: GenCo, value: Value) -> Result<Value, ErrorKind> {
+	let value = generators::request_force(&co, value).await;
+	if value.is_catchable() {
+		return Ok(value);
+	}
+	Ok(match get_doc(&co, value).await? {
+		Ok(Doc::Text(doc)) => Value::attrs(NixAttrs::from_iter([("doc", Value::from(doc))])),
+		Ok(Doc::Builtin) => Value::attrs(NixAttrs::from_iter([("builtin", Value::Bool(true))])),
+		Ok(Doc::None) => Value::attrs(NixAttrs::empty()),
+		Err(caught) => caught,
+	})
+}
+
+/// Where `:doc` finds attribute `name` of `set` defined, as
+/// `{ name; pos; doc; }` with `doc` null when no doc comment precedes it,
+/// or `{ }` when the attribute has no position.
+pub async fn attr_doc_builtin(co: GenCo, set: Value, name: Value) -> Result<Value, ErrorKind> {
+	let set = generators::request_force(&co, set).await;
+	if set.is_catchable() {
+		return Ok(set);
+	}
+	let attrs = set.to_attrs()?;
+	let name = name.to_str()?;
+	let Some(span) = attrs.get_attr_pos(name.as_bstr()) else {
+		return Ok(Value::attrs(NixAttrs::empty()));
+	};
+	let Some(pos) = shown_position(generators::request_position(&co, span).await) else {
+		return Ok(Value::attrs(NixAttrs::empty()));
+	};
+	let doc = generators::request_doc_comment(&co, span, false).await;
+	Ok(Value::attrs(NixAttrs::from_iter([
+		("name", Value::String(name)),
+		("pos", Value::from(pos)),
+		("doc", doc.map_or(Value::Null, Value::String)),
+	])))
+}
+
+/// The file and line `:edit` opens for a value, as `{ file; line; }`, or
+/// `{ error; }` for a function without a file and `{ missing = true; }` for
+/// a package without `meta.position`.
+pub async fn edit_target_builtin(co: GenCo, value: Value) -> Result<Value, ErrorKind> {
+	fn target(file: String, line: i64) -> Value {
+		Value::attrs(NixAttrs::from_iter([
+			("file", Value::from(file)),
+			("line", Value::Integer(line)),
+		]))
+	}
+	/// `coerceToPath`, with `frame` as its error context.
+	async fn coerce_path(
+		co: &GenCo,
+		value: Value,
+		frame: &'static str,
+	) -> Result<Result<String, Value>, ErrorKind> {
+		let text = match value {
+			Value::Path(p) => return Ok(Ok(p.to_string_lossy().into_owned())),
+			value => match generators::request_string_coerce_in(
+				co,
+				value,
+				CoercionKind {
+					strong: false,
+					import_paths: false,
+				},
+				Some(frame),
+			)
+			.await
+			{
+				Ok(s) => s.to_str_lossy().into_owned(),
+				Err(caught) => return Ok(Err(Value::Catchable(Box::new(caught)))),
+			},
+		};
+		if text.starts_with('/') {
+			Ok(Ok(text))
+		} else {
+			Err(ErrorKind::NotAnAbsolutePath(text.into()).trace(None, frame))
+		}
+	}
+	let value = generators::request_force(&co, value).await;
+	match value {
+		Value::Catchable(_) => Ok(value),
+		Value::Path(_) | Value::String(_) => Ok(
+			match coerce_path(&co, value, "while evaluating the filename to edit").await? {
+				Ok(file) => target(file, 0),
+				Err(caught) => caught,
+			},
+		),
+		Value::Closure(closure) => {
+			let span = closure.lambda().span();
+			match span {
+				Some(span) => match generators::request_span_pos(&co, span).await {
+					Value::Attrs(pos) => {
+						let file = pos.select("file").map(Session::text).unwrap_or_default();
+						let line = match pos.select("line") {
+							Some(Value::Integer(line)) => *line,
+							_ => 0,
+						};
+						Ok(target(file, line))
+					}
+					_ => {
+						let shown = generators::request_position(&co, span).await;
+						Ok(Value::attrs(NixAttrs::from_iter([(
+							"error",
+							Value::from(format!(
+								"'{}' cannot be shown in an editor",
+								shown.to_str_lossy()
+							)),
+						)])))
+					}
+				},
+				None => Ok(Value::attrs(NixAttrs::from_iter([(
+					"error",
+					Value::from("'«none»:0' cannot be shown in an editor"),
+				)]))),
+			}
+		}
+		// `findPackageFilename`: `meta.position` as `<file>:<line>`; a failed
+		// lookup reports the package as having no position.
+		value => {
+			let missing = || Value::attrs(NixAttrs::from_iter([("missing", Value::Bool(true))]));
+			let Value::Attrs(attrs) = value else {
+				return Ok(missing());
+			};
+			let Some(meta) = attrs.select("meta") else {
+				return Ok(missing());
+			};
+			let Value::Attrs(meta) = generators::request_force(&co, meta.clone()).await else {
+				return Ok(missing());
+			};
+			let Some(position) = meta.select("position") else {
+				return Ok(missing());
+			};
+			let position = generators::request_force(&co, position.clone()).await;
+			if position.is_catchable() {
+				return Ok(missing());
+			}
+			let text = match coerce_path(
+				&co,
+				position,
+				"while evaluating the 'meta.position' attribute of a derivation",
+			)
+			.await?
+			{
+				Ok(text) => text,
+				Err(caught) => return Ok(caught),
+			};
+			let parsed = text
+				.rsplit_once(':')
+				.and_then(|(file, line)| Some((file, line.parse::<u32>().ok()?)));
+			Ok(match parsed {
+				Some((file, line)) => target(file.to_owned(), line.into()),
+				None => Value::attrs(NixAttrs::from_iter([(
+					"error",
+					Value::from(format!("cannot parse 'meta.position' attribute '{text}'")),
+				)])),
+			})
+		}
+	}
+}
+
+/// Run `$EDITOR` on `file` as `editorFor` and `runProgram2` do; a file
+/// without a physical path is opened as a read-only temporary copy. Returns
+/// whether a physical file was opened, after which the REPL reloads.
+fn open_in_editor(file: &str, line: i64) -> Result<bool, String> {
+	let editor = std::env::var("EDITOR")
+		.ok()
+		.filter(|e| !e.is_empty())
+		.unwrap_or_else(|| "cat".into());
+	let mut args: Vec<String> = editor
+		.split([' ', '\t', '\n', '\r'])
+		.filter(|s| !s.is_empty())
+		.map(str::to_owned)
+		.collect();
+	if line > 0
+		&& ["emacs", "nano", "vim", "kak"]
+			.iter()
+			.any(|e| editor.contains(e))
+	{
+		args.push(format!("+{line}"));
+	}
+	if args.is_empty() {
+		return Err("no editor given in EDITOR".into());
+	}
+	// CppNix serves these from in-memory accessors.
+	let contents = if let Some(name) = file.strip_prefix("«nix-internal»/") {
+		(name == "derivation-internal.nix").then(noxi_glue::derivation_source)
+	} else {
+		noxi_glue::store::corepkg_source(Path::new(file))
+	};
+	let copy = match contents {
+		Some(contents) => {
+			let dir = tempfile::Builder::new()
+				.prefix("nix-edit")
+				.tempdir()
+				.map_err(|e| e.to_string())?;
+			let base = Path::new(file)
+				.file_name()
+				.map(|n| n.to_owned())
+				.unwrap_or_else(|| "nix-edit".into());
+			let path = dir.path().join(base);
+			std::fs::write(&path, contents).map_err(|e| e.to_string())?;
+			std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o400))
+				.map_err(|e| e.to_string())?;
+			Some((dir, path))
+		}
+		None => None,
+	};
+	let program = args.remove(0);
+	let target = copy
+		.as_ref()
+		.map_or_else(|| Path::new(file).to_owned(), |(_, path)| path.clone());
+	let _ = std::io::stdout().flush();
+	// `runProgram2`'s status is not checked.
+	if let Err(e) = std::process::Command::new(&program)
+		.args(&args)
+		.arg(&target)
+		.status()
+	{
+		return Err(format!("executing '{program}': {e}"));
+	}
+	Ok(copy.is_none())
+}
+
+/// The names of a set added to the scope, in the order `:ll` lists them.
+/// CppNix orders a set by symbol, that is by when each name was first
+/// created; names noxi never interned follow in lexicographic order.
 pub async fn names_builtin(co: GenCo, value: Value) -> Result<Value, ErrorKind> {
 	let value = generators::request_force(&co, value).await;
 	if value.is_catchable() {
 		return Ok(value);
 	}
 	let attrs = value.to_attrs()?;
-	let names: Vec<Value> = attrs
+	let mut names: Vec<_> = attrs
 		.iter_sorted()
-		.map(|(name, _)| Value::from(name.to_str_lossy().into_owned()))
+		.map(|(name, _)| {
+			let order = NixString::intern_order(name.as_bytes()).unwrap_or(u32::MAX);
+			(order, name.to_str_lossy().into_owned())
+		})
+		.collect();
+	// The sort is stable, so uninterned names keep their lexicographic order.
+	names.sort_by_key(|(order, _)| *order);
+	let names: Vec<Value> = names
+		.into_iter()
+		.map(|(_, name)| Value::from(name))
 		.collect();
 	Ok(Value::List(names.into()))
 }
@@ -533,7 +904,10 @@ impl Session {
 		}
 		self.layers.push(layer);
 		notice(&format!("Added {} variables.", names.len()));
-		let shown: Vec<String> = names.iter().take(20).map(|n| attribute_name(n)).collect();
+		// `lexicographicOrder`, while `:ll` keeps the set's own order.
+		let mut sorted: Vec<&String> = names.iter().collect();
+		sorted.sort();
+		let shown: Vec<String> = sorted.iter().take(20).map(|n| attribute_name(n)).collect();
 		notice(&shown.join(", "));
 		if names.len() > 20 {
 			notice(&format!("... and {} more; view with :ll", names.len() - 20));
@@ -604,15 +978,19 @@ impl Session {
 	}
 }
 
-/// Whether rnix reports only a premature end of input.
+/// Whether rnix reports only a premature end of input, including inside a string.
 fn incomplete(code: &str) -> bool {
+	use rnix::SyntaxKind::{TOKEN_ERROR, TOKEN_STRING_CONTENT};
+
 	let parsed = rnix::Root::parse(code);
 	!parsed.errors().is_empty()
-		&& parsed.errors().iter().all(|error| {
-			matches!(
-				error,
-				rnix::ParseError::UnexpectedEOF | rnix::ParseError::UnexpectedEOFWanted(_)
-			)
+		&& parsed.errors().iter().all(|error| match error {
+			rnix::ParseError::UnexpectedEOF | rnix::ParseError::UnexpectedEOFWanted(_) => true,
+			// rnix lexes the unfinished tail of a string as TOKEN_ERROR.
+			rnix::ParseError::UnexpectedWanted(TOKEN_ERROR, range, expected) => {
+				usize::from(range.end()) == code.len() && expected.contains(&TOKEN_STRING_CONTENT)
+			}
+			_ => false,
 		})
 }
 
@@ -670,7 +1048,7 @@ fn process(session: &mut Session, input: &str) -> Result<Line, Failure> {
 	};
 	let evaluating = matches!(
 		command,
-		"" | ":a" | ":add" | ":t" | ":p" | ":print" | ":b" | ":bl" | ":log"
+		"" | ":a" | ":add" | ":t" | ":p" | ":print" | ":b" | ":bl" | ":log" | ":doc"
 	);
 	if evaluating && incomplete(arg) {
 		return Ok(Line::Incomplete);
@@ -754,7 +1132,85 @@ fn process(session: &mut Session, input: &str) -> Result<Line, Failure> {
 				print_error(&message);
 			}
 		}
-		":i" | ":sh" | ":u" | ":e" | ":edit" | ":doc" => {
+		":e" | ":edit" => {
+			let fragment = session.fragment(arg);
+			let Outcome::Value(Value::Attrs(target)) =
+				session.evaluate(&format!("__noxi_repl_edit {fragment}"))?
+			else {
+				return Ok(Line::Prompt);
+			};
+			if let Some(message) = target.select("error") {
+				print_error(&Session::text(message));
+			} else if target.select("missing").is_some() {
+				print_error(&format!(
+					"package '{arg}' has no source location information"
+				));
+			} else {
+				let file = target.select("file").map(Session::text).unwrap_or_default();
+				let line = match target.select("line") {
+					Some(Value::Integer(line)) => *line,
+					_ => 0,
+				};
+				match open_in_editor(&file, line) {
+					// Files may have changed: `resetFileCache` and
+					// `reloadFilesAndFlakes`.
+					Ok(true) => {
+						session.reload(false)?;
+					}
+					Ok(false) => {}
+					Err(message) => print_error(&message),
+				}
+			}
+		}
+		":doc" => {
+			let fragment = session.fragment(arg);
+			let Outcome::Value(Value::Attrs(found)) =
+				session.evaluate(&format!("__noxi_repl_doc {fragment}"))?
+			else {
+				return Ok(Line::Prompt);
+			};
+			if let Some(doc) = found.select("doc") {
+				print_markdown(&noxi_eval::strip_indentation(&Session::text(doc)));
+				return Ok(Line::Prompt);
+			}
+			if found.select("builtin").is_some() {
+				print_error("the noxi repl does not have the documentation of builtins");
+				return Ok(Line::Prompt);
+			}
+			// The value succeeded, so the set it was selected from does too.
+			let fallback = match selection(arg) {
+				Some((set, name)) => {
+					let set = session.fragment(&set);
+					match session.evaluate(&format!("__noxi_repl_attr_doc {set} {name}"))? {
+						Outcome::Value(Value::Attrs(found)) => Some(found),
+						_ => return Ok(Line::Prompt),
+					}
+				}
+				None => None,
+			};
+			match fallback.as_ref().and_then(|found| {
+				Some((
+					found.select("name")?,
+					found.select("pos")?,
+					found.select("doc")?,
+				))
+			}) {
+				Some((name, pos, doc)) => {
+					let mut markdown = format!(
+						"Attribute `{}`\n\n  … defined at {}\n\n",
+						Session::text(name),
+						Session::text(pos)
+					);
+					match doc {
+						Value::String(doc) => markdown.push_str(&doc.to_str_lossy()),
+						_ => markdown.push_str("No documentation found.\n\n"),
+					}
+					print_markdown(&markdown);
+				}
+				None => print_error("value does not have documentation"),
+			}
+		}
+		":i" | ":sh" | ":u" => {
 			print_error(&format!("the noxi repl does not support '{command}' yet"));
 		}
 		"" => {
@@ -792,6 +1248,11 @@ fn process(session: &mut Session, input: &str) -> Result<Line, Failure> {
 						.push(layer.replace("{index}", &index.to_string()));
 				}
 				None => {
+					// Probe the binding grammar without a closing brace so it
+					// can reach EOF inside an unfinished binding.
+					if incomplete(&format!("{{ {line};")) {
+						return Ok(Line::Incomplete);
+					}
 					let fragment = session.fragment(line);
 					if let Outcome::Value(value) =
 						session.evaluate(&format!("__noxi_repl_print {fragment} 1"))?
@@ -933,6 +1394,8 @@ pub(super) fn run(mut parsed: Parsed) -> Result<ExitCode, Failure> {
 /// pretty printing and thrown errors shown as `«error: ...»` at every depth.
 pub async fn eval_print_builtin(co: GenCo, value: Value) -> Result<Value, ErrorKind> {
 	let mut printer = Printer {
+		seen_attrs: HashSet::new(),
+		seen_lists: HashSet::new(),
 		out: Out {
 			buffer: Some(String::new()),
 			plain: true,
@@ -943,7 +1406,7 @@ pub async fn eval_print_builtin(co: GenCo, value: Value) -> Result<Value, ErrorK
 		// The installable is forced before it is printed.
 		throw_top: true,
 	};
-	match printer.print(&co, value, 0).await? {
+	match printer.print(&co, &value, 0).await? {
 		Err(caught) => Ok(caught),
 		Ok(()) => Ok(Value::from(printer.out.buffer.unwrap_or_default())),
 	}

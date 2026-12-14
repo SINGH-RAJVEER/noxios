@@ -654,12 +654,13 @@ fn repl_sessions_match() {
 	let Some(reference) = reference() else { return };
 	let file = noxi_test_support::tempdir().unwrap();
 	let pkgs = file.path().join("pkgs.nix");
+	// `:ll` lists names in the order they were first parsed, not sorted.
 	fs::write(
 		&pkgs,
-		"{ hello = { name = \"hello-1\"; }; legacyPackages = { }; other = 2; }",
+		"{ other = 2; hello = { name = \"hello-1\"; }; legacyPackages = { }; }",
 	)
 	.unwrap();
-	let load = format!(":l {}\nhello.name\n:r\n", pkgs.display());
+	let load = format!(":l {}\n:ll\nhello.name\n:r\n:ll\n", pkgs.display());
 	let sessions: Vec<(Vec<&str>, String)> = vec![
 		(
 			vec!["repl", "--expr", "{ a = 1; }"],
@@ -862,6 +863,14 @@ fn eval_printing_and_expression_errors_match() {
 		"1 +",
 	] {
 		pair.same(&["eval", "--impure", "--expr", expression], &[]);
+	}
+	// Each functor counts as a call, so both stop at `max-call-depth`.
+	for expression in [
+		"let f = x: f (x + 1); in f 0",
+		"let f = x: { __functor = self: f (x + 1); }; in (f null) 1",
+	] {
+		pair.same(&["eval", "--expr", expression], &[]);
+		pair.same(&["eval", "--show-trace", "--expr", expression], &[]);
 	}
 	pair.same(&["eval", "--expr", "{ a = 1; }", "--apply", "x: x.b"], &[]);
 	// Unresolvable `flake:` entries are errors, as is using one without

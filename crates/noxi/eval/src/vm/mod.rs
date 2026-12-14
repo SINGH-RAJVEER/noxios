@@ -432,6 +432,10 @@ pub(crate) enum BuiltinContexts {
 	/// CppNix, which adds such frames as an error passes, the value is
 	/// printed only when a trace needs the frame.
 	Printed(Vec<(&'static str, Value)>),
+
+	/// One frame without a position, repeated, as CppNix adds the same
+	/// frame at each level of a recursion an error passes.
+	Repeated(&'static str, usize),
 }
 
 /// The trace of frames that contribute none.
@@ -2146,6 +2150,9 @@ impl<IO> VM<'_, IO> {
 								.iter()
 								.map(|(prefix, value)| self.printed_context(prefix, value)),
 						),
+						Some(BuiltinContexts::Repeated(hint, count)) => {
+							traces.extend(std::iter::repeat_n(Trace::new(None, *hint), *count))
+						}
 					}
 					if let Some(path) = path {
 						traces.extend(path.borrow().iter().cloned());
@@ -2557,6 +2564,18 @@ where
 
 			// Attribute sets with a __functor attribute are callable.
 			Value::Attrs(ref attrs) if attrs.select("__functor").is_some() => {
+				// CppNix's `callFunction` calls itself for the `__functor`, so
+				// each functor counts as a call, and one that returns a new
+				// functor each time stops at `max-call-depth`.
+				if self.call_depth > self.max_call_depth {
+					return self.call_error(
+						span,
+						parent.as_ref(),
+						ErrorKind::Positioned(Box::new(ErrorKind::EvalError(
+							"stack overflow; max-call-depth exceeded".into(),
+						))),
+					);
+				}
 				let functor_site = attrs.get_attr_pos("__functor");
 				let val = callable;
 				let call_site = pending_call_site.or(parent.is_some().then_some(span));
@@ -2567,7 +2586,9 @@ where
 				self.enqueue_generator("__functor call", span, move |co| {
 					call_functor(co, val, functor_site)
 				});
-				if let Some(Frame::Generator { trace, .. }) = self.frames.last_mut() {
+				let call_depth = self.call_depth + 1;
+				if let Some(Frame::Generator { trace, depth, .. }) = self.frames.last_mut() {
+					*depth = call_depth;
 					*trace = FrameTrace::Frame(Trace::new(
 						call_site,
 						"while calling a functor (an attribute set with a '__functor' attribute)",

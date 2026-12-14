@@ -1230,9 +1230,22 @@ pub(crate) fn import_name(path: &Path) -> io::Result<&str> {
 pub const COREPKGS_DIR: &str = "/__corepkgs__";
 
 const COREPKGS: &[(&str, &str)] = &[
-	("fetchurl.nix", include_str!("corepkgs/fetchurl.nix")),
+	// CppNix embeds the file after a newline, so its lines start at 2.
+	(
+		"fetchurl.nix",
+		concat!("\n", include_str!("corepkgs/fetchurl.nix")),
+	),
 	("call-flake.nix", include_str!("corepkgs/call-flake.nix")),
 ];
+
+/// The contents of a built-in `<nix/...>` file below [`COREPKGS_DIR`], which
+/// has no physical path.
+pub fn corepkg_source(path: &Path) -> Option<&'static str> {
+	match corepkg(path)? {
+		Corepkg::File(contents) => Some(contents),
+		Corepkg::Root => None,
+	}
+}
 
 enum Corepkg {
 	Root,

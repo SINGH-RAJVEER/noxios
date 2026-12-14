@@ -65,6 +65,7 @@ noxi-glue = { path = "../noxi-glue", version = "0.0.4" }
 noxi-store = { path = "../noxi-store", version = "0.0.5" }
 regex.workspace = true
 rnix.workspace = true
+rowan.workspace = true # pinned by rnix
 url.workspace = true
 libc.workspace = true
 rustc-hash.workspace = true

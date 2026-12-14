@@ -78,11 +78,15 @@ pub fn configure<'co, 'ro, 'env>(
 		)
 		.add_builtins(context_builtins::builtins())
 		.add_builtins(flake_builtins::builtins(flakes))
-		.add_src_builtin("derivation", {
-			static SOURCE: std::sync::LazyLock<String> =
-				std::sync::LazyLock::new(|| include_str!("derivation.nix").replace('\t', "  "));
-			SOURCE.as_str()
-		})
+		.add_src_builtin("derivation", derivation_source())
+}
+
+/// The source of the `derivation` builtin, CppNix's in-memory
+/// `derivation-internal.nix`.
+pub fn derivation_source() -> &'static str {
+	static SOURCE: std::sync::LazyLock<String> =
+		std::sync::LazyLock::new(|| include_str!("derivation.nix").replace('\t', "  "));
+	SOURCE.as_str()
 }
 
 #[builtins]

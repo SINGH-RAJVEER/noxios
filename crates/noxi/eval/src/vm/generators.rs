@@ -169,7 +169,13 @@ pub enum VMRequest {
 	/// Set builtin contexts whose values are printed only when a trace
 	/// needs them.
 	BuiltinContextPrinted(Vec<(&'static str, Value)>),
+	/// Set builtin context frames that are one positionless frame
+	/// repeated, built only when a trace needs them.
+	BuiltinContextRepeated(&'static str, usize),
 	RecursionBudget,
+	/// Count one more call for the running generator, as CppNix's
+	/// `addCallDepth` does for work it nests without calling a function.
+	AddCallDepth,
 	TracePath(std::rc::Rc<std::cell::RefCell<Vec<crate::errors::Trace>>>),
 
 	/// Request the VM for the file type of the given path.
@@ -182,6 +188,10 @@ pub enum VMRequest {
 	/// Used by builtins.unsafeGetAttrPos
 	GetSpanPos(Span),
 	Position(Span),
+
+	/// Request the doc comment of the lambda starting at the span, or with
+	/// `false`, of the attribute whose path starts there.
+	DocComment(Span, bool),
 
 	/// Request that the VM looks `path` up in a lookup path of `entries`.
 	FindFile(Vec<NixSearchPathEntry>, String),
@@ -260,13 +270,16 @@ impl Display for VMRequest {
 			VMRequest::BuiltinContext(_) => write!(f, "builtin_context"),
 			VMRequest::ForceInContext(v, ..) => write!(f, "force_in_context({})", v.type_of()),
 			VMRequest::BuiltinContextPrinted(_) => write!(f, "builtin_context_printed"),
+			VMRequest::BuiltinContextRepeated(..) => write!(f, "builtin_context_repeated"),
 			VMRequest::RecursionBudget => write!(f, "recursion_budget"),
+			VMRequest::AddCallDepth => write!(f, "add_call_depth"),
 			VMRequest::TracePath(_) => write!(f, "trace_path"),
 			VMRequest::ErrorContext(_, _) => write!(f, "error_context"),
 			VMRequest::TryForce(v) => write!(f, "try_force({})", v.type_of()),
 			VMRequest::ReadFileType(p) => write!(f, "read_file_type({})", p.to_string_lossy()),
 			VMRequest::GetEnv(p) => write!(f, "get_env({})", p.to_string_lossy()),
 			VMRequest::Position(_) => write!(f, "position"),
+			VMRequest::DocComment(..) => write!(f, "doc_comment"),
 			VMRequest::GetSpanPos(span) => write!(f, "get_span_pos({:?})", span),
 			VMRequest::FindFile(_, path) => write!(f, "find_file({path})"),
 			VMRequest::Print(v, _) => write!(f, "print({})", v.type_of()),
@@ -492,6 +505,12 @@ where
 									as i64,
 							));
 						}
+						// The generator's frame records the depth when it is
+						// re-enqueued, so the count lasts until it returns.
+						VMRequest::AddCallDepth => {
+							self.call_depth += 1;
+							message = VMResponse::Empty;
+						}
 						VMRequest::BuiltinContext(traces) => {
 							self.set_builtin_context(traces);
 							message = VMResponse::Empty;
@@ -525,6 +544,18 @@ where
 								self.current.1 = FrameTrace::Dynamic(std::rc::Rc::new(
 									std::cell::RefCell::new(traces),
 								));
+							}
+							message = VMResponse::Empty;
+						}
+						VMRequest::BuiltinContextRepeated(hint, count) => {
+							if let FrameTrace::Builtin { contexts, .. } = &mut self.current.1 {
+								*contexts = (count > 0)
+									.then(|| Box::new(BuiltinContexts::Repeated(hint, count)));
+							} else {
+								self.set_builtin_context(vec![
+									crate::errors::Trace::new(None, hint);
+									count
+								]);
 							}
 							message = VMResponse::Empty;
 						}
@@ -925,6 +956,24 @@ where
 								.unwrap_or_else(|| "«none»:0".into());
 							message = VMResponse::Value(position.into());
 						}
+						VMRequest::DocComment(span, lambda) => {
+							let span = self.source.original_span(span);
+							let file = self.source.get_file(span);
+							// `getDocCommentForPos` reads attribute comments
+							// only from files; a lambda keeps its own.
+							let unread = self.source.is_hidden(span)
+								|| crate::diagnostics::is_internal_file(file.name())
+								|| (!lambda
+									&& matches!(
+										file.name(),
+										"«string»" | "«stdin»" | "<stdin>" | "[code]"
+									));
+							let offset = (span.low() - file.span.low()) as usize;
+							let doc = (!unread)
+								.then(|| crate::doc_comment::find(file.source(), offset, lambda))
+								.flatten();
+							message = VMResponse::Value(doc.map_or(Value::Null, Value::from));
+						}
 						VMRequest::GetSpanPos(span) => {
 							let span = self.source.original_span(span);
 							let file = self.source.get_file(span);
@@ -990,6 +1039,16 @@ pub async fn request_stack_pop(co: &GenCo) -> Value {
 	}
 }
 
+/// The doc comment of the lambda that starts at `span`, or with `lambda`
+/// false, of the attribute whose path starts there, as `:doc` shows it.
+pub async fn request_doc_comment(co: &GenCo, span: Span, lambda: bool) -> Option<NixString> {
+	match co.yield_(VMRequest::DocComment(span, lambda)).await {
+		VMResponse::Value(Value::String(doc)) => Some(doc),
+		VMResponse::Value(_) => None,
+		_ => unreachable!("doc comment response"),
+	}
+}
+
 /// Resolve a span through source-fragment mappings for diagnostic hints.
 pub async fn request_position(co: &GenCo, span: Span) -> NixString {
 	match co.yield_(VMRequest::Position(span)).await {
@@ -1043,6 +1102,18 @@ pub async fn force_argument_in_context(
 /// printed as CppNix's `ValuePrinter` does when a trace needs it.
 pub async fn request_builtin_context_printed(co: &GenCo, values: Vec<(&'static str, Value)>) {
 	match co.yield_(VMRequest::BuiltinContextPrinted(values)).await {
+		VMResponse::Empty => {}
+		_ => unreachable!("builtin context response"),
+	}
+}
+
+/// Set the current builtin's runtime contexts to `count` copies of one frame
+/// without a position, built only when a trace needs them.
+pub async fn request_builtin_context_repeated(co: &GenCo, hint: &'static str, count: usize) {
+	match co
+		.yield_(VMRequest::BuiltinContextRepeated(hint, count))
+		.await
+	{
 		VMResponse::Empty => {}
 		_ => unreachable!("builtin context response"),
 	}
@@ -1366,7 +1437,9 @@ pub async fn request_print(co: &GenCo, value: Value, options: PrintOptions) -> N
 	}
 }
 
-pub(crate) async fn request_span_pos(co: &GenCo, span: Span) -> Value {
+/// The `file`, `line` and `column` of a span as `unsafeGetAttrPos` returns
+/// them, or `null` for a span in an unnamed source.
+pub async fn request_span_pos(co: &GenCo, span: Span) -> Value {
 	match co.yield_(VMRequest::GetSpanPos(span)).await {
 		VMResponse::GetSpanPos(span) => span,
 		msg => panic!("noxi bug: VM responded with incorrect generator message: {msg}"),
@@ -1449,5 +1522,14 @@ pub async fn request_recursion_budget(co: &GenCo) -> usize {
 	match co.yield_(VMRequest::RecursionBudget).await {
 		VMResponse::Value(Value::Integer(n)) => n as usize,
 		_ => unreachable!("recursion budget response"),
+	}
+}
+
+/// Count one more call for the running builtin until it returns, so the
+/// calls it makes from then on fail sooner with `max-call-depth exceeded`.
+pub async fn request_add_call_depth(co: &GenCo) {
+	match co.yield_(VMRequest::AddCallDepth).await {
+		VMResponse::Empty => {}
+		_ => unreachable!("add call depth response"),
 	}
 }
