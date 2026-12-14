@@ -11,6 +11,13 @@ spec.loader.exec_module(profile)
 
 
 class CounterReportTests(unittest.TestCase):
+	def test_stat_requires_both_positive_hardware_counts(self):
+		with tempfile.TemporaryDirectory() as temp:
+			path = Path(temp) / "perf-stat.txt"
+			for value in ["", "0", "<not counted>", "<not supported>", "1234"]:
+				path.write_text(f"791;;cycles:u;1000;100.00;;\n{value};;instructions:u;1000;100.00;;\n")
+				self.assertEqual(profile.validate_perf("stat", path.parent)[0], value == "1234")
+
 	def test_missing_and_malformed_counters_never_pass(self):
 		with tempfile.TemporaryDirectory() as temp:
 			path = Path(temp) / "counters.json"

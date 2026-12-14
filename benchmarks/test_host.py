@@ -14,6 +14,15 @@ class HostTests(unittest.TestCase):
 	def policy(self):
 		return {"max_memory_full_fraction": 0.01, "max_nr_throttled_delta": 0, "expected_affinity": [0]}
 
+	def test_power_change_between_identical_endpoints_invalidates_whole_run(self):
+		policy = {**self.policy(), "require_stable_power": True}
+		start = {**self.snapshot(1), "power_policy": {"mains": {"AC": "1"}}}
+		end = {**self.snapshot(11), "power_policy": start["power_policy"]}
+		sample = {"host_resources": delta(start, end)}
+		self.assertEqual(verdict(start, end, policy, [sample])["status"], "passed")
+		sample["host_resources"]["power_after"] = {"mains": {"AC": "0"}}
+		self.assertEqual(verdict(start, end, policy, [sample])["status"], "invalid")
+
 	def test_finite_ancestor_limit_is_visible_with_unlimited_leaf(self):
 		value = delta(self.snapshot(1), self.snapshot(11))
 		self.assertEqual(value["effective_memory_high_bytes"], 100)

@@ -48,9 +48,7 @@ vu128.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
-criterion.workspace = true
 itertools.workspace = true
-mimalloc.workspace = true
 pretty_assertions = { workspace = true, features = ["unstable"] }
 rstest.workspace = true
 tempfile.workspace = true
@@ -75,10 +73,6 @@ arbitrary = ["proptest", "test-strategy"]
 #
 # This is intended as a stop-gap until we have a garbage collector
 no_leak = []
-
-[[bench]]
-name = "eval"
-harness = false
 
 [package.metadata.docs.rs]
 all-features = true

@@ -117,9 +117,36 @@ def qualification_args(nixpkgs: str, home_manager: str, output: str = "default")
 	return ["--eval", "--strict", "--json", "--expr", expression], QUALIFICATION_DRVS[index]
 
 
+PACKAGE_PATHS = {
+	"hello.drvPath": "/nix/store/gdxx5ilpli16l40mg2z9vs4b0w6wa1gf-hello-2.12.3.drv",
+	"hello.outPath": "/nix/store/xl1h9i29pgq2q5cszjhm5wpfxfbbqwyi-hello-2.12.3",
+	"stdenv.drvPath": "/nix/store/r5ssr70bc8l2hmjn56mnpbpgr9dizn40-stdenv-linux.drv",
+	"ripgrep.drvPath": "/nix/store/1hiqcb1xg6k56wnv6b5d9djgwg5dl9lh-ripgrep-15.2.0.drv",
+	"python3.drvPath": "/nix/store/a477qxskr7lac8a9ya5wdxd4263ldp4z-python3-3.14.7.drv",
+	"git.outPath": "/nix/store/msr1v91ybfw6j12rs5mfl8ghb2rqsnsr-git-2.55.0",
+}
+
+
+@functools.cache
+def locked_nixpkgs() -> str:
+	lock = json.loads((Path(__file__).resolve().parent.parent / "flake.lock").read_text())
+	name = lock["nodes"][lock["root"]]["inputs"]["nixpkgs"]
+	locked = lock["nodes"][name]["locked"]
+	# Fetch the exact locked input, without copying the workspace's target tree.
+	expression = f'(builtins.fetchTree (builtins.fromJSON {json.dumps(json.dumps(locked))})).outPath'
+	return subprocess.run(["nix", "eval", "--raw", "--impure", "--expr", expression], check=True,
+		stdout=subprocess.PIPE, timeout=600).stdout.decode()
+
+
+def package_paths() -> tuple[str, list[str]]:
+	prefix = f'let pkgs = import {locked_nixpkgs()} {{ system = "x86_64-linux"; }}; in '
+	return prefix + "[ " + " ".join("pkgs." + attr for attr in PACKAGE_PATHS) + " ]", list(PACKAGE_PATHS.values())
+
+
 def evaluation(case: str, size: int) -> tuple[str, object]:
-	attrs = " ".join(f"a{i:06d} = {i};" for i in range(size))
-	if case in {"EVAL-01", "START-03"}:
+	if case in {"EVAL-02", "EVAL-03"}:
+		attrs = " ".join(f"a{i:06d} = {i};" for i in range(size))
+	if case == "START-03":
 		return '{ answer = 42; nested = [ 1 2 3 ]; }', {"answer": 42, "nested": [1, 2, 3]}
 	if case == "EVAL-02":
 		return f'let a = {{ {attrs} }}; in {{ count = builtins.length (builtins.attrNames a); last = a.a{size - 1:06d}; }}', {"count": size, "last": size - 1}
@@ -202,7 +229,7 @@ class Operation:
 # Unsupported dimensions remain listed in each fixture's metadata.
 ADAPTERS = {
 	"START-01", "START-03", "START-04",
-	"EVAL-01", "EVAL-02", "EVAL-03", "EVAL-04", "EVAL-05", "EVAL-06", "EVAL-08",
+	"EVAL-02", "EVAL-03", "EVAL-04", "EVAL-05", "EVAL-06", "EVAL-07", "EVAL-08",
 	"FETCH-01", "PLAN-01", "DAG-01",
 	"CACHE-01", "CACHE-02", "CACHE-03", "CACHE-06", "CACHE-08", "CACHE-10",
 	"NAR-01", "NAR-02", "NAR-03", "NAR-04", "NAR-05",
@@ -329,6 +356,11 @@ class Fixtures:
 		root = state / "store"
 		if case == "START-01":
 			return Operation("nix-store", ["--version"], env, self.root, "version")
+		if case == "EVAL-07":
+			expr, expected = package_paths()
+			self.metadata["nixpkgs"] = locked_nixpkgs()
+			self.metadata["expression_sha256"] = hashlib.sha256(expr.encode()).hexdigest()
+			return Operation("nix-instantiate", ["--eval", "--strict", "--json", "--expr", expr], env, self.root, "json", expected)
 		if case == "EVAL-08":
 			nixpkgs, home_manager = qualification_inputs()
 			self.metadata["qualification_inputs"] = {"nixpkgs": nixpkgs, "home-manager": home_manager}

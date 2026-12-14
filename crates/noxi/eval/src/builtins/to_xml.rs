@@ -129,7 +129,7 @@ fn value_variant_to_xml<W: Write>(w: &mut XmlEmitter<W>, value: &Value) -> Resul
 
 					w.write_open_tag("attrspat", &attrs)?;
 					for arg in formals.arguments.iter() {
-						w.write_self_closing_tag("attr", &[("name", &arg.0.to_str_lossy())])?;
+						w.write_self_closing_tag("attr", &[("name", &arg.name.to_str_lossy())])?;
 					}
 
 					w.write_closing_tag("attrspat")?;

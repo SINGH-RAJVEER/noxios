@@ -174,6 +174,12 @@ pub struct Scope {
 
 	/// Current size of the `with`-stack at runtime.
 	with_stack_size: usize,
+
+	/// Number of uninitialised locals at each scope depth. Locals are
+	/// ordered by non-decreasing depth, so every uninitialised local
+	/// shallower than a given local sits below it on the stack, which
+	/// lets [Scope::stack_index] avoid scanning all locals.
+	uninitialised_by_depth: Vec<usize>,
 }
 
 impl Index<LocalIdx> for Scope {
@@ -244,6 +250,9 @@ impl Scope {
 
 	pub fn declare_phantom(&mut self, span: codemap::Span, initialised: bool) -> LocalIdx {
 		let idx = self.locals.len();
+		if !initialised {
+			self.count_uninitialised(self.scope_depth);
+		}
 		self.locals.push(Local {
 			initialised,
 			span: Some(span),
@@ -267,6 +276,7 @@ impl Scope {
 		span: codemap::Span,
 	) -> (LocalIdx, Option<LocalIdx>) {
 		let idx = LocalIdx(self.locals.len());
+		self.count_uninitialised(self.scope_depth);
 		self.locals.push(Local {
 			name: LocalName::Ident(name.clone()),
 			span: Some(span),
@@ -311,7 +321,22 @@ impl Scope {
 
 	/// Mark local as initialised after compiling its expression.
 	pub fn mark_initialised(&mut self, idx: LocalIdx) {
-		self.locals[idx.0].initialised = true;
+		let local = &mut self.locals[idx.0];
+		if !local.initialised {
+			local.initialised = true;
+			self.uninitialised_by_depth[local.depth] -= 1;
+		}
+	}
+
+	fn count_uninitialised(&mut self, depth: usize) {
+		debug_assert!(
+			self.locals.last().is_none_or(|l| l.depth <= depth),
+			"locals must be declared in non-decreasing depth order"
+		);
+		if self.uninitialised_by_depth.len() <= depth {
+			self.uninitialised_by_depth.resize(depth + 1, 0);
+		}
+		self.uninitialised_by_depth[depth] += 1;
 	}
 
 	pub fn mark_used(&mut self, idx: LocalIdx) {
@@ -333,10 +358,15 @@ impl Scope {
 	/// accounting for uninitialised variables at scopes below this
 	/// one.
 	pub fn stack_index(&self, idx: LocalIdx) -> StackIdx {
-		let uninitialised_count = self.locals[..(idx.0)]
-			.iter()
-			.filter(|l| !l.initialised && self[idx].depth > l.depth)
-			.count();
+		let depth = self[idx].depth.min(self.uninitialised_by_depth.len());
+		let uninitialised_count: usize = self.uninitialised_by_depth[..depth].iter().sum();
+		debug_assert_eq!(
+			uninitialised_count,
+			self.locals[..(idx.0)]
+				.iter()
+				.filter(|l| !l.initialised && self[idx].depth > l.depth)
+				.count()
+		);
 
 		StackIdx(idx.0 - uninitialised_count)
 	}
@@ -380,6 +410,8 @@ impl Scope {
 				// initialised
 				if local.initialised {
 					pops += 1;
+				} else {
+					self.uninitialised_by_depth[local.depth] -= 1;
 				}
 
 				// analyse whether the local was accessed during its

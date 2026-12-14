@@ -1,5 +1,82 @@
 # Performance architecture and optimization plan
 
+## Lowering costs after PGO, 2026-12-15
+
+Two lowering changes, each measured on a PGO build with one `eval-profile.py --mode stat` run and passing oracles. The baseline is the PGO build after the rebase onto `f7274181`. Cycle counts vary by about 1% between runs; instruction counts are stable.
+
+| Workload | PGO baseline | Constant-time stack indices | Strict operands in the frame | Total change |
+| --- | --- | --- | --- | --- |
+| EVAL-08 instructions | 93.47 G | 93.40 G | 89.17 G | -4.6% |
+| EVAL-08 cycles | 50.40 G | 51.05 G | 48.65 G | -3.5% |
+| EVAL-PKG-PATHS instructions | 5.56 G | 5.28 G | 5.12 G | -7.9% |
+| EVAL-PKG-PATHS cycles | 2.79 G | 2.68 G | 2.64 G | -5.4% |
+
+`Scope::stack_index` scanned every earlier local on each call, so lowering a binding block was quadratic in its size, and the scan was about 80% of `bind_values`' self time on Nixpkgs files. The scope now counts uninitialised locals per depth. Locals are declared in non-decreasing depth order, so every shallower uninitialised local lies below a given one and the count is a sum over depths. Debug builds still check each result against the scan.
+
+Operators, `?`, conditionals and assertions in strict positions, such as an operand or a condition, were each wrapped in a thunk that the next instruction forced. The VM already entered such a thunk without allocating it, but still copied its captures and pushed a frame. On EVAL-08 that happened 11.2 million times; `compile_forced` now emits these expressions in the enclosing frame, leaving 4.7 million, and opcodes fell from 226.7 to 213.7 million. Three kinds keep their thunk. A selection carries the selected path for the error trace in its lambda. A `with` would leave the namespace on the VM's with-stack while code runs, which the VM does not expect. A `let` declares locals, and an operand can sit above stack values the scope does not track, such as the left operand of a binary operator, so its locals would get wrong stack indices; the first version, which inlined `let`, failed two upstream fixtures that way.
+
+Both builds matched all 10,210 generated language cases, the 582 evaluator tests and the upstream language fixtures.
+
+Of the lambdas lowered on EVAL-08, 52% of thunk bodies and 82% of function bodies never run; on EVAL-PKG-PATHS, which runs EVAL-07's expression, 81% and 54%. These are counts of lambdas, not of lowering work: a body that never runs need not be of average size, and lazy lowering would also skip every body nested in it. Weighted by count and by the pre-PGO lowering shares, lazy lowering would save roughly 3% on EVAL-08 and 10% on EVAL-07, less the free-variable analysis it still needs; measuring the bytes of the outermost bodies that never run would bound it properly. At the end of EVAL-08, 1.51 GB of requested memory is live, against a 1.53 GB peak: 7.9 million 40-byte thunks (316 MB), about 0.9 million 176-byte lambdas (160 MB) with their code, constant and span vectors, and 3.7 million two-value capture arrays (118 MB). The run freed 10.09 GB of its 11.04 GB of requests, but the live set only grows, ending at 98% of its peak. Peak RSS is therefore the size of what the evaluation retains: fewer short-lived allocations will not lower it, and only smaller retained objects will.
+
+## Profile-guided release builds, 2026-12-14
+
+Release executables are now built with LLVM profile-guided optimization, in the package (`nix/package.nix`) and through `just pgo-build`, which `eval-perf` and `bench-build` run. Instrumented `noxi`, `nix` and `nix-instantiate` evaluate [`pgo-train.nix`](../benchmarks/pgo-train.nix), and the merged profile drives inlining and code layout in the release build. The [benchmark guide](../benchmarks/README.md#profile-guided-release-builds) describes the build and its pitfalls.
+
+Single `eval-profile.py --mode stat` runs on AC power counted user instructions and cycles with passing oracles:
+
+| Workload | Without PGO | With PGO | Change |
+| --- | --- | --- | --- |
+| EVAL-08 instructions | 113.62 G | 93.53 G | -17.7% |
+| EVAL-08 cycles | 58.27 G | 51.07 G | -12.4% |
+| EVAL-PKG-PATHS instructions | 6.73 G | 5.56 G | -17.4% |
+| EVAL-PKG-PATHS cycles | 3.55 G | 2.82 G | -20.6% |
+| Held-out workload instructions | 96.55 G | 79.56 G | -17.6% |
+
+The held-out and correctness rows used earlier PGO builds of the same source: the first, which built and trained `nix-instantiate` alone, and a three-package build trained through `nix-instantiate`, both within 0.2% of the final EVAL-08 count. The held-out workload is a Plasma desktop system with Docker, NetworkManager and PipeWire, plus GIMP, Emacs and Inkscape. Neither the training set nor the gate evaluates it, so its matching reduction shows that the profile is not fitted to the gate. Its expression is not in the repository; repeat the check with any comparable workload when changing `pgo-train.nix`. CppNix took 37.69 G instructions on it.
+
+All 10,210 generated language cases matched CppNix byte for byte with the first PGO `nix-instantiate`. All 946 runs of the upstream language fixtures with the second, plain and with `--json`, matched the non-PGO binary of the same source, apart from the executable path in one usage hint.
+
+Two build mistakes left half the gain on the table, and both failed silently. A profile trained only through `noxi eval` reduced `nix-instantiate`'s EVAL-08 count to just 105.05 G, because each executable instantiates the generic evaluator under its own symbols. Cargo also does not rebuild when only the profile's contents change, so `just pgo-build` names the profile by its digest.
+
+A five-pair exploratory run compared the PGO build with the non-PGO build of the same source and CppNix 2.35.2. The host check failed, because a concurrent session compiled Rust outside the heavy-job lock and raised `memory.high` events in ancestor cgroups. The ratios are indicative only.
+
+| Workload | CppNix | Without PGO | With PGO | PGO speedup over non-PGO [95% CI] | CppNix / PGO time |
+| --- | --- | --- | --- | --- | --- |
+| EVAL-07 | 0.264 s · 166 MiB | 0.674 s · 198 MiB | 0.624 s · 195 MiB | 1.081 [1.051, 1.121] | 0.426 |
+| EVAL-08 | 3.462 s · 996 MiB | 11.787 s · 1,682 MiB | 10.636 s · 1,680 MiB | 1.168 [1.092, 1.301] | 0.317 |
+
+After rebasing onto `f7274181`, the PGO build counted 93.47 G and 5.56 G and again matched all 10,210 generated cases.
+
+Upgrading rnix from 0.14.0 to 0.15.1, which stops collecting each path lookahead into a `String`, was tried on top of PGO and rejected: EVAL-08 changed by -0.35% and EVAL-PKG-PATHS by +0.48% in two runs each. The 2026-11-23 estimate for that change predates PGO and was measured with LTO off.
+
+PGO does not change peak RSS. After it, Noxi still executes 2.28 times CppNix's instructions on EVAL-08 and 2.15 times on packages, and uses 1.69 and 1.18 times its peak RSS.
+
+### Where the remaining time goes
+
+Before PGO, a frame-pointer profile of EVAL-08 (`-Cforce-frame-pointers=yes`, `perf record --call-graph fp`) attributed 16.3% of cycles to imports: 9.2% to lowering into bytecode and 6.0% to rnix parsing. `derivationStrict` took 5.0%. The rest is the bytecode loop: `execute_bytecode` was 22.4% self, `populate_upvalues` 7.1% and frame transitions (`take_direct_frame`, `begin_force`, `finish_force`) about 6%. On EVAL-PKG-PATHS, imports took 33.3%: lowering 19.7% and parsing 12.0%.
+
+An `eval-diagnostics` build counted 226.7 million opcodes, 165.0 million frame transitions and 16.8 million thunk allocations on EVAL-08. CppNix's `NIX_SHOW_STATS` reports 12.6 million thunks, 8.1 million function calls and 9.7 million environments for the same evaluation, so thunk creation is no longer three times CppNix's, as it was in October. Noxi spends about 500 instructions per opcode. CppNix runs at 2.18 instructions per cycle and Noxi at 1.96, so instruction count, not memory stalls, dominates the time gap. CppNix's task clock (9.3 s) exceeds its elapsed time (7.0 s) because its collector marks in parallel threads.
+
+The next candidates, in order: lowering function and thunk bodies on first use, which needs an eager resolution pass to keep compile errors eager and must not keep larger syntax trees alive than the bytecode it saves; a faster tokenizer and parser; and environment-shared captures in place of per-thunk capture arrays.
+
+## Cold evaluator comparison
+
+On 2026-12-14, five shuffled blocks per workload compared the release evaluator at `f4bdead9`, the changed release evaluator and CppNix 2.35.2 on a Ryzen AI 9 HX 370 running on battery. Run `devenv shell -- just eval-perf 5 --baseline-bin target/benchmarks/baseline/bin` after [preserving the baseline](../benchmarks/README.md#preserving-a-baseline). All 36 commands including preflights returned the ten expected paths across the two workloads with identical output and empty stderr. Each process had a fresh home and used the dummy store. The OS page cache was uncontrolled. Affinity, pressure, memory events and throttling passed the declared checks. The runner gained a power policy check after this run.
+
+| Workload | CppNix median | Original Noxi median | Changed Noxi median | Original / changed paired time ratio and 95% interval |
+| --- | ---: | ---: | ---: | ---: |
+| Six Nixpkgs paths | 0.585 s · 164.5 MiB | 1.644 s · 225.8 MiB | 1.648 s · 193.5 MiB | 1.025 [0.985, 1.068] |
+| Four NixOS and Home Manager paths | 6.854 s · 991.2 MiB | 27.716 s · 1,872.4 MiB | 26.259 s · 1,685.4 MiB | 1.051 [1.036, 1.064] |
+
+Memory is per-process peak RSS. The package timing interval includes parity. Both Noxi workloads used less memory than before. CppNix remained faster and used less memory on each. These five-pair results are exploratory. The [30-pair gate](../benchmarks/README.md#evaluator-comparison) remains open.
+
+The compiler stores parameter names, defaults and positions together. The VM borrows the argument set for each parameter lookup. Mapped elements share the function and keyed maps evaluate both calls within one lazy computation. Strict applications run directly in their caller while arguments remain lazy. Source spans use the same 32-bit offsets as the chunk's checked instruction positions.
+
+The change passed 565 default evaluator tests and 573 with all features. All 466 active upstream language fixtures and 10,210 generated cases matched the reference. Sixteen additional strict evaluations with full traces matched the previous Noxi binary. Two existing diagnostic differences remain. For `({ z, a }: 0) { extra = 3; }`, Noxi reports missing `a` first and CppNix reports `z`. For `let f = x: throw "first"; in if f 1 2 then false else true`, Noxi omits the branch condition from the trace.
+
+Separate `perf stat` runs with verified outputs counted 7.00, 6.72 and 2.58 billion user instructions for original Noxi, changed Noxi and CppNix on packages. The corresponding system counts were 121.70, 113.57 and 41.01 billion. These single profiles measure execution work only. The remaining gap warrants measuring how much bytecode and how many captures can be avoided when a large imported package set has few demanded outputs.
+
 ## Opt-in evaluator diagnostics, 2026-11-13
 
 The evaluator's `eval-diagnostics` Cargo feature records executed opcodes and adjacent opcode pairs, frame scheduling and entry events, thunk construction and first/cached forcing, capture-length histograms, instrumented constructor allocation events and runtime layouts. It is absent from default builds. Build the command with `--features noxi-eval/eval-diagnostics` and set `NOXI_EVAL_DIAGNOSTICS` to a JSON output path. Snapshots accumulate on the evaluation thread across VM instances until `noxi_eval::perf_counters::reset()`; each completed evaluation atomically writes the cumulative snapshot. Separate threads and processes require separate output paths. The counters intentionally alter execution cost and must not be enabled in production timing comparisons.
@@ -18,7 +95,7 @@ User-only DWARF sampling requires `--user-callchains` in addition to `cycles:u` 
 
 The first ten-block final lane was interrupted after memory pressure exceeded its declared host-validity threshold. Its completed and partial samples remain under `target/eval-20261113/final-eval08-10/` with `INVALID-HOST.json` and are excluded from performance qualification. An ancestor agent slice applies `memory.high` even though the leaf cgroup is uncapped. Inspecting only the leaf misses this limit. Clean pages from owned build artifacts can be advised out without modifying files or global host settings; final comparisons require a fresh quiet lane, with ancestor pressure and limits recorded, rather than selecting fast pairs from the interrupted run.
 
-Status: evaluator hotspot measurements updated 2026-11-12; representative qualification measurements below remain separately dated; the current-main diagnosis and the evaluator cost reductions below are exploratory five-pair runs. The [runner](../benchmarks/README.md) supports 39 subsets of the 154 catalog scenarios. O06 bounds immutable source capture with an 8 MiB spool threshold; O09 indexes dependency edges while retaining serial realization and ready ordering. EVAL-08 now covers the qualification NixOS and Home Manager derivation paths. The remaining hypotheses and unimplemented parts of those hypotheses remain proposed work. The [benchmark specification](performance-benchmarks.md), [scenario catalog](../benchmarks/catalog.tsv), and [CppNix research](performance-research.md) define the evidence required before advertising an optimization.
+Status: evaluator hotspot measurements updated 2026-11-12; representative qualification measurements below remain separately dated; the current-main diagnosis and the evaluator cost reductions below are exploratory five-pair runs. The [runner](../benchmarks/README.md) supports 39 subsets of the 153 catalog scenarios. O06 bounds immutable source capture with an 8 MiB spool threshold; O09 indexes dependency edges while retaining serial realization and ready ordering. EVAL-08 now covers the qualification NixOS and Home Manager derivation paths. The remaining hypotheses and unimplemented parts of those hypotheses remain proposed work. The [benchmark specification](performance-benchmarks.md), [scenario catalog](../benchmarks/catalog.tsv), and [CppNix research](performance-research.md) define the evidence required before advertising an optimization.
 
 ## Evaluator attribute and context costs, 2026-11-12
 
@@ -333,7 +410,7 @@ The first reference remains CppNix 2.35.2 at `2c73b59da29606068c0c98db015dd3a669
 | Substitution | [BinaryCache](../crates/noxi-store/src/binary_cache.rs) already reuses an HTTP agent and streams NAR decompression. Its closure substitution visits references recursively and serially; [query_missing](../crates/noxi-build/src/missing.rs) independently queries cache metadata. | Share metadata and in-flight requests between planning and realization. Target serial dependency discovery, duplicated requests, and bounded overlap; do not claim existing NAR streaming as new. |
 | Store metadata | [LocalStore](../crates/noxi-store/src/local.rs) uses a mutex around one SQLite connection. `register_valid_paths` already batches a transaction and uses prepared statements; [database opening](../crates/noxi-store/src/db.rs) already supports WAL. [Store::compute_closure](../crates/noxi-store/src/api.rs) queries one path at a time. | Measure query counts, lock waits, and transaction sizes before adding reader pools, bulk closure queries, or a metadata cache. WAL and transactions are existing behavior. |
 | Daemon | [server](../crates/noxi-daemon/src/server.rs) forks per client and opens its store in the child. The [client](../crates/noxi-daemon/src/client.rs) already retains one connection. | Shared scheduling across clients would require a coordinator and isolated workers, not a mechanical conversion to async functions. Cross-engine protocol pairings remain required. |
-| Measurements | [Criterion evaluation benches](../crates/noxi/eval/benches/eval.rs), the differential evaluator, reference command tests, and VM qualification already exist. | Reuse their fixtures and oracles. Criterion currently discards evaluation results, and the small/large merge expression lacks a semicolon after `c = 3`; check validity and forced results before treating these benches as evidence. This plan does not repair them. |
+| Measurements | [Paired package and system evaluation](../benchmarks/README.md), the differential evaluator, reference command tests, and VM qualification already exist. | Reuse their fixtures and oracles. Criterion currently discards evaluation results, and the small/large merge expression lacks a semicolon after `c = 3`; check validity and forced results before treating these benches as evidence. This plan does not repair them. |
 
 CppNix already has lazy evaluation, a persistent flake evaluation cache, shared HTTP transfer machinery, parallel substitutions, a goal scheduler, SQLite WAL, transaction batching, and NAR streaming. The [research appendix](performance-research.md) links the pinned implementation. Rust, async I/O, content addressing, and parallelism do not establish a performance advantage by themselves.
 
@@ -452,7 +529,7 @@ Performance measurement starts during the MVP. Removing unnecessary work can hap
 
 ## First implementation tasks
 
-- Build the paired runner and promote ten baseline scenarios: START-01, EVAL-01, EVAL-04, PLAN-01, CACHE-01, CACHE-04, NAR-01, DB-01, DAG-01, and RPC-01. A capability blocker stays explicit until implemented; select feasible offline cases first.
+- Build the paired runner and promote ten baseline scenarios: START-01, EVAL-07, EVAL-08, PLAN-01, CACHE-01, CACHE-04, NAR-01, DB-01, DAG-01, and RPC-01. A capability blocker stays explicit until implemented; select feasible offline cases first.
 - Capture current graph visit counts, metadata requests, staged/import bytes, SQLite lock/commit time, and process-tree memory. Separate profiling runs from headline timings.
 - Replace waiting-map scans with indexed graph edges, preserving serial execution initially. This isolates O09 from O10.
 - Share operation-local narinfo and derivation metadata between query-missing and realization without changing TTL or cross-user policy. Compare O08/O11/O12 independently before persistent caching.
@@ -787,7 +864,7 @@ String reclamation is now the default. Setting `NOXI_RECLAIM_STRINGS=0` restores
 | EVAL-08 | 150.460 billion instructions / 2,568 MiB | 150.263 billion / 2,307 MiB |
 | EVAL-PKG-PATHS | 8.198 billion / 307 MiB | 8.200 billion / 304 MiB |
 
-The benchmark `--reclaim-strings` options now repeat the default for builds that include this change. Comparisons against such a build pass no reclamation option to either role.
+The former `--reclaim-strings` options were retired once reclamation became the default. Comparisons against such a build pass no reclamation option to either role.
 
 The `eval-allocation-diagnostics` report now also lists live requested bytes by allocation size. Sizes up to 1 KiB have exact bins and larger sizes have power-of-two bins. The `peak_snapshot_bins` field copies the bins whenever live bytes pass the previous copy by 4 MiB, so it is within 4 MiB of the peak; `final_live_bins` is taken at command return. At the peak of the base EVAL-08 run with reclamation, 2,118 MiB were requested and live. The largest bins were 64 bytes (9.6 million thunk cells, 586 MiB), 240 bytes (1.02 million `Lambda` allocations, 233 MiB), 32 bytes (5.8 million, mostly closures and two-value capture arrays, 178 MiB) and 72 bytes (1.4 million, 98 MiB). Blocks of at least 128 KiB held another 410 MiB.
 

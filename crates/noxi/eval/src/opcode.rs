@@ -260,6 +260,10 @@ pub enum Op {
 	/// End the innermost error context.
 	PopContext,
 
+	/// Select a validated pattern argument by its index in the function's
+	/// sorted formals, leaving AttrNotFound for an omitted optional argument.
+	GetFormal,
+
 	/// Sentinel value to signal invalid bytecode. This MUST always be the last
 	/// value in the enum. Do not move it!
 	Invalid,
@@ -302,6 +306,7 @@ impl Op {
 			| Op::Interpolate
 			| Op::InterpolatePath
 			| Op::GetLocal
+			| Op::GetFormal
 			| Op::CloseScope
 			| Op::GetUpvalue
 			| Op::Finalise => OpArg::Uvarint,

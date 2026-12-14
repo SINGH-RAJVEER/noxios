@@ -820,11 +820,11 @@ mod pure_builtins {
 			return Ok(Value::attrs(NixAttrs::empty()));
 		};
 		Ok(Value::attrs(NixAttrs::from_iter_with_pos(
-			formals.arguments.iter().map(|(k, v)| {
+			formals.arguments.iter().map(|arg| {
 				(
-					k.clone(),
-					Value::Bool(*v),
-					formals.argument_spans.get(k).copied(),
+					arg.name.clone(),
+					Value::Bool(arg.has_default),
+					Some(arg.span),
 				)
 			}),
 		)))
@@ -1042,16 +1042,13 @@ mod pure_builtins {
 		let mut out = Vec::new();
 		out.try_reserve_exact(count)
 			.map_err(|_| ErrorKind::EvalError("out of memory".into()))?;
-		let lambda = Thunk::suspended_call_lambda(match &generator {
+		let position = match &generator {
 			Value::Closure(c) => c.lambda().span.unwrap_or(span),
 			_ => span,
-		});
+		};
+		let lambda = Thunk::map_lambda(generator, position);
 		for i in 0..len {
-			let val = Value::Thunk(Thunk::new_suspended_call_with_lambda(
-				generator.clone(),
-				i.into(),
-				lambda.clone(),
-			));
+			let val = Value::Thunk(Thunk::mapped_value(lambda.clone(), i.into()));
 			out.push(val);
 		}
 
@@ -1759,14 +1756,9 @@ mod pure_builtins {
 				(f, position)
 			}
 		};
-		let lambda = Thunk::suspended_call_lambda(position);
+		let lambda = Thunk::map_lambda(f, position);
 		for val in list {
-			let result = Value::Thunk(Thunk::new_suspended_call_with_lambda(
-				f.clone(),
-				val,
-				lambda.clone(),
-			));
-			out.push(result)
+			out.push(Value::Thunk(Thunk::mapped_value(lambda.clone(), val)));
 		}
 
 		Ok(Value::List(out.into()))
@@ -1780,17 +1772,12 @@ mod pure_builtins {
 	) -> Result<Value, ErrorKind> {
 		let attrs = attrs.to_attrs()?;
 		// mapAttrs makes this call without a source position.
-		let lambda = Thunk::suspended_call_lambda_at(span, false, true);
+		let lambda = Thunk::map_attrs_lambda(f, span, false);
 		Ok(Value::attrs(attrs.map_values(|key, value| {
-			let result = Value::Thunk(Thunk::new_suspended_call_with_lambda(
-				f.clone(),
+			Value::Thunk(Thunk::mapped_attr(
+				lambda.clone(),
 				key.clone().into(),
-				lambda.clone(),
-			));
-			Value::Thunk(Thunk::new_suspended_call_with_lambda(
-				result,
 				value.clone(),
-				lambda.clone(),
 			))
 		})))
 	}
@@ -2456,23 +2443,16 @@ mod pure_builtins {
 		let span = generators::request_span(&co).await;
 
 		// apply the function to each element
-		let lambda = Thunk::suspended_call_lambda_at(
-			match &f {
-				Value::Closure(c) => c.lambda().span.unwrap_or(span),
-				_ => span,
-			},
-			true,
-			false,
-		);
+		let position = match &f {
+			Value::Closure(c) => c.lambda().span.unwrap_or(span),
+			_ => span,
+		};
+		let lambda = Thunk::map_attrs_lambda(f, position, true);
 		let attrs = merged.into_iter().map(|(key, vals)| {
-			let val = Value::Thunk(Thunk::new_suspended_call_with_lambda(
-				Value::Thunk(Thunk::new_suspended_call_with_lambda(
-					f.clone(),
-					key.clone().into(),
-					lambda.clone(),
-				)),
-				Value::List(NixList::construct(vals.len(), vals)),
+			let val = Value::Thunk(Thunk::mapped_attr(
 				lambda.clone(),
+				key.clone().into(),
+				Value::List(NixList::construct(vals.len(), vals)),
 			));
 			(key, val)
 		});

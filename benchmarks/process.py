@@ -149,7 +149,7 @@ def run_process(launcher: Path, argv: list[str], env: dict[str, str], cwd: Path,
 								os.killpg(child.pid, signal.SIGKILL)
 							except ProcessLookupError:
 								pass
-					pid, status, usage = os.wait4(child.pid, 0)
+					pid, status, _ = os.wait4(child.pid, 0)
 				finally:
 					os.close(pid_fd)
 				finished_ns = time.monotonic_ns()
@@ -161,14 +161,14 @@ def run_process(launcher: Path, argv: list[str], env: dict[str, str], cwd: Path,
 		for key in resources:
 			if key.startswith("memory_stat_"):
 				resources[key] -= before[key]
-		resources["launcher_wait4_max_process_rss_bytes"] = usage.ru_maxrss * 1024
 		if target_metrics.exists():
 			metrics = json.loads(target_metrics.read_text())
+			if started_ns is None or not started_ns < metrics["finished_ns"] <= finished_ns:
+				raise RuntimeError("invalid target timing interval")
+			finished_ns = metrics["finished_ns"]
 			resources["target_wait4_max_process_rss_bytes"] = metrics["max_rss_bytes"]
 			resources["target_wait4_cpu_user_s"] = metrics["cpu_user_s"]
 			resources["target_wait4_cpu_system_s"] = metrics["cpu_system_s"]
-		resources["wait4_cpu_user_s"] = usage.ru_utime
-		resources["wait4_cpu_system_s"] = usage.ru_stime
 		remaining = group.populated()
 		return {
 			"target_host_resources": target_host, "argv": argv, "exit_code": child.returncode, "timed_out": timed_out,

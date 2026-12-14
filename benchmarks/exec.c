@@ -59,12 +59,19 @@ int main(int argc, char **argv)
 				perror("reap benchmark target");
 				return 125;
 			}
+			// Stop at target completion, before writing metrics or waking the collector.
+			struct timespec finished;
+			if (clock_gettime(CLOCK_MONOTONIC, &finished) != 0) {
+				perror("read benchmark clock");
+				return 125;
+			}
 			FILE *metrics = fopen(argv[3], "w");
 			if (!metrics) {
 				perror("write target resource metrics");
 				return 125;
 			}
-			fprintf(metrics, "{\"max_rss_bytes\":%ld,\"cpu_user_s\":%.6f,\"cpu_system_s\":%.6f}\n",
+			fprintf(metrics, "{\"finished_ns\":%" PRIu64 ",\"max_rss_bytes\":%ld,\"cpu_user_s\":%.6f,\"cpu_system_s\":%.6f}\n",
+				(uint64_t)finished.tv_sec * 1000000000 + (uint64_t)finished.tv_nsec,
 				usage.ru_maxrss * 1024,
 				usage.ru_utime.tv_sec + usage.ru_utime.tv_usec / 1e6,
 				usage.ru_stime.tv_sec + usage.ru_stime.tv_usec / 1e6);

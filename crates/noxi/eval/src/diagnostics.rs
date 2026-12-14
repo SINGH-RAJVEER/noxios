@@ -682,8 +682,8 @@ fn kind_message(error: &Error) -> (String, Option<Span>, Vec<String>) {
 				.map(|formals| {
 					formals
 						.arguments
-						.keys()
-						.map(|name| name.to_str_lossy().into_owned())
+						.iter()
+						.map(|arg| arg.name.to_str_lossy().into_owned())
 						.collect::<Vec<_>>()
 				})
 				.unwrap_or_default();

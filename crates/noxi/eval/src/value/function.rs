@@ -1,5 +1,5 @@
 //! This module implements the runtime representation of functions.
-use std::{collections::BTreeMap, hash::Hash, rc::Rc};
+use std::rc::Rc;
 
 use codemap::Span;
 
@@ -8,13 +8,16 @@ use crate::{chunk::Chunk, upvalues::Upvalues};
 use super::NixString;
 
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) struct Formals {
-	/// Map from argument name, to whether that argument is required
-	pub(crate) arguments: BTreeMap<NixString, bool>,
+pub(crate) struct Formal {
+	pub(crate) name: NixString,
+	pub(crate) has_default: bool,
+	pub(crate) span: Span,
+}
 
-	/// The span of each argument's name, which `builtins.functionArgs`
-	/// gives its attributes as positions.
-	pub(crate) argument_spans: BTreeMap<NixString, Span>,
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Formals {
+	/// Kept in lexical order for validation, functionArgs and XML.
+	pub(crate) arguments: Box<[Formal]>,
 
 	/// Do the formals of this function accept extra arguments
 	pub(crate) ellipsis: bool,
@@ -25,20 +28,6 @@ pub(crate) struct Formals {
 	/// Optionally tracks a name for all function arguments (args@ style).
 	/// Used by toXML.
 	pub(crate) name: Option<String>,
-}
-
-impl Formals {
-	/// Returns true if the given arg is a valid argument to these formals.
-	///
-	/// This is true if it is either listed in the list of arguments, or the formals have an
-	/// ellipsis
-	pub(crate) fn contains<Q>(&self, arg: &Q) -> bool
-	where
-		Q: ?Sized + Hash + Ord + Eq,
-		NixString: std::borrow::Borrow<Q>,
-	{
-		self.ellipsis || self.arguments.contains_key(arg)
-	}
 }
 
 /// The opcodes for a thunk or closure, plus the number of

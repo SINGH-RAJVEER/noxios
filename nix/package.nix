@@ -9,7 +9,10 @@
 let
 	lib = pkgs.lib;
 	rustPkgs = pkgs.extend (import rust-overlay);
-	toolchain = rustPkgs.rust-bin.selectLatestNightlyWith (t: t.minimal);
+	# llvm-profdata merges the profile-guided optimization counters.
+	toolchain = rustPkgs.rust-bin.selectLatestNightlyWith (t: t.minimal.override {
+		extensions = [ "llvm-tools-preview" ];
+	});
 	rustPlatform = pkgs.makeRustPlatform {
 		cargo = toolchain;
 		rustc = toolchain;
@@ -40,16 +43,55 @@ let
 		configureFlags = old.configureFlags ++ [ "--without-openssl" ];
 		doCheck = false;
 	});
+	version = (builtins.fromTOML (builtins.readFile ../crates/noxi-cli/Cargo.toml)).package.version;
+	src = lib.fileset.toSource {
+		root = ../.;
+		fileset = lib.fileset.unions [ ../.cargo ../Cargo.lock ../Cargo.toml ../crates ];
+	};
+	nativeBuildInputs = [ pkgs.pkg-config ];
+	buildInputs = [ pkgs.xz pkgs.zstd pkgs.sqlite libarchive pkgs.brotli ];
+	# Profile-guided optimization: an instrumented evaluator runs the training
+	# workload of `just pgo-build`, and the release build uses its profile.
+	pgoTraining = lib.fileset.toSource {
+		root = ../.;
+		fileset = lib.fileset.unions [ ../benchmarks/pgo-profile.sh ../benchmarks/pgo-train.nix ];
+	};
+	pgoProfile = rustPlatform.buildRustPackage {
+		pname = "noxi-pgo-profile";
+		inherit version src nativeBuildInputs buildInputs;
+		cargoLock.lockFile = ../Cargo.lock;
+		# The same packages as the release build, so the same crate hashes,
+		# and only the evaluating executables pgo-profile.sh trains.
+		cargoBuildFlags = flags ++ lib.concatMap (bin: [ "--bin" bin ])
+			([ "noxi" ] ++ lib.optionals replacement [ "nix" "nix-instantiate" ]);
+		env.RUSTFLAGS = "-Cprofile-generate=/build/pgo-raw";
+		doCheck = false;
+		installPhase = ''
+			runHook preInstall
+			mkdir -p "$out"
+			# Installed systems rebuild this package against newer Nixpkgs. A
+			# training run that no longer evaluates leaves no profile, and the
+			# release build then goes without one instead of failing.
+			bash ${pgoTraining}/benchmarks/pgo-profile.sh "$(dirname "$(find target -path '*/release/noxi' -type f | head -n1)")" "$PWD/pgo-raw" ${pkgs.path} "$out/noxi.profdata" \
+				|| echo "warning: PGO training failed; building without a profile" >&2
+			runHook postInstall
+		'';
+	};
 	binaryPackage = rustPlatform.buildRustPackage {
 		pname = if replacement then "noxi-replacement-provisional" else "noxi-preview";
-		version = (builtins.fromTOML (builtins.readFile ../crates/noxi-cli/Cargo.toml)).package.version;
-		src = lib.fileset.toSource {
-			root = ../.;
-			fileset = lib.fileset.unions [ ../.cargo ../Cargo.lock ../Cargo.toml ../crates ];
-		};
+		inherit version src nativeBuildInputs buildInputs;
 		cargoLock.lockFile = ../Cargo.lock;
-		nativeBuildInputs = [ pkgs.pkg-config ];
-		buildInputs = [ pkgs.xz pkgs.zstd pkgs.sqlite libarchive pkgs.brotli ];
+		# The profile only steers inlining and code layout.
+		preBuild = ''
+			if [ -f ${pgoProfile}/noxi.profdata ]; then
+				export RUSTFLAGS="-Cprofile-use=${pgoProfile}/noxi.profdata"
+			fi
+		'';
+		# CppNix's package compiles in a static busybox as the sandbox's
+		# /bin/sh; noxi reads the same setting at build time.
+		env = lib.optionalAttrs replacement {
+			NOXI_SANDBOX_SHELL = "${pkgs.busybox-sandbox-shell}/bin/busybox";
+		};
 		cargoBuildFlags = flags;
 		cargoTestFlags = flags;
 		cargoInstallFlags = flags;
@@ -57,11 +99,6 @@ let
 			mkdir -p "$out/share/doc/noxi"
 			cp -r ${notices}/. "$out/share/doc/noxi/"
 		'';
-		# CppNix's package compiles in a static busybox as the sandbox's
-		# /bin/sh; noxi reads the same setting at build time.
-		env = lib.optionalAttrs replacement {
-			NOXI_SANDBOX_SHELL = "${pkgs.busybox-sandbox-shell}/bin/busybox";
-		};
 		# The engine crates' tests need the reference executables and fixture
 		# stores; they run in the development shell, not the package build.
 		doCheck = !replacement;

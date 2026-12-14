@@ -70,6 +70,36 @@
 "run": "nix develop --accept-flake-config --no-write-lock-file --command just test-daemon"
 }
 ]
+},
+"eval-performance": {
+"runs-on": "ubuntu-24.04",
+"timeout-minutes": 180,
+"steps": [
+{
+"uses": "actions/checkout@11d5960a326750d5838078e36cf38b85af677262"
+},
+{
+"uses": "cachix/install-nix-action@d698718aa798980d17dd749f03beae0b51183399"
+},
+{
+"name": "Test evaluator benchmark oracles and compare release binaries",
+"run": "set -euo pipefail\nsudo systemd-run --wait --pipe --collect --uid=\"$(id -u)\" --gid=\"$(id -g)\" \\\n  --working-directory=\"$PWD\" --setenv=\"HOME=$HOME\" --setenv=\"PATH=$PATH\" \\\n  -p Delegate=\"cpu memory io\" -p DelegateSubgroup=runner \\\n  bash -ec '\n    group=$(cut -d: -f3 /proc/self/cgroup)\n    echo \"+cpu +memory +io\" > \"/sys/fs/cgroup$(dirname \"$group\")/cgroup.subtree_control\"\n    nix develop --accept-flake-config --no-write-lock-file --command bash -ec \"\n      export CARGO_BUILD_JOBS=2\n      just bench-test\n      just eval-perf 5 --output target/benchmarks/ci\n    \"\n  '"
+},
+{
+"name": "Publish paired time and peak RSS in the job summary",
+"if": "always()",
+"run": "if test -f target/benchmarks/ci/report.md; then cat target/benchmarks/ci/report.md >> \"$GITHUB_STEP_SUMMARY\"; fi"
+},
+{
+"uses": "actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02",
+"if": "always()",
+"with": {
+"name": "eval-performance",
+"path": "target/benchmarks/ci",
+"if-no-files-found": "error"
+}
+}
+]
 }
 }
 }

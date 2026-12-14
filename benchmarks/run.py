@@ -27,7 +27,9 @@ from process import Cgroup, absolute_program, build_launcher, digest, run_proces
 
 
 ROOT = Path(__file__).resolve().parent.parent
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
+EVAL_CASES = ("EVAL-07", "EVAL-08")
+RSS = "target_wait4_max_process_rss_bytes"
 PINNED_REVISION = "2c73b59da29606068c0c98db015dd3a66955525d"
 
 
@@ -72,7 +74,6 @@ def hardware() -> dict:
 		**host_snapshot(), "platform": platform.platform(), "kernel": platform.release(), "machine": platform.machine(),
 		"cpu_first_processor": cpu, "affinity": sorted(os.sched_getaffinity(0)), "load_average": os.getloadavg(),
 		"meminfo": read("/proc/meminfo"), "mountinfo": read("/proc/self/mountinfo"),
-		"cpu_governor": read("/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor"),
 		"cgroup_membership": read("/proc/self/cgroup"),
 		"pressure": {name: read(f"/proc/pressure/{name}") for name in ["cpu", "memory", "io"]},
 		"diskstats": read("/proc/diskstats"), "vmstat": read("/proc/vmstat"),
@@ -217,9 +218,8 @@ def paired_summary(records: list[dict], seed: int, bootstrap: int = 2000) -> dic
 			"baseline_median_s": statistics.median(a["elapsed_s"] for a, _ in pairs),
 			"candidate_median_s": statistics.median(b["elapsed_s"] for _, b in pairs),
 			"absolute_median_saved_s": statistics.median(a["elapsed_s"] - b["elapsed_s"] for a, b in pairs),
-			"exploratory": len(pairs) < 30, "p95": None}
-		rss = "target_wait4_max_process_rss_bytes"
-		rss_pairs = [(a.get("resources", {}).get(rss), b.get("resources", {}).get(rss)) for a, b in pairs]
+			"exploratory": len(pairs) < 30}
+		rss_pairs = [(a.get("resources", {}).get(RSS), b.get("resources", {}).get(RSS)) for a, b in pairs]
 		# Keep the RSS comparison on the same successful matched pairs as time.
 		if all(type(a) is int and type(b) is int and a > 0 and b > 0 for a, b in rss_pairs):
 			ratio, interval = paired_ratio([math.log(a / b) for a, b in rss_pairs], seed, bootstrap)
@@ -234,6 +234,46 @@ def paired_summary(records: list[dict], seed: int, bootstrap: int = 2000) -> dic
 			result[baseline][f"{side}_counter_medians"] = {key: statistics.median(row[key] for row in counters)
 				for key in keys if isinstance(counters[0][key], (float, int))}
 	return result
+
+
+def evaluator_verdict(summaries: dict, host: dict, samples: int) -> dict:
+	"""All predeclared comparisons must succeed. No pooling across workloads."""
+	invalid = [] if host["status"] == "passed" else ["host validation failed", *host["reasons"]]
+	misses = []
+	for case in EVAL_CASES:
+		row = summaries.get(f"{case}/default", {}).get("reference", {})
+		if row.get("successful_pairs") != samples:
+			invalid.append(f"{case} incomplete or incorrect")
+			continue
+		for label, key in [("time", "speedup_ci95"), ("peak RSS", "peak_rss_ratio_ci95")]:
+			interval = row.get(key)
+			if not interval or len(interval) != 2 or not (0 < interval[0] <= interval[1] < math.inf):
+				invalid.append(f"{case} missing valid {label} measurements")
+			elif interval[0] <= 1:
+				misses.append(f"{case} {label} improvement unproven")
+	status = "invalid" if invalid else "exploratory" if samples < 30 else "unmet" if misses else "passed"
+	return {"status": status, "pairs_requested": samples, "reasons": invalid + misses}
+
+
+def report_table(summaries: dict) -> list[str]:
+	lines = ["| Case | Against | Pairs | Other ms | Noxi ms | Time ratio [95% CI] | Other MiB | Noxi MiB | RSS ratio [95% CI] |",
+		"| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |"]
+	for case, comparisons in summaries.items():
+		for role, row in comparisons.items():
+			def ratio(key, interval):
+				if interval not in row:
+					return "unavailable"
+				if row["successful_pairs"] == 1:
+					return f"{row[key]:.3f} [single pair]"
+				lo, hi = row[interval]
+				return f"{row[key]:.3f} [{lo:.3f}, {hi:.3f}]"
+			def memory(side):
+				value = row[f"{side}_resource_medians"].get(RSS)
+				return f"{value / 2**20:.1f}" if value else "unavailable"
+			lines.append(f"| {case} | {role} | {row['successful_pairs']} | {row['baseline_median_s'] * 1e3:.2f} | "
+				f"{row['candidate_median_s'] * 1e3:.2f} | {ratio('paired_geometric_speedup', 'speedup_ci95')} | "
+				f"{memory('baseline')} | {memory('candidate')} | {ratio('paired_peak_rss_ratio', 'peak_rss_ratio_ci95')} |")
+	return lines
 
 
 def catalog() -> list[dict]:
@@ -273,8 +313,6 @@ def execute_case(args, case: str, variant: str, engines: dict, artifacts: dict, 
 					operation = None
 					try:
 						operation = fixture.prepare(case, state, engines[role], launcher, variant)
-						if role in args.reclaim_strings_role or (role == "candidate" and args.reclaim_strings):
-							operation.env["NOXI_RECLAIM_STRINGS"] = "1"
 						if args.exact_output:
 							operation.args.insert(0, "--quiet")
 						path = absolute_program(engines[role] / operation.program)
@@ -353,10 +391,10 @@ def parser() -> argparse.ArgumentParser:
 		help="loopback cache response protocol; HTTP/1.0 closes without an explicit Connection header")
 	result.add_argument("--exact-output", action="store_true",
 		help="add --quiet and compare raw stdout, stderr and exit status in addition to the artifact oracle")
-	result.add_argument("--reclaim-strings", action="store_true",
-		help="enable experimental string reclamation in candidate commands only")
-	result.add_argument("--reclaim-strings-role", action="append", default=[], metavar="ROLE",
-		help="also enable string reclamation for the specified noxi benchmark role (repeatable)")
+	result.add_argument("--eval-check", action="store_true",
+		help="compare both locked evaluator workloads with exact output and host validation")
+	result.add_argument("--require-win", action="store_true",
+		help="require at least 30 valid pairs and lower time and peak RSS on both workloads")
 	result.add_argument("--host-policy", type=Path, help="predeclared JSON host validity policy retained in metadata")
 	result.add_argument("--output", type=Path)
 	result.add_argument("--list", action="store_true")
@@ -378,6 +416,15 @@ def main() -> int:
 		parser().error("--reference-bin is required for paired runs")
 	if args.samples <= 0 or args.size <= 0 or args.timeout <= 0:
 		parser().error("samples, size, and timeout must be positive")
+	if args.require_win:
+		args.eval_check = True
+		if args.samples < 30:
+			parser().error("--require-win requires at least 30 pairs")
+	if args.eval_check:
+		if args.case or args.suite or args.eval08_output or args.host_policy:
+			parser().error("the evaluator check fixes its own workloads and host policy")
+		args.case = list(EVAL_CASES)
+		args.exact_output = True
 	known = {row["id"] for row in rows}
 	if set(args.case) - known:
 		parser().error(f"unknown cases: {sorted(set(args.case) - known)}")
@@ -392,9 +439,6 @@ def main() -> int:
 		if name in engines:
 			parser().error(f"duplicate comparison engine: {name}")
 		engines[name] = Path(directory).absolute()
-	invalid_roles = set(args.reclaim_strings_role) - (engines.keys() - {"reference"})
-	if invalid_roles:
-		parser().error(f"--reclaim-strings-role requires configured noxi roles: {sorted(invalid_roles)}")
 	output = (args.output or ROOT / "target/benchmarks" / datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S.%fZ")).absolute()
 	output.mkdir(parents=True, exist_ok=False)
 	launcher = build_launcher(ROOT)
@@ -408,6 +452,15 @@ def main() -> int:
 		ref_version = artifacts["reference"]["executables"].get("nix-store", {})
 		if ref_version.get("version_exit") != 0 or not ref_version.get("version_stdout", "").strip().endswith("2.35.2"):
 			raise RuntimeError("reference must be the pinned CppNix 2.35.2 artifact")
+		policy = json.loads(args.host_policy.read_text()) if args.host_policy else None
+		if args.eval_check:
+			reference = artifacts["reference"]["executables"]["nix-instantiate"]
+			candidate = artifacts["candidate"]["executables"]["nix-instantiate"]
+			if reference["sha256"] == candidate["sha256"] or reference["version_exit"] != 0 or not reference["version_stdout"].strip().endswith(" 2.35.2"):
+				raise RuntimeError("need distinct Noxi and pinned CppNix 2.35.2 evaluators")
+			policy = {"expected_affinity": sorted(os.sched_getaffinity(0)), "max_memory_full_fraction": 0.01,
+				"max_nr_throttled_delta": 0, "require_target_accounting": True, "require_stable_power": True,
+				"reject_memory_events": ["high", "max", "oom", "oom_kill"]}
 		identity = source_identity()
 		for role, directory in engines.items():
 			if role == "reference":
@@ -415,17 +468,17 @@ def main() -> int:
 			baseline_identity = directory.parent / "source.json"
 			artifacts[role]["source_identity"] = json.loads(baseline_identity.read_text()) if baseline_identity.exists() else (identity if role == "candidate" else {"unverified_source": True})
 		metadata = {"schema_version": SCHEMA_VERSION, "run_id": output.name,
-			"runner_sources": {name: digest(ROOT / "benchmarks" / name) for name in ["run.py", "fixtures.py", "process.py", "exec.c", "catalog.tsv", "host.py"]},
+			"runner_sources": {name: digest(ROOT / "benchmarks" / name) for name in ["run.py", "fixtures.py", "process.py", "exec.c", "catalog.tsv", "host.py", "eval-08.nix"]},
 			"collector_runtime": {"python": sys.version, "cc": subprocess.run(["cc", "--version"], capture_output=True, text=True, check=True).stdout.splitlines()[0],
 				"rustc": subprocess.run(["rustc", "--version", "--verbose"], capture_output=True, text=True, check=True).stdout},
 			"reference_revision_declared_by_project_lock": PINNED_REVISION,
 			"reference_binary_revision_not_inferred_from_version": True,
 			"artifacts": artifacts, "candidate_source_identity": artifacts["candidate"].get("source_identity", identity),
 			"runner_checkout_source_identity": identity,
-			"host_validity_policy": json.loads(args.host_policy.read_text()) if args.host_policy else None,
+			"host_validity_policy": policy,
 			"hardware": hardware(), "arguments": {k: str(v) if isinstance(v, Path) else v for k, v in vars(args).items()},
 			"launcher": {"sha256": digest(launcher), "source_sha256": digest(ROOT / "benchmarks/exec.c")},
-			"limits": ["offline adapters cover selected dimensions only", "OS page cache is uncontrolled", "elapsed time includes target exec, native wait4 metric-file write, and collector wake/reap latency", "target wait4 RSS excludes Python's inherited high-water mark; launcher RSS does not", "cgroup memory includes file cache", "local HTTP server CPU is outside client accounting", "phase traces and hardware counters are not implemented"]}
+			"limits": ["offline adapters cover selected dimensions only", "OS page cache is uncontrolled", "elapsed time runs from target exec through native wait4", "target wait4 RSS excludes Python's inherited high-water mark", "cgroup memory includes file cache", "local HTTP server CPU is outside client accounting", "phase traces and hardware counters are not implemented"]}
 		write_json(output / "metadata.json", metadata)
 		with (output / "samples.jsonl").open("w") as samples_stream:
 			for row in rows:
@@ -445,21 +498,30 @@ def main() -> int:
 		after = hardware()
 		write_json(output / "hardware-after.json", after)
 		all_samples = [json.loads(line) for line in (output / "samples.jsonl").read_text().splitlines()]
-		write_json(output / "host-validity.json", host_verdict(metadata["hardware"], after, metadata["host_validity_policy"], all_samples))
+		host = host_verdict(metadata["hardware"], after, policy, all_samples)
+		write_json(output / "host-validity.json", host)
 		write_json(output / "coverage.json", coverage)
 		write_json(output / "summary.json", summaries)
-		lines = ["# Benchmark run", "", f"Run `{output.name}`. Selected scale {args.size}, {args.samples} paired samples, seed {args.seed}. Ratios above 1 favor the candidate. Runs below 30 pairs are exploratory; no p95 or general speed claim is made.", "", "| Case | Baseline | Pairs | Baseline ms | Candidate ms | Speedup | 95% interval |", "| --- | --- | --- | --- | --- | --- | --- |"]
-		for case, comparisons in summaries.items():
-			for role, summary in comparisons.items():
-				lo, hi = summary["speedup_ci95"]
-				lines.append(f"| {case} | {role} | {summary['successful_pairs']} | {summary['baseline_median_s'] * 1e3:.3f} | {summary['candidate_median_s'] * 1e3:.3f} | {summary['paired_geometric_speedup']:.3f} | {lo:.3f} to {hi:.3f} |")
+		lines = ["# Benchmark run", "", f"Run `{output.name}` with {args.samples} matched {'pair' if args.samples == 1 else 'pairs'} per comparison and seed {args.seed}. "
+			"Both ratios divide the other engine by Noxi. Values above 1 favor Noxi. Fewer than 30 pairs are exploratory.",
+			"", f"Host validation **{host['status']}**", ""]
+		if args.eval_check:
+			verdict = evaluator_verdict(summaries, host, args.samples)
+			write_json(output / "eval-verdict.json", verdict)
+			lines += [f"Evaluator target **{verdict['status']}**", "", *[f"- {reason}" for reason in verdict["reasons"]], ""]
+		lines += report_table(summaries)
+		print("\n".join(lines))
 		lines += ["", "Coverage and raw samples are in `coverage.json` and `samples.jsonl`. Resource metrics, output digests, fixture identity, exact arguments, and isolated environment maps are preserved per sample. The metadata file records limits and hardware. No aggregate drop-in score is computed.", "", "## Incomplete or unsuccessful cases", ""]
 		lines += [f"- {item['case_id']}/{item.get('variant_id', 'default')}: {item['status']}, {item.get('reason', '')}" for item in coverage if item["status"] not in {"passed", "not_selected"}]
 		(output / "report.md").write_text("\n".join(lines) + "\n")
 		manifest = {str(path.relative_to(output)): digest(path) for path in output.rglob("*") if path.is_file()}
 		write_json(output / "manifest.json", manifest)
 	print(f"Report: {output / 'report.md'}")
-	return 1 if any(item["status"] in {"failed", "mismatch"} for item in coverage) else 0
+	if host["status"] == "invalid" or any(item["status"] in {"failed", "mismatch"} for item in coverage):
+		return 1
+	if args.eval_check and (verdict["status"] == "invalid" or (args.require_win and verdict["status"] != "passed")):
+		return 1
+	return 0
 
 
 if __name__ == "__main__":

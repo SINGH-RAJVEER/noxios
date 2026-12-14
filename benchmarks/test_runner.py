@@ -12,12 +12,54 @@ import unittest
 
 from unittest.mock import patch
 
-from fixtures import Fixtures, CacheServer, QUALIFICATION_DRVS, Operation, environment, make_tree, remove_tree, tree_digest
+from fixtures import Fixtures, CacheServer, PACKAGE_PATHS, QUALIFICATION_DRVS, Operation, environment, make_tree, remove_tree, tree_digest
 from process import Cgroup, build_launcher, run_process
-from run import ROOT, paired_summary, verify
+from run import ROOT, evaluator_verdict, paired_summary, verify
+
+
+class EvaluatorGateTests(unittest.TestCase):
+	def setUp(self):
+		self.host = {"status": "passed"}
+		self.results = {case: {"reference": {"successful_pairs": 30, "speedup_ci95": [1.1, 1.3],
+			"peak_rss_ratio_ci95": [1.02, 1.08]}} for case in ["EVAL-07/default", "EVAL-08/default"]}
+
+	def test_requires_every_lower_bound_above_parity(self):
+		self.assertEqual(evaluator_verdict(self.results, self.host, 30)["status"], "passed")
+		for case, result in self.results.items():
+			for metric in ["speedup_ci95", "peak_rss_ratio_ci95"]:
+				with self.subTest(case=case, metric=metric), patch.dict(result["reference"], {metric: [1, 2]}):
+					self.assertEqual(evaluator_verdict(self.results, self.host, 30)["status"], "unmet")
+
+	def test_invalid_host_incomplete_pairs_and_missing_memory_cannot_pass(self):
+		host = {"status": "invalid", "reasons": ["throttling"]}
+		self.assertEqual(evaluator_verdict(self.results, host, 30)["status"], "invalid")
+		for invalid in [{"successful_pairs": 29}, {"peak_rss_ratio_ci95": None}, {"speedup_ci95": [1.5, 1.1]}]:
+			with patch.dict(self.results["EVAL-07/default"]["reference"], invalid):
+				self.assertEqual(evaluator_verdict(self.results, self.host, 30)["status"], "invalid")
+		del self.results["EVAL-08/default"]
+		self.assertEqual(evaluator_verdict(self.results, self.host, 30)["status"], "invalid")
+
+	def test_small_valid_run_cannot_qualify(self):
+		for result in self.results.values():
+			result["reference"]["successful_pairs"] = 5
+		self.assertEqual(evaluator_verdict(self.results, self.host, 5)["status"], "exploratory")
 
 
 class OracleTests(unittest.TestCase):
+	def test_package_fixture_matches_six_independent_qualification_paths(self):
+		qualification = (ROOT / "crates/noxi-commands/tests/instantiate.rs").read_text()
+		cases = qualification.split("fn matches_reference_nixpkgs_paths()", 1)[1].split("];", 1)[0]
+		self.assertEqual(len(PACKAGE_PATHS), 6)
+		for attr, path in PACKAGE_PATHS.items():
+			self.assertIn(f'"{attr}", "{path}"', " ".join(cases.split()))
+		with tempfile.TemporaryDirectory() as temp, patch("fixtures.locked_nixpkgs", return_value="/nixpkgs"):
+			root = Path(temp)
+			fixture = Fixtures(root / "fixture", root, None, 32, 1729, 60, "EVAL-07")
+			op = fixture.prepare("EVAL-07", root / "state", root, root / "launcher")
+			self.assertEqual(op.args[:4], ["--eval", "--strict", "--json", "--expr"])
+			self.assertEqual(op.args[-1].split("[ ")[1].split(" ]")[0].split(), ["pkgs." + name for name in PACKAGE_PATHS])
+			self.assertEqual(op.expected, list(PACKAGE_PATHS.values()))
+
 	def test_module_fixture_matches_path_qualification(self):
 		qualification = (ROOT / "crates/noxi-commands/tests/instantiate.rs").read_text()
 		expression = qualification.split('const QUALIFICATION_SYSTEM: &str = r#"', 1)[1].split('"#;', 1)[0]
@@ -198,6 +240,9 @@ class ProcessTests(unittest.TestCase):
 			self.assertGreater(result["resources"]["process_tree_peak_bytes"], 32 * 1024 * 1024)
 			self.assertGreater(result["resources"]["cpu_total_s"], 0)
 			self.assertGreater(result["resources"]["target_wait4_max_process_rss_bytes"], 32 * 1024 * 1024)
+			finished_ns = json.loads((root / "output/target-resources.json").read_text())["finished_ns"]
+			self.assertLessEqual(finished_ns, time.monotonic_ns())
+			self.assertGreater(result["elapsed_s"], 0)
 			self.assertEqual(Path(result["stdout_path"]).read_text().strip(), "499999500000")
 			self.assertFalse(result["unexpected_survivors"])
 

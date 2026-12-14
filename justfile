@@ -125,9 +125,35 @@ reference:
 	nix build .#nix-reference --out-link target/nix-reference
 	nix build .#test-busybox --out-link target/test-busybox
 
+# Build the profile-guided release executables the package ships. Training evaluates benchmarks/pgo-train.nix, which requests none of the measured results.
+pgo-build:
+	#!/usr/bin/env bash
+	set -euo pipefail
+	nixpkgs=$(nix eval --raw --impure --expr 'let l = builtins.fromJSON (builtins.readFile {{justfile_directory()}}/flake.lock); in (builtins.fetchTree l.nodes.${l.nodes.root.inputs.nixpkgs}.locked).outPath')
+	mkdir -p target/pgo
+	packages="-p noxi -p noxi-commands -p noxi-daemon"
+	CARGO_TARGET_DIR=target/pgo/instrumented RUSTFLAGS="-Cprofile-generate=$PWD/target/pgo/raw" cargo build --locked --release $packages --bin noxi --bin nix --bin nix-instantiate
+	benchmarks/pgo-profile.sh target/pgo/instrumented/release "$PWD/target/pgo/raw" "$nixpkgs" "$PWD/target/pgo/noxi.profdata"
+	# Cargo does not track the profile's contents, only the flags: name the
+	# profile by its digest so a new profile rebuilds the release executables.
+	profile="$PWD/target/pgo/noxi-$(sha256sum target/pgo/noxi.profdata | cut -c1-16).profdata"
+	cp target/pgo/noxi.profdata "$profile"
+	RUSTFLAGS="-Cprofile-use=$profile" cargo build --locked --release $packages
+
 # Build portable release executables before collecting timings.
 bench-build:
-	cargo build --release -p noxi -p noxi-commands -p noxi-daemon
+	just pgo-build
+
+# Compare cold evaluation of six Nixpkgs paths and four NixOS/Home Manager paths.
+eval-perf samples="5" *args:
+	mkdir -p target
+	nix build --no-write-lock-file .#nix-reference --out-link target/nix-reference
+	just pgo-build
+	uv run --no-project --no-config --no-managed-python --python python3 python benchmarks/run.py --reference-bin target/nix-reference/bin --eval-check --samples {{samples}} --timeout 300 {{args}}
+
+# Fail unless time and peak RSS both beat the reference on both workloads.
+eval-gate:
+	just eval-perf 30 --require-win
 
 # Validate benchmark oracles, process accounting, and timeout cleanup.
 bench-test:

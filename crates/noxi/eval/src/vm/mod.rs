@@ -1802,30 +1802,52 @@ where
 						continue;
 					}
 
-					let args = peeked.to_attrs().with_span(&frame, self)?;
-					for (arg, has_default) in &formals.arguments {
-						if !has_default && args.select(arg).is_none() {
+					let Value::Attrs(args) = peeked else {
+						unreachable!("AssertAttrs validated the argument set")
+					};
+					for arg in &formals.arguments {
+						if !arg.has_default && args.select(&arg.name).is_none() {
 							return frame.error(
 								self,
 								ErrorKind::MissingArgument {
-									arg: arg.clone(),
+									arg: arg.name.clone(),
 									lambda: frame.lambda.clone(),
 								},
 							);
 						}
 					}
-					for arg in args.keys() {
-						if !formals.contains(arg) {
-							return frame.error(
-								self,
-								ErrorKind::UnexpectedArgumentFormals {
-									arg: arg.clone(),
-									formals_span: formals.span,
-									lambda: Some(frame.lambda.clone()),
-								},
-							);
+					if !formals.ellipsis {
+						for arg in args.keys() {
+							if formals
+								.arguments
+								.binary_search_by(|f| f.name.cmp(arg))
+								.is_err()
+							{
+								return frame.error(
+									self,
+									ErrorKind::UnexpectedArgumentFormals {
+										arg: arg.clone(),
+										formals_span: formals.span,
+										lambda: Some(frame.lambda.clone()),
+									},
+								);
+							}
 						}
 					}
+				}
+
+				Op::GetFormal => {
+					let index = frame.read_uvarint() as usize;
+					let formal = &frame.lambda.formals.as_ref().unwrap().arguments[index];
+					let Value::Attrs(args) = &self.stack[frame.stack_offset] else {
+						unreachable!("formal selection follows argument validation")
+					};
+					// Borrow the argument set and key. Only the selected lazy value
+					// has to be copied into its local slot.
+					let value = args
+						.select(&formal.name)
+						.map_or(Value::AttrNotFound, clone_capture);
+					self.stack.push(value);
 				}
 
 				Op::Add => lifted_pop! {

@@ -6,7 +6,7 @@ let
 	});
 	rustPkgs = pkgs.extend rustOverlay;
 	rustToolchain = rustPkgs.rust-bin.selectLatestNightlyWith (t: t.minimal.override {
-		extensions = [ "clippy" "rust-analyzer" "rustfmt" ];
+		extensions = [ "clippy" "llvm-tools-preview" "rust-analyzer" "rustfmt" ];
 	});
 in
 {

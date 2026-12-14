@@ -16,6 +16,16 @@ def read(path):
 		return None
 
 
+def power_policy() -> dict:
+	"""Stable settings only. Instantaneous clock speed varies under load."""
+	cpu = Path("/sys/devices/system/cpu/cpu0/cpufreq")
+	return {"platform_profile": read("/sys/firmware/acpi/platform_profile"),
+		"governor": read(cpu / "scaling_governor"),
+		"energy_preference": read(cpu / "energy_performance_preference"),
+		"mains": {supply.name: read(supply / "online") for supply in Path("/sys/class/power_supply").glob("*")
+			if read(supply / "type") == "Mains"}}
+
+
 def snapshot(cgroup_path: Path | None = None) -> dict:
 	hierarchy = {}
 	path = cgroup_path or Path("/sys/fs/cgroup") / Path("/proc/self/cgroup").read_text().split(":", 2)[2].strip().lstrip("/")
@@ -26,6 +36,7 @@ def snapshot(cgroup_path: Path | None = None) -> dict:
 			break
 		path = path.parent
 	return {"recorded_monotonic_s": time.monotonic(), "affinity": sorted(os.sched_getaffinity(0)),
+		"power_policy": power_policy() if cgroup_path is None else None,
 		"cgroup_hierarchy": hierarchy, "pressure": {name: read(f"/proc/pressure/{name}") for name in ["cpu", "memory", "io"]}}
 
 
@@ -79,6 +90,7 @@ def delta(before: dict, after: dict) -> dict:
 			if value and value != "max":
 				limits.append({"path": path, "kind": kind, "bytes": int(value), "current_bytes": int(values.get("memory.current") or 0)})
 	return {"elapsed_s": elapsed, "memory_full_stall_us": stall,
+		"power_before": before.get("power_policy"), "power_after": after.get("power_policy"),
 		"memory_full_fraction": stall / (elapsed * 1e6) if stall is not None and elapsed > 0 else None,
 		"memory_accounting_paths": [path for path, values in hierarchy.items() if values.get("memory.high") is not None],
 		"ancestor_reclaim_fault_deltas": reclaim_faults, "ancestor_throttled_usec_deltas": throttled_time,
@@ -92,6 +104,12 @@ def verdict(before: dict, after: dict, policy: dict | None, samples: list[dict])
 	if not policy:
 		return {"validator_source_sha256": VALIDATOR_SOURCE_SHA256, "status": "not_requested", "metrics": metrics, "reasons": ["no predeclared host policy supplied"]}
 	reasons = []
+	if policy.get("require_stable_power"):
+		initial = before.get("power_policy")
+		if not initial or after.get("power_policy") != initial or any(
+			row.get("host_resources", {}).get(key) != initial for row in samples for key in ("power_before", "power_after")
+		):
+			reasons.append("power source or CPU policy changed during the run")
 	if policy.get("memory_pressure_policy", "threshold") not in {"threshold", "observe"}:
 		reasons.append("unknown memory pressure policy")
 	if metrics["elapsed_s"] <= 0:

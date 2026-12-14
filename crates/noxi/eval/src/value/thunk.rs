@@ -331,50 +331,51 @@ impl Thunk {
 	/// a function does not need to be forced immediately, because e.g. it is
 	/// stored in an attribute set.
 	pub fn new_suspended_call(callee: Value, arg: Value, span: Span) -> Self {
-		Self::new_suspended_call_with_lambda(callee, arg, Self::suspended_call_lambda(span))
+		Self::mapped_value(Self::map_lambda(callee, span), arg)
 	}
 
-	/// Builtins producing many lazy calls can share this bytecode. Arguments
-	/// belong to each thunk's captures, so forcing one call cannot change another.
-	pub(crate) fn suspended_call_lambda(span: Span) -> Rc<Lambda> {
-		Self::suspended_call_lambda_at(span, false, false)
+	/// Every element uses the same function. Put it in the shared bytecode
+	/// so a unary application needs only one inline capture per element.
+	pub(crate) fn map_lambda(callee: Value, span: Span) -> Rc<Lambda> {
+		Self::mapped_lambda(callee, span, false, false)
 	}
 
-	pub(crate) fn suspended_call_lambda_at(
-		span: Span,
-		generated_call_position: bool,
-		omit_call_position: bool,
-	) -> Rc<Lambda> {
+	pub(crate) fn map_attrs_lambda(callee: Value, span: Span, zip: bool) -> Rc<Lambda> {
+		Self::mapped_lambda(callee, span, true, zip)
+	}
+
+	fn mapped_lambda(callee: Value, span: Span, keyed: bool, zip: bool) -> Rc<Lambda> {
 		let mut lambda = Lambda::default();
-		lambda.upvalue_count = 2;
+		lambda.upvalue_count = if keyed { 2 } else { 1 };
 		lambda.synthetic_call = true;
-		// The first span of the chunk, as every thunk of this lambda records.
 		lambda.suspended_span = Some(span);
-		lambda.generated_call_position = generated_call_position;
-		lambda.omit_call_position = omit_call_position;
+		lambda.generated_call_position = zip;
+		lambda.omit_call_position = keyed && !zip;
 
-		// This is basically a recreation of compile_apply():
-		// We need to push the argument onto the stack and then the function.
-		// The function (not the argument) needs to be forced before calling.
-		lambda.chunk.push_op(Op::GetUpvalue, span);
-		lambda.chunk.push_uvarint(0);
-		lambda.chunk.push_op(Op::GetUpvalue, span);
-		lambda.chunk.push_uvarint(1);
-		lambda.chunk.push_op(Op::Force, span);
-		lambda.chunk.push_op(Op::Call, span);
-
-		// Inform the VM that the chunk has ended
+		// As in compile_apply, put the last argument on the stack first.
+		// For f key value the intermediate (f key) never escapes, so force
+		// it in this frame. The value stays lazy even if the key is demanded.
+		for i in 0..lambda.upvalue_count {
+			lambda.chunk.push_op(Op::GetUpvalue, span);
+			lambda.chunk.push_uvarint(i.into());
+		}
+		let index = lambda.chunk.push_constant(callee);
+		lambda.chunk.push_op(Op::Constant, span);
+		lambda.chunk.push_uvarint(index.0 as u64);
+		for _ in 0..lambda.upvalue_count {
+			lambda.chunk.push_op(Op::Force, span);
+			lambda.chunk.push_op(Op::Call, span);
+		}
 		lambda.chunk.push_op(Op::Return, span);
-
 		Rc::new(lambda)
 	}
 
-	pub(crate) fn new_suspended_call_with_lambda(
-		callee: Value,
-		arg: Value,
-		lambda: Rc<Lambda>,
-	) -> Self {
-		Self::new_suspended_with_upvalues(lambda, Upvalues::from_raw_parts(vec![arg, callee], None))
+	pub(crate) fn mapped_value(lambda: Rc<Lambda>, value: Value) -> Self {
+		Self::new_suspended_with_upvalues(lambda, Upvalues::from_single(value))
+	}
+
+	pub(crate) fn mapped_attr(lambda: Rc<Lambda>, key: Value, value: Value) -> Self {
+		Self::new_suspended_with_upvalues(lambda, Upvalues::from_raw_parts(vec![value, key], None))
 	}
 
 	fn prepare_blackhole(&self, forced_at: Span) -> ThunkRepr {

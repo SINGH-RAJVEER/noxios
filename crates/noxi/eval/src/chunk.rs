@@ -23,7 +23,7 @@ struct SourceSpan {
 	span: codemap::Span,
 
 	/// Index of the first operation covered by this span.
-	start: usize,
+	start: u32,
 }
 
 /// A chunk is a representation of a sequence of bytecode
@@ -64,7 +64,7 @@ impl Chunk {
 		let last_op = self.code.len();
 		self.last_op = u32::try_from(last_op).expect("chunk code exceeds 4 GiB");
 		self.code.push(op as u8);
-		self.push_span(span, last_op);
+		self.push_span(span, self.last_op);
 		last_op
 	}
 
@@ -164,7 +164,7 @@ impl Chunk {
 		self.constants.get(constant.0)
 	}
 
-	fn push_span(&mut self, span: codemap::Span, start: usize) {
+	fn push_span(&mut self, span: codemap::Span, start: u32) {
 		match self.spans.last_mut() {
 			// We do not need to insert the same span again, as this
 			// instruction was compiled from the same span as the last
@@ -181,7 +181,7 @@ impl Chunk {
 	pub fn get_span(&self, offset: CodeIdx) -> codemap::Span {
 		let position = self
 			.spans
-			.binary_search_by(|span| span.start.cmp(&offset.0));
+			.binary_search_by(|span| (span.start as usize).cmp(&offset.0));
 
 		let span = match position {
 			Ok(index) => &self.spans[index],

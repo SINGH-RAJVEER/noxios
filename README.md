@@ -31,7 +31,7 @@ From a checkout, `nix run . -- eval --expr '1 + 2'` builds and runs the same com
 | [noxios Settings](docs/settings.md) | Typed package operations, direct engine use, and declarative persistence |
 | [Rebuild diagnostics and logging](docs/logging.md) | Rebuild phases, event schema, error rendering, output modes, and log tests |
 | [Performance architecture](docs/performance.md) | Optimization hypotheses, CppNix prior art, compatibility constraints, and implementation order |
-| [Benchmarks against CppNix](docs/performance-benchmarks.md) | Paired measurement protocol and 154 planned scenarios across 18 families |
+| [Benchmarks against CppNix](docs/performance-benchmarks.md) | Paired measurement protocol and 153 catalog scenarios across 18 families |
 | [Verification and release](docs/verification.md) | Test oracles, differential tests, and release gates |
 | [Licensing and third-party code](docs/licensing.md) | Imported and copied code, copied tests, dependency licenses, conflicts, and the release notice in [THIRD_PARTY.md](THIRD_PARTY.md) |
 | [Development environment](docs/development.md) | Pinned Rust shell and local check commands |

@@ -25,7 +25,6 @@ use rustc_hash::FxHashMap;
 use scope::ScopeGuard;
 use smol_str::SmolStr;
 
-use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::rc::{Rc, Weak};
 
@@ -36,7 +35,7 @@ use crate::observer::{CompilerObserver, OptionalCompilerObserver};
 use crate::opcode::{CodeIdx, Op, Position, UpvalueIdx};
 use crate::spans::ToSpan;
 use crate::upvalues::UpvalueData;
-use crate::value::{Closure, Formals, Lambda, LambdaName, NixAttrs, NixList, Thunk, Value};
+use crate::value::{Closure, Formal, Formals, Lambda, LambdaName, NixAttrs, NixList, Thunk, Value};
 use crate::warnings::{EvalWarning, WarningKind};
 use crate::{CoercionKind, NixString};
 
@@ -357,7 +356,12 @@ impl Compiler<'_, '_> {
 impl Compiler<'_, '_> {
 	fn compile(&mut self, slot: LocalIdx, expr: ast::Expr) {
 		let expr = optimiser::optimise_expr(self, slot, expr);
+		self.compile_optimised(slot, expr);
+	}
 
+	/// Compile an expression that [optimiser::optimise_expr] has already
+	/// rewritten.
+	fn compile_optimised(&mut self, slot: LocalIdx, expr: ast::Expr) {
 		match &expr {
 			ast::Expr::Literal(literal) => self.compile_literal(literal),
 			ast::Expr::PathAbs(path) => self.compile_abs_path(slot, path),
@@ -816,8 +820,7 @@ impl Compiler<'_, '_> {
 		// For all other operators, the two values need to be left on
 		// the stack in the correct order before pushing the
 		// instruction for the operation itself.
-		self.compile(slot, op.lhs().unwrap());
-		self.emit_force(&op.lhs().unwrap());
+		self.compile_forced(slot, op.lhs().unwrap());
 
 		let update = op.operator() == Some(BinOpKind::Update);
 		if update {
@@ -826,8 +829,7 @@ impl Compiler<'_, '_> {
 				&op.rhs().unwrap(),
 			);
 		}
-		self.compile(slot, op.rhs().unwrap());
-		self.emit_force(&op.rhs().unwrap());
+		self.compile_forced(slot, op.rhs().unwrap());
 		if update {
 			self.push_op(Op::PopContext, op);
 		}
@@ -889,8 +891,7 @@ impl Compiler<'_, '_> {
 				.find(|x| x.kind() == rnix::SyntaxKind::TOKEN_AND_AND)
 				.unwrap(),
 		);
-		self.compile(slot, node.lhs().unwrap());
-		self.emit_force(&node.lhs().unwrap());
+		self.compile_forced(slot, node.lhs().unwrap());
 
 		let throw_idx = self.push_op(Op::JumpIfCatchable, node);
 		self.push_u16(0);
@@ -921,8 +922,7 @@ impl Compiler<'_, '_> {
 				.unwrap(),
 		);
 		self.push_op(Op::Pop, node);
-		self.compile(slot, node.rhs().unwrap());
-		self.emit_force(&node.rhs().unwrap());
+		self.compile_forced(slot, node.rhs().unwrap());
 
 		self.patch_jump(end_idx);
 		self.push_op(Op::AssertBool, node);
@@ -938,8 +938,7 @@ impl Compiler<'_, '_> {
 		);
 
 		// Leave left-hand side value on the stack
-		self.compile(slot, node.lhs().unwrap());
-		self.emit_force(&node.lhs().unwrap());
+		self.compile_forced(slot, node.lhs().unwrap());
 
 		let throw_idx = self.push_op(Op::JumpIfCatchable, node);
 		self.push_u16(0);
@@ -948,8 +947,7 @@ impl Compiler<'_, '_> {
 		let end_idx = self.push_op(Op::JumpIfTrue, node);
 		self.push_u16(0);
 		self.push_op(Op::Pop, node);
-		self.compile(slot, node.rhs().unwrap());
-		self.emit_force(&node.rhs().unwrap());
+		self.compile_forced(slot, node.rhs().unwrap());
 
 		self.patch_jump(end_idx);
 		self.push_op(Op::AssertBool, node);
@@ -964,8 +962,7 @@ impl Compiler<'_, '_> {
 		);
 
 		// Leave left-hand side value on the stack and invert it.
-		self.compile(slot, node.lhs().unwrap());
-		self.emit_force(&node.lhs().unwrap());
+		self.compile_forced(slot, node.lhs().unwrap());
 		let throw_idx = self.push_op(Op::JumpIfCatchable, node);
 		self.push_u16(0);
 		self.push_op(Op::Invert, node);
@@ -975,8 +972,7 @@ impl Compiler<'_, '_> {
 		self.push_u16(0);
 
 		self.push_op(Op::Pop, node);
-		self.compile(slot, node.rhs().unwrap());
-		self.emit_force(&node.rhs().unwrap());
+		self.compile_forced(slot, node.rhs().unwrap());
 
 		self.patch_jump(end_idx);
 		self.push_op(Op::AssertBool, node);
@@ -1230,8 +1226,7 @@ impl Compiler<'_, '_> {
 	/// ```
 	fn compile_assert(&mut self, slot: LocalIdx, node: &ast::Assert, tail: bool) {
 		// Compile the assertion condition to leave its value on the stack.
-		self.compile(slot, node.condition().unwrap());
-		self.emit_force(&node.condition().unwrap());
+		self.compile_forced(slot, node.condition().unwrap());
 
 		let throw_idx = self.push_op(Op::JumpIfCatchable, node);
 		self.push_u16(0);
@@ -1285,8 +1280,7 @@ impl Compiler<'_, '_> {
 	///                        └─────────────────────┘
 	/// ```
 	fn compile_if_else(&mut self, slot: LocalIdx, node: &ast::IfElse, tail: bool) {
-		self.compile(slot, node.condition().unwrap());
-		self.emit_force(&node.condition().unwrap());
+		self.compile_forced(slot, node.condition().unwrap());
 
 		let throw_idx = self.push_op(Op::JumpIfCatchable, &node.condition().unwrap());
 		self.push_u16(0);
@@ -1408,23 +1402,28 @@ impl Compiler<'_, '_> {
 		// the bindings to first declare them, then populate them, and
 		// then finalise any necessary recursion into the scope.
 		let mut entries: Vec<TrackedFormal> = vec![];
-		let mut arguments = BTreeMap::default();
-		let mut argument_spans = BTreeMap::default();
+		let mut arguments = Vec::new();
 
 		for entry in pattern.pat_entries() {
 			let ident = entry.ident().unwrap();
 			// CppNix reports a formal that repeats the `@` binding at the
 			// function.
-			let idx = if pat_bind_name.as_deref() == Some(ident.to_string().as_str()) {
-				self.declare_local(pattern, ident.to_string())
+			let name = ident.ident_token().unwrap();
+			let name = name.text();
+			let idx = if pat_bind_name.as_deref() == Some(name) {
+				self.declare_local(pattern, name)
 			} else {
-				self.declare_local(&ident, ident.to_string())
+				self.declare_local(&ident, name)
 			};
 
-			argument_spans.insert(ident.clone().into(), self.span_for(&ident));
-			arguments.insert(ident.into(), entry.default().is_some());
+			let default = entry.default();
+			arguments.push(Formal {
+				name: NixString::from(name),
+				span: self.span_for(&ident),
+				has_default: default.is_some(),
+			});
 
-			if let Some(default_expr) = entry.default() {
+			if let Some(default_expr) = default {
 				entries.push(TrackedFormal::WithDefault {
 					local_idx: idx,
 					// This phantom is used to track at runtime (!) whether we need to
@@ -1445,24 +1444,25 @@ impl Compiler<'_, '_> {
 			}
 		}
 
-		// For each of the bindings, push the set on the stack and
-		// attempt to select from it.
-		let stack_idx = self.scope().stack_index(set_idx);
-		for tracked_formal in entries.iter() {
-			self.push_op(Op::GetLocal, pattern);
-			self.push_uvarint(stack_idx.0 as u64);
-			self.emit_literal_ident(&tracked_formal.pattern_entry().ident().unwrap());
+		// Keep the declaration order of the locals, even though argument
+		// validation and builtins.functionArgs need lexically sorted names.
+		debug_assert_eq!(self.scope().stack_index(set_idx).0, 0);
+		arguments.sort_unstable_by(|a, b| a.name.cmp(&b.name));
+		for tracked_formal in &entries {
+			let ident = tracked_formal.pattern_entry().ident().unwrap();
+			let token = ident.ident_token().unwrap();
+			let index = arguments
+				.binary_search_by(|arg| arg.name.as_bytes().cmp(token.text().as_bytes()))
+				.expect("formal was just declared");
+			self.push_op(Op::GetFormal, &ident);
+			self.push_uvarint(index as u64);
 
 			let idx = tracked_formal.local_idx();
 
 			// Use the same mechanism as `compile_select_or` if a
 			// default value was provided, or simply select otherwise.
 			match tracked_formal {
-				TrackedFormal::WithDefault {
-					default_expr,
-					pattern_entry,
-					..
-				} => {
+				TrackedFormal::WithDefault { default_expr, .. } => {
 					// The tricky bit about compiling a formal argument with a default value
 					// is that the default may be a thunk that may depend on the value of
 					// other formal arguments, i.e. may need to be finalised. This
@@ -1479,7 +1479,6 @@ impl Compiler<'_, '_> {
 					// we only know better after compiling the default expression, so
 					// avoiding unnecessary locals would mean we'd need to modify the chunk
 					// after the fact.
-					self.push_op(Op::AttrsTrySelect, &pattern_entry.ident().unwrap());
 					let jump_to_default = self.push_op(Op::JumpIfNotFound, default_expr);
 					self.push_u16(0);
 
@@ -1497,9 +1496,7 @@ impl Compiler<'_, '_> {
 
 					self.patch_jump(jump_over_default);
 				}
-				TrackedFormal::NoDefault { pattern_entry, .. } => {
-					self.push_op(Op::AttrsSelect, &pattern_entry.ident().unwrap());
-				}
+				TrackedFormal::NoDefault { .. } => {}
 			}
 
 			self.scope_mut().mark_initialised(idx);
@@ -1543,8 +1540,7 @@ impl Compiler<'_, '_> {
 
 		(
 			(Formals {
-				arguments,
-				argument_spans,
+				arguments: arguments.into_boxed_slice(),
 				ellipsis,
 				span,
 				name: pat_bind_name,
@@ -1756,15 +1752,32 @@ impl Compiler<'_, '_> {
 		}
 	}
 
+	/// Run a demanded application in this frame, leaving its argument lazy.
 	/// A literal function in a strict position needs only its closure. Keep
 	/// wrappers in lazy positions: diagnostics distinguish an unforced function
 	/// from a closure, even though constructing the closure cannot fail.
+	///
+	/// Operators, conditionals and assertions in a strict position also run in
+	/// this frame: wrapped in a thunk, they would be forced at once, copying
+	/// their captures into a frame that cannot outlive this one. Their bodies
+	/// stay lazy, and `let` keeps its thunk: an operand can sit above values
+	/// the scope does not track, such as the left operand of a binary
+	/// operator, so locals declared here would get wrong stack indices.
+	/// Selections keep their thunk, which carries the selected path for the
+	/// error trace, and so does `with`: nothing may run while a `with` of this
+	/// frame is on the VM's with-stack.
 	fn compile_forced(&mut self, slot: LocalIdx, expr: ast::Expr) {
 		let mut inner = expr.clone();
 		while let ast::Expr::Paren(ref paren) = inner {
 			inner = paren.expr().unwrap();
 		}
+		let inner = optimiser::optimise_expr(self, slot, inner);
 		match inner {
+			ast::Expr::UnaryOp(op) => self.compile_unary_op(slot, &op),
+			ast::Expr::BinOp(op) => self.compile_binop(slot, &op),
+			ast::Expr::HasAttr(has_attr) => self.compile_has_attr(slot, &has_attr),
+			ast::Expr::IfElse(if_else) => self.compile_if_else(slot, &if_else, false),
+			ast::Expr::Assert(assert) => self.compile_assert(slot, &assert, false),
 			ast::Expr::Lambda(lambda) => {
 				self.compile_lambda_or_thunk(false, slot, &lambda, |c, s| {
 					c.compile_lambda(s, &lambda)
@@ -1773,7 +1786,7 @@ impl Compiler<'_, '_> {
 			// A strict application cannot escape as a thunk. Emit its call in
 			// this frame, keeping argument evaluation lazy.
 			ast::Expr::Apply(apply) => self.compile_apply(slot, &apply),
-			_ => self.compile(slot, expr.clone()),
+			inner => self.compile_optimised(slot, inner),
 		}
 		// Recursive closures and builtin results can still be thunks.
 		self.emit_force(&expr);
