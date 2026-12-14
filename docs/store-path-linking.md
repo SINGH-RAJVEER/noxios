@@ -4,7 +4,13 @@ The initial Rust implementation emits Linux x86-64 call stubs. Given already res
 
 The Linux x86-64 tests check slot reuse and use the C compiler in devenv to assemble, link, and execute a variadic call through a generated stub. Run them with `devenv shell -- cargo test --offline -p noxi-store-link`.
 
-The crate resolves ordinary unversioned function exports from explicitly selected x86-64 ELF shared objects. The execution test obtains the actual library load bias from the system loader, then uses the generated stub to call the export. A complete toolchain also needs provider selection, runtime metadata, a native loader, and a derivation that selects and pins this toolchain and its dependencies. The first end-to-end fixture should exercise two shared objects and multiple imports from one object. Validate the executable's interpreter, execution, and store references through noxi before enabling the toolchain for packages.
+The crate resolves function exports from explicitly selected x86-64 ELF shared objects. A plain `name` selects what a static link would bind: the unversioned definition or the default `name@@VERSION`. `name@VERSION` selects that exact version, including a non-default one. Global and weak bindings with default or protected visibility are accepted. The crate rejects PIE executables by their `DF_1_PIE` flag. It does not reject a library for having an interpreter, because glibc's `libc.so.6` has one.
+
+GNU indirect functions are rejected because the loader selects their target at startup. glibc exports many common string and memory functions this way, including `strlen` and `memcpy`. A complete toolchain must call their resolvers at load time or route those imports through the conventional loader.
+
+The execution tests obtain each library's actual load bias from the system loader, then call the exports through the generated stubs. The second fixture loads two libraries and glibc. It calls several imports from the versioned library, including both versions of one name and a weak export. It also calls an unversioned export and glibc's `puts`.
+
+A complete toolchain also needs provider selection, runtime metadata so the executable can fill its own load biases, a native loader, and a derivation that selects and pins this toolchain and its dependencies. Validate the executable's interpreter, execution, and store references through noxi before enabling the toolchain for packages.
 
 Use matching conventional and store-path-linked builds for startup measurements. Check program output first, then measure repeated process launches, private memory and call throughput on the same machine. Include a real short-lived CLI alongside a scaling fixture. Report the workload, toolchain, sample count and variation. The stub generator alone cannot measure startup gains.
 
