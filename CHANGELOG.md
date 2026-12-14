@@ -5,6 +5,8 @@ Changes to each crate in this workspace, grouped by crate and version, newest fi
 Changes that have not reached a version yet go under an `Unreleased` heading for that crate.
 
 ## Repository - Unreleased
+- Legacy `nix-env` queries read only the requested metadata and match CppNix diagnostics for invalid package fields. Installs report invalid output selections after building components, and `nix-build` preserves the original output order in its multi-output diagnostic.
+- Modern `nix --help`, command-specific help, `nix help` and `nix help-stores` display the bundled CppNix 2.35.2 manual pages. Flag feature gates still apply before help.
 - `nix log` finds local logs for resolved content-addressed derivations. Parallel keep-going builds count failed dependencies. `nix-store --restore` reports unordered NAR entries and rejects empty destinations and destinations ending in `/.` or `/..`.
 - `noxi-cli` is licensed GPL-3.0-only, the license of every crate it links, and the repository has a root `LICENSE` with the GPLv3 text. Published `noxi-cli` versions keep their Apache-2.0 metadata (2026-11-26).
 - The deliberate differences from CppNix 2.35.2 that are kept, because matching would expose a secret, weaken isolation or damage the store, are listed in `docs/compatibility-matrix.md` (2026-11-26).

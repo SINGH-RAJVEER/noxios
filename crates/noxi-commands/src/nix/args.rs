@@ -111,7 +111,7 @@ fn setting_alias_flag(arg: &str) -> Option<String> {
 }
 
 /// The top-level aliases of `nix`: deprecated ones warn when used.
-const ALIASES: &[(&str, bool, &[&str])] = &[
+pub(super) const ALIASES: &[(&str, bool, &[&str])] = &[
 	("add-to-store", true, &["store", "add-path"]),
 	("cat-nar", true, &["nar", "cat"]),
 	("cat-store", true, &["store", "cat"]),

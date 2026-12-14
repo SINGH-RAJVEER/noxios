@@ -158,7 +158,7 @@ pass:upstream_functional tests/functional/check-refs.sh
 pass:upstream_functional tests/functional/check-reqs.sh
 pass:upstream_functional tests/functional/check.sh
 pass:upstream_functional tests/functional/chroot-store.sh
-gap tests/functional/cli-characterisation.sh # : error:
+pass:upstream_functional tests/functional/cli-characterisation.sh
 gap tests/functional/completions.sh # main in completions.sh:65: --log-format flag completion is missing
 pass:upstream_functional tests/functional/compression-levels.sh
 pass:upstream_functional tests/functional/config.sh
@@ -178,7 +178,7 @@ pass:upstream_functional tests/functional/dyn-drv/recursive-mod-json.sh
 pass:upstream_functional tests/functional/dyn-drv/text-hashed-output.sh
 gap tests/functional/eval-store.sh # main in eval-store.sh:14: error: nix build --eval-store is not supported by noxi yet
 pass:upstream_functional tests/functional/eval.sh
-gap tests/functional/experimental-features.sh # main in experimental-features.sh:78: nix --help is unsupported
+pass:upstream_functional tests/functional/experimental-features.sh
 pass:upstream_functional tests/functional/export-graph.sh
 pass:upstream_functional tests/functional/export.sh
 pass:upstream_functional tests/functional/external-builders.sh
@@ -231,7 +231,7 @@ pass:upstream_functional tests/functional/flakes/trace-ifd.sh
 pass:upstream_functional tests/functional/flakes/type-error-fallback.sh
 pass:upstream_functional tests/functional/flakes/unlocked-override.sh
 gap tests/functional/flamegraph-profiler.sh # main in flamegraph-profiler.sh:35: error: expression does not evaluate to a derivation (or a set or list of those)
-gap tests/functional/formatter.sh # main in formatter.sh:11: error: nix --help is not supported by noxi yet
+pass:upstream_functional tests/functional/formatter.sh
 gap tests/functional/function-trace.sh # main in function-trace.sh:34: <
 pass:upstream_functional tests/functional/gc-auto.sh
 pass:upstream_functional tests/functional/gc-closure.sh

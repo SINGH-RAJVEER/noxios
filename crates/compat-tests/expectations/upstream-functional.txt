@@ -78,7 +78,7 @@ tests/functional/check-reqs.sh pass pass pass
 tests/functional/check.nix support
 tests/functional/check.sh pass pass pass
 tests/functional/chroot-store.sh pass pass pass
-tests/functional/cli-characterisation.sh gap fail pass # : error:
+tests/functional/cli-characterisation.sh pass pass pass
 tests/functional/cli-characterisation/assert-fail.nix support
 tests/functional/cli-characterisation/bad-drvpath.nix support
 tests/functional/cli-characterisation/bad-output-specified-type.nix support
@@ -246,7 +246,7 @@ tests/functional/dyn-drv/text-hashed-output.sh pass pass pass
 tests/functional/eval-store.sh gap fail pass # main in eval-store.sh:14: error: nix build --eval-store is not supported by noxi yet
 tests/functional/eval.nix support
 tests/functional/eval.sh pass pass pass
-tests/functional/experimental-features.sh gap fail pass # main in experimental-features.sh:78: nix --help is unsupported
+tests/functional/experimental-features.sh pass pass pass
 tests/functional/export-graph.nix support
 tests/functional/export-graph.sh pass pass pass
 tests/functional/export.sh pass pass pass
@@ -311,7 +311,7 @@ tests/functional/flakes/type-error-fallback.sh pass pass pass
 tests/functional/flakes/unlocked-override.sh pass pass pass
 tests/functional/flamegraph-profiler.sh gap fail pass # main in flamegraph-profiler.sh:35: error: expression does not evaluate to a derivation (or a set or list of those)
 tests/functional/fod-failing.nix support
-tests/functional/formatter.sh gap fail pass # main in formatter.sh:11: error: nix --help is not supported by noxi yet
+tests/functional/formatter.sh pass pass pass
 tests/functional/formatter.simple.sh support
 tests/functional/function-trace.sh gap fail pass # main in function-trace.sh:34: <
 tests/functional/gc-auto.sh pass pass pass

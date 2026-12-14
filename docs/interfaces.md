@@ -76,7 +76,9 @@ Both `nix-daemon` and `nix daemon` accept a noxi extension, `NOXI_DAEMON_IDLE_TI
 Legacy `nix-store --init` now opens and initializes the selected store database through the existing native store API. This removes the common initialization refusal in the upstream functional runner. It does not add support for a logical store directory other than `/nix/store`; `local?root=...` remains the supported way to move the physical store.
 
 
-`nix help COMMAND` validates page lookup, but rendering existing pages and `nix help-stores` currently fail explicitly because the embedded manual is unavailable. Clients must not advertise these handlers as available help output.
+`nix --help`, `nix COMMAND --help`, `nix help [COMMAND]` and `nix help-stores` display the embedded CppNix 2.35.2 pages. They use the reference format for redirected output. The environment variable `_NIX_TEST_RAW_MARKDOWN=1` selects raw Markdown. Interactive wrapping, color and paging are open.
+
+Available-package queries with `nix-env --query --description` read only the description field. JSON metadata queries report invalid entries and print them as `null`. Installs report invalid `meta.outputsToInstall` and `outputSpecified` selections after the component build.
 
 The command store opener accepts `local://?root=ROOT` alongside `local?root=ROOT`. Modern dispatch creates a missing diverted root for either spelling. This does not qualify other URL parameters or remote backends.
 

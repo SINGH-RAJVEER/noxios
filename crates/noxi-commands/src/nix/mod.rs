@@ -62,6 +62,7 @@ impl Parsed {
 }
 struct Program {
 	settings: Settings,
+	command_path: &'static str,
 	flags: BTreeMap<String, Vec<Vec<String>>>,
 }
 struct Handler {
@@ -151,6 +152,7 @@ impl args::Handler<Program> for Handler {
 impl args::Program for Program {
 	type Handler = Handler;
 	fn handler(&mut self, command: &'static args::Command) -> Handler {
+		self.command_path = command.path;
 		Handler {
 			command: command.path,
 			flags: BTreeMap::new(),
@@ -631,6 +633,7 @@ pub fn main(mut settings: Settings, mut args: Vec<String>) -> Result<ExitCode, F
 	}
 	let mut program = Program {
 		settings,
+		command_path: "",
 		flags: BTreeMap::new(),
 	};
 	if let Ok(index) = std::env::var("NIX_GET_COMPLETIONS") {
@@ -648,7 +651,7 @@ pub fn main(mut settings: Settings, mut args: Vec<String>) -> Result<ExitCode, F
 		}
 	}
 	if program.flags.contains_key("help") {
-		return Err(unsupported("--help"));
+		return help::show_flag(program.command_path);
 	}
 	let parsed = parsed.expect("parsed without help");
 	if program.flags.contains_key("version") {
@@ -839,6 +842,7 @@ fn complete(mut program: Program, mut args: Vec<String>, index: &str) -> Result<
 		{
 			let mut full_program = Program {
 				settings,
+				command_path: "",
 				flags: BTreeMap::new(),
 			};
 			if let Some(parsed) = completion_command(&mut full_program, args) {

@@ -537,7 +537,8 @@ impl Thunk {
 		Some(value)
 	}
 
-	pub(crate) fn determining_span(&self) -> Option<Span> {
+	/// The source position of the suspended expression, if available.
+	pub fn determining_span(&self) -> Option<Span> {
 		match &*self.0.borrow() {
 			ThunkRepr::Suspended { lambda, .. } => {
 				lambda.span.or_else(|| Some(lambda.thunk_span()))

@@ -340,10 +340,7 @@ fn repair_restores_corrupt_registered_contents_from_binary_cache() {
 }
 
 #[test]
-fn help_matches_reference_lookup_and_fails_explicitly_for_pages() {
-	// `showHelp`: unknown pages are the reference's usage error; existing
-	// pages are rendered from CppNix's embedded manual, which noxi does not
-	// embed, so rendering fails explicitly.
+fn help_matches_reference_lookup_and_pages() {
 	let root = noxi_test_support::tempdir().unwrap();
 	let candidate = Path::new(env!("CARGO_BIN_EXE_nix"));
 	for args in [vec!["help", "nonexistent"], vec!["help", "a", "b"]] {
@@ -360,9 +357,12 @@ fn help_matches_reference_lookup_and_fails_explicitly_for_pages() {
 		assert_eq!(first(&actual), first(&expected), "{args:?}");
 	}
 	for args in [vec!["help", "store", "sign"], vec!["help-stores"]] {
-		let output = run(candidate, root.path(), &args, &[]);
-		assert!(!output.status.success());
-		assert!(String::from_utf8_lossy(&output.stderr).contains("is not supported by noxi yet"));
+		let expected = run(&reference(), root.path(), &args, &[]);
+		let actual = run(candidate, root.path(), &args, &[]);
+		assert!(expected.status.success());
+		assert_eq!(actual.status.code(), expected.status.code(), "{args:?}");
+		assert_eq!(actual.stdout, expected.stdout, "{args:?}");
+		assert_eq!(actual.stderr, expected.stderr, "{args:?}");
 	}
 }
 

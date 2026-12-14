@@ -47,7 +47,11 @@ pub fn follow_links_to_store_path(cwd: &Path, arg: &str) -> Result<StorePath, Fa
 
 /// A store derivation given to `nix-build` or `nix-shell`, as
 /// `PATH.drv!OUTPUT`, with the selected outputs.
-pub type StoreDerivation = (StorePath, BTreeSet<String>);
+pub struct StoreDerivation {
+	path: StorePath,
+	outputs: BTreeSet<String>,
+	argument: String,
+}
 
 /// Take the arguments that name store derivations, directly or through
 /// symlinks, out of `inputs`; the rest are expressions to evaluate.
@@ -80,7 +84,11 @@ pub fn take_store_derivations(cwd: &Path, inputs: &mut Vec<String>) -> Vec<Store
 			.filter(|output| !output.is_empty())
 			.map(str::to_owned)
 			.collect();
-		found.push((path, outputs));
+		found.push(StoreDerivation {
+			path,
+			outputs,
+			argument: input.clone(),
+		});
 		false
 	});
 	found
@@ -90,7 +98,11 @@ pub fn take_store_derivations(cwd: &Path, inputs: &mut Vec<String>) -> Vec<Store
 /// the one the derivation's `outputName` names, or `out`.
 pub fn store_derivation_output(
 	store: &dyn Store,
-	(path, outputs): &StoreDerivation,
+	StoreDerivation {
+		path,
+		outputs,
+		argument,
+	}: &StoreDerivation,
 ) -> Result<(StorePath, String), Failure> {
 	store.ensure_path(path)?;
 	let drv = store.read_build_derivation(path)?;
@@ -99,9 +111,7 @@ pub fn store_derivation_output(
 		(Some(output), None) => output.clone(),
 		(Some(_), Some(_)) => {
 			return Err(Failure::Error(format!(
-				"building more than one derivation output is not supported, in '{}!{}'",
-				print(path),
-				outputs.iter().cloned().collect::<Vec<_>>().join(",")
+				"building more than one derivation output is not supported, in '{argument}'"
 			)));
 		}
 		(None, _) => drv

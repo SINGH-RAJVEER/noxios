@@ -6,6 +6,10 @@
 //! as CppNix's `printAmbiguous` prints it, added to the store, and built
 //! into a symlink tree by `builtin:buildenv`.
 
+mod package_query;
+
+pub(crate) use package_query::{Fields as QueryFields, Metadata};
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -97,6 +101,8 @@ pub struct Element {
 	pub outputs: BTreeMap<String, StorePath>,
 	/// `queryOutputs(true, true)`: the outputs installed.
 	pub install: BTreeMap<String, StorePath>,
+	/// Output selection errors are reported after building the components.
+	install_error: Option<Box<noxi_eval::Error>>,
 	/// The valid `meta` attributes.
 	pub meta: Value,
 }
@@ -127,6 +133,7 @@ impl Element {
 			out_path,
 			drv_path,
 			install: outputs.clone(),
+			install_error: None,
 			outputs,
 			meta: Value::attrs(NixAttrs::empty()),
 		})
@@ -335,10 +342,13 @@ pub fn query_manifest(
 		Ok(evaluated) => evaluated,
 		Err(code) => return Ok(Err(code)),
 	};
-	read_elements(&evaluated.results)
+	read_elements(&evaluated.results, &mut BTreeMap::new())
 }
 
-fn read_elements(results: &[Value]) -> Result<Result<Vec<Element>, ExitCode>, Failure> {
+fn read_elements(
+	results: &[Value],
+	install_errors: &mut BTreeMap<String, noxi_eval::Error>,
+) -> Result<Result<Vec<Element>, ExitCode>, Failure> {
 	let list = results
 		.first()
 		.and_then(|v| v.to_list().ok())
@@ -352,8 +362,10 @@ fn read_elements(results: &[Value]) -> Result<Result<Vec<Element>, ExitCode>, Fa
 			Value::Null => None,
 			value => Some(store_path_of(&value)?),
 		};
+		let attr_path = string_of(&select(&attrs, "attrPath")?)?;
 		elements.push(Element {
-			attr_path: string_of(&select(&attrs, "attrPath")?)?,
+			install_error: install_errors.remove(&attr_path).map(Box::new),
+			attr_path,
 			output_name: string_of(&select(&attrs, "outputName")?)?,
 			name: string_of(&select(&attrs, "name")?)?,
 			system: string_of(&select(&attrs, "system")?)?,
@@ -367,40 +379,17 @@ fn read_elements(results: &[Value]) -> Result<Result<Vec<Element>, ExitCode>, Fa
 	Ok(Ok(elements))
 }
 
-/// Evaluate a source expression and retain derivation metadata for installation.
-
-pub fn query_available(
+/// Evaluate a source expression and read the fields requested for a query.
+pub(crate) fn query_available(
 	options: &Options,
 	cwd: &Path,
 	root: &str,
-	paths: bool,
-	drv: bool,
-	meta: bool,
+	fields: QueryFields,
 ) -> Result<Result<Vec<Element>, ExitCode>, Failure> {
-	let dummy = instantiate::nix_string_literal(&format!(
-		"{}00000000000000000000000000000000-query-placeholder",
-		nix_compat::store_path::store_dir_with_slash()
-	));
-	let mut normalize = READ_MANIFEST.replace("(import manifest)", "manifest");
-	if !paths {
-		normalize = normalize.replace(
-			"outPath = toString e.outPath;",
-			&format!("outPath = {dummy};"),
-		);
-		normalize = normalize.replace("outputs = outputsOf e;", &format!("outputs = builtins.listToAttrs (map (n: {{ name = n; value = {dummy}; }}) (e.outputs or [\"out\"]));"));
-	}
-	if !drv {
-		normalize = normalize.replace(
-			"drvPath = if e ? drvPath then toString e.drvPath else null;",
-			"drvPath = null;",
-		);
-	}
-	if !meta {
-		normalize = normalize.replace("meta = metaOf e;\n})", "meta = {};\n})");
-	}
-	normalize = normalize.replace("install = toInstall e;", "install = {};");
-	query_expression_impl(options, cwd, root, normalize)
+	query_expression_impl(options, cwd, root, fields)
 }
+
+/// Evaluate a source expression for an install or upgrade.
 pub fn query_expression(
 	options: &Options,
 	cwd: &Path,
@@ -410,7 +399,13 @@ pub fn query_expression(
 		options,
 		cwd,
 		root,
-		READ_MANIFEST.replace("(import manifest)", "manifest"),
+		QueryFields {
+			paths: true,
+			out_path: true,
+			drv_path: true,
+			meta: Metadata::All,
+			install: true,
+		},
 	)
 }
 
@@ -418,7 +413,7 @@ fn query_expression_impl(
 	options: &Options,
 	cwd: &Path,
 	root: &str,
-	normalize: String,
+	fields: QueryFields,
 ) -> Result<Result<Vec<Element>, ExitCode>, Failure> {
 	// Package discovery skips assertions and throws while inspecting an
 	// individual candidate. Importing or auto-calling the root can still fail.
@@ -435,7 +430,7 @@ fn query_expression_impl(
 			in
 				if !kind.success then []
 				else if kind.value == "function" then walk path top (autoCall v)
-				else if kind.value == "derivation" then [ (v // { __noxiAttrPath = path; }) ]
+				else if kind.value == "derivation" then [ [ path v ] ]
 				else if kind.value == "list" && top then builtins.concatLists (builtins.genList
 					(i: let index = toString i; in walk (if path == "" then index else path + "." + index) true (builtins.elemAt v i))
 					(builtins.length v))
@@ -443,7 +438,9 @@ fn query_expression_impl(
 					(n: if n == "recurseForDerivations" then [] else walk (if path == "" then n else path + "." + n) (v ? _combineChannels) v.${n}) (builtins.attrNames v)
 				else [];
 		rootValue = if builtins.isFunction root then autoCall root else root;
-	in builtins.seq rootValue (walk "" true rootValue)"#;
+	in if builtins.isAttrs rootValue || builtins.isList rootValue
+		then walk "" true rootValue
+		else null"#;
 
 	let mut options = options.clone();
 	options.from_args = true;
@@ -464,12 +461,28 @@ fn query_expression_impl(
 		})
 		.collect::<Vec<_>>()
 		.join(" ");
-	options.inputs = vec![format!("({normalize}) (({collect}) {{ {auto} }} ({root}))")];
-	let evaluated = match instantiate::evaluate(&options, cwd) {
+	options.inputs = vec![format!(
+		"__noxi_package_query (({collect}) {{ {auto} }} ({root}))"
+	)];
+	let diagnostics = std::rc::Rc::new(std::cell::RefCell::new(
+		package_query::Diagnostics::default(),
+	));
+	let evaluated = match instantiate::evaluate_with_builtins(&options, cwd, |source| {
+		package_query::builtins::builtins(package_query::Query {
+			fields,
+			source,
+			diagnostics: diagnostics.clone(),
+		})
+	}) {
 		Ok(value) => value,
 		Err(code) => return Ok(Err(code)),
 	};
-	read_elements(&evaluated.results)
+	let mut diagnostics = diagnostics.borrow_mut();
+	if let Some(error) = diagnostics.query.take() {
+		instantiate::print_evaluation_error(&error, &options.settings);
+		return Ok(Err(ExitCode::FAILURE));
+	}
+	read_elements(&evaluated.results, &mut diagnostics.install)
 }
 
 /// `optimisticLockProfile`: the profile's link target, to notice another
@@ -504,6 +517,10 @@ pub fn create_user_env(
 	let mut references = BTreeSet::new();
 	let mut values = Vec::new();
 	for element in elements {
+		if let Some(error) = &element.install_error {
+			instantiate::print_evaluation_error(error, settings);
+			return Ok(Err(ExitCode::FAILURE));
+		}
 		for path in element.install.values() {
 			// Needed when installing store paths, such as
 			// `nix-env -i /nix/store/abcd...-foo`.
