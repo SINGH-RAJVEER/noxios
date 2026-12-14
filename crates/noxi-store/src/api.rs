@@ -82,6 +82,9 @@ pub trait Store {
 		self.is_valid_path(drv)
 	}
 
+	/// Refresh build options after applying accepted top-level flake settings.
+	fn apply_build_settings(&self, _settings: &nix_compat::nixcpp::settings::Settings) {}
+
 	/// Where store paths are visible to this process. This differs from
 	/// `/nix/store` only for a diverted `local?root=` store.
 	fn real_path(&self, path: &StorePath) -> PathBuf;

@@ -272,6 +272,7 @@ fn make_rc_script(
 					.collect(),
 				sequence: Vec::new(),
 				operands: vec![pair[0].clone()],
+				command_base: parsed.command_base.clone(),
 			};
 			let target = match expression::targets(&request)? {
 				Ok(v) => v,
@@ -453,10 +454,15 @@ fn derivation_environment(
 	))
 }
 
+struct DevelopmentEnvironment {
+	store: Rc<dyn Store>,
+	environment: BuildEnvironment,
+	path: StorePath,
+	nixpkgs: Option<String>,
+}
+
 /// `Common::getBuildEnvironment`: the environment and its store path.
-fn build_environment(
-	parsed: &Parsed,
-) -> Result<Result<(Rc<dyn Store>, BuildEnvironment, StorePath), ExitCode>, Failure> {
+fn build_environment(parsed: &Parsed) -> Result<Result<DevelopmentEnvironment, ExitCode>, Failure> {
 	let target = match expression::targets(parsed)? {
 		Ok(target) => target,
 		Err(code) => return Ok(Err(code)),
@@ -501,16 +507,19 @@ fn build_environment(
 		noxi_store::profiles::switch_link(&profile, &generation)?;
 	}
 	let contents = std::fs::read(store.real_path(&env_path))?;
-	Ok(Ok((
+	Ok(Ok(DevelopmentEnvironment {
 		store,
-		BuildEnvironment::from_json(&contents)?,
-		env_path,
-	)))
+		environment: BuildEnvironment::from_json(&contents)?,
+		path: env_path,
+		nixpkgs: target.nixpkgs,
+	}))
 }
 
 /// `nix print-dev-env`.
 pub(super) fn print_dev_env(parsed: Parsed) -> Result<ExitCode, Failure> {
-	let (_, env, _) = match build_environment(&parsed)? {
+	let DevelopmentEnvironment {
+		environment: env, ..
+	} = match build_environment(&parsed)? {
 		Ok(found) => found,
 		Err(code) => return Ok(code),
 	};
@@ -535,6 +544,46 @@ pub(super) fn print_dev_env(parsed: Parsed) -> Result<ExitCode, Failure> {
 	Ok(ExitCode::SUCCESS)
 }
 
+fn interactive_shell(parsed: &Parsed, nixpkgs: Option<&str>) -> Result<Option<String>, Failure> {
+	if !parsed.settings.experimental_features().contains("flakes") {
+		eprintln!(
+			"error (ignored): {}",
+			nix_compat::nixcpp::hash::missing_feature("flakes")
+		);
+		return Ok(None);
+	}
+	let mut flags = parsed
+		.flags
+		.iter()
+		.filter(|(name, _)| matches!(name.as_str(), "store" | "override-flake" | "no-registries"))
+		.map(|(name, value)| (name.clone(), value.clone()))
+		.collect::<BTreeMap<_, _>>();
+	flags.insert("no-write-lock-file".into(), vec![vec![]]);
+	let nixpkgs = nixpkgs.unwrap_or("flake:nixpkgs");
+	let request = Parsed {
+		command: "develop-bash",
+		settings: parsed.settings.clone(),
+		flags,
+		sequence: Vec::new(),
+		operands: vec![format!("{nixpkgs}#bashInteractive")],
+		command_base: parsed.command_base.clone(),
+	};
+	let Ok(targets) = expression::targets(&request)? else {
+		return Ok(None);
+	};
+	targets
+		.store
+		.build_paths_with_results(&targets.paths, noxi_store::BuildMode::Normal)?;
+	for target in &targets.paths {
+		for path in expression::outputs(targets.store.as_ref(), target)?.into_values() {
+			if targets.store.real_path(&path).join("bin/bash").is_file() {
+				return Ok(Some(format!("{}/bin/bash", path.to_absolute_path())));
+			}
+		}
+	}
+	Ok(None)
+}
+
 /// `nix develop`.
 pub(super) fn develop(parsed: Parsed) -> Result<ExitCode, Failure> {
 	let mut phase = None;
@@ -548,7 +597,12 @@ pub(super) fn develop(parsed: Parsed) -> Result<ExitCode, Failure> {
 			_ => {}
 		}
 	}
-	let (store, env, gc_root) = match build_environment(&parsed)? {
+	let DevelopmentEnvironment {
+		store,
+		environment: env,
+		path: gc_root,
+		nixpkgs,
+	} = match build_environment(&parsed)? {
 		Ok(found) => found,
 		Err(code) => return Ok(code),
 	};
@@ -564,6 +618,18 @@ pub(super) fn develop(parsed: Parsed) -> Result<ExitCode, Failure> {
 		script.push_str("set -x\n");
 	}
 	script.push_str(&format!("command rm -f '{}'\n", rc_file.display()));
+	let interactive = if super::devenv::implicit_project(&parsed)?.is_some() {
+		None
+	} else {
+		match interactive_shell(&parsed, nixpkgs.as_deref()) {
+			Ok(shell) => shell,
+			Err(Failure::Error(message) | Failure::Exit(_, message) | Failure::Usage(message)) => {
+				eprintln!("error (ignored): {message}");
+				None
+			}
+		}
+	};
+	let shell = interactive.as_deref().unwrap_or("bash");
 	if let Some(phase) = &phase {
 		if !command.is_empty() {
 			return Err(Failure::Usage(
@@ -591,48 +657,18 @@ pub(super) fn develop(parsed: Parsed) -> Result<ExitCode, Failure> {
 			}
 		}
 	}
-	let shell = if super::devenv::implicit_project(&parsed)?.is_some() {
-		"bash".into()
-	} else if parsed.settings.experimental_features().contains("flakes") {
-		let mut shell_flags = BTreeMap::from([("no-write-lock-file".into(), vec![vec![]])]);
-		if let Some(uri) = parsed.value("store") {
-			shell_flags.insert("store".into(), vec![vec![uri.to_owned()]]);
-		}
-		let shell_request = Parsed {
-			command: "build",
-			settings: parsed.settings.clone(),
-			flags: shell_flags,
-			sequence: Vec::new(),
-			operands: vec!["nixpkgs#bashInteractive".into()],
-		};
-		match expression::targets(&shell_request) {
-			Ok(Ok(targets)) => {
-				targets
-					.store
-					.build_paths_with_results(&targets.paths, noxi_store::BuildMode::Normal)?;
-				let mut paths = Vec::new();
-				for target in &targets.paths {
-					paths
-						.extend(expression::outputs(targets.store.as_ref(), target)?.into_values());
-				}
-				paths
-					.first()
-					.map(|p| format!("{}/bin/bash", p.to_absolute_path()))
-					.unwrap_or_else(|| "bash".into())
-			}
-			_ => "bash".into(),
-		}
-	} else {
-		eprintln!(
-			"error (ignored): {}",
-			nix_compat::nixcpp::hash::missing_feature("flakes")
-		);
-		"bash".into()
-	};
+	// CppNix appends these after the command or phase, so a command still
+	// sees the build environment's SHELL.
 	script.push_str(&format!("SHELL=\"{shell}\"\n"));
+	if let Some((directory, _)) = interactive
+		.as_deref()
+		.and_then(|path| path.rsplit_once('/'))
+	{
+		script.push_str(&format!("PATH=\"{directory}${{PATH:+:$PATH}}\"\n"));
+	}
 	std::fs::write(&rc_file, script)?;
 	let rc = rc_file.to_string_lossy().into_owned();
-	let mut child = super::execution::environment(&parsed, &shell)?;
+	let mut child = super::execution::environment(&parsed, shell)?;
 	child.env("NIX_GCROOT", gc_root.to_absolute_path());
 	child.env("SHELL", shell);
 	if phase.is_some() || !command.is_empty() {

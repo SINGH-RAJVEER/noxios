@@ -25,6 +25,8 @@ pub(crate) struct ProjectLock {
 pub struct Request {
 	pub operation: String,
 	pub(crate) project_lock: Option<ProjectLock>,
+	/// The resolved nixpkgs input of the develop installable, if it has one.
+	pub nixpkgs: Option<Rc<std::cell::RefCell<Option<String>>>>,
 	pub locks: LockOptions,
 	pub no_write: bool,
 	pub no_update: bool,
@@ -423,9 +425,9 @@ mod operations {
 					}
 					if request.commit_lock {
 						use std::io::Write;
-						let summary = request
-							.commit_summary
-							.clone()
+						let summary = store
+							.flake_setting("commit-lock-file-summary")
+							.or_else(|| request.commit_summary.clone())
 							.filter(|s| !s.is_empty())
 							.unwrap_or_else(|| {
 								format!(
@@ -488,7 +490,19 @@ mod operations {
 			}
 			"metadata" => noxi_flake::metadata(store, &flake)?,
 			"archive" => noxi_flake::archive(store, &flake)?,
-			"outputs" => return flake.evaluate(store, &co).await,
+			"outputs" => {
+				if let Some(nixpkgs) = &request.nixpkgs {
+					let node = flake
+						.lock_file
+						.find_input(&["nixpkgs".into()])
+						.map_err(|error| ErrorKind::EvalError(error.to_string()))?;
+					*nixpkgs.borrow_mut() = node
+						.and_then(|node| flake.lock_file.nodes[node].locked.as_ref())
+						.filter(|node| node.is_flake)
+						.map(|node| node.locked_ref.to_string());
+				}
+				return flake.evaluate(store, &co).await;
+			}
 			"show" => {
 				let report = noxi_flake::show(
 					store,
@@ -766,6 +780,7 @@ pub(super) fn request(parsed: &Parsed, operation: &str) -> Result<Request, Failu
 	}
 
 	let mut locks = LockOptions {
+		apply_nix_config: true,
 		allow_unlocked: Some(true),
 		recreate: parsed.has("recreate-lock-file"),
 		reference_lock_file: parsed.value("reference-lock-file").map(PathBuf::from),
@@ -788,6 +803,7 @@ pub(super) fn request(parsed: &Parsed, operation: &str) -> Result<Request, Failu
 	Ok(Request {
 		operation: operation.into(),
 		project_lock: None,
+		nixpkgs: None,
 		commit_lock: parsed.has("commit-lock-file"),
 		commit_summary: parsed
 			.settings
@@ -930,7 +946,7 @@ pub(super) fn run(mut parsed: Parsed) -> Result<std::process::ExitCode, Failure>
 		"__noxi_flake {}",
 		instantiate::nix_string_literal(reference)
 	));
-	match instantiate::evaluate(&options, &std::env::current_dir()?) {
+	match instantiate::evaluate(&options, &parsed.eval_dir()?) {
 		Ok(result) => {
 			if let Some(Value::Bool(false)) = result.results.first() {
 				return Ok(std::process::ExitCode::FAILURE);

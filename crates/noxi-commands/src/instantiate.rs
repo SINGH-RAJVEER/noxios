@@ -1764,6 +1764,13 @@ fn evaluator_store(
 		evaluator_store.restrict_access(options.settings.get_bool("pure-eval", false), roots);
 	}
 	evaluator_store.repair(options.repair);
+	if options
+		.flake
+		.as_ref()
+		.is_some_and(|request| request.operation == "show")
+	{
+		evaluator_store.defer_import_from_derivation_errors();
+	}
 	evaluator_store.allow_import_from_derivation(
 		options
 			.settings
@@ -1817,5 +1824,12 @@ fn evaluator_store(
 		})
 		.collect();
 	evaluator_store.configure_fetching(fetch);
+	if options
+		.flake
+		.as_ref()
+		.is_some_and(|request| request.locks.apply_nix_config)
+	{
+		evaluator_store.configure_flake_settings(options.settings.clone());
+	}
 	Ok((evaluator_store, store, build))
 }

@@ -31,6 +31,8 @@ pub struct LockOptions {
 	/// Override the evaluation mode's policy for creating unlocked entries.
 	pub allow_unlocked: Option<bool>,
 	pub recreate: bool,
+	/// Apply settings from the root flake to this command.
+	pub apply_nix_config: bool,
 	/// Optional root lock file selected by the command.
 	pub reference_lock_file: Option<PathBuf>,
 }
@@ -1014,6 +1016,11 @@ async fn lock_source(
 		Some(value) => Some(string(co, value.clone()).await?),
 		None => None,
 	};
+	if options.apply_nix_config
+		&& let Some(config) = flake.to_attrs()?.select("nixConfig")
+	{
+		super::flake_config::read_and_apply(store, co, config.clone(), &original).await?;
+	}
 	let inputs = read_inputs(store, co, out_path, &[]).await?;
 	let manifest = RootManifest {
 		inputs,

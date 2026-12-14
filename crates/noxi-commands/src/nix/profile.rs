@@ -255,6 +255,7 @@ fn single(parsed: &Parsed, operand: &str) -> Parsed {
 		flags: parsed.flags.clone(),
 		sequence: parsed.sequence.clone(),
 		operands: vec![operand.to_owned()],
+		command_base: parsed.command_base.clone(),
 	}
 }
 

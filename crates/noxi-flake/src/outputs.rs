@@ -143,6 +143,30 @@ fn show_warning(options: &ShowOptions, warnings: &mut Vec<String>, warning: Stri
 	}
 	warnings.push(warning);
 }
+async fn show_derivation(
+	co: &GenCo,
+	value: &Value,
+	text_output: bool,
+) -> Result<Option<Json>, ErrorKind> {
+	let value = generators::request_force(co, value.clone()).await;
+	if let Value::Catchable(error) = value {
+		return Err(ErrorKind::CatchableError(*error));
+	}
+	if !derivation(co, &value).await? {
+		return Ok(None);
+	}
+	let fields = attrs(co, value.clone()).await?;
+	let name = text(co, fields.select_required("name")?.clone()).await?;
+	let description = if text_output {
+		String::new()
+	} else {
+		description(co, &value).await?.unwrap_or_default()
+	};
+	Ok(Some(
+		json!({"type": "derivation", "name": name, "description": description}),
+	))
+}
+
 fn show_node<'a>(
 	co: &'a GenCo,
 	value: Value,
@@ -179,24 +203,33 @@ fn show_node<'a>(
 			}
 		}
 		if system_derivation || first == "hydraJobs" || legacy && depth > 1 {
-			if derivation(co, &value).await? {
-				let name = text(
-					co,
-					attrs(co, value.clone())
-						.await?
-						.select_required("name")?
-						.clone(),
-				)
-				.await?;
-				return Ok(
-					json!({"type":"derivation","name":name,"description":if options.text { String::new() } else { description(co,&value).await?.unwrap_or_default() }}),
-				);
+			match show_derivation(co, &value, options.text).await {
+				Ok(Some(value)) => return Ok(value),
+				Ok(None) => {}
+				Err(ErrorKind::CatchableError(error))
+					if matches!(
+						error.untraced(),
+						noxi_eval::CatchableErrorKind::ImportFromDerivationDisabled(_)
+					) =>
+				{
+					show_warning(
+						options,
+						warnings,
+						format!(
+							"{} omitted due to use of import from derivation",
+							path.join(".")
+						),
+					);
+					return Ok(json!({}));
+				}
+				Err(ErrorKind::CatchableError(_)) if legacy => return Ok(json!({})),
+				Err(error) => return Err(error),
 			}
 			if system_derivation {
 				show_warning(
 					options,
 					warnings,
-					format!("{} is not a derivation", path.join(".")),
+					format!("{}.name is not a derivation", path.join(".")),
 				);
 				return Ok(json!({}));
 			}

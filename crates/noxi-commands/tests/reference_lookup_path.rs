@@ -453,6 +453,15 @@ fn modern_commands_match_the_reference() {
 			});
 		}
 	}
+	for (nix_path, expected) in [("p=flake:nixpkgs", 0), ("p=flake:nope:p=flake:nixpkgs", 1)] {
+		let (status, ..) = fixture.same(&Case {
+			command: "nix",
+			args: &["eval", "--impure", "--expr", "import <p/sub/x.nix>"],
+			nix_path: Some(nix_path),
+			..Case::default()
+		});
+		assert_eq!(status, Some(expected));
+	}
 }
 
 #[test]

@@ -350,6 +350,7 @@ fn selection(parsed: &Parsed, operand: &str) -> Parsed {
 		} else {
 			vec![operand.to_owned()]
 		},
+		command_base: parsed.command_base.clone(),
 	}
 }
 

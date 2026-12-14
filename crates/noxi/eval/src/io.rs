@@ -335,3 +335,9 @@ impl EvalIO for DummyIO {
 		None
 	}
 }
+
+/// A denied IFD which output inspection can defer until it reaches the output
+/// that needed it. Other evaluations receive the error immediately.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub struct DeferredIfdError(pub Box<str>);

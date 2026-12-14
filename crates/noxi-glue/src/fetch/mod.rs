@@ -8,6 +8,8 @@
 pub(crate) mod builtins;
 mod cache;
 pub mod flake;
+mod flake_config;
+pub(crate) use flake_config::FlakeConfig;
 pub(crate) mod git;
 pub(crate) mod github;
 pub mod http;

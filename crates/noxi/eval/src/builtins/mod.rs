@@ -208,10 +208,9 @@ pub async fn realise_value_to_path_with_context(
 	// its own path-specific frame after conversion has succeeded.
 	generators::request_builtin_context(co, Vec::new()).await;
 	let has_context = string.has_context();
-	Ok(Ok((
-		generators::request_realise_path(co, string).await,
-		has_context,
-	)))
+	Ok(generators::request_realise_path(co, string)
+		.await
+		.map(|path| (path, has_context)))
 }
 
 /// CppNix's `coerceToPath` canonicalizes a string lexically before any file
@@ -262,7 +261,7 @@ pub async fn realise_path_argument(
 	}
 	let string = canonical_path_string(string, path);
 	generators::request_builtin_context(co, Vec::new()).await;
-	Ok(Ok(generators::request_realise_path(co, string).await))
+	Ok(generators::request_realise_path(co, string).await)
 }
 
 #[derive(Default)]
@@ -2406,6 +2405,14 @@ mod pure_builtins {
 	#[builtin("tryEval")]
 	async fn builtin_try_eval(co: GenCo, #[lazy] e: Value) -> Result<Value, ErrorKind> {
 		let res = match generators::request_try_force(&co, e).await {
+			Value::Catchable(error)
+				if matches!(
+					error.untraced(),
+					CatchableErrorKind::ImportFromDerivationDisabled(_)
+				) =>
+			{
+				return Ok(Value::Catchable(error));
+			}
 			Value::Catchable(_) => [("value", false.into()), ("success", false.into())],
 			value => [("value", value), ("success", true.into())],
 		};
