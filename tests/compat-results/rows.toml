@@ -25,6 +25,8 @@ nix-language-and-evaluator = [
 	"noxi-commands::generated_derivation_import",
 	"noxi-cli",
 	"noxi-cli::cli",
+	"noxi",
+	"noxi::cli",
 ]
 hash-algorithms = [
 	"noxi-hash",

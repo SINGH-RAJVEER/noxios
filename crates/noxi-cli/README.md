@@ -1,9 +1,9 @@
-# noxi-cli
+# noxi
 
-The `noxi` native command for the noxi engine. Builds from this checkout expose the supported modern commands with flake support enabled by default. APIs and command behavior may change.
+The `noxi` native command for the noxi engine. This checkout exposes the supported modern commands with flake support enabled by default. APIs and command behavior may change.
 
 ```sh
-cargo install noxi-cli --version 0.0.1 --root "$HOME/.local/noxi-preview"
+cargo install noxi --version 0.0.5 --root "$HOME/.local/noxi-preview"
 "$HOME/.local/noxi-preview/bin/noxi" eval --expr '1 + 2'
 "$HOME/.local/noxi-preview/bin/noxi" eval --file ./example.nix
 "$HOME/.local/noxi-preview/bin/noxi" --version

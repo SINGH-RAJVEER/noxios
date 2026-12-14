@@ -7,7 +7,7 @@ The [root plan](PLAN.md) states the sole product direction: qualify the drop-in 
 The `noxi` preview exposes the supported modern commands with flakes enabled by default. Create a standalone project with `noxi flake init` and define its development shell in [devenv.nix](docs/development-environments.md#standalone-projects). Existing `flake.nix` projects use the standard flake interface. See [distribution](docs/distribution.md) for packaging and qualification status.
 
 ```sh
-cargo install --path crates/noxi-cli --locked
+cargo install noxi
 noxi eval --expr '1 + 2'
 ```
 
