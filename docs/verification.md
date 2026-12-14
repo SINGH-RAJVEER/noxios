@@ -1708,3 +1708,13 @@ Test runs at `624efd3a`, with `NOXI_REFERENCE_BIN` and `NOXI_TEST_BUSYBOX` set a
 Each script below was observed passing under both engines in this harness before its expectation moved from gap to pass.
 
 - `nested-sandboxing`: `nix-build` applies the `store` parameter of its store URI before it looks for store derivations among its arguments, as CppNix's `nix-build` opens its store first. Reading those arguments fixed the process's store directory from `NIX_STORE_DIR`, so `--store 'DIR?store=/foo-5'` failed with `cannot use store directory '/foo-5': noxi already uses '...'`. With that order the script's five levels of `nix-build`, each building in a chroot store whose sandbox runs the next level, pass as they do in the reference. `reference_store_dir::store_state_log_and_conf_directories_follow_the_environment` now runs `nix-build --dry-run --store 'ROOT/chroot?store=/other-store'` with `NIX_STORE_DIR` set under both engines and compares the derivation it reports; without the change noxi fails that step.
+
+## Closure fetching
+
+The unchanged `tests/functional/fetchClosure.sh` passes with noxi and pinned CppNix 2.35.2. The baseline noxi binary stopped at line 32 because the builtin was missing. `reference_cache_store` also compares feature gating, refusal of an unsigned input-addressed cache path, and acceptance with a trusted key or an explicit `--no-require-sigs`. `reference_modern_extra` covers the shared content-addressed rewrite through the store command.
+
+## Separate local evaluation and build stores
+
+The unchanged `tests/functional/eval-store.sh` and `tests/functional/ca/eval-store.sh` pass under both engines. At the baseline, noxi refused `nix build --eval-store` at line 14 of the shared script. Both scripts check derivation placement, the build result, import from derivation and dummy store instantiation. The CA variant allows the resolved derivations that building creates in the build store. The `reference_installables` comparison also builds a derivation directly from the evaluation store, selects two CA outputs with parallel builds enabled and builds with a text source from the evaluation store.
+
+The filtered functional run recorded three passes per engine. The `reference_cache_store`, `reference_installables` and `reference_modern_extra` suites passed 30 tests in the same run.

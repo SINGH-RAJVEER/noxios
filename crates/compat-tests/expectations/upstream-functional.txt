@@ -46,7 +46,7 @@ tests/functional/ca/content-addressed.nix support
 tests/functional/ca/derivation-advanced-attributes.sh pass pass pass
 tests/functional/ca/derivation-json.sh pass pass pass
 tests/functional/ca/duplicate-realisation-in-closure.sh anomaly skip skip # reference skip: temporarily broken because dependent realisations are removed, skipping this test...
-tests/functional/ca/eval-store.sh gap fail pass # source in eval-store.sh:14: error: nix build --eval-store is not supported by noxi yet
+tests/functional/ca/eval-store.sh pass pass pass
 tests/functional/ca/flake.nix support
 tests/functional/ca/gc.sh pass pass pass
 tests/functional/ca/import-from-derivation.sh pass pass pass
@@ -243,7 +243,7 @@ tests/functional/dyn-drv/recursive-mod-json.nix support
 tests/functional/dyn-drv/recursive-mod-json.sh pass pass pass
 tests/functional/dyn-drv/text-hashed-output.nix support
 tests/functional/dyn-drv/text-hashed-output.sh pass pass pass
-tests/functional/eval-store.sh gap fail pass # main in eval-store.sh:14: error: nix build --eval-store is not supported by noxi yet
+tests/functional/eval-store.sh pass pass pass
 tests/functional/eval.nix support
 tests/functional/eval.sh pass pass pass
 tests/functional/experimental-features.sh pass pass pass
@@ -254,7 +254,7 @@ tests/functional/external-builders.sh pass pass pass
 tests/functional/extra-sandbox-profile.nix support
 tests/functional/extra-sandbox-profile.sh anomaly skip skip # reference skip: Need Darwin, skipping this test...
 tests/functional/failing.nix support
-tests/functional/fetchClosure.sh gap fail pass # main in fetchClosure.sh:32: error: attribute 'fetchClosure' missing
+tests/functional/fetchClosure.sh pass pass pass
 tests/functional/fetchGit.sh pass pass pass
 tests/functional/fetchGitRefs.sh pass pass pass
 tests/functional/fetchGitShallow.sh pass pass pass

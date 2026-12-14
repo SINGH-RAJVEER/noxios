@@ -91,6 +91,7 @@ pub enum BuildEvent<'a> {
 #[derive(Clone)]
 pub struct LocalBuilder<'a> {
 	store: &'a LocalStore,
+	eval_store: Option<&'a LocalStore>,
 	settings: &'a BuildSettings,
 	substituters: &'a [BinaryCache],
 	cancelled: Option<&'a AtomicBool>,
@@ -157,6 +158,7 @@ impl<'a> LocalBuilder<'a> {
 	pub fn new(store: &'a LocalStore, settings: &'a BuildSettings) -> Self {
 		Self {
 			store,
+			eval_store: None,
 			settings,
 			substituters: &[],
 			cancelled: None,
@@ -166,6 +168,18 @@ impl<'a> LocalBuilder<'a> {
 			hooks: Hooks::new(settings),
 			turn: Arc::new(AtomicU64::new(NO_TURN)),
 			auto_gc_error: Arc::default(),
+		}
+	}
+
+	pub(crate) fn with_eval_store(mut self, eval_store: Option<&'a LocalStore>) -> Self {
+		self.eval_store = eval_store;
+		self
+	}
+
+	fn derivation_stores(&self) -> crate::backend::DerivationStores<'a> {
+		crate::backend::DerivationStores {
+			build: self.store,
+			eval: self.eval_store,
 		}
 	}
 
@@ -531,11 +545,13 @@ impl<'a> LocalBuilder<'a> {
 		}
 		// `DerivationBuildingGoal`: the derivation stays alive while it is
 		// built, even when nothing else roots it.
-		self.store.add_temp_root(drv_path)?;
+		self.derivation_stores()
+			.owner(drv_path)?
+			.add_temp_root(drv_path)?;
 		let supplied = resolved.is_some();
 		let build_drv = match resolved {
 			Some(drv) => drv,
-			None => self.store.read_build_derivation(drv_path)?,
+			None => self.derivation_stores().read(drv_path)?,
 		};
 		let drv = &build_drv.basic;
 		let impure = build_drv.is_impure();
@@ -655,6 +671,20 @@ impl<'a> LocalBuilder<'a> {
 		if self.repair() && valid {
 			self.repair_closure(drv_path, &outputs, &wanted_outputs, stack, events)?;
 		} else if check || !valid {
+			if let Some(eval) = self.eval_store {
+				let mut roots = BTreeSet::new();
+				for src in drv.input_sources() {
+					if eval.is_valid_path(src)? {
+						roots.insert(src.clone());
+					}
+				}
+				noxi_store::closure::copy_closure(
+					eval,
+					self.store,
+					&roots,
+					&format!("to '{}'", self.store.config().human_uri()),
+				)?;
+			}
 			for src in drv.input_sources() {
 				if !self.store.is_valid_path(src)? && !self.try_substitute(src)? {
 					return Err(BuildError::failed(
@@ -724,9 +754,8 @@ impl<'a> LocalBuilder<'a> {
 			return Ok(None);
 		}
 		for input in drv.basic.input_derivations().keys() {
-			if self.store.is_valid_path(input)?
-				&& self.store.read_build_derivation(input)?.is_impure()
-			{
+			let owner = self.derivation_stores().owner(input)?;
+			if owner.is_valid_path(input)? && owner.read_build_derivation(input)?.is_impure() {
 				return Ok(Some(BuildError::Other(format!(
 					"pure derivation '{}' depends on impure derivation '{}'",
 					print(drv_path),
@@ -1212,7 +1241,7 @@ pub fn deep_query_output(
 		return Ok(None);
 	}
 	let resolved = resolve_derivation(drv_path, &drv, |input, wanted| {
-		if !store.is_valid_path(input)? {
+		if !store.is_valid_derivation(input)? {
 			return Ok(None);
 		}
 		let mut paths = BTreeMap::new();
@@ -1565,7 +1594,7 @@ impl LocalBuilder<'_> {
 		// requested outputs.
 		let mut input_paths = BTreeSet::new();
 		for (input_drv, names) in drv.input_derivations() {
-			let input = self.store.query_partial_derivation_output_map(input_drv)?;
+			let input = self.derivation_stores().outputs(input_drv)?;
 			for name in names {
 				let path = input
 					.get(&name.to_string())

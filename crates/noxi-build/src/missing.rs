@@ -3,6 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use crate::backend::DerivationStores;
 use bstr::BString;
 use nix_compat::derivation::OutputName;
 use nix_compat::store_path::StorePath;
@@ -66,6 +67,26 @@ pub fn query_missing(
 	always_allow_substitutes: bool,
 	targets: &[DerivedPath],
 ) -> Result<Missing> {
+	query_missing_with_eval(
+		DerivationStores {
+			build: store,
+			eval: None,
+		},
+		substituters,
+		use_substitutes,
+		always_allow_substitutes,
+		targets,
+	)
+}
+
+pub(crate) fn query_missing_with_eval(
+	stores: DerivationStores<'_>,
+	substituters: &[BinaryCache],
+	use_substitutes: bool,
+	always_allow_substitutes: bool,
+	targets: &[DerivedPath],
+) -> Result<Missing> {
+	let store = stores.build;
 	let mut res = Missing::default();
 	let mut visited = BTreeSet::new();
 	let mut todo: Vec<DerivedPath> = targets.to_vec();
@@ -142,13 +163,13 @@ pub fn query_missing(
 				}
 			}
 			DerivedPath::Built { drv_path, outputs } => {
-				if !store.is_valid_path(&drv_path)? {
+				if !stores.owner(&drv_path)?.is_valid_path(&drv_path)? {
 					res.unknown.insert(drv_path);
 					continue;
 				}
-				let build_drv = store.read_build_derivation(&drv_path)?;
+				let build_drv = stores.read(&drv_path)?;
 				let drv = &build_drv.basic;
-				let output_map = store.query_partial_derivation_output_map(&drv_path)?;
+				let output_map = stores.outputs(&drv_path)?;
 				let mut invalid = BTreeSet::new();
 				let mut unknown_output = false;
 				let mut unknown_names = Vec::new();

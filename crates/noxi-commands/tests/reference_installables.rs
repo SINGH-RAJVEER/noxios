@@ -163,6 +163,38 @@ fn content_addressed_outputs_match_the_reference() {
 /// Impure evaluation reads the host's store objects next to those of a chroot
 /// store; pure evaluation reads only the latter.
 #[test]
+fn separate_evaluation_store_matches_the_reference() {
+	same(&[
+		r#"set -e
+		drv=$(nix-instantiate x.nix -A b --eval-store "$PWD/eval" 2>/dev/null)
+		test -f "$PWD/eval/nix/store/$(basename "$drv")"
+		test ! -e "$drv"
+		nix build --eval-store "$PWD/eval" "$drv^out" --json --no-link
+		test ! -e "$drv"
+		cat "$PWD"/store/*-b"#,
+		r#"set -e
+		drv=$(nix-instantiate x.nix -A two --eval-store "$PWD/eval" 2>/dev/null)
+		nix-build x.nix -A two -A two.dev --eval-store "$PWD/eval" -o result -j2
+		test -e result
+		test -e result-dev
+		test ! -e "$drv"
+		nix eval --eval-store "$PWD/eval?require-sigs=false" --file x.nix --raw ifd"#,
+		r#"set -e
+		nix build --no-link --eval-store "$PWD/eval" --impure --expr '
+			derivation {
+				name = "with-source";
+				system = builtins.currentSystem;
+				builder = "/bin/sh";
+				args = [ "-c" "read line < $source; echo \"$line\" > $out" ];
+				source = builtins.toFile "source" "hello\n";
+			}'
+		cat "$PWD"/store/*-with-source
+		test "$(cat "$PWD"/eval/nix/store/*-source)" = hello
+		! compgen -G "$PWD/store/*-with-source.drv""#,
+	]);
+}
+
+#[test]
 fn chroot_store_evaluation_reads_host_store_objects() {
 	let Some(reference) = reference_dir() else {
 		return;

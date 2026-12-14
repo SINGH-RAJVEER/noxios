@@ -146,14 +146,15 @@ pub fn select_derivations(
 	arguments: &[StoreDerivation],
 ) -> Result<Result<(Rc<dyn Store>, Vec<(StorePath, String)>), ExitCode>, Failure> {
 	let no_store = || Failure::Error("the selected store cannot build derivations".to_owned());
-	let (store, evaluated) = if options.inputs.is_empty() {
-		let uri = crate::store::store_uri(options.store.as_deref(), &options.settings);
-		let opened = crate::store::open(&uri, &options.settings)?.ok_or_else(no_store)?;
-		(opened.store, Vec::new())
+	let (store, build, evaluated) = if options.inputs.is_empty() {
+		let (evaluation, build) = crate::instantiate::open_evaluation_stores(options)?;
+		let opened = evaluation.ok_or_else(no_store)?;
+		(opened.store, build.map(|opened| opened.store), Vec::new())
 	} else {
 		match crate::instantiate::evaluate(options, cwd) {
 			Ok(evaluated) => (
 				evaluated.store.ok_or_else(no_store)?,
+				evaluated.build_store,
 				crate::instantiate::derivations(&evaluated.results)?,
 			),
 			Err(code) => return Ok(Err(code)),
@@ -164,7 +165,7 @@ pub fn select_derivations(
 		derivations.push(store_derivation_output(store.as_ref(), argument)?);
 	}
 	derivations.extend(evaluated);
-	Ok(Ok((store, derivations)))
+	Ok(Ok((build.unwrap_or(store), derivations)))
 }
 
 /// CppNix's `topoSortPaths`: each path before the paths it refers to.

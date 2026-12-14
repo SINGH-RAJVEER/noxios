@@ -72,6 +72,16 @@ pub struct Missing {
 
 /// A Nix store as the legacy commands use it.
 pub trait Store {
+	/// Access the local owner for a worker using a separate evaluation store.
+	fn local_store(&self) -> Option<&LocalStore> {
+		None
+	}
+
+	/// A build worker may read derivations from its evaluation store.
+	fn is_valid_derivation(&self, drv: &StorePath) -> Result<bool> {
+		self.is_valid_path(drv)
+	}
+
 	/// Where store paths are visible to this process. This differs from
 	/// `/nix/store` only for a diverted `local?root=` store.
 	fn real_path(&self, path: &StorePath) -> PathBuf;
@@ -421,6 +431,27 @@ pub trait Store {
 /// A local store without a builder only realises paths that are already
 /// valid.
 impl Store for LocalStore {
+	fn local_store(&self) -> Option<&LocalStore> {
+		Some(self)
+	}
+
+	fn add_multiple_to_store(
+		&self,
+		paths: &[ValidPathInfo],
+		nar: &mut dyn FnMut(&StorePath, &mut dyn std::io::Write) -> Result<()>,
+		repair: bool,
+		check_sigs: bool,
+	) -> Result<()> {
+		use std::io::Seek;
+		for info in paths {
+			let mut file = tempfile::tempfile()?;
+			nar(&info.path, &mut file)?;
+			file.rewind()?;
+			self.add_to_store(info, &mut std::io::BufReader::new(file), repair, check_sigs)?;
+		}
+		Ok(())
+	}
+
 	fn verify_store(
 		&self,
 		check_contents: bool,

@@ -221,27 +221,49 @@ fn copies_from_a_cache_match_the_reference() {
 /// An unsigned path or realisation is refused, whichever way it is named.
 #[test]
 fn unsigned_copies_are_refused_like_the_reference() {
-	same(&[
-		"nix-build x.nix -A leaf -A leafCa --no-out-link > /dev/null 2>&1; nix copy --to file://$PWD/cache -f x.nix leaf leafCa 2> /dev/null",
-		"chmod -R u+w store; rm -rf store var; nix copy --from file://$PWD/cache -f x.nix leaf 2>&1 | grep error; ls store | grep -v drv",
-		"nix copy --from file://$PWD/cache -f x.nix leafCa 2>&1 | grep error; nix-build x.nix -A leafCa --no-out-link -j0 2>&1 | grep -c 'local builds are disabled'",
-		"nix copy --from file://$PWD/cache?trusted=1 -f x.nix leaf 2>&1 | grep error",
-	]);
+	same_with(
+		"nix-command ca-derivations fetch-closure",
+		&[
+			"nix eval --experimental-features nix-command --json --expr 'builtins ? fetchClosure'",
+			"nix-build x.nix -A leaf -A leafCa --no-out-link > /dev/null 2>&1; nix copy --to file://$PWD/cache -f x.nix leaf leafCa 2> /dev/null",
+			r#"set -eo pipefail
+		leaf=$(ls -d "$PWD"/store/*-leaf)
+		chmod -R u+w store; rm -rf store var
+		expr="builtins.fetchClosure { fromStore = \"file://$PWD/cache\"; fromPath = $leaf; inputAddressed = true; }"
+		if _NIX_IN_TEST=1 nix eval --raw --expr "$expr" >stdout 2>stderr; then exit 1; fi
+		grep -o 'lacks a signature by a trusted key' stderr
+		test ! -e "$leaf"
+		_NIX_IN_TEST=1 nix eval --raw --no-require-sigs --expr "$expr"
+		test -e "$leaf""#,
+			"chmod -R u+w store; rm -rf store var; nix copy --from file://$PWD/cache -f x.nix leaf 2>&1 | grep error; ls store | grep -v drv",
+			"nix copy --from file://$PWD/cache -f x.nix leafCa 2>&1 | grep error; nix-build x.nix -A leafCa --no-out-link -j0 2>&1 | grep -c 'local builds are disabled'",
+			"nix copy --from file://$PWD/cache?trusted=1 -f x.nix leaf 2>&1 | grep error",
+		],
+	);
 }
 
 /// Built paths and realisations are signed with `secret-key-files`; a copy
 /// trusts those of the matching key only.
 #[test]
 fn secret_key_files_sign_builds_like_the_reference() {
-	same(&[
-		"nix key generate-secret --key-name a-1 > a; nix key generate-secret --key-name b-1 > b; nix-build x.nix -A leaf -A leafCa --no-out-link --secret-key-files \"$PWD/a $PWD/b\" 2> /dev/null; nix path-info --sigs $(ls -d $PWD/store/*-leaf $PWD/store/*-leaf-ca) | sed 's/:[A-Za-z0-9+/=]*//g'",
-		"nix copy --to file://$PWD/cache -f x.nix leaf leafCa 2> /dev/null; grep -ho '\"keyName\":\"[^\"]*\"' cache/build-trace*/*/*; grep -h ^Sig cache/*.narinfo | sed 's/\\(Sig: [^:]*\\):.*/\\1/'",
-		"nix key generate-secret --key-name d-1 > d; l=$(ls -d $PWD/store/*-leaf); nix store sign --store file://$PWD/cache --key-file d $l; nix store sign --store file://$PWD/cache --key-file d $l; nix path-info --store file://$PWD/cache --sigs $l | grep -o ' [abd]-1'; nix store verify --store file://$PWD/cache --trusted-public-keys $(nix key convert-secret-to-public < d) $l",
-		"chmod -R u+w store; rm -rf store var; nix copy --from file://$PWD/cache -f x.nix leaf leafCa --trusted-public-keys c-1:oMjUyRqiELXsP0bHrTJVcHXGcnnTHfWFnTBJeH3vMBM= 2>&1 | grep error; ls store | grep -v drv",
-		"nix copy --from file://$PWD/cache -f x.nix leaf leafCa --trusted-public-keys $(nix key convert-secret-to-public < b) 2>&1 | grep error; ls store | grep -v drv",
-		"chmod -R u+w store; rm -rf store var; nix copy --from file://$PWD/cache -f x.nix leaf leafCa --secret-key-files $PWD/a 2>&1 | grep error; ls store | grep -v drv",
-		"nix-build x.nix -A tree --no-out-link --secret-key-files $PWD/missing 2>&1 | grep -v building | tail -1",
-	]);
+	same_with(
+		"nix-command ca-derivations fetch-closure",
+		&[
+			"nix key generate-secret --key-name a-1 > a; nix key generate-secret --key-name b-1 > b; nix-build x.nix -A leaf -A leafCa --no-out-link --secret-key-files \"$PWD/a $PWD/b\" 2> /dev/null; nix path-info --sigs $(ls -d $PWD/store/*-leaf $PWD/store/*-leaf-ca) | sed 's/:[A-Za-z0-9+/=]*//g'",
+			"nix copy --to file://$PWD/cache -f x.nix leaf leafCa 2> /dev/null; grep -ho '\"keyName\":\"[^\"]*\"' cache/build-trace*/*/*; grep -h ^Sig cache/*.narinfo | sed 's/\\(Sig: [^:]*\\):.*/\\1/'",
+			"nix key generate-secret --key-name d-1 > d; l=$(ls -d $PWD/store/*-leaf); nix store sign --store file://$PWD/cache --key-file d $l; nix store sign --store file://$PWD/cache --key-file d $l; nix path-info --store file://$PWD/cache --sigs $l | grep -o ' [abd]-1'; nix store verify --store file://$PWD/cache --trusted-public-keys $(nix key convert-secret-to-public < d) $l",
+			r#"set -eo pipefail
+		leaf=$(ls -d "$PWD"/store/*-leaf)
+		chmod -R u+w store; rm -rf store var
+		expr="builtins.fetchClosure { fromStore = \"file://$PWD/cache\"; fromPath = $leaf; inputAddressed = true; }"
+		_NIX_IN_TEST=1 nix eval --raw --trusted-public-keys "$(nix key convert-secret-to-public < d)" --expr "$expr"
+		test -e "$leaf""#,
+			"chmod -R u+w store; rm -rf store var; nix copy --from file://$PWD/cache -f x.nix leaf leafCa --trusted-public-keys c-1:oMjUyRqiELXsP0bHrTJVcHXGcnnTHfWFnTBJeH3vMBM= 2>&1 | grep error; ls store | grep -v drv",
+			"nix copy --from file://$PWD/cache -f x.nix leaf leafCa --trusted-public-keys $(nix key convert-secret-to-public < b) 2>&1 | grep error; ls store | grep -v drv",
+			"chmod -R u+w store; rm -rf store var; nix copy --from file://$PWD/cache -f x.nix leaf leafCa --secret-key-files $PWD/a 2>&1 | grep error; ls store | grep -v drv",
+			"nix-build x.nix -A tree --no-out-link --secret-key-files $PWD/missing 2>&1 | grep -v building | tail -1",
+		],
+	);
 }
 
 /// A path copied to another store is not ultimately trusted there.
