@@ -1764,12 +1764,18 @@ impl Compiler<'_, '_> {
 		while let ast::Expr::Paren(ref paren) = inner {
 			inner = paren.expr().unwrap();
 		}
-		if let ast::Expr::Lambda(lambda) = inner {
-			self.compile_lambda_or_thunk(false, slot, &lambda, |c, s| c.compile_lambda(s, &lambda));
-		} else {
-			self.compile(slot, expr.clone());
+		match inner {
+			ast::Expr::Lambda(lambda) => {
+				self.compile_lambda_or_thunk(false, slot, &lambda, |c, s| {
+					c.compile_lambda(s, &lambda)
+				});
+			}
+			// A strict application cannot escape as a thunk. Emit its call in
+			// this frame, keeping argument evaluation lazy.
+			ast::Expr::Apply(apply) => self.compile_apply(slot, &apply),
+			_ => self.compile(slot, expr.clone()),
 		}
-		// Recursive closures can still be carried by an evaluated thunk.
+		// Recursive closures and builtin results can still be thunks.
 		self.emit_force(&expr);
 	}
 

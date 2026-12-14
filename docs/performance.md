@@ -994,6 +994,30 @@ Ten exact-output paired rounds on EVAL-08 gave medians of 12.168 s against 12.33
 
 `cargo test -p noxi-eval` passes 564 tests. With `eval-diagnostics,eval-cycle-collection` it passes 577. `upstream_lang` passes. The `noxi-commands` targets `language_boundaries`, `generated_boundaries`, `generated_forcing` and `instantiate` pass 34 of 35, and `appended_string_context_validation_matches_the_reference` fails as on main. Miri was not run, because no local toolchain includes it. The change is kept uncommitted. Binaries, stat runs, paired reports and the patch are under `target/perf-mem-2` in the lane worktree.
 
+## Strict applications in EVAL-08, 2026-11-21
+
+The starting point is the frozen portable release of `c16caa33`. A fresh fixed-period user-cycle profile of the four-path EVAL-08 workload passed its output oracle and collected 6,128 samples with zero lost samples. Bytecode execution accounted for 23.76% of samples and capture population for 7.78%. These are exclusive symbol samples; compilation, allocation, frame transitions and other work also contribute to elapsed time.
+
+The compiler emits the call for an application in a known strict position into the current frame. Previously it constructed a suspension and forced it to run that same call. This affects a callee such as `f x` in `f x y`. Argument compilation remains lazy and the call's result is still forced at the original position. An alternative that reused cleared capture vectors instead of null-filled slices was dropped after a five-block screen measured 0.974× against frozen noxi (95% interval 0.937–1.008×).
+
+Two interleaved hardware-counter runs per binary, outside timed blocks, measured 123.695 billion median user-space instructions on frozen noxi and 120.198 billion with the compiler change, a 2.83% reduction. Median user-space cycles fell from 59.226 to 58.240 billion (1.66%). Both counters were fully scheduled and all four runs returned the expected paths.
+
+| Workload | Matched blocks | Frozen noxi | Candidate | CppNix 2.35.2 | Candidate speedup vs frozen noxi, 95% interval |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| EVAL-08 screen | 5 | 12.376 s | 12.079 s | 3.247 s | 1.024× (1.015–1.030×) |
+| EVAL-08 repeat | 10 | 12.289 s | 12.166 s | 3.128 s | 1.001× (0.973–1.022×) |
+
+The repeat is exploratory and its elapsed interval includes parity with frozen noxi. Candidate peak RSS in the repeat was 1,854 MiB, down from 1,870 MiB on frozen noxi and above CppNix's 994 MiB. The 30-block locked package projection measured 1.010× (0.999–1.022×) against frozen noxi. Across the six 30-block synthetic workloads, no interval showed a slowdown against frozen noxi and all favored the candidate against CppNix. All timed lanes passed the recorded host checks and both output streams matched across engines in each case.
+
+The evaluator tests with diagnostics and cycle collection passed, including the targeted captured-argument test. The upstream harness matched all 466 active fixtures against CppNix. All 10,210 cases in the four default generated language batches matched frozen noxi byte-for-byte. An additional 26 nested call, error and trace probes matched both engines. The source patch, binaries, raw captures, manifests and reports are under `target/eval08-followup`. The change is retained for its reproducible instruction and cycle savings.
+
+### Work remaining for CppNix parity
+
+1. Count calls, forces and captures by compiler site on the four-path workload and the locked Nixpkgs package projection. Use the independently known derivation and output paths as correctness oracles. Use diagnostic counts and profiles to select candidates and portable, uninstrumented binaries for timing.
+2. Extend direct compilation only to strict sites where source positions, lazy arguments, recursion limits and error context agree. Measure the removed bytecode entries and capture operations. Keep the generated differential, live upstream fixtures and targeted trace checks as gates for each change.
+3. Attribute allocations and frame movement that remain after removing redundant calls. Compare smaller frame or capture representations with the current layout in isolation, tracking CPU and peak RSS on both workloads. A flat profile cannot establish which object lifetimes dominate retention.
+4. Measure the resulting evaluator against a frozen noxi build and pinned CppNix using 30 matched blocks with host validation. Define parity against CppNix on the unchanged four-path workload and check EVAL-01 through EVAL-06 and the package projection for regressions. The current small optimization alone leaves the module workload substantially slower.
+
 ## EVAL-08 frontend, 2026-11-23
 
 This lane looked for the cost of the Home Manager outputs of EVAL-08. The base is e2f1840 and the reference is CppNix 2.35.2, both on NixOS under WSL2. The engines do the same Nix work: 8,141,456 lambda calls against 8,141,466 on the combined case, and the same files parsed once each. The base takes 3.02, 3.60 and 3.49 times the instructions of CppNix on the combined, module and standalone outputs.

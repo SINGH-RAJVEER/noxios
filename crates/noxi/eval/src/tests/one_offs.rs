@@ -72,6 +72,16 @@ fn returned_function_literals_keep_recursive_captures() {
 	assert_eq!(result.value.unwrap().as_int().unwrap(), 42);
 }
 
+#[test]
+fn strict_application_keeps_captured_arguments_lazy() {
+	let result = Evaluation::builder_pure().build().evaluate(
+		r#"let x = 40; f = unused: y: x + y; in (f (abort "unused")) 2"#,
+		None,
+	);
+	assert!(result.errors.is_empty(), "{:?}", result.errors);
+	assert_eq!(result.value.unwrap().as_int().unwrap(), 42);
+}
+
 #[cfg(feature = "eval-cycle-collection")]
 #[test]
 fn recursive_closure_remains_callable_after_vm_teardown() {
