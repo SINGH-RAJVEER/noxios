@@ -72,16 +72,16 @@ let
 	safe = depth: value:
 		let kind = builtins.typeOf value;
 		in
-			if kind == "lambda" then { _noxios-settings = "function"; }
+			if kind == "lambda" then { _settings = "function"; }
 			else if lib.isDerivation value then {
-				_noxios-settings = "derivation";
+				_settings = "derivation";
 				name = let name = builtins.tryEval (value.name or ""); in if name.success then name.value else "";
 			}
 			else if kind == "set" then
-				if depth == 0 then { _noxios-settings = "truncated"; }
+				if depth == 0 then { _settings = "truncated"; }
 				else builtins.mapAttrs (_: safe (depth - 1)) value
 			else if kind == "list" then
-				if depth == 0 then { _noxios-settings = "truncated"; }
+				if depth == 0 then { _settings = "truncated"; }
 				else map (safe (depth - 1)) value
 			else if kind == "path" then toString value
 			else value;

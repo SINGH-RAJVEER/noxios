@@ -264,13 +264,6 @@ pub fn sibling_group(
 		.collect()
 }
 
-/// Whether noxios-settings's NixOS rebuild applies `host`'s configuration, so its
-/// options may be edited.
-#[must_use]
-pub fn host_is_editable(host: &str) -> bool {
-	host == system_host()
-}
-
 /// Why an inspected option cannot be edited, or `None` when it can.
 #[must_use]
 pub fn edit_lock(option: &EditableOption) -> Option<String> {
@@ -285,6 +278,23 @@ pub fn edit_lock(option: &EditableOption) -> Option<String> {
 				.is_none()
 				.then(|| "value too large to edit here".into())
 		}),
+	}
+}
+
+/// Whether noxios-settings's NixOS rebuild applies `host`, given the configured one.
+#[must_use]
+pub fn rebuilds_host(host: &str, configured: Option<&str>) -> bool {
+	configured.map_or_else(|| host == system_host(), |configured| host == configured)
+}
+
+/// Why `option` cannot be changed on the open host, or `None` when it can.
+/// A host noxios-settings does not rebuild locks every option.
+#[must_use]
+pub fn host_edit_lock(rebuilt: bool, option: &EditableOption) -> Option<String> {
+	if rebuilt {
+		edit_lock(option)
+	} else {
+		Some("host not rebuilt by noxios-settings".into())
 	}
 }
 
@@ -668,7 +678,5 @@ mod tests {
 			edit_lock(&owned).as_deref(),
 			Some("set in configuration.nix")
 		);
-		assert!(host_is_editable(&system_host()));
-		assert!(!host_is_editable("workstation"));
 	}
 }

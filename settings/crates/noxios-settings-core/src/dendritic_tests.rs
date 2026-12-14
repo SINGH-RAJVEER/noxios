@@ -1,7 +1,7 @@
 //! The fixture follows ~/.config/nixos-dendritic's host/desktop split.
 
 use noxios_settings_config::Target;
-use noxios_settings_engine::{FlakeOutput, ManagedFlakeFile, PackageMode, dendritic::Layout};
+use noxios_settings_engine::{FlakeOutput, ManagedFile, Manifest, PackageMode, dendritic::Layout};
 
 use crate::{Engine, ImportState, Op, SilentReporter};
 
@@ -106,7 +106,7 @@ async fn detection_mode_switches_placement_and_blocks_disabled_dendritic_writes(
 	assert!(session.engine.config.native_modules_dir.is_none());
 	assert_eq!(
 		session.engine.config.managed_file_for(Target::NixosSystem),
-		root.join("noxios-settings-system-packages.nix")
+		root.join("configuration.nix")
 	);
 	assert!(
 		crate::configurations::choices(&session.engine.config)
@@ -187,16 +187,11 @@ fn detection_disabled_keeps_conventional_imports_and_ignores_ambiguous_choices()
 			&mut SilentReporter,
 		)
 		.unwrap();
-	assert!(
-		std::fs::read_to_string(root.join("configuration.nix"))
-			.unwrap()
-			.contains("./noxios-settings-system-packages.nix")
+	assert_eq!(
+		std::fs::read_to_string(root.join("configuration.nix")).unwrap(),
+		"{ pkgs, ... }: { imports = [];\n  environment.systemPackages = [\n    pkgs.hello\n  ];\n}"
 	);
-	assert!(
-		!std::fs::read_to_string(root.join("noxios-settings-system-packages.nix"))
-			.unwrap()
-			.contains("flake.modules")
-	);
+	assert!(!root.join("noxios-settings-system-packages.nix").exists());
 	multiple_targets(&dir);
 	assert!(Engine::with_config(engine.config.clone()).is_ok());
 	assert!(
@@ -238,24 +233,20 @@ async fn standalone_home_outputs_use_their_own_class_and_activation() {
 			&mut SilentReporter,
 		)
 		.unwrap();
+	let source = engine.config.config_root().join("modules/standalone.nix");
+	assert_eq!(engine.integration_file_for(Target::HomeManager), source);
 	assert!(
-		engine
+		!engine
 			.config
-			.managed_file_for(Target::HomeManager)
-			.starts_with(
-				engine
-					.config
-					.config_root()
-					.join("modules/noxios-settings/homes")
-			)
+			.legacy_managed_file_for(Target::HomeManager)
+			.exists()
 	);
 	assert_eq!(
 		engine.import_state(Target::HomeManager),
 		ImportState::Imported
 	);
-	let source =
-		std::fs::read_to_string(engine.config.managed_file_for(Target::HomeManager)).unwrap();
-	assert!(source.contains("flake.modules.homeManager.work.imports"));
+	let source = std::fs::read_to_string(source).unwrap();
+	assert!(source.contains("pkgs.hello"));
 	assert!(!source.contains("flake.modules.nixos"));
 	assert!(engine.write_manifest(Target::NixosSystem).is_err());
 	assert!(
@@ -293,8 +284,8 @@ fn multiple_targets(dir: &crate::tests::TempConfigDir) {
 		modules = [ config.flake.modules.nixos.server ];
 	};
 	flake.modules.nixos.server = {
-		home-manager.users.alice = config.flake.modules.homeManager.desktop;
-		home-manager.users.bob = config.flake.modules.homeManager.desktop;
+		home-manager.users.alice = { home.username = "alice"; };
+		home-manager.users.bob = { home.username = "bob"; };
 	};
 }
 
@@ -378,9 +369,9 @@ async fn selected_hosts_and_users_have_independent_native_files_and_rebuilds() {
 			&mut SilentReporter,
 		)
 		.unwrap();
-	let first = workstation.config.managed_file_for(Target::NixosSystem);
+	let first = workstation.integration_file_for(Target::NixosSystem);
 	let bytes = std::fs::read(&first).unwrap();
-	assert!(first.starts_with(root.join("modules/noxios-settings/hosts")));
+	assert_eq!(first, root.join("modules/host.nix"));
 	config.nixos_host = Some("server".into());
 	config.home_user = None;
 	let mut server = Engine::with_config(config.clone()).unwrap();
@@ -410,7 +401,10 @@ async fn selected_hosts_and_users_have_independent_native_files_and_rebuilds() {
 				&mut SilentReporter,
 			)
 			.unwrap();
-		assert!(engine.config.managed_file_for(Target::HomeManager).exists());
+		assert_eq!(
+			engine.integration_file_for(Target::HomeManager),
+			root.join("modules/server.nix")
+		);
 		let command = crate::rebuild::resolve_for(&engine.config, Target::HomeManager)
 			.await
 			.unwrap();
@@ -487,67 +481,34 @@ fn recovery_is_bound_to_the_configuration_host_and_user() {
 }
 
 #[test]
-fn existing_root_flake_parts_stay_at_their_original_paths() {
+fn existing_root_flake_parts_fold_into_the_classed_modules() {
 	let dir = crate::tests::temp_dir("dendritic-root-compatibility");
 	fixture(&dir);
-	let engine = Engine::with_config(dir.config()).unwrap();
-	let root = engine.config.config_root();
-	for scope in [Target::NixosSystem, Target::HomeManager] {
-		engine.write_manifest(scope).unwrap();
-		let native = engine.config.managed_file_for(scope);
-		let source = std::fs::read_to_string(&native).unwrap();
-		let source = source
-			.lines()
-			.filter(|line| {
-				!line.starts_with("# noxios-settings:output ")
-					&& !line.starts_with("# noxios-settings:user ")
-			})
-			.collect::<Vec<_>>()
-			.join("\n")
-			+ "\n";
-		let legacy = root.join(native.file_name().unwrap());
-		std::fs::write(&legacy, source).unwrap();
-		std::fs::remove_file(native).unwrap();
-		Layout::discover(&root)
-			.unwrap()
-			.unwrap()
-			.ensure_loaded(&legacy)
-			.unwrap();
+	let root = dir.config().config_root();
+	for (scope, name) in [
+		(Target::NixosSystem, "noxios-settings-system-packages.nix"),
+		(Target::HomeManager, "noxios-settings-home-packages.nix"),
+	] {
+		let file = ManagedFile::new(root.join(name));
+		let mut manifest = Manifest::default();
+		manifest.add("hello");
+		match scope {
+			Target::NixosSystem => file.write_nixos(&manifest).unwrap(),
+			Target::HomeManager => file.write_home_manager(&manifest).unwrap(),
+		}
 	}
-	let mut reloaded = Engine::with_config(dir.config()).unwrap();
-	for scope in [Target::NixosSystem, Target::HomeManager] {
-		assert_eq!(
-			reloaded.config.managed_file_for(scope).parent(),
-			Some(root.as_path())
-		);
-		reloaded
-			.apply(
-				&Op::Install {
-					hit: crate::tests::hit("hello"),
-					scope,
-				},
-				&mut SilentReporter,
-			)
-			.unwrap();
-		assert_eq!(reloaded.import_state(scope), ImportState::Imported);
-	}
-	let changes = Layout::discover(&root)
-		.unwrap()
-		.unwrap()
-		.plan_managed_migration(true)
-		.unwrap();
+	let layout = Layout::discover(&root).unwrap().unwrap();
+	let changes = layout.plan_managed_migration(true).unwrap();
+	assert!(changes.iter().all(|change| change.before.is_some()));
 	assert!(changes.iter().any(|change| change.path
 		== root.join("noxios-settings-home-packages.nix")
 		&& change.after.is_none()));
 	noxios_settings_engine::dendritic::FileChange::apply_all(&changes).unwrap();
-	let relocated = Engine::with_config(dir.config()).unwrap();
+	let reloaded = Engine::with_config(dir.config()).unwrap();
 	for scope in [Target::NixosSystem, Target::HomeManager] {
-		assert_ne!(
-			relocated.config.managed_file_for(scope).parent(),
-			Some(root.as_path())
-		);
-		assert_eq!(relocated.import_state(scope), ImportState::Imported);
-		assert!(relocated.manifest_for(scope).packages.contains("hello"));
+		assert!(!reloaded.config.legacy_managed_file_for(scope).exists());
+		assert_eq!(reloaded.import_state(scope), ImportState::Imported);
+		assert!(reloaded.manifest_for(scope).packages.contains("hello"));
 	}
 }
 
@@ -557,12 +518,11 @@ fn dendritic_packages_profiles_and_flake_modules_round_trip_without_global_argum
 	fixture(&dir);
 	let config = dir.config();
 	let root = config.config_root();
-	let original_host = std::fs::read(root.join("modules/host.nix")).unwrap();
 	let mut engine = Engine::with_config(config.clone()).unwrap();
 	let config = engine.config.clone();
 	for scope in [Target::NixosSystem, Target::HomeManager] {
 		assert!(engine.has_main_file(scope));
-		assert_eq!(engine.import_state(scope), ImportState::NotImported);
+		assert_eq!(engine.import_state(scope), ImportState::Imported);
 		engine
 			.apply(
 				&Op::Install {
@@ -598,21 +558,19 @@ fn dendritic_packages_profiles_and_flake_modules_round_trip_without_global_argum
 				&mut SilentReporter,
 			)
 			.unwrap();
-		let generated = std::fs::read_to_string(config.managed_file_for(scope)).unwrap();
-		assert!(generated.contains("# noxios-settings:layout dendritic"));
-		assert!(generated.contains("inputs.tools."));
-		assert!(!generated.contains("lib, inputs, pkgs"));
-		assert!(generated.contains("# noxios-settings:mode profile"));
-		let before = std::fs::read(config.managed_file_for(scope)).unwrap();
+		let file = engine.integration_file_for(scope);
+		let source = std::fs::read_to_string(&file).unwrap();
+		assert!(source.contains("inputs.tools."));
+		assert!(source.contains("/* noxios-settings:profile */"));
+		assert!(!source.contains("lib, inputs, pkgs"));
 		engine.write_manifest(scope).unwrap();
-		assert_eq!(
-			std::fs::read(config.managed_file_for(scope)).unwrap(),
-			before
-		);
+		assert_eq!(std::fs::read_to_string(file).unwrap(), source);
 	}
-	assert_eq!(
-		std::fs::read(root.join("modules/host.nix")).unwrap(),
-		original_host
+	assert!(!root.join("modules/noxios-settings").exists());
+	assert!(
+		std::fs::read_to_string(root.join("modules/host.nix"))
+			.unwrap()
+			.contains("/* noxios-settings:home-integration */")
 	);
 	let flake = std::fs::read_to_string(config.flake_file()).unwrap();
 	assert!(!flake.contains("specialArgs"));
@@ -639,10 +597,9 @@ fn dendritic_packages_profiles_and_flake_modules_round_trip_without_global_argum
 	);
 	assert_eq!(reloaded.home_manifest.mode, engine.home_manifest.mode);
 	assert!(
-		ManagedFlakeFile::new(config.managed_file_for(Target::HomeManager))
-			.load()
+		reloaded
+			.managed_flakes(Target::HomeManager)
 			.unwrap()
-			.outputs()
 			.iter()
 			.any(|(_, output)| matches!(output, FlakeOutput::Module(_)))
 	);
@@ -678,6 +635,53 @@ fn dendritic_packages_profiles_and_flake_modules_round_trip_without_global_argum
 }
 
 #[test]
+fn dendritic_overrides_are_native_modules_that_read_back() {
+	use noxios_settings_engine::overrides::{Overrides, OverridesFile};
+	use noxios_settings_engine::preflight::LockedNixpkgs;
+
+	let dir = crate::tests::temp_dir("dendritic-overrides");
+	fixture(&dir);
+	let engine = Engine::with_config(dir.config()).unwrap();
+	let config = engine.config.clone();
+	let native = config
+		.native_modules_dir
+		.clone()
+		.unwrap()
+		.join("noxios-settings");
+	let overrides = Overrides {
+		priorities: ["fd".to_string()].into(),
+		pins: [(
+			"zed-editor".to_string(),
+			LockedNixpkgs {
+				owner: "NixOS".into(),
+				repo: "nixpkgs".into(),
+				rev: "ef34".into(),
+				nar_hash: "sha256-x=".into(),
+			},
+		)]
+		.into(),
+	};
+	for scope in [Target::NixosSystem, Target::HomeManager] {
+		let file = OverridesFile::new(config.overrides_file_for(scope));
+		assert!(
+			file.path().starts_with(&native),
+			"{}",
+			file.path().display()
+		);
+		file.write(&overrides, scope == Target::HomeManager, &config.nix_format)
+			.unwrap();
+		let source = std::fs::read_to_string(file.path()).unwrap();
+		assert!(source.contains("flake.modules."), "{source}");
+		assert!(source.contains("noxios-settingsOverrides-h"), "{source}");
+		assert_eq!(file.load().unwrap(), overrides);
+	}
+	let reloaded = Engine::with_config(config).unwrap();
+	for scope in [Target::NixosSystem, Target::HomeManager] {
+		assert!(reloaded.is_tracked("zed-editor", scope));
+	}
+}
+
+#[test]
 fn dendritic_ambiguous_hosts_and_failed_installs_preserve_inputs_and_manifests() {
 	let dir = crate::tests::temp_dir("dendritic-failure");
 	fixture(&dir);
@@ -708,7 +712,7 @@ fn dendritic_ambiguous_hosts_and_failed_installs_preserve_inputs_and_manifests()
 	);
 	assert!(result.is_err());
 	assert_eq!(std::fs::read(config.flake_file()).unwrap(), original);
-	assert!(engine.home_manifest.packages.is_empty());
+	assert_eq!(engine.home_manifest.packages, ["git".to_owned()].into());
 	assert_eq!(
 		std::fs::read_to_string(config.managed_file_for(Target::HomeManager)).unwrap(),
 		"{ ... }: {}\n"
@@ -752,7 +756,7 @@ fn dendritic_discovery_ignores_excluded_files_and_import_comments() {
 	let engine = Engine::with_config(config.clone()).unwrap();
 	assert_eq!(
 		engine.import_state(Target::HomeManager),
-		ImportState::NotImported
+		ImportState::Imported
 	);
 	engine.write_manifest(Target::HomeManager).unwrap();
 	assert_eq!(
@@ -769,14 +773,7 @@ fn dendritic_scanning_follows_selected_classes_and_keeps_external_entries_read_o
 	std::fs::write(config.config_root().join("modules/unused.nix"),
 		"{ ... }: { flake.modules.homeManager.unused = { pkgs, ... }: { home.packages = [ pkgs.cowsay ]; }; }").unwrap();
 	let engine = Engine::with_config(config.clone()).unwrap();
-	assert!(
-		engine
-			.external_packages
-			.iter()
-			.any(|entry| entry.name == "git"
-				&& entry.scope == noxios_settings_engine::scan::ScanTarget::HomeManager
-				&& !entry.migratable)
-	);
+	assert!(engine.home_manifest.packages.contains("git"));
 	assert!(
 		!engine
 			.external_packages
@@ -786,7 +783,7 @@ fn dendritic_scanning_follows_selected_classes_and_keeps_external_entries_read_o
 	);
 	assert_eq!(
 		engine.integration_file_for(Target::HomeManager),
-		config.flake_file()
+		config.config_root().join("modules/desktop.nix")
 	);
 }
 
@@ -798,8 +795,15 @@ fn dendritic_source_migration_preserves_other_declarations_and_refuses_shared_fe
 	let path = root.join("modules/desktop.nix");
 	let original = std::fs::read_to_string(&path)
 		.unwrap()
-		.replace("[ pkgs.git ]", "[\n\t\tpkgs.git\n\t]");
+		.replacen("{ ... }:", "{ config, ... }:", 1)
+		.replace(
+			"home.packages = [ pkgs.git ];",
+			"imports = [ config.flake.modules.homeManager.tools ];",
+		);
 	std::fs::write(&path, &original).unwrap();
+	let tools = root.join("modules/tools.nix");
+	let tools_source = "{ ... }: { flake.modules.homeManager.tools = { pkgs, ... }: {\n\thome.packages = [\n\t\tpkgs.git\n\t];\n}; }";
+	std::fs::write(&tools, tools_source).unwrap();
 	let mut engine = Engine::with_config(dir.config()).unwrap();
 	assert!(
 		engine
@@ -818,8 +822,8 @@ fn dendritic_source_migration_preserves_other_declarations_and_refuses_shared_fe
 		.unwrap();
 	assert!(engine.home_manifest.packages.contains("git"));
 	assert_eq!(
-		std::fs::read_to_string(&path).unwrap(),
-		original.replace("\t\tpkgs.git\n", "")
+		std::fs::read_to_string(&tools).unwrap(),
+		tools_source.replace("\t\tpkgs.git\n", "")
 	);
 	std::fs::write(root.join("modules/other.nix"), "{ config, inputs, ... }: { flake.nixosConfigurations.other = inputs.nixpkgs.lib.nixosSystem { modules = [ config.flake.modules.nixos.other ]; }; flake.modules.nixos.other = { home-manager.users.friend = config.flake.modules.homeManager.desktop; }; }").unwrap();
 	std::fs::write(&path, &original).unwrap();
@@ -841,65 +845,55 @@ fn dendritic_source_migration_preserves_other_declarations_and_refuses_shared_fe
 }
 
 #[test]
-fn owned_plain_modules_convert_with_custom_code_preserved_and_root_files_relocate() {
+fn modified_legacy_modules_stop_adoption_without_losing_code() {
 	let dir = crate::tests::temp_dir("dendritic-conversion");
 	fixture(&dir);
 	let root = dir.config().config_root();
 	let legacy = root.join("noxios-settings-home-packages.nix");
 	let plain = "# Managed by noxios-settings. Do not edit by hand.\n{ pkgs, ... }: {\n\thome.packages = [\n\t\t# noxios-settings:packages:start\n\t\tpkgs.hello\n\t\t# noxios-settings:packages:end\n\t];\n\tprograms.git.enable = true;\n}\n";
 	std::fs::write(&legacy, plain).unwrap();
-	let path = root.join("modules/desktop.nix");
-	let desktop = std::fs::read_to_string(&path).unwrap().replace(
-		"home.username",
-		"imports = [ ../noxios-settings-home-packages.nix ];\n\t\thome.username",
-	);
-	std::fs::write(&path, &desktop).unwrap();
 	let layout = Layout::discover(&root).unwrap().unwrap();
-	let changes = layout.plan_managed_migration(false).unwrap();
+	assert!(
+		layout
+			.plan_managed_migration(false)
+			.unwrap_err()
+			.to_string()
+			.contains("manual edits")
+	);
 	assert_eq!(std::fs::read_to_string(&legacy).unwrap(), plain);
-	assert!(changes.iter().any(|change| {
-		change.path.ends_with("noxios-settings-home-custom.nix")
-			&& change
-				.after
-				.as_ref()
-				.unwrap()
-				.contains("programs.git.enable")
-	}));
-	noxios_settings_engine::dendritic::FileChange::apply_all(&changes).unwrap();
-	assert!(!legacy.exists());
+	assert!(!root.join("modules/noxios-settings").exists());
+}
+
+#[test]
+fn root_overrides_stop_adoption_while_native_ones_stay() {
+	use noxios_settings_engine::overrides::{Overrides, OverridesFile};
+
+	let dir = crate::tests::temp_dir("dendritic-overrides-conversion");
+	fixture(&dir);
+	let config = Engine::with_config(dir.config()).unwrap().config;
+	let root = config.config_root();
+	let overrides = Overrides {
+		priorities: ["fd".to_string()].into(),
+		pins: Default::default(),
+	};
+	let native = OverridesFile::new(config.overrides_file_for(Target::HomeManager));
+	native.write(&overrides, true, &config.nix_format).unwrap();
+	let layout = Layout::discover(&root).unwrap().unwrap();
+	layout.plan_managed_migration(false).unwrap();
+
+	let legacy = root.join("noxios-settings-home-overrides.nix");
+	std::fs::copy(native.path(), &legacy).unwrap();
+	let before = std::fs::read_to_string(&legacy).unwrap();
+	let layout = Layout::discover(&root).unwrap().unwrap();
 	assert!(
-		!std::fs::read_to_string(path)
-			.unwrap()
-			.contains("../noxios-settings-home-packages.nix")
+		layout
+			.plan_managed_migration(false)
+			.unwrap_err()
+			.to_string()
+			.contains("pins and priorities")
 	);
-	let mut engine = Engine::with_config(dir.config()).unwrap();
-	assert!(engine.home_manifest.packages.contains("hello"));
-	engine
-		.apply(
-			&Op::Install {
-				hit: crate::tests::hit("cowsay"),
-				scope: Target::HomeManager,
-			},
-			&mut SilentReporter,
-		)
-		.unwrap();
-	let custom = engine
-		.config
-		.managed_file_for(Target::HomeManager)
-		.with_file_name("noxios-settings-home-custom.nix");
-	assert!(
-		std::fs::read_to_string(custom)
-			.unwrap()
-			.contains("programs.git.enable = true;")
-	);
-	assert!(
-		Layout::discover(&root)
-			.unwrap()
-			.unwrap()
-			.plan_managed_migration(true)
-			.unwrap()
-			.is_empty()
-	);
+	assert_eq!(std::fs::read_to_string(&legacy).unwrap(), before);
+	assert!(native.path().exists());
 }
 
 #[test]
@@ -927,7 +921,33 @@ fn configuration_picker_lists_targets_and_blocks_switching_with_queued_work() {
 }
 
 #[test]
-fn migration_converts_legacy_flake_files_into_the_combined_native_module() {
+fn a_failed_rebuild_does_not_lock_out_another_configuration() {
+	let dir = crate::tests::temp_dir("dendritic-failure-switch");
+	multiple_targets(&dir);
+	let unresolved = Engine::for_interface(dir.config()).unwrap();
+	let choices = crate::configurations::choices(&unresolved.config).unwrap();
+	let (mut session, _events) = crate::Session::new(unresolved);
+	session.select_configuration(&choices[0]).unwrap();
+	let _cancel = session.fake_build(Target::HomeManager, "build");
+	session.on_build_event(noxios_settings_engine::build::BuildEvent::Finished(Err(
+		"boom".into(),
+	)));
+	assert!(
+		crate::PersistedState::load()
+			.unwrap()
+			.last_failure
+			.is_some()
+	);
+
+	session.select_configuration(&choices[1]).unwrap();
+	assert!(session.last_failure.is_none());
+	assert!(session.last_error.is_none());
+	session.start_rebuild(Target::HomeManager, "rebuild".into());
+	assert!(session.is_building(), "{:?}", session.last_error);
+}
+
+#[test]
+fn migration_folds_legacy_flake_files_into_existing_classed_modules() {
 	let dir = crate::tests::temp_dir("dendritic-legacy-conversion");
 	fixture(&dir);
 	let root = dir.config().config_root();
@@ -944,10 +964,11 @@ fn migration_converts_legacy_flake_files_into_the_combined_native_module() {
 	noxios_settings_engine::dendritic::FileChange::apply_all(&changes).unwrap();
 	assert!(!legacy.exists());
 	let engine = Engine::with_config(dir.config()).unwrap();
-	let flakes = ManagedFlakeFile::new(engine.config.managed_file_for(Target::HomeManager))
-		.load()
-		.unwrap();
-	assert!(flakes.packages["owner/tools"].contains("default"));
+	assert_eq!(
+		engine.managed_flakes(Target::HomeManager).unwrap(),
+		vec![("owner/tools".into(), FlakeOutput::Package("default".into()))]
+	);
+	assert!(!root.join("modules/noxios-settings").exists());
 }
 
 #[test]
@@ -976,15 +997,14 @@ fn flake_package_migration_keeps_the_output_and_releases_only_its_unused_input()
 		)
 		.unwrap();
 	assert!(
-		!std::fs::read_to_string(&desktop)
+		std::fs::read_to_string(&desktop)
 			.unwrap()
-			.contains("inputs.tools")
+			.contains("# github:owner/tools")
 	);
-	let managed = ManagedFlakeFile::new(engine.config.managed_file_for(Target::HomeManager))
-		.load()
-		.unwrap();
-	assert_eq!(managed.input_for("owner/tools"), "tools");
-	assert!(managed.packages["owner/tools"].contains("default"));
+	assert_eq!(
+		engine.managed_flakes(Target::HomeManager).unwrap(),
+		vec![("owner/tools".into(), FlakeOutput::Package("default".into()))]
+	);
 	assert!(
 		std::fs::read_to_string(&flake)
 			.unwrap()
@@ -1010,4 +1030,86 @@ fn flake_package_migration_keeps_the_output_and_releases_only_its_unused_input()
 			.unwrap()
 			.contains("pkgs.git")
 	);
+}
+
+#[test]
+fn dendritic_formats_new_profile_imports_and_preserves_source_layout() {
+	use noxios_settings_config::{IndentStyle, NixFormat};
+	use noxios_settings_engine::SettingValue;
+
+	let dir = crate::tests::temp_dir("dendritic-format");
+	fixture(&dir);
+	let mut config = dir.config();
+	config.nix_format = NixFormat {
+		indent: IndentStyle::Spaces,
+		indent_width: 2,
+		max_blank_lines: 0,
+	};
+	let mut engine = Engine::with_config(config).unwrap();
+	engine
+		.apply(
+			&Op::Install {
+				hit: crate::tests::hit("hello"),
+				scope: Target::HomeManager,
+			},
+			&mut SilentReporter,
+		)
+		.unwrap();
+
+	for op in [
+		Op::SetOptions {
+			changes: vec![crate::OptionChange {
+				path: vec!["programs".into(), "git".into(), "enable".into()],
+				value: Some(SettingValue::Bool(true)),
+			}],
+			scope: Target::HomeManager,
+		},
+		Op::SetupProfile {
+			scope: Target::HomeManager,
+			home_inside_nixos: true,
+		},
+	] {
+		engine.apply(&op, &mut SilentReporter).unwrap();
+	}
+
+	let config = engine.config.clone();
+	let source_path = config.config_root().join("modules/desktop.nix");
+	let source = std::fs::read_to_string(&source_path).unwrap();
+	assert!(source.contains("\n\t\thome.username = \"rajveer\";\n"));
+	assert!(source.contains("pkgs.hello"));
+	assert!(source.contains("programs.git.enable = true;"));
+	assert!(source.contains("/* noxios-settings:profile */"));
+	assert!(source.contains("\n  options.noxios-settings = {"));
+	let system_path = config.config_root().join("modules/host.nix");
+	let system = std::fs::read_to_string(&system_path).unwrap();
+	assert!(system.contains("/* noxios-settings:home-integration */"));
+	assert!(system.contains("\n  environment.profiles = [ "));
+	assert!(source.contains("\n\t\t\t\trun mkdir -p "));
+
+	assert!(Layout::discover(&config.config_root()).unwrap().is_some());
+	let mut reloaded = Engine::with_config(config).unwrap();
+	assert!(reloaded.home_manifest.packages.contains("hello"));
+	assert_eq!(reloaded.home_manifest.mode, PackageMode::Profile);
+	let option = ["programs", "git", "enable"].map(str::to_string).to_vec();
+	assert_eq!(
+		reloaded
+			.settings_for(Target::HomeManager)
+			.values
+			.get(&option),
+		Some(&SettingValue::Bool(true))
+	);
+	reloaded.config.nix_format = NixFormat::default();
+	reloaded
+		.apply(
+			&Op::TeardownProfile {
+				scope: Target::HomeManager,
+			},
+			&mut SilentReporter,
+		)
+		.unwrap();
+	let source = std::fs::read_to_string(source_path).unwrap();
+	assert!(!source.contains("/* noxios-settings:profile */"));
+	assert!(source.contains("pkgs.hello"));
+	let system = std::fs::read_to_string(system_path).unwrap();
+	assert!(!system.contains("/* noxios-settings:home-integration */"));
 }

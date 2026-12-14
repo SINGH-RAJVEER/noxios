@@ -16,7 +16,7 @@ use gpui_kit::{
 	App, AppContext as _, Context, Entity, PathPromptOptions, SharedString, Subscription, Task,
 	UniformListScrollHandle, Window, actions,
 };
-use noxios_settings_config::{TabLabels, Target, config_dir_from_env};
+use noxios_settings_config::{IndentStyle, NixFormat, TabLabels, Target, config_dir_from_env};
 use noxios_settings_core::progress::{StepKind, StepState};
 use noxios_settings_core::search::{catalog_cache_path, search_packages};
 use noxios_settings_core::{
@@ -89,6 +89,9 @@ pub enum Page {
 pub struct SettingsApp {
 	pub keyboard: crate::keyboard::Keyboard,
 	pub keyboard_previous_page: Page,
+	/// Whether Settings shows its keyboard shortcuts subpage.
+	pub shortcuts_open: bool,
+	pub(crate) migration: crate::migration::MigrationView,
 	pub repository: crate::repository::RepositoryControls,
 	pub session: Session,
 	pub page: Page,
@@ -315,6 +318,8 @@ impl SettingsApp {
 			configuration_diagnostic,
 			keyboard,
 			keyboard_previous_page: Page::Packages,
+			shortcuts_open: false,
+			migration: Default::default(),
 			repository,
 			session,
 			page: Page::Packages,
@@ -366,6 +371,11 @@ impl SettingsApp {
 		if let Some(error) = &self.session.last_error {
 			self.status = format!("Previous run failed: {error}").into();
 		}
+		self.show_restored(restored);
+	}
+
+	/// Opens the page that shows what was picked back up, and says so.
+	fn show_restored(&mut self, restored: Restored) {
 		match restored {
 			Restored::Nothing => {}
 			Restored::Rebuild(label) => {
@@ -383,16 +393,30 @@ impl SettingsApp {
 		}
 	}
 
+	/// Switches Settings between its main list and the shortcuts subpage.
+	pub fn show_shortcuts(&mut self, open: bool, window: &mut Window, cx: &mut Context<Self>) {
+		self.shortcuts_open = open;
+		self.keyboard
+			.settings_scroll
+			.set_offset(gpui_kit::point(gpui_kit::px(0.), gpui_kit::px(0.)));
+		self.keyboard.focus.focus(window, cx);
+		cx.notify();
+	}
+
 	pub fn set_page(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) {
+		// Quick installs made in another front-end decide whether Sync shows.
+		self.session.refresh_quick();
 		if page == Page::Settings && self.page != Page::Settings {
 			self.keyboard_previous_page = self.page;
 		}
+		self.migration = Default::default();
 		self.page = page;
 		self.keyboard
 			.reset_mode(self.session.engine.config.input_mode);
 		self.keyboard.selected = 0;
 		self.keyboard.choice = 0;
 		if page == Page::Settings {
+			self.shortcuts_open = false;
 			self.keyboard
 				.settings_scroll
 				.set_offset(gpui_kit::point(gpui_kit::px(0.), gpui_kit::px(0.)));
@@ -429,7 +453,7 @@ impl SettingsApp {
 		self.set_page(page, window, cx);
 	}
 
-	fn set_status(&mut self, status: impl Into<SharedString>, cx: &mut Context<Self>) {
+	pub(crate) fn set_status(&mut self, status: impl Into<SharedString>, cx: &mut Context<Self>) {
 		self.status = status.into();
 		cx.notify();
 	}
@@ -561,13 +585,123 @@ impl SettingsApp {
 			self.set_status(format!("{} is already tracked.", hit.attr), cx);
 			return;
 		}
+		let op = Op::Install { hit, scope };
+		let config = self.session.engine.config.clone();
+		let history = self.session.history_warning(&op);
+		if !config.flake_file().is_file() {
+			self.show_install_check(op, history.into_iter().collect(), Vec::new(), window, cx);
+			return;
+		}
+		let Op::Install { hit, .. } = &op else { return };
+		let attrs = vec![hit.attr.clone()];
+		let identity = config.identity();
 		let attr = hit.attr.clone();
-		self.enqueue(
-			Op::Install { hit, scope },
-			format!("{attr} is already queued."),
-			window,
-			cx,
-		);
+		self.set_status(format!("Checking {attr}..."), cx);
+		let check = self.runtime.spawn(async move {
+			noxios_settings_core::preflight::package_reports(&config, scope, &attrs).await
+		});
+		cx.spawn_in(window, async move |this, cx| {
+			let reports = check.await.ok().and_then(Result::ok);
+			let _ = this.update_in(cx, |this, window, cx| {
+				if this.session.engine.config.identity() != identity {
+					this.set_status(
+						format!("Install of {attr} cancelled: the configuration changed."),
+						cx,
+					);
+					return;
+				}
+				let mut messages: Vec<_> = history.into_iter().collect();
+				let mut fixes = Vec::new();
+				if let Some(reports) = reports {
+					for warning in noxios_settings_core::preflight::warnings_from(
+						&this.session.engine,
+						scope,
+						&reports,
+					) {
+						messages.push(warning.message);
+						noxios_settings_core::preflight::merge_fixes(&mut fixes, warning.fixes);
+					}
+				}
+				this.show_install_check(op, messages, fixes, window, cx);
+			});
+		})
+		.detach();
+	}
+
+	fn show_install_check(
+		&mut self,
+		op: Op,
+		messages: Vec<String>,
+		fixes: Vec<noxios_settings_core::options::OptionChange>,
+		window: &mut Window,
+		cx: &mut Context<Self>,
+	) {
+		let duplicate = format!("{} is already queued.", op.label());
+		if messages.is_empty() {
+			self.enqueue(op, duplicate, window, cx);
+			return;
+		}
+		use gpui_kit::component::button::Button;
+		use gpui_kit::component::{WindowExt as _, v_flex};
+		use gpui_kit::{ParentElement as _, Styled as _, div};
+
+		let app = cx.entity().downgrade();
+		let identity = self.session.engine.config.identity();
+		window.open_dialog(cx, move |dialog, _, _| {
+			let action = |apply_fix: bool, label: &'static str| {
+				let app = app.clone();
+				let op = op.clone();
+				let identity = identity.clone();
+				let fixes = fixes.clone();
+				let duplicate = duplicate.clone();
+				Button::new(label)
+					.label(label)
+					.on_click(move |_, window, cx| {
+						window.close_dialog(cx);
+						if let Some(app) = app.upgrade() {
+							app.update(cx, |this, cx| {
+								if this.session.engine.config.identity() != identity {
+									this.set_status(
+										format!(
+											"Cancelled {}: the configuration changed.",
+											op.label()
+										),
+										cx,
+									);
+									return;
+								}
+								if this.repository_blocks_mutation(cx) {
+									return;
+								}
+								let ops = if apply_fix {
+									vec![
+										Op::SetOptions {
+											scope: op.scope(),
+											changes: fixes.clone(),
+										},
+										op.clone(),
+									]
+								} else {
+									vec![op.clone()]
+								};
+								let outcome = this.session.enqueue_all(ops);
+								this.report_enqueued(outcome, duplicate.clone(), window, cx);
+							});
+						}
+					})
+			};
+			let mut body = v_flex()
+				.gap_2()
+				.children(messages.iter().cloned().map(|message| div().child(message)));
+			if !fixes.is_empty() {
+				body = body
+					.children(fixes.iter().map(|fix| div().child(fix.label())))
+					.child(action(true, "Apply the setting and install"));
+			}
+			dialog
+				.title("Before installing")
+				.child(body.child(action(false, "Install anyway")))
+		});
 	}
 
 	// ── flakes ──────────────────────────────────────────────────────────
@@ -891,6 +1025,32 @@ impl SettingsApp {
 		self.report_enqueued(outcome, duplicate, window, cx);
 	}
 
+	pub(crate) fn apply_recovery(
+		&mut self,
+		remedy: noxios_settings_core::failure::Remedy,
+		window: &mut Window,
+		cx: &mut Context<Self>,
+	) {
+		if self.repository_blocks_mutation(cx) {
+			return;
+		}
+		let undo = matches!(remedy, noxios_settings_core::failure::Remedy::Undo { .. });
+		match self.session.apply_remedy(remedy) {
+			Ok(Enqueued::Started(label)) if undo => {
+				window.push_notification(Notification::info(format!("Started: {label}")), cx);
+				self.set_status(
+					format!("Restored the files from before the failed changes. {label}..."),
+					cx,
+				);
+			}
+			Ok(_) if undo => {
+				self.set_status("Restored the files from before the failed changes.", cx)
+			}
+			Ok(outcome) => self.report_enqueued(outcome, "Already queued.".into(), window, cx),
+			Err(error) => self.set_status(error, cx),
+		}
+	}
+
 	fn report_enqueued(
 		&mut self,
 		outcome: Enqueued,
@@ -946,12 +1106,34 @@ impl SettingsApp {
 		}
 	}
 
+	/// Rebuilds every target whose quick-installed changes are not yet
+	/// active.
+	pub fn sync_system(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+		if self.repository_blocks_mutation(cx) {
+			return;
+		}
+		if !self.session.needs_sync() {
+			self.set_status("The system already matches the configuration.", cx);
+			return;
+		}
+		match self.session.sync() {
+			Some(label) => {
+				window.push_notification(Notification::info(format!("Started: {label}")), cx);
+				self.set_page(Page::Build, window, cx);
+				self.set_status(format!("{label}..."), cx);
+			}
+			None => self.set_status("Wait for the running rebuild before syncing.", cx),
+		}
+	}
+
 	pub fn cancel_build(&mut self, cx: &mut Context<Self>) {
 		if self.session.cancel_build() {
 			self.set_status("Cancelling the rebuild...", cx);
 		}
 	}
 
+	/// Clears the failure. A queue its recovery actions paused stays paused
+	/// until Apply now, so dismissing never starts a rebuild.
 	pub fn dismiss_error(&mut self, cx: &mut Context<Self>) {
 		self.session.dismiss_error();
 		cx.notify();
@@ -1106,6 +1288,24 @@ impl SettingsApp {
 		self.save_config(format!("Close button {state}."), cx);
 	}
 
+	/// Takes effect for the next batch the queue writes.
+	pub fn set_quick_install(&mut self, enabled: bool, cx: &mut Context<Self>) {
+		self.session.engine.config.quick_install = enabled;
+		let state = if enabled { "on" } else { "off" };
+		self.save_config(format!("Quick install {state}."), cx);
+	}
+
+	/// Takes effect the next time each managed file is written, so it never
+	/// edits the configuration on its own.
+	pub fn set_nix_format(&mut self, format: NixFormat, cx: &mut Context<Self>) {
+		self.session.engine.config.nix_format = format;
+		let indent = match format.indent {
+			IndentStyle::Tabs => "tabs".to_string(),
+			IndentStyle::Spaces => format!("{} spaces", format.indent_width),
+		};
+		self.save_config(format!("Managed Nix files indent with {indent}."), cx);
+	}
+
 	pub fn set_dendritic_detection(&mut self, enabled: bool, cx: &mut Context<Self>) {
 		if !self.nixos.staged.is_empty()
 			|| self
@@ -1123,7 +1323,7 @@ impl SettingsApp {
 			return;
 		}
 		match self.session.set_dendritic_detection(enabled) {
-			Ok(()) => {
+			Ok(restored) => {
 				self.options_epoch = self.options_epoch.wrapping_add(1);
 				self.options_cache.clear();
 				self.options = None;
@@ -1139,6 +1339,7 @@ impl SettingsApp {
 					format!("Dendritic detection {mode}. Configuration reloaded."),
 					cx,
 				);
+				self.show_restored(restored);
 			}
 			Err(error) => {
 				self.set_status(format!("Could not change detection mode: {error:#}"), cx)
@@ -1146,23 +1347,17 @@ impl SettingsApp {
 		}
 	}
 
-	pub fn set_telemetry(&mut self, enabled: bool, cx: &mut Context<Self>) {
-		if !enabled {
-			self.session.telemetry.disable();
-		}
-		let status = match noxios_settings_core::telemetry::set_enabled(
-			&mut self.session.engine.config,
-			enabled,
-		) {
-			Ok(()) => {
-				self.session.telemetry.refresh();
-				format!(
-					"Basic usage data: {}.",
-					noxios_settings_core::telemetry::status_label(
-						self.session.engine.config.telemetry
-					)
-				)
-			}
+	pub fn set_telemetry(
+		&mut self,
+		category: Option<noxios_settings_core::telemetry::TelemetryCategory>,
+		enabled: bool,
+		cx: &mut Context<Self>,
+	) {
+		let status = match self.session.set_telemetry_preference(category, enabled) {
+			Ok(()) => format!(
+				"Usage data: {}.",
+				noxios_settings_core::telemetry::status_label(self.session.engine.config.telemetry)
+			),
 			Err(error) => format!("Saving telemetry preference failed: {error}"),
 		};
 		self.set_status(status, cx);
@@ -1273,7 +1468,10 @@ impl SettingsApp {
 				);
 			}
 		};
-		self.session.engine = engine;
+		let restored = match self.session.change_engine(engine) {
+			Ok(restored) => restored,
+			Err(error) => return refuse(self, format!("{error:#}"), window, cx),
+		};
 		self.refresh_configuration_choices();
 		let root = self.session.config_dir();
 		self.config_dir_input.update(cx, |input, cx| {
@@ -1292,6 +1490,8 @@ impl SettingsApp {
 			done.push_str(" It has no flake.nix, so rebuilds fail until it does.");
 		}
 		self.save_config(done, cx);
+		self.show_restored(restored);
+		cx.notify();
 	}
 
 	pub(crate) fn save_config(&mut self, done: String, cx: &mut Context<Self>) {
@@ -1324,13 +1524,14 @@ impl SettingsApp {
 			return;
 		}
 		match self.session.select_configuration(choice) {
-			Ok(()) => {
+			Ok(restored) => {
 				self.options_epoch = self.options_epoch.wrapping_add(1);
 				self.options_cache.clear();
 				self.options = None;
 				self.options_task = None;
 				self.nixos.reset();
 				self.set_status(format!("Configuration set to {}.", choice.label), cx);
+				self.show_restored(restored);
 			}
 			Err(error) => self.set_status(format!("Could not change configuration: {error:#}"), cx),
 		}
@@ -1366,7 +1567,7 @@ impl SettingsApp {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
 	use gpui_kit::component::Root;
 	use gpui_kit::test::TestWindowExt as _;
 	use gpui_kit::{AppContext as _, TestAppContext, px, size};
@@ -1380,6 +1581,61 @@ mod tests {
 	use noxios_settings_engine::search::SearchHit;
 
 	use super::{Page, SettingsApp, StepKind, expand_home};
+
+	pub(crate) fn open(
+		cx: &mut TestAppContext,
+		mut config: Config,
+		home: Manifest,
+		dimensions: gpui_kit::Size<gpui_kit::Pixels>,
+	) -> (
+		gpui_kit::Entity<SettingsApp>,
+		gpui_kit::WindowHandle<Root>,
+		tokio::runtime::Runtime,
+	) {
+		cx.update(gpui_kit::init);
+		cx.update(super::bind_keys);
+		// A real flake would start an async preflight on the undriven runtime.
+		config.config_dir.get_or_insert_with(|| {
+			std::env::temp_dir().join(format!("noxios-settings-gui-test-{}", std::process::id()))
+		});
+		let runtime = tokio::runtime::Builder::new_current_thread()
+			.enable_all()
+			.build()
+			.expect("runtime");
+		let (session, build_rx) = Session::new(Engine::from_parts(
+			config,
+			home,
+			Manifest::default(),
+			Vec::new(),
+		));
+		let session = session
+			.without_persistence()
+			.with_runtime(runtime.handle().clone());
+		let mut app = None;
+		let handle = cx.open_window(dimensions, |window, cx| {
+			let view = cx.new(|cx| {
+				SettingsApp::new(session, build_rx, runtime.handle().clone(), window, cx)
+			});
+			app = Some(view.clone());
+			Root::new(view, window, cx)
+		});
+		(app.expect("view"), handle, runtime)
+	}
+
+	pub(crate) fn open_default(
+		cx: &mut TestAppContext,
+	) -> (
+		gpui_kit::Entity<SettingsApp>,
+		gpui_kit::WindowHandle<Root>,
+		tokio::runtime::Runtime,
+	) {
+		open(
+			cx,
+			Config::default(),
+			Manifest::default(),
+			size(px(1180.), px(760.)),
+		)
+	}
 
 	#[test]
 	fn typed_paths_expand_a_leading_tilde() {
@@ -1395,29 +1651,7 @@ mod tests {
 
 	#[gpui_kit::test]
 	async fn package_results_appear_replace_and_clear_in_the_window(cx: &mut TestAppContext) {
-		cx.update(gpui_kit::init);
-		let runtime = tokio::runtime::Builder::new_current_thread()
-			.enable_all()
-			.build()
-			.expect("runtime");
-		let (session, build_rx) = Session::new(Engine::from_parts(
-			Config::default(),
-			Manifest::default(),
-			Manifest::default(),
-			Vec::new(),
-		));
-		let session = session
-			.without_persistence()
-			.with_runtime(runtime.handle().clone());
-		let mut app = None;
-		let handle = cx.open_window(size(px(1180.), px(760.)), |window, cx| {
-			let view = cx.new(|cx| {
-				SettingsApp::new(session, build_rx, runtime.handle().clone(), window, cx)
-			});
-			app = Some(view.clone());
-			Root::new(view, window, cx)
-		});
-		let app = app.expect("view");
+		let (app, handle, _runtime) = open_default(cx);
 		let hit = |attr: &str| SearchHit {
 			attr: attr.into(),
 			pname: attr.into(),
@@ -1456,27 +1690,7 @@ mod tests {
 
 	#[gpui_kit::test]
 	async fn zoom_keys_scale_the_window_and_survive_theme_changes(cx: &mut TestAppContext) {
-		cx.update(gpui_kit::init);
-		cx.update(super::bind_keys);
-		let runtime = tokio::runtime::Builder::new_current_thread()
-			.enable_all()
-			.build()
-			.expect("runtime");
-		let (session, build_rx) = Session::new(Engine::from_parts(
-			Config::default(),
-			Manifest::default(),
-			Manifest::default(),
-			Vec::new(),
-		));
-		let session = session
-			.without_persistence()
-			.with_runtime(runtime.handle().clone());
-		let handle = cx.open_window(size(px(1180.), px(760.)), |window, cx| {
-			let view = cx.new(|cx| {
-				SettingsApp::new(session, build_rx, runtime.handle().clone(), window, cx)
-			});
-			Root::new(view, window, cx)
-		});
+		let (_app, handle, _runtime) = open_default(cx);
 		let window = handle.into();
 		let rem = |cx: &mut TestAppContext| {
 			cx.update_window(window, |_, window, cx| {
@@ -1512,33 +1726,9 @@ mod tests {
 
 	#[gpui_kit::test]
 	async fn every_page_renders_with_data_and_while_building(cx: &mut TestAppContext) {
-		cx.update(gpui_kit::init);
-		let runtime = tokio::runtime::Builder::new_current_thread()
-			.enable_all()
-			.build()
-			.expect("runtime");
 		let mut home = Manifest::default();
 		home.packages.insert("ripgrep".into());
-		let (session, build_rx) = Session::new(Engine::from_parts(
-			Config::default(),
-			home,
-			Manifest::default(),
-			Vec::new(),
-		));
-		let session = session
-			.without_persistence()
-			.with_runtime(runtime.handle().clone());
-
-		let mut app = None;
-		let handle = cx.open_window(size(px(1180.), px(760.)), |window, cx| {
-			let view = cx.new(|cx| {
-				SettingsApp::new(session, build_rx, runtime.handle().clone(), window, cx)
-			});
-			app = Some(view.clone());
-			Root::new(view, window, cx)
-		});
-		let app = app.expect("view");
-
+		let (app, handle, _runtime) = open(cx, Config::default(), home, size(px(1180.), px(760.)));
 		cx.update_window(handle.into(), |_, window, cx| {
 			app.update(cx, |app, cx| {
 				app.set_page(Page::Settings, window, cx);
@@ -1772,30 +1962,7 @@ mod tests {
 
 	#[gpui_kit::test]
 	async fn tab_labels_and_the_repository_panes_render(cx: &mut TestAppContext) {
-		cx.update(gpui_kit::init);
-		let runtime = tokio::runtime::Builder::new_current_thread()
-			.enable_all()
-			.build()
-			.expect("runtime");
-		let (session, build_rx) = Session::new(Engine::from_parts(
-			Config::default(),
-			Manifest::default(),
-			Manifest::default(),
-			Vec::new(),
-		));
-		let session = session
-			.without_persistence()
-			.with_runtime(runtime.handle().clone());
-		let mut app = None;
-		let handle = cx.open_window(size(px(1180.), px(760.)), |window, cx| {
-			let view = cx.new(|cx| {
-				SettingsApp::new(session, build_rx, runtime.handle().clone(), window, cx)
-			});
-			app = Some(view.clone());
-			Root::new(view, window, cx)
-		});
-		let app = app.expect("view");
-
+		let (app, handle, _runtime) = open_default(cx);
 		let mut widths = Vec::new();
 		for labels in TabLabels::ALL {
 			cx.update_window(handle.into(), |_, window, cx| {
@@ -1880,6 +2047,82 @@ mod tests {
 		})
 		.expect("window");
 	}
+	#[gpui_kit::test]
+	async fn nix_format_settings_save_indent_width_and_blank_lines(cx: &mut TestAppContext) {
+		use noxios_settings_config::{IndentStyle, NixFormat};
+
+		if !noxios_settings_core::test_support::in_isolated_settings(
+			"app::tests::nix_format_settings_save_indent_width_and_blank_lines",
+		) {
+			return;
+		}
+
+		cx.update(gpui_kit::init);
+		let runtime = tokio::runtime::Builder::new_current_thread()
+			.enable_all()
+			.build()
+			.unwrap();
+		let (session, build_rx) = Session::new(Engine::from_parts(
+			Config::default(),
+			Manifest::default(),
+			Manifest::default(),
+			Vec::new(),
+		));
+		let handle = cx.open_window(size(px(1180.), px(1400.)), |window, cx| {
+			let app = cx.new(|cx| {
+				let mut app = SettingsApp::new(
+					session.without_persistence(),
+					build_rx,
+					runtime.handle().clone(),
+					window,
+					cx,
+				);
+				app.page = Page::Settings;
+				app
+			});
+			Root::new(app, window, cx)
+		});
+
+		cx.update_window(handle.into(), |_, window, cx| {
+			window.render_frame(cx);
+			window
+				.within("nix-indent-width")
+				.click("nix-indent-width-2", cx);
+			assert!(!noxios_settings_config::settings_path().unwrap().exists());
+
+			window.within("nix-indent").click("spaces", cx);
+			assert_eq!(
+				Config::load_or_default().unwrap().nix_format,
+				NixFormat {
+					indent: IndentStyle::Spaces,
+					..NixFormat::default()
+				}
+			);
+			window
+				.within("nix-indent-width")
+				.click("nix-indent-width-2", cx);
+			window
+				.within("nix-blank-lines")
+				.click("nix-blank-lines-0", cx);
+			let spaces = NixFormat {
+				indent: IndentStyle::Spaces,
+				indent_width: 2,
+				max_blank_lines: 0,
+			};
+			assert_eq!(Config::load_or_default().unwrap().nix_format, spaces);
+
+			window.within("nix-indent").click("tabs", cx);
+			assert_eq!(
+				Config::load_or_default().unwrap().nix_format,
+				NixFormat {
+					indent: IndentStyle::Tabs,
+					..spaces
+				}
+			);
+		})
+		.unwrap();
+	}
+
 	#[gpui_kit::test]
 	async fn configuration_picker_renders_choices_and_blocks_queued_target_changes(
 		cx: &mut TestAppContext,

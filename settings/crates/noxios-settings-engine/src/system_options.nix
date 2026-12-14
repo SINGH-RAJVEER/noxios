@@ -67,30 +67,30 @@ let
 	safe = depth: value:
 		let kind = builtins.typeOf value;
 		in
-			if kind == "lambda" then { _noxios-settings = "function"; }
+			if kind == "lambda" then { _settings = "function"; }
 			else if lib.isDerivation value then {
-				_noxios-settings = "derivation";
+				_settings = "derivation";
 				name = attempt (value.name or "");
 			}
 			else if kind == "set" || kind == "list" then
-				if depth == 0 then { _noxios-settings = "truncated"; }
+				if depth == 0 then { _settings = "truncated"; }
 				else if kind == "list" then {
-					_noxios-settings = "list";
+					_settings = "list";
 					items = map (safe (depth - 1)) (lib.take 20 value);
 					truncated = builtins.length value > 20;
 				}
 				else let names = builtins.attrNames value; in {
-					_noxios-settings = "attrs";
+					_settings = "attrs";
 					items = builtins.listToAttrs (map (name: {
 						inherit name;
-						value = if sensitiveSegment name then { _noxios-settings = "sensitive"; }
+						value = if sensitiveSegment name then { _settings = "sensitive"; }
 							else safe (depth - 1) value.${name};
 					}) (lib.take 20 names));
 					truncated = builtins.length names > 20;
 				}
 			else if kind == "path" then toString value
 			else if kind == "string" && builtins.stringLength value > 4096 then {
-				_noxios-settings = "string";
+				_settings = "string";
 				preview = builtins.substring 0 4096 value;
 				truncated = true;
 			}
@@ -155,8 +155,6 @@ let
 		readOnly = selected.metadata.readOnly;
 		priority = attempt (selected.option.highestPrio or 1500);
 	};
-
-	selected = lookup query.path;
 in
 	if query.mode == "hosts" then builtins.attrNames (flake.nixosConfigurations or { })
 	else if query.mode == "catalog" then { options = map (entry: entry.metadata) entries; }
@@ -167,5 +165,4 @@ in
 			in if found == null then [ ] else [ (inspect path found // editing found) ]
 		) query.paths;
 	}
-	else if selected == null then throw "The selected option is no longer declared. Reload the schema."
-	else inspect query.path selected
+	else throw "Unknown query mode ${query.mode}."

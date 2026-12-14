@@ -131,6 +131,9 @@ pub(super) fn draw_tab_strip(f: &mut Frame, area: Rect, app: &App) {
 		if matches!(tab, Tab::Queue) && !app.session.queue.is_empty() {
 			label = format!("{} ({})", label, app.session.queue.len());
 		}
+		if matches!(tab, Tab::Building) && app.session.needs_sync() {
+			label = format!("{label} (unsynced)");
+		}
 
 		let style = if is_active { t.selection_style() } else { dim };
 		spans.push(Span::styled(format!(" {} ", label), style));
@@ -184,6 +187,15 @@ fn context_keys(app: &App) -> &'static str {
 	}
 	match app.mode {
 		Mode::SettingsSelect
+			if app.settings_page == SettingsPage::Shortcuts
+				&& app.session.engine.config.input_mode == InputMode::Normal =>
+		{
+			"↑↓ scroll  esc back"
+		}
+		Mode::SettingsSelect if app.settings_page == SettingsPage::Shortcuts => {
+			"↑↓/j/k scroll  esc back"
+		}
+		Mode::SettingsSelect
 			if app.settings_page == SettingsPage::Main
 				&& app.session.engine.config.input_mode == InputMode::Normal =>
 		{
@@ -209,7 +221,13 @@ fn context_keys(app: &App) -> &'static str {
 				Tab::Building if app.session.is_building() => {
 					"c cancel build  tab/shift-tab tabs  ctrl-s settings  esc quit"
 				}
+				Tab::Building if app.session.needs_sync() => {
+					"s sync system  u update system  tab/shift-tab tabs  ctrl-s settings"
+				}
 				Tab::Building => "u update system  tab/shift-tab tabs  ctrl-s settings  esc quit",
+				Tab::Queue if !app.session.is_building() && !app.session.queue.is_empty() => {
+					"a apply queue  tab/shift-tab tabs  ctrl-s settings  esc quit"
+				}
 				Tab::Queue => "tab/shift-tab tabs  ctrl-s settings  esc quit",
 				Tab::Vcs => crate::repository::hints(app),
 			}
@@ -260,7 +278,13 @@ fn context_keys(app: &App) -> &'static str {
 			Tab::Building if app.session.is_building() => {
 				"c cancel build  tab/shift-tab tabs  ctrl-s settings  esc quit"
 			}
+			Tab::Building if app.session.needs_sync() => {
+				"s sync system  u update system  tab/shift-tab tabs  ctrl-s settings"
+			}
 			Tab::Building => "u update system  tab/shift-tab tabs  ctrl-s settings  esc quit",
+			Tab::Queue if !app.session.is_building() && !app.session.queue.is_empty() => {
+				"a apply queue  tab/shift-tab tabs  ctrl-s settings  esc quit"
+			}
 			Tab::Queue => "tab/shift-tab tabs  ctrl-s settings  esc quit",
 			Tab::Vcs => crate::repository::hints(app),
 		},

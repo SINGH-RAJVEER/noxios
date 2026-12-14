@@ -14,7 +14,7 @@ Build the console image with `nix build .#noxios-iso`. Build the graphical image
 
 Settings defaults to `/etc/nixos` and selects the running system's configured hostname. The live administrator owns the live image's ephemeral configuration directory. For an installed system, use an administrator-writable checkout through **Configuration directory** in Settings or the `NOXIOS_SETTINGS_CONFIG_DIR` environment variable. With a root-owned `/etc/nixos`, run configuration mutations from an elevated terminal. The desktop app runs as your user. It requests sudo when switching a system configuration or changing a system profile.
 
-Set the target before managing packages. System is the default. Home Manager is available for systems with a Home Manager configuration. Preferences and queued work are stored per user under `$XDG_CONFIG_HOME/noxios-settings`, which defaults to `~/.config/noxios-settings`. Managed packages and options are declared in `noxios-settings-*.nix` files imported into the selected configuration.
+Set the target before managing packages. System is the default. Home Manager is available for systems with a Home Manager configuration. Preferences and queued work are stored per user under `$XDG_CONFIG_HOME/noxios-settings`, which defaults to `~/.config/noxios-settings`. Managed packages and options are written into the selected configuration's existing files, such as `configuration.nix`. The one generated module is `noxios-settings-system-overrides.nix` or `noxios-settings-home-overrides.nix`, which holds package pins and priorities set by rebuild recovery.
 
 ```console
 noxi settings search ripgrep
@@ -24,7 +24,13 @@ noxi settings list
 
 Package search uses the selected configuration's locked nixpkgs when its catalog can be loaded. The live images pin a store path so that catalog lookup can use the bundled source. A configured channel is available as a fallback. The packaged commands point evaluation, search, flake locking, and profile operations at noxi's Nix-compatible binaries. System activation calls `noxi system switch`. The build view streams plain diagnostics. Usage reporting has no configured destination.
 
-Apply currently saves the managed declarations before requesting a build. A failed or cancelled build can leave saved changes pending. Review those files or retry Apply when the build issue has been corrected. The candidate-build workflow below remains planned.
+Apply currently saves the managed declarations before requesting a build. Before switching a flake configuration, Settings dry-runs its build, so an evaluation error stops the switch before anything is built or activated. It also warns when the store has less than 2 GiB free or when no binary cache has a managed package. A full flake update checks the new lock first and restores the previous lock if the configuration would no longer evaluate. Turn the dry run and the update check off with `noxi settings config set preflight-eval false`.
+
+A failed or cancelled build can still leave saved changes pending. When Settings recognizes the failure, it offers recovery actions. These can allow a refused package, replace a removed one, or rebuild without a package. They can also pin a package to the last nixpkgs revision that built it, give one package priority in a file collision, retry, collect garbage, undo the failed batch, or bisect a batch to find the package that breaks it. Use **Recovery options** in the desktop status bar, the numbered actions on the TUI Building tab, or `noxi settings resume --recovery`. Pins and priorities are written to a generated `noxios-settings-system-overrides.nix` or `noxios-settings-home-overrides.nix` module. The candidate-build workflow below remains planned.
+
+Managed packages, flake outputs, and package options stay in the configuration files where they already live. Edits to a conventional module group related options into nested sets. Generated Nix code follows the indent style, width, and blank-line limit chosen in Settings (`nix-indent` and `nix-indent-width` in `noxi settings config`). Startup migrates older generated modules only after the old and new configurations evaluate to the same packages, options, and build derivations.
+
+Quick install is experimental and off by default. Enable it under Settings > Experimental or with `noxi settings config set quick-install true`. When enabled, a nixpkgs or flake package change is written to the configuration and applied to your own profile with `nix profile` instead of a rebuild. **Sync system**, `s` on the TUI Building tab, or `noxi settings sync` rebuilds the waiting targets later and removes the temporary profile entries.
 
 ## Planned semantic package operations
 

@@ -58,6 +58,7 @@ shortcuts! {
 	ReloadOptions, "reload-options", "Reload options", "Options", ["r"];
 	CancelBuild, "cancel-build", "Cancel build", "Build", ["c"];
 	UpdateSystem, "update-system", "Update flake inputs and rebuild the system", "Build", ["u"];
+	SyncSystem, "sync-system", "Rebuild the system with quick-installed changes", "Build", ["s"];
 	ApplyQueue, "apply-queue", "Apply queued operations", "Queue", ["ctrl-enter"];
 	DropQueued, "drop-queued", "Drop selected queued operation", "Queue", ["delete"];
 	Review, "review", "Refresh review", "Version control", ["r"];
@@ -526,6 +527,7 @@ impl SettingsApp {
 				!other_input && normal && self.page == Page::Options
 			}
 			CancelBuild | UpdateSystem => self.page == Page::Build,
+			SyncSystem => matches!(self.page, Page::Build | Page::Queue),
 			ApplyQueue | DropQueued => self.page == Page::Queue,
 			Review | EditMessage | Push | CreateRemote | InitGit | InitJj | ToggleBookmark
 			| ToggleStatus | PanLeft | PanRight => !other_input && self.page == Page::VersionControl,
@@ -606,6 +608,8 @@ impl SettingsApp {
 					self.flake_picker_open = false;
 				} else if self.page == Page::Options {
 					self.close_options(window, cx);
+				} else if self.page == Page::Settings && self.shortcuts_open {
+					self.show_shortcuts(false, window, cx);
 				} else if self.page == Page::Settings {
 					self.set_page(self.keyboard_previous_page, window, cx);
 				}
@@ -625,6 +629,7 @@ impl SettingsApp {
 			ReloadOptions => self.reload_options(cx),
 			CancelBuild => self.cancel_build(cx),
 			UpdateSystem => self.update_system(window, cx),
+			SyncSystem => self.sync_system(window, cx),
 			ApplyQueue => self.apply_queue(cx),
 			DropQueued => self.dequeue(self.keyboard.selected, cx),
 			Review => self.refresh_repository(window, cx),
@@ -1016,10 +1021,8 @@ fn byte_offset(value: &str, index: usize) -> usize {
 #[cfg(test)]
 mod tests {
 	use super::*;
-	use gpui_kit::component::Root;
 	use gpui_kit::test::TestWindowExt as _;
 	use gpui_kit::{AnyWindowHandle, TestAppContext, px, size};
-	use noxios_settings_core::{Engine, Session};
 	use noxios_settings_engine::{manifest::Manifest, search::SearchHit};
 
 	fn open(
@@ -1030,36 +1033,19 @@ mod tests {
 		AnyWindowHandle,
 		tokio::runtime::Runtime,
 	) {
-		cx.update(gpui_kit::init);
-		cx.update(crate::app::bind_keys);
-		let runtime = tokio::runtime::Builder::new_current_thread()
-			.enable_all()
-			.build()
-			.expect("runtime");
-		let (session, rx) = Session::new(Engine::from_parts(
+		let (app, handle, runtime) = crate::app::tests::open(
+			cx,
 			Config {
 				input_mode: mode,
 				..Config::default()
 			},
 			Manifest::default(),
-			Manifest::default(),
-			Vec::new(),
-		));
-		let session = session
-			.without_persistence()
-			.with_runtime(runtime.handle().clone());
-		let mut entity = None;
-		let window = cx
-			.open_window(size(px(1180.), px(760.)), |window, cx| {
-				let app = cx
-					.new(|cx| SettingsApp::new(session, rx, runtime.handle().clone(), window, cx));
-				entity = Some(app.clone());
-				Root::new(app, window, cx)
-			})
-			.into();
+			size(px(1180.), px(760.)),
+		);
+		let window = handle.into();
 		cx.update_window(window, |_, window, cx| window.render_frame(cx))
 			.expect("render");
-		(entity.expect("app"), window, runtime)
+		(app, window, runtime)
 	}
 
 	#[test]
@@ -1110,9 +1096,21 @@ mod tests {
 		cx.update_window(window, |_, window, cx| {
 			window.render_frame(cx);
 			assert!(window.within("input-mode").find("Normal mode").visible());
-			assert!(window.try_find("shortcut-apply-focus-search").is_some());
+			assert!(window.try_find("shortcut-apply-focus-search").is_none());
+			assert!(window.try_find("open-shortcuts").is_some());
 		})
 		.expect("settings");
+		cx.update_window(window, |_, window, cx| {
+			app.update(cx, |app, cx| app.show_shortcuts(true, window, cx));
+			window.render_frame(cx);
+			assert!(window.try_find("shortcut-apply-focus-search").is_some());
+		})
+		.expect("shortcuts");
+		cx.simulate_keystrokes(window, "escape");
+		app.read_with(cx, |app, _| {
+			assert_eq!(app.page, Page::Settings);
+			assert!(!app.shortcuts_open);
+		});
 		cx.simulate_keystrokes(window, "ctrl-s");
 		app.read_with(cx, |app, _| assert_eq!(app.page, Page::Packages));
 		app.update(cx, |app, _| app.nixos.initialized = true);
@@ -1221,6 +1219,7 @@ mod tests {
 		cx.simulate_keystrokes(window, "ctrl-s");
 		cx.update_window(window, |_, window, cx| {
 			app.update(cx, |app, cx| {
+				app.show_shortcuts(true, window, cx);
 				app.keyboard.inputs["focus-search"].update(cx, |input, cx| {
 					input.set_value("", window, cx);
 					input.focus(window, cx);
@@ -1240,6 +1239,7 @@ mod tests {
 			);
 			assert!(app.status.contains("conflicts"));
 			assert_eq!(app.page, Page::Settings);
+			assert!(app.shortcuts_open);
 		});
 	}
 

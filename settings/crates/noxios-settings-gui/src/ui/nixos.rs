@@ -25,9 +25,10 @@ use gpui_kit::{
 	uniform_list,
 };
 use noxios_settings_config::Target;
-use noxios_settings_core::options::{NIXOS_HOST, choices};
+use noxios_settings_core::options::choices;
 use noxios_settings_core::settings_pages::{
-	PageGroup, SettingsPage, TreeRow, View, curated, documentation, label_for, tree_label,
+	PageGroup, SettingsPage, TreeRow, View, curated, documentation, label_for, page_size,
+	tree_label,
 };
 use noxios_settings_core::system_options::{
 	Category, lock_note, option_tags, partial_note, value_text,
@@ -474,7 +475,8 @@ fn overview(app: &SettingsApp, cx: &mut Context<SettingsApp>) -> AnyElement {
 			"Settings for host {host}. Changes are staged here and applied together in one rebuild."
 		)
 	} else {
-		let applied = app.nixos.applied_host.as_deref().unwrap_or(NIXOS_HOST);
+		let system_host = noxios_settings_engine::system_host();
+		let applied = app.nixos.applied_host.as_deref().unwrap_or(&system_host);
 		format!("Settings for host {host}, read-only: noxios-settings rebuilds the {applied} host.")
 	};
 	let mut column = page_column("nixos-overview").child(
@@ -488,7 +490,7 @@ fn overview(app: &SettingsApp, cx: &mut Context<SettingsApp>) -> AnyElement {
 			.into_iter()
 			.filter(|page| page.group() == group)
 		{
-			let count = app.nixos.page_size(page);
+			let count = page_size(page, &app.nixos.options, &app.nixos.index);
 			let hover = cx.theme().list_hover;
 			column = column.child(
 				h_flex()
@@ -1434,7 +1436,7 @@ fn review_changes(app: &SettingsApp) -> Vec<Change> {
 			let before = app
 				.nixos
 				.editing(path)
-				.and_then(|option| app.nixos_baseline(option))
+				.and_then(|option| app.session.nixos_baseline(option))
 				.map_or_else(|| "unset".to_string(), |value| value.to_nix());
 			let display = option_path_display(path);
 			let (after, nix) = match value {
@@ -1471,8 +1473,7 @@ fn open_review(app: &mut SettingsApp, window: &mut Window, cx: &mut Context<Sett
 	let file = app
 		.session
 		.engine
-		.config
-		.settings_file_for(Target::NixosSystem)
+		.integration_file_for(Target::NixosSystem)
 		.display()
 		.to_string();
 	window.open_sheet(cx, move |sheet, _, cx| {

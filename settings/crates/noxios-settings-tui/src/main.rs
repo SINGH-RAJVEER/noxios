@@ -8,7 +8,7 @@ use tracing_subscriber::EnvFilter;
 
 #[derive(clap::Parser)]
 #[command(
-	version,
+	version = noxios_settings_config::release_version(),
 	about = "noxios Settings terminal UI",
 	after_help = "Run noxi settings --help for command-line operations."
 )]
@@ -47,7 +47,7 @@ fn main() -> ExitCode {
 	match result {
 		Ok(()) => ExitCode::SUCCESS,
 		Err(error) => {
-			eprintln!("noxios-settings-tui: {error:#}");
+			eprintln!("noxios-settings: {error:#}");
 			ExitCode::FAILURE
 		}
 	}

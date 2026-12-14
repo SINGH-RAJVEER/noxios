@@ -21,10 +21,10 @@ const NO_INTERFACE: &str =
 
 #[derive(Parser, Debug)]
 #[command(
-    name = "noxios-settings",
-    version,
-    about = ABOUT,
-    long_about = LONG_ABOUT
+	name = "noxios-settings",
+	version = noxios_settings_config::release_version(),
+	about = ABOUT,
+	long_about = LONG_ABOUT
 )]
 pub struct Cli {
 	#[command(subcommand)]
@@ -153,6 +153,9 @@ pub enum Command {
 	/// Update every flake input and rebuild the whole system.
 	Update(commands::update::UpdateArgs),
 
+	/// Rebuild the targets whose quick-installed changes are not active yet.
+	Sync(commands::sync::SyncArgs),
+
 	/// List the packages noxios-settings manages.
 	List(commands::list::ListArgs),
 
@@ -209,9 +212,9 @@ impl Cli {
 		};
 		self.global.telemetry = telemetry.clone();
 		let result = match self.command {
-			// A binary with an interface opens it before getting here, so
-			// this is `noxios-settings-cli`: say what it can do instead of exiting
-			// silently.
+			// The `noxios-settings` entry point turns a bare invocation into `--help`, so
+			// only a direct `run_from` caller reaches this: say what the
+			// package can do instead of exiting silently.
 			None => {
 				use clap::CommandFactory;
 				Cli::command()
@@ -231,12 +234,13 @@ impl Cli {
 			Some(Command::Apply(args)) => commands::apply::run(&args, &self.global).await,
 			Some(Command::Resume(args)) => commands::resume::run(&args, &self.global).await,
 			Some(Command::Update(args)) => commands::update::run(&args, &self.global).await,
+			Some(Command::Sync(args)) => commands::sync::run(&args, &self.global).await,
 			Some(Command::List(args)) => commands::list::run(&args, &self.global),
 			Some(Command::Scan) => commands::scan::run(&self.global),
 			Some(Command::Status) => commands::status::run(&self.global),
 			Some(Command::Doctor) => commands::doctor::run(&self.global).await,
 			Some(Command::Flake { action }) => commands::flake::run(&action, &self.global).await,
-			Some(Command::Config { action }) => commands::config::run(&action, &self.global),
+			Some(Command::Config { action }) => commands::config::run(&action, &self.global).await,
 			Some(Command::Telemetry { action }) => commands::telemetry::run(&action, &self.global),
 			Some(Command::Commit(args)) => commands::commit::run(&args, &self.global),
 			Some(Command::Completions { shell }) => {

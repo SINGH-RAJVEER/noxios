@@ -5,7 +5,8 @@
 //! time.
 
 use noxios_settings_core::settings_pages::{
-	PageGroup, SettingsPage, TreeRow, View, curated, documentation, label_for, tree_label,
+	PageGroup, SettingsPage, TreeRow, View, curated, documentation, label_for, page_size,
+	tree_label,
 };
 use noxios_settings_core::system_options::{lock_note, option_tags, partial_note, value_text};
 use noxios_settings_engine::options::OptionKind;
@@ -19,7 +20,7 @@ use ratatui::widgets::{Clear, Paragraph, Wrap};
 use super::options::{pad, push_block};
 use super::{SPINNER, titled_panel};
 use crate::app::App;
-use crate::nixos::{Focus, Item, Panel, Popup, baseline, current, editable_host, lock};
+use crate::nixos::{Focus, Item, Panel, Popup, current, editable_host, lock};
 
 /// Below this width only the focused pane shows.
 const WIDE: u16 = 100;
@@ -305,7 +306,7 @@ fn draw_overview(f: &mut Frame, area: Rect, app: &App) {
 		if chosen {
 			selected = Some(lines.len());
 		}
-		let count = match panel.page_size(page) {
+		let count = match page_size(page, &panel.options, &panel.index) {
 			1 => "1 setting".to_string(),
 			size => format!("{size} settings"),
 		};
@@ -367,7 +368,7 @@ fn value_cell(app: &App, path: &[String]) -> (String, Style, &'static str) {
 		(Some(value), _) => value.to_nix(),
 		(None, _) => "unset".to_string(),
 	};
-	let before = baseline(app, option);
+	let before = app.session.nixos_baseline(option);
 	if let Some(staged) = panel.staged.get(path) {
 		let text = format!("{} → {}", show(before.as_ref()), show(staged.as_ref()));
 		return (text, t.version_style(), "staged");
@@ -952,8 +953,7 @@ fn draw_review(f: &mut Frame, area: Rect, app: &App) {
 				"One rebuild writes these to {}.",
 				app.session
 					.engine
-					.config
-					.settings_file_for(noxios_settings_config::Target::NixosSystem)
+					.integration_file_for(noxios_settings_config::Target::NixosSystem)
 					.display()
 			),
 			dim,
@@ -964,7 +964,7 @@ fn draw_review(f: &mut Frame, area: Rect, app: &App) {
 	for (path, value) in &panel.staged {
 		let before = panel
 			.editing(path)
-			.and_then(|option| baseline(app, option))
+			.and_then(|option| app.session.nixos_baseline(option))
 			.map_or_else(|| "unset".to_string(), |value| value.to_nix());
 		let after = value
 			.as_ref()

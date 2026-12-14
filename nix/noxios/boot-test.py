@@ -88,13 +88,13 @@ noxi settings install --dry-run settings-test-tool
 cmp configuration.before configuration.nix
 test ! -e noxios-settings-system-packages.nix
 noxi settings install --no-rebuild --yes settings-test-tool
-grep -Fq './noxios-settings-system-packages.nix' configuration.nix
-grep -Fq pkgs.settings-test-tool noxios-settings-system-packages.nix
+grep -Fq pkgs.settings-test-tool configuration.nix
+test ! -e noxios-settings-system-packages.nix
 noxi settings list --json > packages.json
 grep -Fq '"name": "settings-test-tool"' packages.json
 noxi settings remove --no-rebuild --yes settings-test-tool
-if grep -Fq pkgs.settings-test-tool noxios-settings-system-packages.nix; then
-	echo "the removed package is still in the managed module" >&2
+if grep -Fq pkgs.settings-test-tool configuration.nix; then
+	echo "the removed package is still in the configuration" >&2
 	exit 1
 fi
 

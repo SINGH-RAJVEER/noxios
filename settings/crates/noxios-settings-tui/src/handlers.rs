@@ -1,19 +1,21 @@
-use anyhow::Result;
 use crossterm::event::{Event as CtEvent, KeyCode, KeyEventKind, KeyModifiers};
-use noxios_settings_config::InputMode;
+use noxios_settings_config::{IndentStyle, InputMode};
 use noxios_settings_core::{BuildEnded, flake_choices};
 use noxios_settings_engine::search::MAX_SEARCH_RESULTS;
 use tokio::sync::mpsc;
 
-use crate::app::{App, AppEvent, CHANNELS, INPUT_MODES, Mode, SettingsPage, TARGETS, Tab};
+use crate::app::{
+	App, AppEvent, CHANNELS, INPUT_MODES, Mode, NIX_INDENTS, SettingsPage, TARGETS, Tab,
+	nix_indent_label,
+};
 use crate::nav::{
 	cycle_tab, cycle_tab_back, move_flake_selection, move_installed_selection, move_selection,
 	open_settings,
 };
 use crate::ops::{
-	cancel_build, confirm_flake_choice, install_selected, install_selected_flake, migrate_all,
-	migrate_selected, migrate_selected_across, schedule_flake_details, schedule_flake_search,
-	schedule_search, uninstall_selected, update_system,
+	apply_queue, cancel_build, confirm_flake_choice, install_selected, install_selected_flake,
+	migrate_all, migrate_selected, migrate_selected_across, schedule_flake_details,
+	schedule_flake_search, schedule_search, sync_system, uninstall_selected, update_system,
 };
 use crate::options::{
 	handle_panel_key, on_build_ended, on_options_failed, on_options_loaded, open_options_panel,
@@ -21,23 +23,18 @@ use crate::options::{
 use crate::theme;
 use crate::vim::{VimInput, VimMode};
 
-pub(crate) async fn handle_terminal_event(
-	app: &mut App,
-	tx: &mpsc::Sender<AppEvent>,
-	ev: CtEvent,
-) -> Result<()> {
-	handle_key_event(app, tx, ev).await?;
+pub(crate) fn handle_terminal_event(app: &mut App, tx: &mpsc::Sender<AppEvent>, ev: CtEvent) {
+	handle_key_event(app, tx, ev);
 	// Any key may have switched tabs; the NixOS tab loads on its first visit.
 	if app.tab == Tab::Nixos && !app.should_quit {
 		crate::nixos::ensure_loaded(app, tx);
 	}
-	Ok(())
 }
 
-async fn handle_key_event(app: &mut App, tx: &mpsc::Sender<AppEvent>, ev: CtEvent) -> Result<()> {
-	let CtEvent::Key(key) = ev else { return Ok(()) };
+fn handle_key_event(app: &mut App, tx: &mpsc::Sender<AppEvent>, ev: CtEvent) {
+	let CtEvent::Key(key) = ev else { return };
 	if key.kind != KeyEventKind::Press {
-		return Ok(());
+		return;
 	}
 	if app.repository.busy {
 		if app.mode == Mode::SettingsSelect
@@ -45,17 +42,17 @@ async fn handle_key_event(app: &mut App, tx: &mpsc::Sender<AppEvent>, ev: CtEven
 				app.settings_page,
 				SettingsPage::Telemetry | SettingsPage::TelemetryPreview
 			) {
-			handle_settings_select(app, key.code, key.modifiers);
-			return Ok(());
+			handle_settings_select(app, tx, key.code, key.modifiers);
+			return;
 		}
 		if key.code == KeyCode::Char('s') && key.modifiers.contains(KeyModifiers::CONTROL) {
 			app.mode = Mode::SettingsSelect;
 			app.settings_page = SettingsPage::Telemetry;
 			app.settings_cursor = usize::from(app.session.engine.config.telemetry.enabled);
-			return Ok(());
+			return;
 		}
 		crate::repository::handle_key(app, tx, key);
-		return Ok(());
+		return;
 	}
 
 	if let Some(input) = active_input(app)
@@ -70,17 +67,29 @@ async fn handle_key_event(app: &mut App, tx: &mpsc::Sender<AppEvent>, ev: CtEven
 		app.flake_picker = None;
 		crate::nav::set_tab(app, Tab::Vcs);
 		crate::repository::ensure_loaded(app, tx);
-		return Ok(());
+		return;
 	}
 
 	if key.modifiers.contains(KeyModifiers::CONTROL) && matches!(key.code, KeyCode::Char('c')) {
 		app.should_quit = true;
-		return Ok(());
+		return;
+	}
+
+	if let Some((_, _, fixes)) = &app.install_warning {
+		match key.code {
+			KeyCode::Esc => app.install_warning = None,
+			KeyCode::Char('i') => crate::ops::confirm_install_warning(app, false),
+			KeyCode::Char('f') if !fixes.is_empty() => {
+				crate::ops::confirm_install_warning(app, true)
+			}
+			_ => {}
+		}
+		return;
 	}
 
 	if let Mode::SettingsSelect = app.mode {
-		handle_settings_select(app, key.code, key.modifiers);
-		return Ok(());
+		handle_settings_select(app, tx, key.code, key.modifiers);
+		return;
 	}
 	if app.tab == Tab::Vcs {
 		match key.code {
@@ -88,7 +97,7 @@ async fn handle_key_event(app: &mut App, tx: &mpsc::Sender<AppEvent>, ev: CtEven
 			KeyCode::BackTab => cycle_tab_back(app),
 			_ => crate::repository::handle_key(app, tx, key),
 		}
-		return Ok(());
+		return;
 	}
 
 	if let Some(index) = app.flake_picker {
@@ -106,7 +115,7 @@ async fn handle_key_event(app: &mut App, tx: &mpsc::Sender<AppEvent>, ev: CtEven
 			KeyCode::Enter => confirm_flake_choice(app),
 			_ => {}
 		}
-		return Ok(());
+		return;
 	}
 
 	if app.tab == Tab::Flakes {
@@ -120,16 +129,16 @@ async fn handle_key_event(app: &mut App, tx: &mpsc::Sender<AppEvent>, ev: CtEven
 			_ => {}
 		}
 		if matches!(key.code, KeyCode::PageDown | KeyCode::PageUp) {
-			return Ok(());
+			return;
 		}
 	}
 
 	if app.options_panel_active() && handle_panel_key(app, tx, key) {
-		return Ok(());
+		return;
 	}
 
 	if app.tab == Tab::Nixos && crate::nixos::handle_key(app, tx, key) {
-		return Ok(());
+		return;
 	}
 
 	if key.code == KeyCode::Esc
@@ -138,7 +147,7 @@ async fn handle_key_event(app: &mut App, tx: &mpsc::Sender<AppEvent>, ev: CtEven
 		&& input.mode() != VimMode::Normal
 	{
 		input.handle_event(&ev);
-		return Ok(());
+		return;
 	}
 
 	match key.code {
@@ -147,22 +156,22 @@ async fn handle_key_event(app: &mut App, tx: &mpsc::Sender<AppEvent>, ev: CtEven
 			if app.tab == Tab::Vcs {
 				crate::repository::ensure_loaded(app, tx);
 			}
-			return Ok(());
+			return;
 		}
 		KeyCode::BackTab => {
 			cycle_tab_back(app);
 			if app.tab == Tab::Vcs {
 				crate::repository::ensure_loaded(app, tx);
 			}
-			return Ok(());
+			return;
 		}
 		KeyCode::Char('s') if key.modifiers.contains(KeyModifiers::CONTROL) => {
 			open_settings(app);
-			return Ok(());
+			return;
 		}
 		KeyCode::Esc => {
 			app.should_quit = true;
-			return Ok(());
+			return;
 		}
 		_ => {}
 	}
@@ -173,10 +182,28 @@ async fn handle_key_event(app: &mut App, tx: &mpsc::Sender<AppEvent>, ev: CtEven
 			match key.code {
 				KeyCode::Char('c') => cancel_build(app),
 				KeyCode::Char('u') => update_system(app),
+				KeyCode::Char('s') => sync_system(app),
+				KeyCode::Char(digit @ '1'..='9') if !app.session.is_building() => {
+					let index = digit as usize - '1' as usize;
+					if let Some(remedy) = app.session.remedies().into_iter().nth(index) {
+						let label = remedy.label();
+						app.status = match app.session.apply_remedy(remedy) {
+							Ok(noxios_settings_core::Enqueued::NotWritten) => {
+								"See the build log for the result.".into()
+							}
+							Ok(_) => label,
+							Err(error) => error,
+						};
+						app.clamp_installed_selection();
+					}
+				}
 				_ => {}
 			}
 		}
-		return Ok(());
+		if app.tab == Tab::Queue && key.code == KeyCode::Char('a') {
+			apply_queue(app);
+		}
+		return;
 	};
 	if !vim && input.mode() != VimMode::Insert {
 		input.enter_insert_before();
@@ -200,23 +227,23 @@ async fn handle_key_event(app: &mut App, tx: &mpsc::Sender<AppEvent>, ev: CtEven
 			Tab::Installed => move_installed_selection(app, delta),
 			_ => {}
 		}
-		return Ok(());
+		return;
 	}
 	match key.code {
 		KeyCode::Enter if mode != VimMode::Visual => match app.tab {
-			Tab::Search => install_selected(app, tx).await?,
-			Tab::Flakes => install_selected_flake(app, tx).await?,
+			Tab::Search => install_selected(app, tx),
+			Tab::Flakes => install_selected_flake(app),
 			Tab::Installed => open_options_panel(app, tx),
 			_ => {}
 		},
 		KeyCode::Delete if app.tab == Tab::Installed && normal => {
-			uninstall_selected(app, tx).await?;
+			uninstall_selected(app);
 		}
 		KeyCode::Char('m') if app.tab == Tab::Installed && normal => {
-			migrate_selected(app, tx).await?;
+			migrate_selected(app);
 		}
 		KeyCode::Char('M') if app.tab == Tab::Installed && normal => {
-			migrate_all(app, tx).await?;
+			migrate_all(app);
 		}
 		KeyCode::Char('o') if app.tab == Tab::Installed && normal => {
 			migrate_selected_across(app);
@@ -235,7 +262,6 @@ async fn handle_key_event(app: &mut App, tx: &mpsc::Sender<AppEvent>, ev: CtEven
 			}
 		}
 	}
-	Ok(())
 }
 
 fn active_input(app: &mut App) -> Option<&mut VimInput> {
@@ -248,10 +274,18 @@ fn active_input(app: &mut App) -> Option<&mut VimInput> {
 	}
 }
 
-fn handle_settings_select(app: &mut App, code: KeyCode, modifiers: KeyModifiers) {
+fn handle_settings_select(
+	app: &mut App,
+	tx: &mpsc::Sender<AppEvent>,
+	code: KeyCode,
+	modifiers: KeyModifiers,
+) {
 	if matches!(code, KeyCode::Char('s')) && modifiers.contains(KeyModifiers::CONTROL) {
 		app.mode = Mode::Browsing;
 		app.status = "Settings closed.".into();
+		if app.settings_page == SettingsPage::Migration {
+			app.migration.reset();
+		}
 		return;
 	}
 
@@ -270,21 +304,32 @@ fn handle_settings_select(app: &mut App, code: KeyCode, modifiers: KeyModifiers)
 			app.settings_cursor =
 				(app.settings_cursor + 1) % settings_option_count(app, app.settings_page);
 		}
-		KeyCode::Enter => select_setting(app),
+		KeyCode::Enter => select_setting(app, tx),
 		KeyCode::Esc => close_settings_page(app),
 		_ => {}
 	}
 }
 
+const QUICK_INSTALL_ROW: usize = 0;
+const CONFIG_MIGRATION_ROW: usize = 1;
+const OPEN_MIGRATION_ROW: usize = 2;
+const NIX_INDENT_ROW: usize = 8;
+
 fn settings_option_count(app: &App, page: SettingsPage) -> usize {
 	match page {
-		SettingsPage::Main => 6,
+		SettingsPage::Main => NIX_INDENT_ROW + 1,
+		SettingsPage::Experimental => 2 + usize::from(app.session.engine.config.config_migration),
+		SettingsPage::Migration => crate::migration::ACTIONS + app.migration.lines().len(),
 		SettingsPage::Configurations => app.configuration_choices.len().max(1),
+		SettingsPage::Shortcuts => {
+			crate::shortcuts::lines(app.session.engine.config.input_mode).len()
+		}
 		SettingsPage::InputMode => INPUT_MODES.len(),
 		SettingsPage::Theme => theme::ALL.len(),
 		SettingsPage::Target => TARGETS.len(),
 		SettingsPage::Channel => CHANNELS.len(),
-		SettingsPage::Telemetry => 3,
+		SettingsPage::NixIndent => NIX_INDENTS.len(),
+		SettingsPage::Telemetry => 5,
 		SettingsPage::TelemetryPreview => noxios_settings_core::telemetry::preview()
 			.unwrap_or_default()
 			.lines()
@@ -293,7 +338,7 @@ fn settings_option_count(app: &App, page: SettingsPage) -> usize {
 	}
 }
 
-fn select_setting(app: &mut App) {
+fn select_setting(app: &mut App, tx: &mpsc::Sender<AppEvent>) {
 	if app.settings_page == SettingsPage::Main {
 		app.settings_page = match app.settings_cursor {
 			0 => SettingsPage::InputMode,
@@ -301,7 +346,10 @@ fn select_setting(app: &mut App) {
 			2 => SettingsPage::Target,
 			3 => SettingsPage::Channel,
 			4 => SettingsPage::Telemetry,
-			_ => SettingsPage::Configurations,
+			5 => SettingsPage::Configurations,
+			6 => SettingsPage::Experimental,
+			NIX_INDENT_ROW => SettingsPage::NixIndent,
+			_ => SettingsPage::Shortcuts,
 		};
 		app.settings_cursor = match app.settings_page {
 			SettingsPage::InputMode => INPUT_MODES
@@ -324,40 +372,80 @@ fn select_setting(app: &mut App) {
 				.position(|choice| choice.selected(&app.session.engine.config))
 				.unwrap_or(0),
 			SettingsPage::Telemetry => usize::from(app.session.engine.config.telemetry.enabled),
-			SettingsPage::TelemetryPreview => 0,
+			SettingsPage::NixIndent => {
+				let format = app.session.engine.config.nix_format;
+				NIX_INDENTS
+					.iter()
+					.position(|&(indent, width)| {
+						indent == format.indent
+							&& (indent == IndentStyle::Tabs || width == format.indent_width)
+					})
+					.unwrap_or(0)
+			}
+			SettingsPage::TelemetryPreview
+			| SettingsPage::Shortcuts
+			| SettingsPage::Experimental
+			| SettingsPage::Migration => 0,
 		};
-		app.status = "↑/↓ select  ·  Enter confirm  ·  Esc back".into();
+		app.status = if app.settings_page == SettingsPage::Shortcuts {
+			"Keyboard shortcuts for the current input mode. Esc returns.".into()
+		} else {
+			"↑/↓ select  ·  Enter confirm  ·  Esc back".into()
+		};
+		return;
+	}
+	// Experimental switches toggle in place, like the telemetry options.
+	if app.settings_page == SettingsPage::Experimental {
+		match app.settings_cursor {
+			QUICK_INSTALL_ROW => toggle_quick_install(app),
+			CONFIG_MIGRATION_ROW => toggle_config_migration(app),
+			OPEN_MIGRATION_ROW if app.session.engine.config.config_migration => {
+				app.settings_page = SettingsPage::Migration;
+				app.settings_cursor = 0;
+				crate::migration::start_plan(app, tx);
+				app.status = "Planning the migration of the selected target. Esc returns.".into();
+			}
+			_ => {}
+		}
+		return;
+	}
+	if app.settings_page == SettingsPage::Migration {
+		if app.settings_cursor < crate::migration::ACTIONS {
+			crate::migration::select(app, app.settings_cursor, tx);
+		}
+		return;
+	}
+	// The shortcut reference is read-only; Enter does nothing there.
+	if app.settings_page == SettingsPage::Shortcuts {
 		return;
 	}
 	if app.settings_page == SettingsPage::TelemetryPreview {
 		app.settings_page = SettingsPage::Telemetry;
-		app.settings_cursor = 2;
+		app.settings_cursor = 4;
 		return;
 	}
 	if app.settings_page == SettingsPage::Telemetry {
-		if app.settings_cursor == 2 {
+		if app.settings_cursor == 4 {
 			app.settings_page = SettingsPage::TelemetryPreview;
 			app.settings_cursor = 0;
 			app.status = "Synthetic example. Nothing collected or sent. Esc returns.".into();
 			return;
 		}
-		let enabled = app.settings_cursor == 1;
-		if !enabled {
-			app.session.telemetry.disable();
-		}
-		app.status = match noxios_settings_core::telemetry::set_enabled(
-			&mut app.session.engine.config,
-			enabled,
-		) {
-			Ok(()) => {
-				app.session.telemetry.refresh();
-				format!(
-					"Basic usage data: {}.",
-					noxios_settings_core::telemetry::status_label(
-						app.session.engine.config.telemetry
-					)
-				)
-			}
+		use noxios_settings_core::telemetry::{self, TelemetryCategory};
+		let category = match app.settings_cursor {
+			2 => Some(TelemetryCategory::AppStarts),
+			3 => Some(TelemetryCategory::ActivationOutcomes),
+			_ => None,
+		};
+		let saved = app.session.engine.config.telemetry;
+		let enabled = category.map_or(app.settings_cursor == 1, |category| {
+			!category.enabled(saved)
+		});
+		app.status = match app.session.set_telemetry_preference(category, enabled) {
+			Ok(()) => format!(
+				"Usage data: {}.",
+				telemetry::status_label(app.session.engine.config.telemetry)
+			),
 			Err(error) => format!("Saving telemetry preference failed: {error}"),
 		};
 		return;
@@ -377,7 +465,7 @@ fn select_setting(app: &mut App) {
 			}
 			match app.configuration_choices.get(app.settings_cursor).cloned() {
 				Some(choice) => match app.session.select_configuration(&choice) {
-					Ok(()) => {
+					Ok(restored) => {
 						app.nixos.abort();
 						app.nixos = Default::default();
 						app.options_cache.clear();
@@ -386,7 +474,9 @@ fn select_setting(app: &mut App) {
 						if let Some(task) = app.options_task.take() {
 							task.abort();
 						}
-						format!("Configuration set to {}.", choice.label)
+						app.status = format!("Configuration set to {}.", choice.label);
+						crate::state::show_restored(app, restored);
+						std::mem::take(&mut app.status)
 					}
 					Err(error) => format!("Could not change configuration: {error:#}"),
 				},
@@ -414,7 +504,24 @@ fn select_setting(app: &mut App) {
 			app.session.engine.config.channel = CHANNELS[app.settings_cursor].to_string();
 			format!("Channel set to {}.", app.session.engine.config.channel)
 		}
-		SettingsPage::Main | SettingsPage::Telemetry | SettingsPage::TelemetryPreview => {
+		SettingsPage::NixIndent => {
+			let (indent, width) = NIX_INDENTS[app.settings_cursor];
+			let format = &mut app.session.engine.config.nix_format;
+			format.indent = indent;
+			if indent == IndentStyle::Spaces {
+				format.indent_width = width;
+			}
+			format!(
+				"Managed Nix files indent with {}, from their next change.",
+				nix_indent_label(indent, width).to_lowercase()
+			)
+		}
+		SettingsPage::Main
+		| SettingsPage::Telemetry
+		| SettingsPage::TelemetryPreview
+		| SettingsPage::Experimental
+		| SettingsPage::Migration
+		| SettingsPage::Shortcuts => {
 			unreachable!()
 		}
 	};
@@ -423,10 +530,43 @@ fn select_setting(app: &mut App) {
 	app.settings_cursor = settings_main_index(page);
 }
 
+fn toggle_quick_install(app: &mut App) {
+	let config = &mut app.session.engine.config;
+	config.quick_install = !config.quick_install;
+	app.status = match config.save() {
+		Ok(()) if config.quick_install => {
+			"Quick install on: packages go to your profile; s on the Build tab syncs the system."
+				.into()
+		}
+		Ok(()) => "Quick install off.".into(),
+		Err(error) => format!("Saving settings failed: {error}"),
+	};
+}
+
+fn toggle_config_migration(app: &mut App) {
+	let config = &mut app.session.engine.config;
+	let enabled = !config.config_migration;
+	config.config_migration = enabled;
+	app.status = match config.save() {
+		Ok(()) if enabled => "Configuration migration enabled.".into(),
+		Ok(()) => "Configuration migration disabled.".into(),
+		Err(error) => {
+			config.config_migration = !enabled;
+			format!("Saving settings failed: {error}")
+		}
+	};
+}
+
 fn close_settings_page(app: &mut App) {
+	if app.settings_page == SettingsPage::Migration {
+		app.migration.reset();
+		app.settings_page = SettingsPage::Experimental;
+		app.settings_cursor = OPEN_MIGRATION_ROW;
+		return;
+	}
 	if app.settings_page == SettingsPage::TelemetryPreview {
 		app.settings_page = SettingsPage::Telemetry;
-		app.settings_cursor = 2;
+		app.settings_cursor = 4;
 		return;
 	}
 	if app.repository.busy && app.settings_page == SettingsPage::Telemetry {
@@ -452,6 +592,9 @@ fn settings_main_index(page: SettingsPage) -> usize {
 		SettingsPage::Channel => 3,
 		SettingsPage::Telemetry | SettingsPage::TelemetryPreview => 4,
 		SettingsPage::Configurations => 5,
+		SettingsPage::Experimental | SettingsPage::Migration => 6,
+		SettingsPage::Shortcuts => 7,
+		SettingsPage::NixIndent => NIX_INDENT_ROW,
 	}
 }
 
@@ -553,6 +696,29 @@ pub(crate) fn handle_app_event(app: &mut App, tx: &mpsc::Sender<AppEvent>, ev: A
 		}
 		AppEvent::OptionsLoaded { epoch, key, set } => on_options_loaded(app, epoch, key, set),
 		AppEvent::OptionsFailed { epoch, error } => on_options_failed(app, epoch, error),
+		AppEvent::Migration { epoch, finished } => {
+			crate::migration::on_finished(app, epoch, *finished)
+		}
+		AppEvent::InstallChecked {
+			identity,
+			op,
+			reports,
+		} => {
+			app.install_checking = false;
+			let reason = if app.session.engine.config.identity() != identity {
+				"the configuration changed"
+			} else if app.repository.busy {
+				"a repository operation is running"
+			} else {
+				crate::ops::install_checked(app, *op, &reports);
+				return;
+			};
+			let name = match op.as_ref() {
+				noxios_settings_core::Op::Install { hit, .. } => hit.attr.clone(),
+				other => other.label(),
+			};
+			app.status = format!("Install of {name} cancelled: {reason}.");
+		}
 		AppEvent::Build(event) => {
 			let Some(ended) = app.session.on_build_event(event) else {
 				return;
@@ -588,29 +754,18 @@ pub(crate) fn handle_app_event(app: &mut App, tx: &mpsc::Sender<AppEvent>, ev: A
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use crate::app::tests::test_app;
 	use crossterm::event::KeyEvent;
 	use noxios_settings_config::Config;
-	use noxios_settings_engine::Manifest;
 
-	fn test_app() -> App {
-		App::new(
-			Config::default(),
-			Manifest::default(),
-			Manifest::default(),
-			Vec::new(),
-		)
+	fn press(app: &mut App, code: KeyCode) {
+		press_with_modifiers(app, code, KeyModifiers::NONE);
 	}
 
-	async fn press(app: &mut App, code: KeyCode) {
-		press_with_modifiers(app, code, KeyModifiers::NONE).await;
-	}
-
-	async fn press_with_modifiers(app: &mut App, code: KeyCode, modifiers: KeyModifiers) {
+	fn press_with_modifiers(app: &mut App, code: KeyCode, modifiers: KeyModifiers) {
 		let (tx, _rx) = mpsc::channel(1);
 		let key = KeyEvent::new(code, modifiers);
-		handle_terminal_event(app, &tx, CtEvent::Key(key))
-			.await
-			.unwrap();
+		handle_terminal_event(app, &tx, CtEvent::Key(key));
 	}
 
 	#[tokio::test]
@@ -618,11 +773,11 @@ mod tests {
 		let mut app = test_app();
 		app.input = VimInput::new("abc".into());
 
-		press(&mut app, KeyCode::Char('h')).await;
+		press(&mut app, KeyCode::Char('h'));
 		assert_eq!(app.input.cursor(), 1);
 		assert_eq!(app.tab, Tab::Search);
 
-		press(&mut app, KeyCode::Char('l')).await;
+		press(&mut app, KeyCode::Char('l'));
 		assert_eq!(app.input.cursor(), 2);
 		assert_eq!(app.tab, Tab::Search);
 	}
@@ -633,24 +788,24 @@ mod tests {
 			let mut app = test_app();
 			app.tab = tab;
 			app.repository.busy = true;
-			press(&mut app, KeyCode::Enter).await;
-			press(&mut app, KeyCode::Esc).await;
-			press(&mut app, KeyCode::Tab).await;
-			press(&mut app, KeyCode::BackTab).await;
-			press(&mut app, KeyCode::Char('d')).await;
-			press(&mut app, KeyCode::Delete).await;
+			press(&mut app, KeyCode::Enter);
+			press(&mut app, KeyCode::Esc);
+			press(&mut app, KeyCode::Tab);
+			press(&mut app, KeyCode::BackTab);
+			press(&mut app, KeyCode::Char('d'));
+			press(&mut app, KeyCode::Delete);
 			for code in ['c', 'r'] {
-				press_with_modifiers(&mut app, KeyCode::Char(code), KeyModifiers::CONTROL).await;
+				press_with_modifiers(&mut app, KeyCode::Char(code), KeyModifiers::CONTROL);
 			}
 			assert_eq!(app.tab, tab);
 			assert_eq!(app.mode, Mode::Browsing);
 			assert!(!app.should_quit);
 			assert!(app.session.queue.is_empty());
-			press_with_modifiers(&mut app, KeyCode::Char('s'), KeyModifiers::CONTROL).await;
+			press_with_modifiers(&mut app, KeyCode::Char('s'), KeyModifiers::CONTROL);
 			assert_eq!(app.settings_page, SettingsPage::Telemetry);
 			assert_eq!(app.mode, Mode::SettingsSelect);
 			assert!(!app.session.engine.config.telemetry.enabled);
-			press(&mut app, KeyCode::Esc).await;
+			press(&mut app, KeyCode::Esc);
 			assert_eq!(app.mode, Mode::Browsing);
 		}
 	}
@@ -662,11 +817,11 @@ mod tests {
 			crate::repository::on_result(&mut app, Ok(crate::repository::Outcome::nothing()));
 			app.tab = tab;
 			*active_input(&mut app).unwrap() = VimInput::new("ripgrep".into());
-			press(&mut app, KeyCode::Char('d')).await;
+			press(&mut app, KeyCode::Char('d'));
 			app.mode = Mode::SettingsSelect;
 			app.flake_picker = Some(0);
 
-			press_with_modifiers(&mut app, KeyCode::Char('r'), KeyModifiers::CONTROL).await;
+			press_with_modifiers(&mut app, KeyCode::Char('r'), KeyModifiers::CONTROL);
 			assert_eq!(app.tab, Tab::Vcs);
 			assert_eq!(app.mode, Mode::Browsing);
 			assert!(app.flake_picker.is_none());
@@ -686,33 +841,33 @@ mod tests {
 		// Keeps the NixOS tab from evaluating a real configuration.
 		app.nixos.loaded = true;
 
-		press(&mut app, KeyCode::Left).await;
+		press(&mut app, KeyCode::Left);
 		assert_eq!(app.tab, Tab::Search);
 		assert_eq!(app.input.cursor(), 1);
 
-		press(&mut app, KeyCode::Right).await;
+		press(&mut app, KeyCode::Right);
 		assert_eq!(app.tab, Tab::Search);
 		assert_eq!(app.input.cursor(), 2);
 
-		press(&mut app, KeyCode::Tab).await;
+		press(&mut app, KeyCode::Tab);
 		assert_eq!(app.tab, Tab::Flakes);
 
-		press(&mut app, KeyCode::BackTab).await;
+		press(&mut app, KeyCode::BackTab);
 		assert_eq!(app.tab, Tab::Search);
-		press(&mut app, KeyCode::BackTab).await;
+		press(&mut app, KeyCode::BackTab);
 		assert_eq!(app.tab, Tab::Vcs);
-		press(&mut app, KeyCode::BackTab).await;
+		press(&mut app, KeyCode::BackTab);
 		assert_eq!(app.tab, Tab::Nixos);
-		press(&mut app, KeyCode::BackTab).await;
+		press(&mut app, KeyCode::BackTab);
 		assert_eq!(app.tab, Tab::Installed);
-		press(&mut app, KeyCode::Tab).await;
+		press(&mut app, KeyCode::Tab);
 		assert_eq!(app.tab, Tab::Nixos);
-		press(&mut app, KeyCode::Tab).await;
+		press(&mut app, KeyCode::Tab);
 		assert_eq!(app.tab, Tab::Vcs);
-		press(&mut app, KeyCode::Tab).await;
+		press(&mut app, KeyCode::Tab);
 		assert_eq!(app.tab, Tab::Search);
 		app.mode = Mode::SettingsSelect;
-		press_with_modifiers(&mut app, KeyCode::Char('r'), KeyModifiers::CONTROL).await;
+		press_with_modifiers(&mut app, KeyCode::Char('r'), KeyModifiers::CONTROL);
 		assert_eq!(app.tab, Tab::Vcs);
 		assert_eq!(app.mode, Mode::Browsing);
 		assert!(!app.repository.busy);
@@ -727,7 +882,7 @@ mod tests {
 			app.flake_input = VimInput::new("ripgrep".into());
 			app.installed_input = VimInput::new("ripgrep".into());
 
-			press(&mut app, KeyCode::Char('d')).await;
+			press(&mut app, KeyCode::Char('d'));
 			let input = match tab {
 				Tab::Search => &app.input,
 				Tab::Flakes => &app.flake_input,
@@ -735,7 +890,7 @@ mod tests {
 			};
 			assert_eq!(input.value(), "ripgrep");
 
-			press(&mut app, KeyCode::Char('d')).await;
+			press(&mut app, KeyCode::Char('d'));
 			let input = match tab {
 				Tab::Search => &app.input,
 				Tab::Flakes => &app.flake_input,
@@ -751,10 +906,10 @@ mod tests {
 		let mut app = test_app();
 		app.input = VimInput::new("ab".into());
 
-		press(&mut app, KeyCode::Char('d')).await;
+		press(&mut app, KeyCode::Char('d'));
 		assert!(app.input.has_pending_d());
 
-		press(&mut app, KeyCode::Char('e')).await;
+		press(&mut app, KeyCode::Char('e'));
 		assert!(!app.input.has_pending_d());
 		assert_eq!(app.input.value(), "ab");
 	}
@@ -766,16 +921,16 @@ mod tests {
 			app.tab = tab;
 			*active_input(&mut app).unwrap() = VimInput::new("abcd".into());
 
-			press(&mut app, KeyCode::Left).await;
+			press(&mut app, KeyCode::Left);
 			assert_eq!(active_input(&mut app).unwrap().cursor(), 2, "{tab:?}");
-			press(&mut app, KeyCode::Char('v')).await;
-			press(&mut app, KeyCode::Left).await;
+			press(&mut app, KeyCode::Char('v'));
+			press(&mut app, KeyCode::Left);
 			let input = active_input(&mut app).unwrap();
 			assert_eq!(input.cursor(), 1, "{tab:?}");
 			assert_eq!(input.selection_range(), Some((1, 2)), "{tab:?}");
 
-			press(&mut app, KeyCode::Right).await;
-			press(&mut app, KeyCode::Right).await;
+			press(&mut app, KeyCode::Right);
+			press(&mut app, KeyCode::Right);
 			let input = active_input(&mut app).unwrap();
 			assert_eq!(input.cursor(), 3, "{tab:?}");
 			assert_eq!(input.selection_range(), Some((2, 3)), "{tab:?}");
@@ -804,17 +959,17 @@ mod tests {
 				crate::repository::on_result(&mut app, Ok(crate::repository::Outcome::nothing()));
 				app.tab = tab;
 				*active_input(&mut app).unwrap() = VimInput::new("ripgrep".into());
-				press(&mut app, KeyCode::Char('d')).await;
+				press(&mut app, KeyCode::Char('d'));
 				assert!(active_input(&mut app).unwrap().has_pending_d());
 
-				press(&mut app, code).await;
+				press(&mut app, code);
 				// Inspect the original tab's input without resetting its mode.
 				app.tab = tab;
 				assert!(
 					!active_input(&mut app).unwrap().has_pending_d(),
 					"tab: {tab:?}, interrupt: {code:?}"
 				);
-				press(&mut app, KeyCode::Char('d')).await;
+				press(&mut app, KeyCode::Char('d'));
 				let input = active_input(&mut app).unwrap();
 				assert_eq!(
 					input.value(),
@@ -837,8 +992,8 @@ mod tests {
 				let mut app = test_app();
 				app.tab = tab;
 				*active_input(&mut app).unwrap() = VimInput::new("ripgrep".into());
-				press(&mut app, KeyCode::Char('d')).await;
-				press_with_modifiers(&mut app, code, modifiers).await;
+				press(&mut app, KeyCode::Char('d'));
+				press_with_modifiers(&mut app, code, modifiers);
 				let input = active_input(&mut app).unwrap();
 				assert!(!input.has_pending_d(), "tab: {tab:?}, shortcut: {code:?}");
 				assert_eq!(input.value(), "ripgrep");
@@ -860,10 +1015,10 @@ mod tests {
 					VimMode::Normal => unreachable!(),
 				}
 
-				press(&mut app, KeyCode::Esc).await;
+				press(&mut app, KeyCode::Esc);
 				assert_eq!(active_input(&mut app).unwrap().mode(), VimMode::Normal);
 				assert!(!app.should_quit, "tab: {tab:?}, mode: {mode:?}");
-				press(&mut app, KeyCode::Esc).await;
+				press(&mut app, KeyCode::Esc);
 				assert!(app.should_quit);
 			}
 		}
@@ -876,14 +1031,14 @@ mod tests {
 			app.apply_input_mode(InputMode::Normal);
 			app.tab = tab;
 			for code in ['j', 'k', 'd', 'm', 'M'] {
-				press(&mut app, KeyCode::Char(code)).await;
+				press(&mut app, KeyCode::Char(code));
 			}
 			let input = active_input(&mut app).unwrap();
 			assert_eq!(input.value(), "jkdmM", "{tab:?}");
 			assert_eq!(input.mode(), VimMode::Insert);
 			assert!(!input.has_pending_d());
 
-			press(&mut app, KeyCode::Esc).await;
+			press(&mut app, KeyCode::Esc);
 			assert!(app.should_quit);
 			assert_eq!(active_input(&mut app).unwrap().mode(), VimMode::Insert);
 		}
@@ -895,11 +1050,11 @@ mod tests {
 		app.tab = Tab::Flakes;
 		app.flake_input = VimInput::new("niri".into());
 
-		press(&mut app, KeyCode::Char('h')).await;
+		press(&mut app, KeyCode::Char('h'));
 		assert_eq!(app.flake_input.cursor(), 2);
 
-		press(&mut app, KeyCode::Char('v')).await;
-		press(&mut app, KeyCode::Char('l')).await;
+		press(&mut app, KeyCode::Char('v'));
+		press(&mut app, KeyCode::Char('l'));
 		assert_eq!(app.flake_input.selection_range(), Some((2, 3)));
 	}
 
@@ -907,26 +1062,26 @@ mod tests {
 	async fn ctrl_s_opens_and_closes_settings() {
 		let mut app = test_app();
 
-		press_with_modifiers(&mut app, KeyCode::Char('s'), KeyModifiers::CONTROL).await;
+		press_with_modifiers(&mut app, KeyCode::Char('s'), KeyModifiers::CONTROL);
 		assert_eq!(app.mode, Mode::SettingsSelect);
 		assert_eq!(app.settings_page, SettingsPage::Main);
 		assert_eq!(app.settings_cursor, 0);
 
-		press(&mut app, KeyCode::Enter).await;
+		press(&mut app, KeyCode::Enter);
 		assert_eq!(app.settings_page, SettingsPage::InputMode);
 		assert_eq!(app.settings_cursor, 0);
 
-		press(&mut app, KeyCode::Esc).await;
+		press(&mut app, KeyCode::Esc);
 		assert_eq!(app.settings_page, SettingsPage::Main);
 		assert_eq!(app.settings_cursor, 0);
 
-		press(&mut app, KeyCode::Down).await;
+		press(&mut app, KeyCode::Down);
 		assert_eq!(app.settings_cursor, 1);
 
-		press(&mut app, KeyCode::Enter).await;
+		press(&mut app, KeyCode::Enter);
 		assert_eq!(app.settings_page, SettingsPage::Theme);
 
-		press_with_modifiers(&mut app, KeyCode::Char('s'), KeyModifiers::CONTROL).await;
+		press_with_modifiers(&mut app, KeyCode::Char('s'), KeyModifiers::CONTROL);
 		assert_eq!(app.mode, Mode::Browsing);
 		assert_eq!(app.session.engine.config.input_mode, InputMode::Vim);
 	}
@@ -936,17 +1091,17 @@ mod tests {
 		let mut app = test_app();
 		app.apply_input_mode(InputMode::Normal);
 
-		press_with_modifiers(&mut app, KeyCode::Char('s'), KeyModifiers::CONTROL).await;
-		press(&mut app, KeyCode::Char('j')).await;
+		press_with_modifiers(&mut app, KeyCode::Char('s'), KeyModifiers::CONTROL);
+		press(&mut app, KeyCode::Char('j'));
 		assert_eq!(app.settings_cursor, 0);
 
-		press(&mut app, KeyCode::Down).await;
+		press(&mut app, KeyCode::Down);
 		assert_eq!(app.settings_cursor, 1);
 
-		press(&mut app, KeyCode::Char('k')).await;
+		press(&mut app, KeyCode::Char('k'));
 		assert_eq!(app.settings_cursor, 1);
 
-		press(&mut app, KeyCode::Up).await;
+		press(&mut app, KeyCode::Up);
 		assert_eq!(app.settings_cursor, 0);
 	}
 
@@ -955,7 +1110,7 @@ mod tests {
 		let mut app = test_app();
 
 		for code in ['t', 'g', 'n'] {
-			press_with_modifiers(&mut app, KeyCode::Char(code), KeyModifiers::CONTROL).await;
+			press_with_modifiers(&mut app, KeyCode::Char(code), KeyModifiers::CONTROL);
 		}
 
 		assert_eq!(app.mode, Mode::Browsing);
@@ -972,12 +1127,17 @@ mod tests {
 			SettingsPage::Theme,
 			SettingsPage::Target,
 			SettingsPage::Channel,
+			SettingsPage::Telemetry,
+			SettingsPage::Configurations,
+			SettingsPage::Experimental,
+			SettingsPage::Shortcuts,
+			SettingsPage::NixIndent,
 		];
 
 		for (index, page) in pages.into_iter().enumerate() {
 			app.settings_page = SettingsPage::Main;
 			app.settings_cursor = index;
-			select_setting(&mut app);
+			select_setting(&mut app, &tokio::sync::mpsc::channel(1).0);
 			assert_eq!(app.settings_page, page);
 
 			close_settings_page(&mut app);
@@ -987,16 +1147,73 @@ mod tests {
 	}
 
 	#[tokio::test]
+	async fn nix_indent_settings_render_and_save_the_selected_preset() {
+		use noxios_settings_config::NixFormat;
+
+		if !noxios_settings_core::test_support::in_isolated_settings(
+			"handlers::tests::nix_indent_settings_render_and_save_the_selected_preset",
+		) {
+			return;
+		}
+
+		let mut app = test_app();
+		app.session.engine.config.nix_format.max_blank_lines = 0;
+		press_with_modifiers(&mut app, KeyCode::Char('s'), KeyModifiers::CONTROL);
+		for _ in 0..NIX_INDENT_ROW {
+			press(&mut app, KeyCode::Down);
+		}
+		assert_eq!(app.settings_cursor, NIX_INDENT_ROW);
+		press(&mut app, KeyCode::Enter);
+		assert_eq!(app.settings_page, SettingsPage::NixIndent);
+
+		let mut terminal =
+			ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 40)).unwrap();
+		terminal.draw(|frame| crate::ui::draw(frame, &app)).unwrap();
+		let screen = terminal.backend().buffer();
+		let rows: Vec<String> = (0..40)
+			.map(|y| (0..120).map(|x| screen[(x, y)].symbol()).collect())
+			.collect();
+		for label in ["Nix indent", "Tabs", "2 spaces", "4 spaces", "8 spaces"] {
+			assert!(
+				rows.iter().any(|row| row.contains(label)),
+				"missing {label} in the settings popup"
+			);
+		}
+
+		press(&mut app, KeyCode::Down);
+		press(&mut app, KeyCode::Enter);
+		let spaces = NixFormat {
+			indent: IndentStyle::Spaces,
+			indent_width: 2,
+			max_blank_lines: 0,
+		};
+		assert_eq!(Config::load_or_default().unwrap().nix_format, spaces);
+		assert_eq!(app.settings_page, SettingsPage::Main);
+
+		press(&mut app, KeyCode::Enter);
+		assert_eq!(app.settings_cursor, 1);
+		press(&mut app, KeyCode::Up);
+		press(&mut app, KeyCode::Enter);
+		assert_eq!(
+			Config::load_or_default().unwrap().nix_format,
+			NixFormat {
+				indent: IndentStyle::Tabs,
+				..spaces
+			}
+		);
+	}
+
+	#[tokio::test]
 	async fn normal_input_mode_types_without_vim_transitions() {
 		let mut app = test_app();
 		app.apply_input_mode(InputMode::Normal);
 		app.tab = Tab::Installed;
 
-		press(&mut app, KeyCode::Char('h')).await;
+		press(&mut app, KeyCode::Char('h'));
 		assert_eq!(app.installed_input.value(), "h");
 		assert_eq!(app.installed_input.mode(), VimMode::Insert);
 
-		press(&mut app, KeyCode::Esc).await;
+		press(&mut app, KeyCode::Esc);
 		assert!(app.should_quit);
 		assert_eq!(app.installed_input.mode(), VimMode::Insert);
 	}

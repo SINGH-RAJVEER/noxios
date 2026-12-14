@@ -12,7 +12,8 @@ use gpui_kit::{
 	rems,
 };
 use noxios_settings_config::{
-	DEFAULT_CHANNEL, InputMode, THEMES, TabLabels, Target, config_dir_from_env, default_config_dir,
+	DEFAULT_CHANNEL, IndentStyle, InputMode, NixFormat, THEMES, TabLabels, Target,
+	config_dir_from_env, default_config_dir,
 };
 use noxios_settings_core::telemetry;
 
@@ -22,6 +23,8 @@ use crate::app::SettingsApp;
 const CHANNELS: [&str; 2] = [DEFAULT_CHANNEL, "nixpkgs-unstable"];
 const TARGETS: [Target; 2] = [Target::HomeManager, Target::NixosSystem];
 const INPUT_MODES: [InputMode; 2] = [InputMode::Normal, InputMode::Vim];
+const INDENT_WIDTHS: [u8; 3] = [2, 4, 8];
+const BLANK_LINES: [u8; 4] = [0, 1, 2, 3];
 
 /// Order of the sections, which are the direct children of the scroll view.
 #[cfg(test)]
@@ -32,12 +35,16 @@ pub(crate) const PRIVACY_SECTION: usize = 3;
 pub(crate) const TERMINAL_SECTION: usize = 4;
 
 pub fn render(app: &mut SettingsApp, cx: &mut Context<SettingsApp>) -> AnyElement {
+	if app.shortcuts_open {
+		return render_shortcuts(app, cx);
+	}
 	let nix = nix_section(app, cx);
 	let interface = interface_section(app, cx);
 	let window = window_section(app, cx);
 	let privacy = privacy_section(app, cx);
 	let terminal_apps = super::terminal_apps::render(cx);
-	let shortcuts = keyboard_section(app, cx);
+	let shortcuts = keyboard_section(cx);
+	let experimental = experimental_section(app, cx);
 	v_flex()
 		.size_full()
 		.child(page_header(
@@ -59,7 +66,37 @@ pub fn render(app: &mut SettingsApp, cx: &mut Context<SettingsApp>) -> AnyElemen
 				.child(window)
 				.child(privacy)
 				.child(terminal_apps)
-				.child(shortcuts),
+				.child(shortcuts)
+				.child(experimental),
+		)
+		.into_any_element()
+}
+
+/// The shortcut editor, a subpage of Settings that Esc or Back leaves.
+fn render_shortcuts(app: &mut SettingsApp, cx: &mut Context<SettingsApp>) -> AnyElement {
+	let back = Button::new("shortcuts-back")
+		.small()
+		.ghost()
+		.icon(IconName::ArrowLeft)
+		.label("Settings")
+		.on_click(cx.listener(|this, _, window, cx| this.show_shortcuts(false, window, cx)));
+	v_flex()
+		.size_full()
+		.child(page_header(
+			"Keyboard shortcuts",
+			"Desktop app only. Separate alternatives with commas (ctrl-f, f2) and sequence keys with spaces (d d). Clear a field to disable it; Enter or Apply saves.",
+			Some(back.into_any_element()),
+			cx,
+		))
+		.child(
+			v_flex()
+				.id("shortcuts-scroll")
+				.track_scroll(&app.keyboard.settings_scroll)
+				.flex_1()
+				.min_h_0()
+				.pb_6()
+				.overflow_y_scroll()
+				.child(shortcut_rows(app, cx)),
 		)
 		.into_any_element()
 }
@@ -173,6 +210,7 @@ fn nix_section(app: &SettingsApp, cx: &mut Context<SettingsApp>) -> AnyElement {
 		dendritic,
 		cx,
 	))
+	.child(nix_format_rows(config.nix_format, cx))
 	.into_any_element()
 }
 
@@ -282,7 +320,7 @@ fn privacy_section(app: &SettingsApp, cx: &mut Context<SettingsApp>) -> AnyEleme
 		}))
 		.on_click(cx.listener(|this, clicked: &Vec<usize>, _, cx| {
 			if let Some(index) = clicked.first() {
-				this.set_telemetry(*index == 1, cx);
+				this.set_telemetry(None, *index == 1, cx);
 			}
 		}));
 	let control = v_flex()
@@ -308,22 +346,93 @@ fn privacy_section(app: &SettingsApp, cx: &mut Context<SettingsApp>) -> AnyEleme
 		));
 
 	section("Privacy", "Shared with the terminal UI.", false, cx)
+		.child(setting("Usage data", telemetry::DISCLOSURE, control, cx))
+		.children(
+			[
+				(
+					telemetry::TelemetryCategory::AppStarts,
+					"telemetry-app-starts",
+					"App starts",
+					"Counts launches by release, interface and platform.",
+				),
+				(
+					telemetry::TelemetryCategory::ActivationOutcomes,
+					"telemetry-activation-outcomes",
+					"Rebuild outcomes",
+					"Counts completed rebuilds and profile updates with their outcome and coarse duration.",
+				),
+			]
+			.map(|(category, id, label, description)| {
+				setting(
+					label,
+					description,
+					Switch::new(id)
+						.checked(category.enabled(saved))
+						.on_click(cx.listener(move |this, checked: &bool, _, cx| {
+							this.set_telemetry(Some(category), *checked, cx);
+						})),
+					cx,
+				)
+			}),
+		)
+		.into_any_element()
+}
+
+/// Features still settling in, shared with the terminal UI and `noxios-settings`.
+fn experimental_section(app: &SettingsApp, cx: &mut Context<SettingsApp>) -> AnyElement {
+	let quick_install = Switch::new("quick-install")
+		.checked(app.session.engine.config.quick_install)
+		.on_click(cx.listener(|this, checked: &bool, _, cx| {
+			this.set_quick_install(*checked, cx);
+		}));
+	let migration = Switch::new("config-migration")
+		.checked(app.session.engine.config.config_migration)
+		.on_click(cx.listener(|this, enabled: &bool, _, cx| {
+			this.set_config_migration(*enabled, cx);
+		}));
+	section(
+		"Experimental",
+		"May change or go away. Shared with the terminal UI and the command line.",
+		false,
+		cx,
+	)
+	.child(setting(
+		"Quick install",
+		"Add and remove packages with nix profile and write them to the configuration without rebuilding. Sync system rebuilds later. Targets in profile mode are unaffected.",
+		quick_install,
+		cx,
+	))
+	.child(setting(
+		"Configuration migration",
+		"Preview how noxios Settings would reorganize the selected configuration.",
+		migration,
+		cx,
+	))
+	.when(app.session.engine.config.config_migration, |section| {
+		section.child(crate::migration::render(app, cx))
+	})
+	.into_any_element()
+}
+
+fn keyboard_section(cx: &mut Context<SettingsApp>) -> AnyElement {
+	let open = Button::new("open-shortcuts")
+		.small()
+		.outline()
+		.label("Edit shortcuts")
+		.icon(IconName::ChevronRight)
+		.on_click(cx.listener(|this, _, window, cx| this.show_shortcuts(true, window, cx)));
+	section("Keyboard shortcuts", "Desktop app only.", false, cx)
 		.child(setting(
-			"Share basic usage data",
-			telemetry::DISCLOSURE,
-			control,
+			"Shortcuts",
+			"Rebind, disable, or reset every desktop shortcut.",
+			h_flex().child(open),
 			cx,
 		))
 		.into_any_element()
 }
 
-fn keyboard_section(app: &SettingsApp, cx: &mut Context<SettingsApp>) -> AnyElement {
-	let mut rows = section(
-		"Keyboard shortcuts",
-		"Desktop app only. Separate alternatives with commas (ctrl-f, f2) and sequence keys with spaces (d d). Clear a field to disable it; Enter or Apply saves.",
-		false,
-		cx,
-	);
+fn shortcut_rows(app: &SettingsApp, cx: &mut Context<SettingsApp>) -> AnyElement {
+	let mut rows = v_flex().flex_shrink_0().max_w(rems(60.)).pb_2();
 	let mut group = "";
 	for shortcut in crate::keyboard::SHORTCUTS {
 		if group != shortcut.group {
@@ -507,6 +616,92 @@ fn configuration_directory(app: &SettingsApp, cx: &mut Context<SettingsApp>) -> 
 						),
 				)
 			},
+		))
+		.into_any_element()
+}
+
+/// How the Nix files noxios-settings owns are formatted on their next write.
+fn nix_format_rows(format: NixFormat, cx: &mut Context<SettingsApp>) -> AnyElement {
+	let indent = ButtonGroup::new("nix-indent")
+		.outline()
+		.small()
+		.children(IndentStyle::ALL.map(|style| {
+			Button::new(style.name())
+				.label(style.label())
+				.selected(style == format.indent)
+		}))
+		.on_click(cx.listener(move |this, clicked: &Vec<usize>, _, cx| {
+			if let Some(indent) = clicked
+				.first()
+				.and_then(|index| IndentStyle::ALL.get(*index).copied())
+			{
+				this.set_nix_format(NixFormat { indent, ..format }, cx);
+			}
+		}));
+	let spaces = format.indent == IndentStyle::Spaces;
+	let widths = ButtonGroup::new("nix-indent-width")
+		.outline()
+		.small()
+		.children(INDENT_WIDTHS.map(|width| {
+			Button::new(SharedString::from(format!("nix-indent-width-{width}")))
+				.label(width.to_string())
+				.selected(spaces && width == format.indent_width)
+				.disabled(!spaces)
+		}))
+		.on_click(cx.listener(move |this, clicked: &Vec<usize>, _, cx| {
+			if let Some(indent_width) = clicked
+				.first()
+				.and_then(|index| INDENT_WIDTHS.get(*index).copied())
+			{
+				this.set_nix_format(
+					NixFormat {
+						indent_width,
+						..format
+					},
+					cx,
+				);
+			}
+		}));
+	let blank_lines = ButtonGroup::new("nix-blank-lines")
+		.outline()
+		.small()
+		.children(BLANK_LINES.map(|count| {
+			Button::new(SharedString::from(format!("nix-blank-lines-{count}")))
+				.label(count.to_string())
+				.selected(count == format.max_blank_lines)
+		}))
+		.on_click(cx.listener(move |this, clicked: &Vec<usize>, _, cx| {
+			if let Some(max_blank_lines) = clicked
+				.first()
+				.and_then(|index| BLANK_LINES.get(*index).copied())
+			{
+				this.set_nix_format(
+					NixFormat {
+						max_blank_lines,
+						..format
+					},
+					cx,
+				);
+			}
+		}));
+	v_flex()
+		.child(setting(
+			"Managed file indentation",
+			"Applied to the Nix files noxios-settings writes, the next time each changes.",
+			indent,
+			cx,
+		))
+		.child(setting(
+			"Indent width",
+			"Spaces per level. Tabs leave the width to your editor.",
+			widths,
+			cx,
+		))
+		.child(setting(
+			"Blank lines",
+			"The most blank lines kept in a row.",
+			blank_lines,
+			cx,
 		))
 		.into_any_element()
 }

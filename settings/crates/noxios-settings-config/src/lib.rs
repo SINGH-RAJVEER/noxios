@@ -8,7 +8,9 @@ use anyhow::{Context, Result};
 use directories::BaseDirs;
 use serde::{Deserialize, Serialize};
 
-pub use telemetry::{TELEMETRY_CONSENT_VERSION, TelemetrySettings, TelemetryStatus};
+pub use telemetry::{
+	TELEMETRY_CONSENT_VERSION, TelemetryCategory, TelemetrySettings, TelemetryStatus,
+};
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
 #[serde(rename_all = "kebab-case")]
@@ -111,8 +113,88 @@ impl Target {
 	}
 }
 
-const MAX_RECENT_SEARCHES: usize = 20;
+/// How managed Nix files indent nested code.
+#[derive(Debug, Default, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum IndentStyle {
+	#[default]
+	Tabs,
+	Spaces,
+}
+
+impl IndentStyle {
+	pub const ALL: [IndentStyle; 2] = [IndentStyle::Tabs, IndentStyle::Spaces];
+
+	pub fn label(self) -> &'static str {
+		match self {
+			IndentStyle::Tabs => "Tabs",
+			IndentStyle::Spaces => "Spaces",
+		}
+	}
+
+	/// The stored, kebab-case spelling.
+	pub fn name(self) -> &'static str {
+		match self {
+			IndentStyle::Tabs => "tabs",
+			IndentStyle::Spaces => "spaces",
+		}
+	}
+
+	pub fn from_name(name: &str) -> Option<Self> {
+		Self::ALL.into_iter().find(|style| style.name() == name)
+	}
+}
+
+/// Formatting applied to every Nix file noxios-settings writes and owns. Files the
+/// user owns, such as `flake.nix` or `configuration.nix`, are never
+/// reformatted.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct NixFormat {
+	pub indent: IndentStyle,
+	/// Spaces per level when `indent` is `spaces`. Tabs ignore it.
+	pub indent_width: u8,
+	/// The most consecutive blank lines kept.
+	pub max_blank_lines: u8,
+}
+
+impl NixFormat {
+	pub const INDENT_WIDTHS: std::ops::RangeInclusive<u8> = 1..=8;
+	pub const MAX_BLANK_LINES: std::ops::RangeInclusive<u8> = 0..=3;
+
+	/// The text of one indentation level.
+	pub fn unit(&self) -> String {
+		match self.indent {
+			IndentStyle::Tabs => "\t".to_string(),
+			IndentStyle::Spaces => " ".repeat(usize::from(
+				self.indent_width
+					.clamp(*Self::INDENT_WIDTHS.start(), *Self::INDENT_WIDTHS.end()),
+			)),
+		}
+	}
+}
+
+impl Default for NixFormat {
+	fn default() -> Self {
+		Self {
+			indent: IndentStyle::Tabs,
+			indent_width: 4,
+			max_blank_lines: 1,
+		}
+	}
+}
+
 pub const DEFAULT_CHANNEL: &str = "nixpkgs-unstable";
+
+/// The public build stamp for a nightly or the Cargo version for a stable release.
+pub fn release_version() -> &'static str {
+	env!("CARGO_PKG_VERSION_PRE")
+		.strip_prefix("nightly.")
+		.and_then(|suffix| suffix.split('.').next())
+		.filter(|stamp| stamp.contains('T') && stamp.ends_with('Z'))
+		.or(option_env!("NOXIOS_SETTINGS_BUILD_STAMP"))
+		.unwrap_or(env!("CARGO_PKG_VERSION"))
+}
 
 /// Identity shared by every operation in one session and its recovery file.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -142,12 +224,30 @@ pub struct Config {
 	/// Discover native flake-parts modules instead of conventional entry files.
 	#[serde(default = "default_dendritic_detection")]
 	pub dendritic_detection: bool,
+	/// Add and remove packages with `nix profile` straight away, writing them
+	/// to the configuration but leaving the rebuild for an explicit sync.
+	#[serde(default)]
+	pub quick_install: bool,
+	/// Enable the experimental configuration migration preview.
+	#[serde(default)]
+	pub config_migration: bool,
+	/// Evaluate the configuration before a switch, so evaluation errors stop
+	/// it before anything is built or activated.
+	#[serde(default = "default_preflight_eval")]
+	pub preflight_eval: bool,
+	/// How the next rebuild runs. Set by the session for one rebuild and
+	/// never saved.
+	#[serde(skip)]
+	pub run: RunOptions,
 	/// Desktop keyboard overrides. Missing actions use their defaults; empty lists disable them.
 	#[serde(default)]
 	pub gui_shortcuts: BTreeMap<String, Vec<String>>,
 	/// Optional usage collection. Only explicit consent changes may persist this field.
 	#[serde(default)]
 	pub telemetry: TelemetrySettings,
+	/// Formatting for the Nix files noxios-settings manages.
+	#[serde(default)]
+	pub nix_format: NixFormat,
 	#[serde(default)]
 	pub recent_searches: Vec<String>,
 	/// The configuration directory noxios-settings edits and rebuilds. `None` uses
@@ -200,6 +300,10 @@ fn default_close_button() -> bool {
 	true
 }
 
+fn default_preflight_eval() -> bool {
+	true
+}
+
 fn default_dendritic_detection() -> bool {
 	true
 }
@@ -214,8 +318,13 @@ impl Default for Config {
 			tab_labels: TabLabels::default(),
 			close_button: default_close_button(),
 			dendritic_detection: default_dendritic_detection(),
+			quick_install: false,
+			config_migration: false,
+			preflight_eval: default_preflight_eval(),
+			run: RunOptions::default(),
 			gui_shortcuts: BTreeMap::new(),
 			telemetry: TelemetrySettings::default(),
+			nix_format: NixFormat::default(),
 			recent_searches: Vec::new(),
 			config_dir: None,
 			home_manager_main_file: None,
@@ -248,21 +357,6 @@ impl Config {
 		}
 	}
 
-	/// Pushes a query to the front of recent_searches, dedups, caps the list.
-	pub fn push_recent(&mut self, query: String) {
-		let trimmed = query.trim().to_string();
-		if trimmed.is_empty() {
-			return;
-		}
-		self.recent_searches.retain(|q| q != &trimmed);
-		self.recent_searches.insert(0, trimmed);
-		if self.recent_searches.len() > MAX_RECENT_SEARCHES {
-			self.recent_searches.truncate(MAX_RECENT_SEARCHES);
-		}
-	}
-}
-
-impl Config {
 	/// Root of the configuration managed by noxios-settings, independent of the target.
 	pub fn config_root(&self) -> PathBuf {
 		config_dir_from_env()
@@ -276,8 +370,19 @@ impl Config {
 		self.managed_file_for(self.target)
 	}
 
-	/// Returns the managed packages file for an arbitrary target.
+	/// Returns the file that holds `target`'s packages. In a conventional
+	/// configuration that is the user's own main file; a dendritic layout
+	/// keeps them in a generated module.
 	pub fn managed_file_for(&self, target: Target) -> PathBuf {
+		if self.native_modules_dir.is_none() {
+			return self.main_file_for(target);
+		}
+		self.legacy_managed_file_for(target)
+	}
+
+	/// The generated package module older releases wrote at the
+	/// configuration root, and dendritic layouts still use.
+	pub fn legacy_managed_file_for(&self, target: Target) -> PathBuf {
 		match target {
 			Target::HomeManager => self
 				.generated_dir_for(target)
@@ -334,8 +439,27 @@ impl Config {
 		}
 	}
 
-	/// Returns the generated module that sets package options for `target`.
+	/// The generated module holding package priorities and pins.
+	pub fn overrides_file_for(&self, target: Target) -> PathBuf {
+		self.generated_dir_for(target).join(match target {
+			Target::HomeManager => "noxios-settings-home-overrides.nix",
+			Target::NixosSystem => "noxios-settings-system-overrides.nix",
+		})
+	}
+
+	/// Returns the file noxios-settings writes `target`'s package options into: the
+	/// main file in a conventional configuration, a generated module in a
+	/// dendritic layout.
 	pub fn settings_file_for(&self, target: Target) -> PathBuf {
+		if self.native_modules_dir.is_none() {
+			return self.main_file_for(target);
+		}
+		self.legacy_settings_file_for(target)
+	}
+
+	/// The generated settings module older releases wrote, and dendritic
+	/// layouts still use.
+	pub fn legacy_settings_file_for(&self, target: Target) -> PathBuf {
 		match target {
 			Target::HomeManager => self
 				.generated_dir_for(target)
@@ -343,6 +467,17 @@ impl Config {
 			Target::NixosSystem => self
 				.generated_dir_for(target)
 				.join("noxios-settings-system-settings.nix"),
+		}
+	}
+
+	/// Returns the module that declares the independent package profile for
+	/// a target whose packages live in its main file.
+	pub fn profile_module_for(&self, target: Target) -> PathBuf {
+		match target {
+			Target::HomeManager => self.config_root().join("noxios-settings-home-profile.nix"),
+			Target::NixosSystem => self
+				.config_root()
+				.join("noxios-settings-system-profile.nix"),
 		}
 	}
 
@@ -400,6 +535,16 @@ impl Config {
 		self.telemetry = settings::set_telemetry_enabled(&settings_path()?, enabled)?;
 		Ok(())
 	}
+	pub fn set_telemetry_category(
+		&mut self,
+		category: TelemetryCategory,
+		enabled: bool,
+	) -> Result<()> {
+		self.telemetry = settings::update_telemetry(&settings_path()?, |settings| {
+			settings.with_category(category, enabled)
+		})?;
+		Ok(())
+	}
 }
 
 pub fn settings_path() -> Result<PathBuf> {
@@ -433,6 +578,21 @@ mod tests {
 	use super::*;
 
 	#[test]
+	fn nix_format_reads_snake_case_keys_and_fills_missing_ones() {
+		let config: Config = serde_json::from_str(
+			r#"{"channel":"x","target":"nixos-system","nix_format":{"indent":"spaces","indent_width":2}}"#,
+		)
+		.expect("settings with a partial nix_format");
+		assert_eq!(config.nix_format.indent, IndentStyle::Spaces);
+		assert_eq!(config.nix_format.indent_width, 2);
+		assert_eq!(config.nix_format.max_blank_lines, 1);
+		assert_eq!(config.nix_format.unit(), "  ");
+		let legacy: Config = serde_json::from_str(r#"{"channel":"x","target":"nixos-system"}"#)
+			.expect("settings without nix_format");
+		assert_eq!(legacy.nix_format, NixFormat::default());
+	}
+
+	#[test]
 	fn default_config_is_nixos_on_nixpkgs_with_default_theme() {
 		let cfg = Config::default();
 		assert_eq!(cfg.channel, DEFAULT_CHANNEL);
@@ -451,29 +611,6 @@ mod tests {
 		assert_eq!(Target::HomeManager.tag(), "hm");
 		assert_eq!(Target::NixosSystem.label(), "nixos");
 		assert_eq!(Target::NixosSystem.tag(), "nixos");
-	}
-
-	#[test]
-	fn push_recent_trims_deduplicates_and_moves_to_front() {
-		let mut cfg = Config::default();
-		cfg.push_recent(" ripgrep ".into());
-		cfg.push_recent("fd".into());
-		cfg.push_recent("ripgrep".into());
-		cfg.push_recent("   ".into());
-
-		assert_eq!(cfg.recent_searches, vec!["ripgrep", "fd"]);
-	}
-
-	#[test]
-	fn push_recent_caps_history() {
-		let mut cfg = Config::default();
-		for i in 0..25 {
-			cfg.push_recent(format!("pkg-{i}"));
-		}
-
-		assert_eq!(cfg.recent_searches.len(), 20);
-		assert_eq!(cfg.recent_searches.first().unwrap(), "pkg-24");
-		assert_eq!(cfg.recent_searches.last().unwrap(), "pkg-5");
 	}
 
 	#[test]
@@ -576,4 +713,29 @@ mod tests {
 			PathBuf::from("/tmp/configuration.nix")
 		);
 	}
+}
+
+/// One-off adjustments to a single rebuild.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RunOptions {
+	/// Build locally when a binary cache cannot be reached
+	/// (`--option fallback true`).
+	pub fallback: bool,
+	/// Time to wait before retrying a transient failure.
+	pub retry_delay: std::time::Duration,
+	/// Only check the configuration instead of switching to it.
+	pub check: Option<CheckLevel>,
+	/// Have Home Manager move files in its way aside with this extension.
+	pub backup_extension: Option<String>,
+	/// Delete old generations and unreferenced store paths first.
+	pub collect_garbage: bool,
+}
+
+/// How far a check-only rebuild goes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CheckLevel {
+	/// Evaluate the configuration.
+	Evaluate,
+	/// Build it, without activating anything.
+	Build,
 }

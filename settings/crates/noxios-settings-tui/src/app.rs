@@ -11,10 +11,11 @@ use crossterm::terminal::{
 	EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
 };
 use futures::StreamExt;
-use noxios_settings_config::{DEFAULT_CHANNEL, InputMode, Target};
+use noxios_settings_config::{DEFAULT_CHANNEL, IndentStyle, InputMode, Target};
 use noxios_settings_core::{Engine, InstalledFlake, ManagedPackage, Session};
+#[cfg(test)]
+use noxios_settings_engine::Manifest;
 use noxios_settings_engine::{
-	Manifest,
 	build::BuildEvent,
 	flakes::{FlakeDetails, FlakeHit},
 	options::OptionSet,
@@ -36,6 +37,21 @@ use crate::vim::VimInput;
 pub(crate) const CHANNELS: &[&str] = &[DEFAULT_CHANNEL, "nixpkgs-unstable"];
 pub(crate) const INPUT_MODES: &[InputMode] = &[InputMode::Vim, InputMode::Normal];
 pub(crate) const TARGETS: &[Target] = &[Target::HomeManager, Target::NixosSystem];
+/// Indentation presets for the Nix files noxios-settings manages. `noxios-settings config` reaches
+/// every width.
+pub(crate) const NIX_INDENTS: &[(IndentStyle, u8)] = &[
+	(IndentStyle::Tabs, 4),
+	(IndentStyle::Spaces, 2),
+	(IndentStyle::Spaces, 4),
+	(IndentStyle::Spaces, 8),
+];
+
+pub(crate) fn nix_indent_label(indent: IndentStyle, width: u8) -> String {
+	match indent {
+		IndentStyle::Tabs => "Tabs".into(),
+		IndentStyle::Spaces => format!("{width} spaces"),
+	}
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Mode {
@@ -53,6 +69,10 @@ pub(crate) enum SettingsPage {
 	Telemetry,
 	TelemetryPreview,
 	Configurations,
+	NixIndent,
+	Experimental,
+	Migration,
+	Shortcuts,
 }
 
 /// The queue holds core ops verbatim, so what the TUI schedules is exactly
@@ -123,7 +143,17 @@ pub(crate) enum AppEvent {
 		epoch: u64,
 		error: String,
 	},
+	InstallChecked {
+		identity: noxios_settings_config::ConfigurationIdentity,
+		op: Box<QueuedOp>,
+		reports: Vec<noxios_settings_engine::preflight::PackageReport>,
+	},
 	Build(BuildEvent),
+	/// A configuration migration step finished.
+	Migration {
+		epoch: u64,
+		finished: Box<crate::migration::Finished>,
+	},
 }
 
 /// The row currently under the cursor in the Installed tab.
@@ -149,6 +179,12 @@ pub(crate) struct App {
 	pub(crate) flake_details: Option<FlakeDetails>,
 	pub(crate) flake_details_scroll: u16,
 	pub(crate) flake_picker: Option<usize>,
+	pub(crate) install_checking: bool,
+	pub(crate) install_warning: Option<(
+		QueuedOp,
+		String,
+		Vec<noxios_settings_core::options::OptionChange>,
+	)>,
 	pub(crate) flake_search_epoch: u64,
 	pub(crate) flake_detail_epoch: u64,
 	pub(crate) flake_query: String,
@@ -181,6 +217,8 @@ pub(crate) struct App {
 	pub(crate) options_cache: HashMap<PanelKey, Arc<OptionSet>>,
 	pub(crate) options_epoch: u64,
 	pub(crate) options_task: Option<JoinHandle<()>>,
+	/// The configuration migration page.
+	pub(crate) migration: crate::migration::MigrationView,
 }
 
 impl App {
@@ -240,6 +278,8 @@ impl App {
 			flake_selected: 0,
 			flake_details: None,
 			flake_picker: None,
+			install_checking: false,
+			install_warning: None,
 			flake_details_scroll: 0,
 			flake_search_epoch: 0,
 			flake_detail_epoch: 0,
@@ -271,6 +311,7 @@ impl App {
 			options_cache: HashMap::new(),
 			options_epoch: 0,
 			options_task: None,
+			migration: Default::default(),
 		}
 	}
 
@@ -282,7 +323,11 @@ impl App {
 			Tab::Nixos,
 			Tab::Vcs,
 		];
-		if self.session.is_building() || !self.session.log.is_empty() {
+		if self.session.is_building()
+			|| !self.session.log.is_empty()
+			|| self.session.needs_sync()
+			|| self.session.last_error.is_some()
+		{
 			tabs.push(Tab::Building);
 		}
 		if !self.session.queue.is_empty() {
@@ -324,10 +369,6 @@ impl App {
 				self.nixos_input.enter_insert_before();
 			}
 		}
-	}
-
-	pub(crate) fn manifest_for(&self, scope: Target) -> &Manifest {
-		self.session.engine.manifest_for(scope)
 	}
 
 	/// Returns all managed packages from both scopes, home-manager entries
@@ -506,7 +547,7 @@ async fn event_loop(
 
 		tokio::select! {
 			Some(Ok(ev)) = term_events.next() => {
-				handle_terminal_event(&mut app, &tx, ev).await?;
+				handle_terminal_event(&mut app, &tx, ev);
 			}
 			Some(app_ev) = rx.recv() => {
 				handle_app_event(&mut app, &tx, app_ev);
@@ -540,13 +581,13 @@ async fn event_loop(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
 	use super::*;
 	use crate::handlers::handle_app_event;
 	use noxios_settings_config::{Config, Target};
 	use tokio::sync::mpsc;
 
-	fn hit(name: &str) -> SearchHit {
+	pub(crate) fn hit(name: &str) -> SearchHit {
 		SearchHit {
 			attr: name.into(),
 			pname: name.into(),
@@ -555,36 +596,13 @@ mod tests {
 		}
 	}
 
-	fn test_app() -> App {
+	pub(crate) fn test_app() -> App {
 		App::new(
 			Config::default(),
 			Manifest::default(),
 			Manifest::default(),
 			Vec::new(),
 		)
-	}
-
-	#[test]
-	fn app_initializes_with_expected_defaults() {
-		let app = test_app();
-
-		assert_eq!(app.tab, Tab::Search);
-		assert_eq!(app.mode, Mode::Browsing);
-		assert_eq!(app.search_epoch, 0);
-		assert!(!app.searching);
-		assert!(app.results.is_empty());
-		assert_eq!(app.manifest_for(Target::HomeManager).packages.len(), 0);
-		assert_eq!(app.manifest_for(Target::NixosSystem).packages.len(), 0);
-		assert_eq!(
-			app.visible_tabs(),
-			vec![
-				Tab::Search,
-				Tab::Flakes,
-				Tab::Installed,
-				Tab::Nixos,
-				Tab::Vcs
-			]
-		);
 	}
 
 	#[test]
@@ -609,6 +627,13 @@ mod tests {
 	#[test]
 	fn visible_tabs_include_build_and_queue_only_when_needed() {
 		let mut app = test_app();
+		let identity = app.session.engine.config.identity();
+		app.session
+			.quick
+			.mark_unsynced(&identity, Target::NixosSystem);
+		assert!(app.visible_tabs().contains(&Tab::Building));
+		app.session.quick.unsynced.clear();
+
 		let _cancel = app.session.fake_build(Target::HomeManager, "build");
 		assert_eq!(
 			app.visible_tabs(),

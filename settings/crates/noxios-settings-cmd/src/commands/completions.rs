@@ -1,8 +1,7 @@
 //! `noxios-settings completions` — shell completion scripts.
 //!
-//! The script is generated for the name the binary was installed as, so a
-//! `noxios-settings-cli` install completes `noxios-settings-cli` rather than a command the
-//! user does not have.
+//! The script is generated for the name the binary was installed as, so the
+//! CLI install completes `noxios-settings` rather than a command the user does not have.
 
 use clap::CommandFactory;
 use clap_complete::{Shell, generate};

@@ -12,7 +12,7 @@ The planned [scoped application workflow](scoped-application-builds.md) applies 
 
 ## Ownership and round trips
 
-Settings owns the explicitly imported `noxios-settings-*.nix` modules. In the planned workflow it renders those modules deterministically from evaluated package selections and typed option values after constructing a candidate plan. An explicit input-update operation may also update the lock. The generated files record desired state. Settings must preserve unrelated user definitions when applying a structured edit.
+Settings writes managed packages, flake outputs, and package options into the configuration's existing main files. It owns only the generated overrides module that holds package pins and priorities. In the planned workflow it renders those declarations deterministically from evaluated package selections and typed option values after constructing a candidate plan. An explicit input-update operation may also update the lock. The generated files record desired state. Settings must preserve unrelated user definitions when applying a structured edit.
 
 For every option, the interface shows the effective value, its contributing definitions and source locations when available, and whether the editor owns a writable definition. A value computed by a function, conflicting with another module, or requiring a complex expression can be inspected and edited in source. The UI must not silently insert `mkForce` or claim a change succeeded just because the generated file contains the requested value. Reevaluate and show the effective result.
 
