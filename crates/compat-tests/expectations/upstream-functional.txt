@@ -32,7 +32,7 @@ tests/functional/build-remote-trustless-should-pass-3.sh pass pass pass
 tests/functional/build-remote-trustless.sh support
 tests/functional/build-remote-with-mounted-ssh-ng.sh pass pass pass
 tests/functional/build-remote.sh support
-tests/functional/build.sh gap fail pass # main in build.sh:241: nix flake check --impure is unsupported
+tests/functional/build.sh pass pass pass
 tests/functional/ca-shell.nix support
 tests/functional/ca/build-cache.sh pass pass pass
 tests/functional/ca/build-delete.sh pass pass pass
@@ -54,7 +54,7 @@ tests/functional/ca/issue-13247.nix support
 tests/functional/ca/issue-13247.sh pass pass pass
 tests/functional/ca/meson.build support
 tests/functional/ca/multiple-outputs.sh pass pass pass
-tests/functional/ca/new-build-cmd.sh gap fail pass # source in ./build.sh:241: nix flake check --impure is unsupported
+tests/functional/ca/new-build-cmd.sh pass pass pass
 tests/functional/ca/nix-copy.sh pass pass pass
 tests/functional/ca/nix-run.sh pass pass pass
 tests/functional/ca/nix-shell.sh pass pass pass

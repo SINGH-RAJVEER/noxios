@@ -1196,6 +1196,56 @@ impl Store for DaemonStore {
 		}
 	}
 
+	/// The daemon's `BuildPathsWithResults` answers one result for each
+	/// request its worker finished.
+	fn build_paths_keyed(
+		&self,
+		paths: &[DerivedPath],
+		mode: BuildMode,
+	) -> noxi_store::Result<noxi_store::KeyedBuildResults> {
+		let targets: Vec<String> = paths.iter().map(legacy_string).collect();
+		let results = self.with_conn(|conn| {
+			if conn.version < version(1, 34) {
+				return Ok(None);
+			}
+			conn.to
+				.u64(op::BUILD_PATHS_WITH_RESULTS)
+				.strings(targets.iter().map(String::as_str))
+				.u64(mode_number(mode));
+			conn.process_stderr()?;
+			let count = conn.from.read_u64()?;
+			let mut results = Vec::new();
+			for _ in 0..count {
+				results.push((conn.from.read_string()?, read_build_result(conn)?));
+			}
+			Ok(Some(results))
+		})?;
+		let Some(results) = results else {
+			return self.build_paths_with_results(paths, mode).map(|outputs| {
+				noxi_store::KeyedBuildResults {
+					outputs,
+					failures: Vec::new(),
+				}
+			});
+		};
+		let mut keyed = noxi_store::KeyedBuildResults::default();
+		for (target, result) in results {
+			let Some(DerivedPath::Built { drv, .. }) =
+				paths.iter().find(|path| legacy_string(path) == target)
+			else {
+				if let Err(message) = result {
+					return Err(noxi_store::Error::Other(message));
+				}
+				continue;
+			};
+			match result {
+				Ok(built) => keyed.outputs.entry(drv.clone()).or_default().extend(built),
+				Err(message) => keyed.failures.push((drv.clone(), message)),
+			}
+		}
+		Ok(keyed)
+	}
+
 	fn query_missing(&self, paths: &[DerivedPath]) -> noxi_store::Result<Missing> {
 		self.with_conn(|conn| {
 			let targets: Vec<String> = paths.iter().map(legacy_string).collect();

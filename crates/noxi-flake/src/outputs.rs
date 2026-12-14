@@ -49,6 +49,9 @@ pub struct CheckOptions {
 	pub all_systems: bool,
 	pub build: bool,
 	pub keep_going: bool,
+	/// Receives the progress CppNix reports as it checks, in evaluation
+	/// order.
+	pub diagnostic: Option<fn(&str)>,
 }
 impl Default for CheckOptions {
 	fn default() -> Self {
@@ -57,6 +60,7 @@ impl Default for CheckOptions {
 			all_systems: false,
 			build: true,
 			keep_going: false,
+			diagnostic: None,
 		}
 	}
 }
@@ -284,7 +288,11 @@ async fn check_derivation(
 	path: &str,
 	report: &mut CheckReport,
 	build: bool,
+	diagnostic: Option<fn(&str)>,
 ) -> Result<(), ErrorKind> {
+	if let Some(diagnostic) = diagnostic {
+		diagnostic(&format!("checking derivation {path}..."));
+	}
 	if !derivation(co, &value).await? {
 		return Err(error(format!(
 			"flake attribute '{path}' is not a derivation"
@@ -295,6 +303,9 @@ async fn check_derivation(
 		attrs(co, value).await?.select_required("drvPath")?.clone(),
 	)
 	.await?;
+	if let Some(diagnostic) = diagnostic {
+		diagnostic(&format!("derivation evaluated to {drv}"));
+	}
 	report.derivations.insert(path.into(), drv.clone());
 	if build {
 		report.check_builds.insert(drv);
@@ -410,7 +421,7 @@ fn check_hydra<'a>(
 		for (name, value) in attrs(co, value).await?.iter_sorted() {
 			let path = format!("{path}.{}", name.to_str()?);
 			if derivation(co, value).await? {
-				check_derivation(co, value.clone(), &path, report, false).await?;
+				check_derivation(co, value.clone(), &path, report, false, None).await?;
 			} else {
 				check_hydra(co, value.clone(), path, report).await?;
 			}
@@ -427,10 +438,17 @@ pub async fn check(
 	flake: &LockedFlake,
 	options: &CheckOptions,
 ) -> Result<CheckReport, ErrorKind> {
+	let progress = |message: &str| {
+		if let Some(diagnostic) = options.diagnostic {
+			diagnostic(message);
+		}
+	};
+	progress("evaluating flake...");
 	let value = flake_outputs(store, co, flake).await?;
 	let mut report = CheckReport::default();
 	for (name, value) in attrs(co, value).await?.iter_sorted() {
 		let name = name.to_str()?;
+		progress(&format!("checking flake output '{name}'..."));
 		let value = generators::request_force(co, value.clone()).await;
 		let replacement = match name {
 			"defaultPackage" => "packages.<system>.default",
@@ -498,6 +516,7 @@ pub async fn check(
 								&path,
 								&mut report,
 								name == "checks" && system == options.system,
+								options.diagnostic,
 							)
 							.await;
 							if let Err(error) = result {

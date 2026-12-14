@@ -524,6 +524,24 @@ impl Store for LocalBackend {
 			.build_paths_reporting(paths, mode, FailureReport::Results)
 	}
 
+	fn build_paths_keyed(
+		&self,
+		paths: &[DerivedPath],
+		mode: BuildMode,
+	) -> Result<noxi_store::KeyedBuildResults> {
+		let _worker = nix_compat::log::logger::WorkerGuard::new();
+		match self.worker().build_paths_collecting(paths, mode)? {
+			Ok(outputs) => Ok(noxi_store::KeyedBuildResults {
+				outputs,
+				failures: Vec::new(),
+			}),
+			Err(failed) => Ok(noxi_store::KeyedBuildResults {
+				outputs: noxi_store::ImpureOutputs::new(),
+				failures: keyed_failures(paths, failed),
+			}),
+		}
+	}
+
 	fn repair_path(&self, path: &StorePath) -> Result<()> {
 		self.worker().repair_path(path)
 	}
@@ -622,6 +640,18 @@ impl Worker<'_> {
 		mode: BuildMode,
 		report: FailureReport,
 	) -> Result<noxi_store::ImpureOutputs> {
+		self.build_paths_collecting(paths, mode)?
+			.map_err(|failed| failed_paths(paths, failed.failures, failed.exit_status, report))
+	}
+
+	/// Realise `paths`; the requested derivations that failed come back
+	/// with their messages, those the stopped worker never finished with an
+	/// empty one.
+	fn build_paths_collecting(
+		&self,
+		paths: &[DerivedPath],
+		mode: BuildMode,
+	) -> Result<std::result::Result<noxi_store::ImpureOutputs, FailedRequests>> {
 		let substituters = self.substituters;
 		let builder = self.builder().with_mode(mode);
 		let will_build = if paths
@@ -654,12 +684,20 @@ impl Worker<'_> {
 				logs.event(Some(owner), event)
 			})?;
 			let exit_status = batch.exit_status();
-			let mut waited_on = BTreeSet::new();
+			// The goals waiting on each input, by the outputs they wait for:
+			// CppNix's goals are keyed by derivation and outputs, so a request
+			// for all outputs is a goal of its own that nothing waits on.
+			let mut waited_on: BTreeMap<StorePath, Vec<BTreeSet<String>>> = BTreeMap::new();
 			let mut failed_inputs = BTreeMap::new();
 			for drv in batch.failures.keys() {
 				let derivation = self.store.read_build_derivation(drv)?;
 				let inputs = derivation.basic.input_derivations();
-				waited_on.extend(inputs.keys().cloned());
+				for (input, names) in inputs.iter() {
+					waited_on
+						.entry(input.clone())
+						.or_default()
+						.push(names.iter().map(ToString::to_string).collect());
+				}
 				failed_inputs.insert(
 					drv.clone(),
 					inputs
@@ -668,10 +706,38 @@ impl Worker<'_> {
 						.count(),
 				);
 			}
+			// Goals a failure without `keep-going` stopped, cancelled or never
+			// started, stay `ecBusy` in CppNix: they log nothing and carry an
+			// empty failure.
+			let unstarted = std::mem::take(&mut batch.unstarted);
+			let interrupted = self
+				.cancelled
+				.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed));
+			let mut cancelled = BTreeSet::new();
 			let mut failed_targets = Vec::new();
-			for (path, _) in &targets {
+			for (path, wanted) in &targets {
 				if let Some(error) = batch.failures.remove(path) {
-					if self.settings.keep_going && waited_on.contains(path) {
+					if !interrupted
+						&& (matches!(error, BuildError::Cancelled) || unstarted.contains(path))
+					{
+						cancelled.insert(path.clone());
+						failed_targets.push((path.clone(), String::new()));
+						continue;
+					}
+					// `Goal::amDone` logs a failure another goal waits on. Under
+					// `keep-going` any waiter counts; without it the reference logs
+					// only when the request is the goal a waiter shares, the same
+					// outputs, so `nix build DRV^out` logs and `DRV^*` does not.
+					let waited = if self.settings.keep_going {
+						waited_on.contains_key(path)
+					} else {
+						wanted.as_ref().is_some_and(|wanted| {
+							waited_on
+								.get(path)
+								.is_some_and(|sets| sets.iter().any(|set| set == wanted))
+						})
+					};
+					if waited {
 						log_error(&error.to_string());
 					}
 					let message = if error.status() == crate::FailureStatus::DependencyFailed {
@@ -689,13 +755,17 @@ impl Worker<'_> {
 					failed_targets.push((path.clone(), message));
 				}
 			}
-			for error in batch.failures.into_values() {
-				if !matches!(error, BuildError::Cancelled) {
+			for (path, error) in batch.failures {
+				if !matches!(error, BuildError::Cancelled) && !unstarted.contains(&path) {
 					log_error(&error.to_string());
 				}
 			}
 			if !failed_targets.is_empty() {
-				return Err(failed_paths(paths, failed_targets, exit_status, report));
+				return Ok(Err(FailedRequests {
+					failures: failed_targets,
+					cancelled,
+					exit_status,
+				}));
 			}
 			for path in paths {
 				if let DerivedPath::Opaque(path) = path {
@@ -706,7 +776,7 @@ impl Worker<'_> {
 					}
 				}
 			}
-			return Ok(builder.impure_outputs());
+			return Ok(Ok(builder.impure_outputs()));
 		}
 		// CppNix's worker starts ready builds in the order of their goal keys,
 		// `dd$NAME$PATH`, so independent derivations build in name order.
@@ -820,7 +890,11 @@ impl Worker<'_> {
 					(drv.clone(), text)
 				})
 				.collect();
-			return Err(failed_paths(paths, failures, exit_status, report));
+			return Ok(Err(FailedRequests {
+				failures,
+				cancelled: BTreeSet::new(),
+				exit_status,
+			}));
 		}
 		let mut ordered: Vec<&DerivedPath> = paths.iter().collect();
 		if mode != BuildMode::Normal {
@@ -878,7 +952,11 @@ impl Worker<'_> {
 								})
 								.collect();
 							let exit_status = status.exit_status();
-							return Err(failed_paths(paths, failures, exit_status, report));
+							return Ok(Err(FailedRequests {
+								failures,
+								cancelled: BTreeSet::new(),
+								exit_status,
+							}));
 						}
 						Err(error) => return Err(error.into()),
 					}
@@ -888,8 +966,41 @@ impl Worker<'_> {
 				}
 			}
 		}
-		Ok(builder.impure_outputs())
+		Ok(Ok(builder.impure_outputs()))
 	}
+}
+
+/// The requested derivations a worker run left unbuilt.
+struct FailedRequests {
+	/// Each with its message; the stopped worker never finished those with
+	/// an empty one.
+	failures: Vec<(StorePath, String)>,
+	/// Requests whose goals the stopped worker cancelled.
+	cancelled: BTreeSet<StorePath>,
+	exit_status: u8,
+}
+
+/// `buildPathsWithResults`' failed results: one per requested derivation
+/// with a message of its own, in the order of the requests. Goals still
+/// `ecBusy`, never finished or cancelled, have no result.
+fn keyed_failures(paths: &[DerivedPath], failed: FailedRequests) -> Vec<(StorePath, String)> {
+	let mut keyed: Vec<(StorePath, String)> = Vec::new();
+	for path in paths {
+		let DerivedPath::Built { drv, .. } = path else {
+			continue;
+		};
+		if failed.cancelled.contains(drv) || keyed.iter().any(|(seen, _)| seen == drv) {
+			continue;
+		}
+		if let Some((_, message)) = failed
+			.failures
+			.iter()
+			.find(|(other, message)| other == drv && !message.is_empty())
+		{
+			keyed.push((drv.clone(), message.clone()));
+		}
+	}
+	keyed
 }
 
 /// How failed requests become one error.

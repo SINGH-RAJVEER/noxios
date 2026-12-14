@@ -45,6 +45,18 @@ pub enum BuildMode {
 /// impure derivations, by derivation and output name.
 pub type ImpureOutputs = BTreeMap<StorePath, BTreeMap<String, StorePath>>;
 
+/// `Store::buildPathsWithResults` before `throwBuildErrors`: the requested
+/// derivations that failed, each with its own message, in the order of the
+/// requests. Goals a stopped worker never finished or cancelled are left
+/// out, as CppNix leaves out goals still `ecBusy`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct KeyedBuildResults {
+	/// The outputs the store does not record, as `build_paths_with_results`
+	/// returns them.
+	pub outputs: ImpureOutputs,
+	pub failures: Vec<(StorePath, String)>,
+}
+
 /// What realising some paths would take, CppNix's `MissingPaths`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Missing {
@@ -199,6 +211,22 @@ pub trait Store {
 			Err(Error::Build { message, .. }) => Err(Error::Other(message)),
 			Err(error) => Err(error),
 		}
+	}
+
+	/// `Store::buildPathsWithResults` without `throwBuildErrors`, as
+	/// `nix flake check` reads it: each failed request keeps its own
+	/// message. A store that cannot tell its requests' failures apart
+	/// returns the combined error instead.
+	fn build_paths_keyed(
+		&self,
+		paths: &[DerivedPath],
+		mode: BuildMode,
+	) -> Result<KeyedBuildResults> {
+		self.build_paths_with_results(paths, mode)
+			.map(|outputs| KeyedBuildResults {
+				outputs,
+				failures: Vec::new(),
+			})
 	}
 
 	/// `EvalState::repair`: write the paths this client adds again even when

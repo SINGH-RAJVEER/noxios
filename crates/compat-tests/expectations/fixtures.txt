@@ -128,7 +128,7 @@ pass:upstream_functional tests/functional/build-remote-trustless-should-pass-1.s
 pass:upstream_functional tests/functional/build-remote-trustless-should-pass-2.sh
 pass:upstream_functional tests/functional/build-remote-trustless-should-pass-3.sh
 pass:upstream_functional tests/functional/build-remote-with-mounted-ssh-ng.sh
-gap tests/functional/build.sh # main in build.sh:241: nix flake check --impure is unsupported
+pass:upstream_functional tests/functional/build.sh
 pass:upstream_functional tests/functional/ca/build-cache.sh
 pass:upstream_functional tests/functional/ca/build-delete.sh
 pass:upstream_functional tests/functional/ca/build-with-garbage-path.sh
@@ -142,7 +142,7 @@ pass:upstream_functional tests/functional/ca/gc.sh
 pass:upstream_functional tests/functional/ca/import-from-derivation.sh
 pass:upstream_functional tests/functional/ca/issue-13247.sh
 pass:upstream_functional tests/functional/ca/multiple-outputs.sh
-gap tests/functional/ca/new-build-cmd.sh # source in ./build.sh:241: nix flake check --impure is unsupported
+pass:upstream_functional tests/functional/ca/new-build-cmd.sh
 pass:upstream_functional tests/functional/ca/nix-copy.sh
 pass:upstream_functional tests/functional/ca/nix-run.sh
 pass:upstream_functional tests/functional/ca/nix-shell.sh
