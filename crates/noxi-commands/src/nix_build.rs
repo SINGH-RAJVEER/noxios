@@ -104,6 +104,12 @@ pub fn main(settings: Settings, args: Vec<String>) -> Result<ExitCode, Failure> 
 	if !options.from_args && options.inputs.is_empty() {
 		options.inputs.push(".".to_owned());
 	}
+	// CppNix opens the store before it looks for store derivations among
+	// the arguments, so they are store paths of the store's directory.
+	crate::store::configure_store_dir(&crate::store::store_uri(
+		options.store.as_deref(),
+		&options.settings,
+	))?;
 	let cwd = std::env::current_dir()?;
 	let arguments = if options.from_args {
 		Vec::new()

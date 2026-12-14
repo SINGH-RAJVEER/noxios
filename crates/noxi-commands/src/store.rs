@@ -334,6 +334,13 @@ fn resolve(uri: &str) -> Result<Target, String> {
 	})
 }
 
+/// Apply `uri`'s `store` parameter, the logical store directory, as opening
+/// the store does. A command calls this where CppNix has already opened its
+/// store, before the command reads any store path.
+pub fn configure_store_dir(uri: &str) -> Result<(), String> {
+	resolve(uri).map(drop)
+}
+
 /// Whether `uri` resolves to a local store this process opens itself, whose
 /// paths it can read straight from disk. `auto` does when the state
 /// directory is writable, as for root on NixOS, and in the chroot store
