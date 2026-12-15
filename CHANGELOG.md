@@ -5,6 +5,7 @@ Changes to each crate in this workspace, grouped by crate and version, newest fi
 Changes that have not reached a version yet go under an `Unreleased` heading for that crate.
 
 ## Repository - Unreleased
+- The package builds libarchive without OpenSSL and libxml2, which noxi never uses. Each launch maps two fewer large libraries, making `noxi --version` and small evaluations about 0.8 ms (1.35 to 1.40 times) faster. AES-encrypted zip and xar archives can no longer be unpacked (2026-12-15).
 - `NIX_GET_COMPLETIONS` completes flags with their descriptions, `--option` setting names, path and flake reference flag values, and flake and `--file` attribute paths as CppNix 2.35.2 does; `completions.sh` passes (2026-12-02).
 - Completing a flake input name exits 1 with CppNix 2.35.2's `error: MESSAGE` when no flake is found or a flake cannot be read, after the names found before the error, instead of printing an evaluator trace and exiting 0. It parses every flake reference before reading any and reads none for commands without installables, such as `why-depends`. A missing path flake is reported as `getting status of "PATH": No such file or directory` (2026-12-02).
 - Legacy `nix-env` queries read only the requested metadata and match CppNix diagnostics for invalid package fields. Installs report invalid output selections after building components, and `nix-build` preserves the original output order in its multi-output diagnostic.

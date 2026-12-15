@@ -1049,3 +1049,40 @@ Not landed:
 - Dropping a per-token `String` in the rnix 0.14.0 tokenizer brings the totals to -3.24%, -6.58% and -5.75%. It needs a release of rnix, because a `[patch]` section does not reach crates.io consumers.
 - Emitting function bytecode on the first call, after an eager pass that keeps the order of compile errors, is designed and not built. Lowering bounds it at 13.0 G of 65.4 G on the module output.
 - An in-frame select of one static name changed +0.05%, -0.02% and -0.17%, and was rejected.
+
+## Shared library startup cost, 2026-12-15
+
+The installed noxi 0.0.5 preview maps 16 shared objects at launch. Most of a short command's time goes to those mappings, not to evaluation. All timings below come from an AMD Ryzen AI 9 HX 370 with its TSC at 1996.25 MHz. Launches were paired, in random order, after warmups.
+
+glibc's `LD_DEBUG=statistics` over 300 launches of `noxi --version` attributed 0.170 ms of the 2.720 ms median to the dynamic loader. Relocation took 0.104 ms of that, covering 3,296 symbol lookups and 48,220 relative relocations. Removing every symbol lookup could save at most about 0.1 ms; see `docs/store-path-linking.md` on the `store-path-linking` branch.
+
+An empty C program linked against the same 16 files took 1.687 ms, against 0.500 ms when it kept only glibc, libm and libgcc_s. The median paired difference was 1.170 ms over 1,000 pairs. The 12 extra objects added 0.46 ms of user time and 0.81 ms of system time per launch, so most of the cost is mapping and faulting the libraries in. Adding one library at a time to the smaller program, with its own dependencies, gave these median paired costs:
+
+| Library | Added objects | Cost |
+| --- | ---: | ---: |
+| libarchive | 10 | 1.055 ms |
+| libcrypto | 3 | 0.699 ms |
+| libxml2 | 1 | 0.290 ms |
+| SQLite | 1 | 0.251 ms |
+| liblzma | 2 | 0.134 ms |
+| libzstd | 1 | 0.096 ms |
+| libbrotlienc | 2 | 0.094 ms |
+| zlib | 1 | 0.082 ms |
+| libbz2 | 1 | 0.051 ms |
+| libacl | 1 | 0.039 ms |
+
+noxi does not call OpenSSL or libxml2. libarchive brings both in, OpenSSL for encrypted zip archives and digests and libxml2 for the xar format. noxi uses libarchive only to unpack archives and for binary cache compression filters, and neither needs those libraries. The package therefore builds libarchive with `xarSupport = false` and `--without-openssl`. AES-encrypted zip and xar archives can no longer be read. libarchive's own test suite fails only `test_read_format_zip_ppmd8_aes256_streaming` in that configuration, so the package skips it.
+
+Two copies of the installed noxi binary differed only in their RUNPATH, which pointed at libarchive 3.8.9 from the flake's nixpkgs built either way. `benchmarks/noxi-startup.py` from the `store-path-linking` branch compared them with 300 output-checked pairs per command and two seeds:
+
+| Command | Stock libarchive | Without OpenSSL and libxml2 | Speedup and 95% interval, seed 0 | Seed 1 |
+| --- | ---: | ---: | ---: | ---: |
+| `--version` | 2.872 ms | 2.062 ms | 1.382× [1.362, 1.403] | 1.400× [1.377, 1.423] |
+| `eval` with `6 * 7` | 3.170 ms | 2.363 ms | 1.344× [1.326, 1.362] | 1.361× [1.337, 1.383] |
+| Sum 10,000 integers | 11.460 ms | 10.768 ms | 1.068× [1.046, 1.091] | 1.076× [1.053, 1.100] |
+
+The medians are from seed 0. A debug build of the current tree, pointed at either libarchive, unpacked a `.tar.gz` and a `.zip` through `builtins.fetchTarball` with the same results.
+
+The package built from this change maps 13 objects in place of 16, and its tests pass in the build sandbox. Its binary was compared with a copy whose RUNPATH points at the stock libarchive, with 300 pairs and seed 0. The host had a load average of about 11 and ran on battery, which roughly doubled every time, so only the paired ratios are comparable with the table above. `--version` took 4.331 ms against 5.710 ms, 1.305× [1.269, 1.340]. `eval` with `6 * 7` took 7.412 ms against 8.662 ms, 1.159× [1.141, 1.176], and the 10,000-integer sum gave 1.099× [1.083, 1.116].
+
+SQLite is the largest remaining library cost at 0.25 ms. Linking it statically would remove that object and should be measured next.

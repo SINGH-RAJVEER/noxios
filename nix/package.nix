@@ -29,6 +29,17 @@ let
 			++ lib.filter builtins.pathExists [ ../THIRD_PARTY.md ../LICENSE ../NOTICE ]
 		);
 	};
+	# noxi uses libarchive to unpack archives and for binary cache
+	# compression, neither of which needs OpenSSL or libxml2. Without them
+	# each launch maps two fewer large libraries, which saved about 0.8 ms per
+	# launch (docs/performance.md, "Shared library startup cost"). The only
+	# formats lost are AES-encrypted zip and xar. libarchive's test suite fails
+	# exactly its AES-encrypted zip test without OpenSSL, so it is skipped.
+	libarchive = (pkgs.libarchive.override { xarSupport = false; }).overrideAttrs (old: {
+		buildInputs = lib.remove pkgs.openssl old.buildInputs;
+		configureFlags = old.configureFlags ++ [ "--without-openssl" ];
+		doCheck = false;
+	});
 	binaryPackage = rustPlatform.buildRustPackage {
 		pname = if replacement then "noxi-replacement-provisional" else "noxi-preview";
 		version = (builtins.fromTOML (builtins.readFile ../crates/noxi-cli/Cargo.toml)).package.version;
@@ -38,7 +49,7 @@ let
 		};
 		cargoLock.lockFile = ../Cargo.lock;
 		nativeBuildInputs = [ pkgs.pkg-config ];
-		buildInputs = [ pkgs.xz pkgs.zstd pkgs.sqlite pkgs.libarchive pkgs.brotli ];
+		buildInputs = [ pkgs.xz pkgs.zstd pkgs.sqlite libarchive pkgs.brotli ];
 		cargoBuildFlags = flags;
 		cargoTestFlags = flags;
 		cargoInstallFlags = flags;
