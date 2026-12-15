@@ -4,7 +4,7 @@ use std::fs;
 use std::path::Path;
 use std::process::Command;
 
-use noxi_store_link::{resolve_functions, x86_64_call_stubs};
+use noxi_store_link::{GLIBC_RUNTIME, resolve_functions, x86_64_call_stubs};
 
 fn compile(directory: &Path, args: &[&str]) {
 	let build = Command::new("cc")
@@ -53,24 +53,13 @@ double target(int count, ...) {
 	assert!(resolve_functions(&library, &["exported_data"]).is_err());
 
 	fs::write(directory.path().join("stub.s"), output.assembly).unwrap();
+	fs::write(directory.path().join("runtime.c"), GLIBC_RUNTIME).unwrap();
 	fs::write(
 		directory.path().join("main.c"),
 		r#"
-#define _GNU_SOURCE
-#include <dlfcn.h>
-#include <link.h>
-#include <stdint.h>
-
-uintptr_t __noxi_store_link_bases[1];
 extern double __noxi_store_link_call_0(int, ...);
 
 int main(void) {
-	void *handle = dlopen("./library.so", RTLD_NOW);
-	struct link_map *mapping;
-	if (handle == 0 || dlinfo(handle, RTLD_DI_LINKMAP, &mapping) != 0) {
-		return 2;
-	}
-	__noxi_store_link_bases[0] = mapping->l_addr;
 	return __noxi_store_link_call_0(2, 1.25, 2.5) == 3.75 ? 0 : 1;
 }
 "#,
@@ -79,7 +68,14 @@ int main(void) {
 	compile(
 		directory.path(),
 		&[
-			"-fPIE", "-pie", "main.c", "stub.s", "-ldl", "-o", "call-abi",
+			"-fPIE",
+			"-pie",
+			"main.c",
+			"stub.s",
+			"runtime.c",
+			"-ldl",
+			"-o",
+			"call-abi",
 		],
 	);
 	assert!(
@@ -88,6 +84,17 @@ int main(void) {
 			.status()
 			.unwrap()
 			.success()
+	);
+
+	fs::remove_file(&library).unwrap();
+	let missing = Command::new(directory.path().join("call-abi"))
+		.output()
+		.unwrap();
+	assert_eq!(missing.status.code(), Some(127));
+	let stderr = String::from_utf8_lossy(&missing.stderr);
+	assert!(
+		stderr.starts_with(&format!("noxi-store-link: {}: ", library.display())),
+		"{stderr}"
 	);
 }
 
@@ -162,15 +169,10 @@ int internal(int x) { return x; }
 	let output = x86_64_call_stubs(&imports);
 	assert_eq!(output.libraries, [versioned, plain, libc]);
 	fs::write(root.join("stub.s"), output.assembly).unwrap();
+	fs::write(root.join("runtime.c"), GLIBC_RUNTIME).unwrap();
 	fs::write(
 		root.join("main.c"),
 		r#"
-#define _GNU_SOURCE
-#include <dlfcn.h>
-#include <link.h>
-#include <stdint.h>
-
-uintptr_t __noxi_store_link_bases[3];
 extern int __noxi_store_link_call_0(int, int);
 extern int __noxi_store_link_call_1(int, int);
 extern int __noxi_store_link_call_2(int, int);
@@ -179,18 +181,7 @@ extern int __noxi_store_link_call_4(int);
 extern int __noxi_store_link_call_5(int);
 extern int __noxi_store_link_call_6(const char *);
 
-int main(int argc, char **argv) {
-	if (argc != 4) {
-		return 2;
-	}
-	for (int i = 0; i < 3; i++) {
-		void *handle = dlopen(argv[i + 1], RTLD_NOW);
-		struct link_map *mapping;
-		if (handle == 0 || dlinfo(handle, RTLD_DI_LINKMAP, &mapping) != 0) {
-			return 3;
-		}
-		__noxi_store_link_bases[i] = mapping->l_addr;
-	}
+int main(void) {
 	if (__noxi_store_link_call_0(2, 3) != 5) return 10;
 	if (__noxi_store_link_call_1(7, 4) != 3) return 11;
 	if (__noxi_store_link_call_2(6, 7) != 42) return 12;
@@ -204,12 +195,18 @@ int main(int argc, char **argv) {
 	.unwrap();
 	compile(
 		root,
-		&["-fPIE", "-pie", "main.c", "stub.s", "-ldl", "-o", "several"],
+		&[
+			"-fPIE",
+			"-pie",
+			"main.c",
+			"stub.s",
+			"runtime.c",
+			"-ldl",
+			"-o",
+			"several",
+		],
 	);
-	let run = Command::new(root.join("several"))
-		.args(&output.libraries)
-		.output()
-		.unwrap();
+	let run = Command::new(root.join("several")).output().unwrap();
 	assert!(run.status.success(), "{:?}", run.status);
 	assert_eq!(run.stdout, b"store-link\n");
 	let executable = resolve_functions(&root.join("several"), &["main"])

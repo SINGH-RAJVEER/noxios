@@ -8,9 +8,13 @@ The crate resolves function exports from explicitly selected x86-64 ELF shared o
 
 GNU indirect functions are rejected because the loader selects their target at startup. glibc exports many common string and memory functions this way, including `strlen` and `memcpy`. A complete toolchain must call their resolvers at load time or route those imports through the conventional loader.
 
-The execution tests obtain each library's actual load bias from the system loader, then call the exports through the generated stubs. The second fixture loads two libraries and glibc. It calls several imports from the versioned library, including both versions of one name and a weak export. It also calls an unversioned export and glibc's `puts`.
+The generated assembly carries its own runtime metadata. It defines a zeroed load-bias slot per library, the library count, and a table of library paths. The path table holds 32-bit offsets relative to itself, so it needs no dynamic relocations. `GLIBC_RUNTIME` is startup C code that fills the slots. Its constructor runs at priority 101, before constructors without a priority. It opens each path with glibc's `dlopen`, then confirms through `realpath` that the loader mapped that exact file and not an already loaded object with the same name. It exits with status 127 and names the library when either step fails.
 
-A complete toolchain also needs provider selection, runtime metadata so the executable can fill its own load biases, a native loader, and a derivation that selects and pins this toolchain and its dependencies. Validate the executable's interpreter, execution, and store references through noxi before enabling the toolchain for packages.
+This runtime still asks the conventional loader to map and relocate every library, so it does not yet remove any startup work. It fixes the metadata format a native loader will read.
+
+The execution tests link the generated assembly with that runtime and call the exports through the stubs. The first fixture also removes its library and checks the 127 exit. The second fixture loads two libraries and glibc. It calls several imports from the versioned library, including both versions of one name and a weak export. It also calls an unversioned export and glibc's `puts`.
+
+A complete toolchain also needs provider selection, a native loader that replaces `GLIBC_RUNTIME`, and a derivation that selects and pins this toolchain and its dependencies. Validate the executable's interpreter, execution, and store references through noxi before enabling the toolchain for packages.
 
 Use matching conventional and store-path-linked builds for startup measurements. Check program output first, then measure repeated process launches, private memory and call throughput on the same machine. Include a real short-lived CLI alongside a scaling fixture. Report the workload, toolchain, sample count and variation. The stub generator alone cannot measure startup gains.
 
