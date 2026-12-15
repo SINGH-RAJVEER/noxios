@@ -13,6 +13,15 @@
 extern HIDDEN uintptr_t __noxi_store_link_bases[];
 extern HIDDEN const uint64_t __noxi_store_link_count;
 extern HIDDEN const int32_t __noxi_store_link_paths[];
+extern HIDDEN uintptr_t __noxi_store_link_targets[];
+extern HIDDEN const uint64_t __noxi_store_link_indirect_count;
+extern HIDDEN const struct {
+	uint64_t offset;
+	uint64_t slot;
+} __noxi_store_link_indirect[];
+
+// glibc's x86-64 loader calls indirect function resolvers without arguments.
+typedef uintptr_t (*resolver)(void);
 
 static _Noreturn void fail(const char *path, const char *message) {
 	fprintf(stderr, "noxi-store-link: %s: %s\n", path, message ? message : "unknown error");
@@ -38,5 +47,12 @@ __attribute__((constructor(101))) static void noxi_store_link_load(void) {
 		free(expected);
 		free(actual);
 		__noxi_store_link_bases[slot] = mapping->l_addr;
+	}
+	// The libraries are relocated and initialized, so resolvers may read
+	// their own data, such as glibc's CPU feature table.
+	for (uint64_t index = 0; index < __noxi_store_link_indirect_count; index++) {
+		uintptr_t address = __noxi_store_link_bases[__noxi_store_link_indirect[index].slot]
+			+ __noxi_store_link_indirect[index].offset;
+		__noxi_store_link_targets[index] = ((resolver)address)();
 	}
 }

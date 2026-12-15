@@ -23,7 +23,7 @@ struct Export<'data> {
 /// unversioned definition or the default (`name@@VER`) version. `name@VER`
 /// selects that exact version, including non-default ones. Global, weak,
 /// default-visibility and protected functions are supported. GNU indirect
-/// functions are rejected because their target is chosen at load time.
+/// functions are marked so the runtime calls their resolver at startup.
 /// Provider selection and interposition across libraries are the
 /// responsibility of the caller.
 pub fn resolve_functions(library: &Path, names: &[&str]) -> io::Result<Vec<ResolvedFunction>> {
@@ -148,14 +148,10 @@ pub fn resolve_functions(library: &Path, names: &[&str]) -> io::Result<Vec<Resol
 			if candidates.next().is_some() {
 				return Err(invalid(&format!("ambiguous export {request:?}")));
 			}
-			if export.ifunc {
-				return Err(invalid(&format!(
-					"{request:?} is an indirect function and needs load-time resolution"
-				)));
-			}
 			Ok(ResolvedFunction {
 				library: library.to_owned(),
 				offset: export.address,
+				indirect: export.ifunc,
 			})
 		})
 		.collect()

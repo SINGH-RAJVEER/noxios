@@ -18,10 +18,13 @@ pub const GLIBC_RUNTIME: &str = include_str!("glibc_runtime.c");
 
 /// An imported function resolved against the exact file that provides it.
 ///
-/// The offset is the ELF virtual address relative to the load bias.
+/// The offset is the ELF virtual address relative to the load bias. For an
+/// indirect function (`STT_GNU_IFUNC`) it locates the resolver, which the
+/// runtime calls once at startup to choose the implementation.
 pub struct ResolvedFunction {
 	pub library: PathBuf,
 	pub offset: u64,
+	pub indirect: bool,
 }
 
 /// One slot per library, with one call stub per imported function.
@@ -41,12 +44,19 @@ pub struct CallStubs {
 /// - `__noxi_store_link_count`: the number of libraries, as a 64-bit value.
 /// - `__noxi_store_link_paths`: one 32-bit offset per library, relative to
 ///   the table itself, to the library's NUL-terminated path.
+/// - `__noxi_store_link_targets`: one zeroed 64-bit address per indirect
+///   import, in import order.
+/// - `__noxi_store_link_indirect_count`: the number of indirect imports.
+/// - `__noxi_store_link_indirect`: per indirect import, the 64-bit resolver
+///   offset followed by the 64-bit library slot.
 ///
 /// The relative offsets need no dynamic relocations. A runtime such as
-/// [`GLIBC_RUNTIME`] must fill the bases before the first call.
+/// [`GLIBC_RUNTIME`] must fill the bases, then call each resolver and store
+/// its result in the matching target, before the first call.
 pub fn x86_64_call_stubs(imports: &[ResolvedFunction]) -> CallStubs {
 	let mut libraries = Vec::new();
 	let mut slots = BTreeMap::<&Path, usize>::new();
+	let mut indirect = Vec::new();
 	let mut assembly = String::from("\t.text\n");
 
 	for (index, import) in imports.iter().enumerate() {
@@ -57,25 +67,50 @@ pub fn x86_64_call_stubs(imports: &[ResolvedFunction]) -> CallStubs {
 		});
 		let slot_offset = slot * 8;
 		let offset = import.offset;
-		// Both scratch registers are caller-saved in the SysV x86-64 ABI.
-		// Keep %rax intact because %al carries the variadic vector argument count.
 		write!(
 			assembly,
 			"\t.globl __noxi_store_link_call_{index}\n\
 			 \t.hidden __noxi_store_link_call_{index}\n\
 			 \t.type __noxi_store_link_call_{index}, @function\n\
-			 __noxi_store_link_call_{index}:\n\
-			 \tmovq __noxi_store_link_bases+{slot_offset}(%rip), %r11\n\
-			 \tmovabsq ${offset:#x}, %r10\n\
-			 \taddq %r10, %r11\n\
-			 \tjmp *%r11\n\
-			 \t.size __noxi_store_link_call_{index}, .-__noxi_store_link_call_{index}\n"
+			 __noxi_store_link_call_{index}:\n"
+		)
+		.unwrap();
+		if import.indirect {
+			let target_offset = indirect.len() * 8;
+			indirect.push((offset, slot));
+			writeln!(
+				assembly,
+				"\tjmp *__noxi_store_link_targets+{target_offset}(%rip)"
+			)
+			.unwrap();
+		} else {
+			// Both scratch registers are caller-saved in the SysV x86-64 ABI.
+			// Keep %rax intact because %al carries the variadic vector argument count.
+			write!(
+				assembly,
+				"\tmovq __noxi_store_link_bases+{slot_offset}(%rip), %r11\n\
+				 \tmovabsq ${offset:#x}, %r10\n\
+				 \taddq %r10, %r11\n\
+				 \tjmp *%r11\n"
+			)
+			.unwrap();
+		}
+		writeln!(
+			assembly,
+			"\t.size __noxi_store_link_call_{index}, .-__noxi_store_link_call_{index}"
 		)
 		.unwrap();
 	}
 
 	let count = libraries.len();
 	let size = count * 8;
+	let indirect_count = indirect.len();
+	let targets = indirect_count * 8;
+	let indirect_size = indirect_count * 16;
+	let entries: String = indirect
+		.iter()
+		.map(|(offset, slot)| format!("\t.quad {offset:#x}\n\t.quad {slot}\n"))
+		.collect();
 	write!(
 		assembly,
 		"\t.bss\n\
@@ -86,7 +121,26 @@ pub fn x86_64_call_stubs(imports: &[ResolvedFunction]) -> CallStubs {
 		 __noxi_store_link_bases:\n\
 		 \t.zero {size}\n\
 		 \t.size __noxi_store_link_bases, {size}\n\
+		 \t.globl __noxi_store_link_targets\n\
+		 \t.hidden __noxi_store_link_targets\n\
+		 \t.type __noxi_store_link_targets, @object\n\
+		 __noxi_store_link_targets:\n\
+		 \t.zero {targets}\n\
+		 \t.size __noxi_store_link_targets, {targets}\n\
 		 \t.section .rodata\n\
+		 \t.balign 8\n\
+		 \t.globl __noxi_store_link_indirect_count\n\
+		 \t.hidden __noxi_store_link_indirect_count\n\
+		 \t.type __noxi_store_link_indirect_count, @object\n\
+		 __noxi_store_link_indirect_count:\n\
+		 \t.quad {indirect_count}\n\
+		 \t.size __noxi_store_link_indirect_count, 8\n\
+		 \t.globl __noxi_store_link_indirect\n\
+		 \t.hidden __noxi_store_link_indirect\n\
+		 \t.type __noxi_store_link_indirect, @object\n\
+		 __noxi_store_link_indirect:\n\
+		 {entries}\
+		 \t.size __noxi_store_link_indirect, {indirect_size}\n\
 		 \t.balign 8\n\
 		 \t.globl __noxi_store_link_count\n\
 		 \t.hidden __noxi_store_link_count\n\
@@ -139,14 +193,17 @@ mod tests {
 			ResolvedFunction {
 				library: "/nix/store/b/lib/libb.so".into(),
 				offset: 16,
+				indirect: false,
 			},
 			ResolvedFunction {
 				library: "/nix/store/a/lib/liba.so".into(),
 				offset: 32,
+				indirect: false,
 			},
 			ResolvedFunction {
 				library: "/nix/store/b/lib/libb.so".into(),
 				offset: 0x8000_0000,
+				indirect: false,
 			},
 		];
 		let stubs = x86_64_call_stubs(&imports);
@@ -182,11 +239,42 @@ mod tests {
 	}
 
 	#[test]
+	fn indirect_imports_jump_through_resolved_targets() {
+		let library = PathBuf::from("/nix/store/c/lib/libc.so.6");
+		let import = |offset, indirect| ResolvedFunction {
+			library: library.clone(),
+			offset,
+			indirect,
+		};
+		let stubs =
+			x86_64_call_stubs(&[import(0x10, true), import(0x20, false), import(0x30, true)]);
+		let assembly = &stubs.assembly;
+		assert!(
+			assembly
+				.contains("__noxi_store_link_call_0:\n\tjmp *__noxi_store_link_targets+0(%rip)\n")
+		);
+		assert!(
+			assembly
+				.contains("__noxi_store_link_call_2:\n\tjmp *__noxi_store_link_targets+8(%rip)\n")
+		);
+		assert!(
+			assembly.contains("__noxi_store_link_call_1:\n\tmovq __noxi_store_link_bases+0(%rip)")
+		);
+		assert!(assembly.contains(
+			"__noxi_store_link_indirect:\n\t.quad 0x10\n\t.quad 0\n\t.quad 0x30\n\t.quad 0\n"
+		));
+	}
+
+	#[test]
 	fn escapes_library_paths_for_the_assembler() {
 		use std::ffi::OsStr;
 
 		let library = PathBuf::from(OsStr::from_bytes(b"/lib/a\"b\\c\nd\xff.so"));
-		let stubs = x86_64_call_stubs(&[ResolvedFunction { library, offset: 0 }]);
+		let stubs = x86_64_call_stubs(&[ResolvedFunction {
+			library,
+			offset: 0,
+			indirect: false,
+		}]);
 		assert!(
 			stubs
 				.assembly

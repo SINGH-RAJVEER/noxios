@@ -113,12 +113,15 @@ __asm__(".symver old_scale, scale@VERSIONED_1");
 __asm__(".symver new_scale, scale@@VERSIONED_2");
 __attribute__((weak)) int negate(int x) { return -x; }
 int internal(int x) { return x; }
+static int picked(void) { return 77; }
+static int (*pick_resolver(void))(void) { return picked; }
+int pick(void) __attribute__((ifunc("pick_resolver")));
 "#,
 	)
 	.unwrap();
 	fs::write(
 		root.join("versioned.map"),
-		"VERSIONED_1 { global: add; scale; local: *; };\nVERSIONED_2 { global: mul; negate; scale; } VERSIONED_1;\n",
+		"VERSIONED_1 { global: add; scale; local: *; };\nVERSIONED_2 { global: mul; negate; scale; pick; } VERSIONED_1;\n",
 	)
 	.unwrap();
 	fs::write(
@@ -156,6 +159,8 @@ int internal(int x) { return x; }
 		resolve(&versioned, "scale@VERSIONED_1"),
 		resolve(&versioned, "negate"),
 		resolve(&libc, "puts"),
+		resolve(&versioned, "pick"),
+		resolve(&libc, "strlen"),
 	];
 	for missing in ["internal", "old_scale", "scale@VERSIONED_3"] {
 		assert!(
@@ -163,8 +168,13 @@ int internal(int x) { return x; }
 			"{missing}"
 		);
 	}
-	let ifunc = resolve_functions(&libc, &["strlen"]).err().unwrap();
-	assert!(ifunc.to_string().contains("indirect function"), "{ifunc}");
+	assert_eq!(
+		imports
+			.iter()
+			.map(|import| import.indirect)
+			.collect::<Vec<_>>(),
+		[false, false, false, false, false, false, false, true, true]
+	);
 
 	let output = x86_64_call_stubs(&imports);
 	assert_eq!(output.libraries, [versioned, plain, libc]);
@@ -173,6 +183,12 @@ int internal(int x) { return x; }
 	fs::write(
 		root.join("main.c"),
 		r#"
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <stddef.h>
+#include <stdint.h>
+
+extern __attribute__((visibility("hidden"))) uintptr_t __noxi_store_link_targets[];
 extern int __noxi_store_link_call_0(int, int);
 extern int __noxi_store_link_call_1(int, int);
 extern int __noxi_store_link_call_2(int, int);
@@ -180,6 +196,8 @@ extern int __noxi_store_link_call_3(int);
 extern int __noxi_store_link_call_4(int);
 extern int __noxi_store_link_call_5(int);
 extern int __noxi_store_link_call_6(const char *);
+extern int __noxi_store_link_call_7(void);
+extern size_t __noxi_store_link_call_8(const char *);
 
 int main(void) {
 	if (__noxi_store_link_call_0(2, 3) != 5) return 10;
@@ -188,6 +206,9 @@ int main(void) {
 	if (__noxi_store_link_call_3(2) != 200) return 13;
 	if (__noxi_store_link_call_4(2) != 20) return 14;
 	if (__noxi_store_link_call_5(5) != -5) return 15;
+	if (__noxi_store_link_call_7() != 77) return 17;
+	if (__noxi_store_link_call_8("store-link") != 10) return 18;
+	if (__noxi_store_link_targets[1] != (uintptr_t)dlsym(RTLD_DEFAULT, "strlen")) return 19;
 	return __noxi_store_link_call_6("store-link") < 0 ? 16 : 0;
 }
 "#,
