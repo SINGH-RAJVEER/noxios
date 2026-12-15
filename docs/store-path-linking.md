@@ -63,3 +63,26 @@ Both timing rounds used 20 warmup pairs and 300 measured pairs per command. All 
 | Sum 10,000 integers | 1 | 11.234 ms | 11.211 ms | 1.013× [0.998, 1.030] |
 
 The measurements establish a smaller executable. Startup performance remains inconclusive, so the packed build is available as a separate package.
+
+## Loader cost in noxi startup
+
+On 2026-12-15, the installed noxi 0.0.5 preview was measured on the same AMD Ryzen AI 9 HX 370 to bound the possible gain before building a native loader. The TSC ran at 1996.25 MHz. noxi loads 16 shared objects, including glibc, OpenSSL's libcrypto, libxml2, libarchive and SQLite.
+
+glibc's `LD_DEBUG=statistics` was read over 300 launches of each command after 20 warmups. Each launch was paired with an unprofiled launch for wall time.
+
+| Command | Wall median | Whole loader | Relocation | Loading objects |
+| --- | ---: | ---: | ---: | ---: |
+| `noxi --version` | 2.720 ms | 0.170 ms | 0.104 ms | 0.051 ms |
+| `noxi eval --expr "6 * 7"` | 3.194 ms | 0.180 ms | 0.109 ms | 0.053 ms |
+
+Relocation covers 3,296 symbol lookups, 125 of them served from the loader's cache, and 48,220 relative relocations. `readelf` attributes 336 symbolic relocations to the noxi executable. The rest belong to its libraries: libxml2 has 961, libarchive 600, SQLite 575, zstd 294, and libcrypto 165.
+
+A `perf record -e cycles:u` profile of 1,000 `noxi --version` launches attributed 0.376 ms of user time to each launch. The symbol lookup functions `do_lookup_x`, `strcmp`, `_dl_lookup_symbol_x` and `check_match` account for about 0.12 ms of that, and `_dl_relocate_object` for 0.04 ms. Sampling inflates these figures slightly relative to the loader's own count. glibc's tunables parsing alone took 0.033 ms. The remaining wall time, about 2.3 ms, is spent outside user code, in process creation, `execve`, mapping, and page faults.
+
+These measurements bound the possible gain:
+
+- Store-path linking only the noxi executable removes about a tenth of the lookups, roughly 0.01 ms or 0.4% of `--version`. This is well below launch-to-launch variation.
+- Store-path linking every library except glibc removes at most about 0.1 ms, or 3 to 4%. That gain requires rebuilding each library with the toolchain and a native loader whose own startup cost is near zero.
+- The current `GLIBC_RUNTIME` still pays for a `dlopen` per library, so it cannot be faster than conventional linking.
+
+Process creation and mapping cost far more than symbol lookup does. Reducing the number of mapped objects, for example by statically linking the small compression libraries, should be measured before further loader work.
