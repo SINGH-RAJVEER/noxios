@@ -4,7 +4,8 @@ use noxi_test_support::tempdir;
 
 #[test]
 fn evaluates_a_pure_expression() {
-	let output = Command::new(env!("CARGO_BIN_EXE_noxi"))
+	let (_store, mut command) = eval_command();
+	let output = command
 		.args(["eval", "--expr", "1 + 2"])
 		.output()
 		.expect("run noxi");
@@ -14,7 +15,8 @@ fn evaluates_a_pure_expression() {
 
 #[test]
 fn evaluates_nested_values_before_printing() {
-	let output = Command::new(env!("CARGO_BIN_EXE_noxi"))
+	let (_store, mut command) = eval_command();
+	let output = command
 		.args(["eval", "--expr", "rec { a = 1; b = [ (a + 1) ]; }"])
 		.output()
 		.expect("run noxi");
@@ -27,7 +29,8 @@ fn evaluates_a_pure_file() {
 	let directory = tempdir().expect("temporary directory");
 	let path = directory.path().join("answer.nix");
 	std::fs::write(&path, "6 * 7").expect("write expression");
-	let output = Command::new(env!("CARGO_BIN_EXE_noxi"))
+	let (_store, mut command) = eval_command();
+	let output = command
 		.args(["eval", "--file", path.to_str().expect("UTF-8 path")])
 		.output()
 		.expect("run noxi");
@@ -51,7 +54,8 @@ fn reports_its_preview_version() {
 
 #[test]
 fn rejects_extra_arguments_without_evaluating() {
-	let output = Command::new(env!("CARGO_BIN_EXE_noxi"))
+	let (_store, mut command) = eval_command();
+	let output = command
 		.args(["eval", "--expr", "1 + 2", "one", "two"])
 		.output()
 		.expect("run noxi");
@@ -62,7 +66,8 @@ fn rejects_extra_arguments_without_evaluating() {
 
 #[test]
 fn strict_evaluation_reports_errors_in_nested_values() {
-	let output = Command::new(env!("CARGO_BIN_EXE_noxi"))
+	let (_store, mut command) = eval_command();
+	let output = command
 		.args(["eval", "--expr", "{ answer = missingName; }"])
 		.output()
 		.expect("run noxi");
@@ -81,7 +86,8 @@ fn rejects_non_utf8_input_file() {
 	let directory = tempdir().expect("temporary directory");
 	let path = directory.path().join("invalid.nix");
 	std::fs::write(&path, [0xff]).expect("write invalid UTF-8");
-	let output = Command::new(env!("CARGO_BIN_EXE_noxi"))
+	let (_store, mut command) = eval_command();
+	let output = command
 		.args(["eval", "--file", path.to_str().expect("UTF-8 path")])
 		.output()
 		.expect("run noxi");
@@ -94,7 +100,8 @@ fn rejects_non_utf8_input_file() {
 fn reports_a_missing_file() {
 	let directory = tempdir().expect("temporary directory");
 	let path = directory.path().join("missing.nix");
-	let output = Command::new(env!("CARGO_BIN_EXE_noxi"))
+	let (_store, mut command) = eval_command();
+	let output = command
 		.args(["eval", "--file", path.to_str().expect("UTF-8 path")])
 		.output()
 		.expect("run noxi");
@@ -104,7 +111,8 @@ fn reports_a_missing_file() {
 
 #[test]
 fn reports_evaluation_errors() {
-	let output = Command::new(env!("CARGO_BIN_EXE_noxi"))
+	let (_store, mut command) = eval_command();
+	let output = command
 		.args(["eval", "--expr", "missingName"])
 		.output()
 		.expect("run noxi");
@@ -115,6 +123,14 @@ fn reports_evaluation_errors() {
 			.windows(b"missingName".len())
 			.any(|part| part == b"missingName")
 	);
+}
+
+/// `noxi eval` opens a store as `nix eval` does. Each test gets its own, so it
+/// passes where the default store cannot be created, as in a build sandbox.
+fn eval_command() -> (noxi_test_support::TempDir, Command) {
+	let directory = tempdir().expect("temporary directory");
+	let command = project_command(directory.path());
+	(directory, command)
 }
 
 fn project_command(root: &std::path::Path) -> Command {
