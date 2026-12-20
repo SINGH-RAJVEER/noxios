@@ -128,23 +128,21 @@ async fn compile_contents(
 		std::borrow::Cow::Owned(normalized) => normalized,
 	};
 
-	let parsed = rnix::ast::Root::parse(&contents);
-	let errors = parsed.errors();
 	let display = generators::request_source_display_path(co, path.clone()).await;
 	let file = source.add_file(path.to_string_lossy().into_owned(), contents);
 	source.set_display_name(&file, display.to_string_lossy().into_owned());
 	source.set_byte_encoding(file.span, encoding);
 
-	if !errors.is_empty() {
+	let Some(tree) = crate::syntax::parse(file.source()) else {
 		return Err(ErrorKind::ImportParseError {
+			errors: crate::syntax::errors(file.source()),
 			path,
 			file,
-			errors: errors.to_vec(),
 		});
-	}
+	};
 
 	let result = crate::compiler::compile(
-		&parsed.tree().expr().unwrap(),
+		&tree.expr(),
 		path.parent().map(PathBuf::from),
 		// The VM must ensure that a strong reference to the globals outlives
 		// any self-references (which are weak) embedded within the globals. If
@@ -161,7 +159,7 @@ async fn compile_contents(
 		path: path.clone(),
 		errors: vec![err],
 	})?;
-	drop(parsed);
+	drop(tree);
 
 	if !result.errors.is_empty() {
 		return Err(ErrorKind::ImportCompilerError {

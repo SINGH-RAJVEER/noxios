@@ -18,9 +18,9 @@ mod import;
 mod optimiser;
 mod scope;
 
+use crate::syntax::ast::{self, AstNode, InterpolPart};
 use codemap::Span;
-use rnix::ast::{self, AstToken, InterpolPart, PathContent};
-use rowan::ast::AstNode;
+use rnix::SyntaxKind;
 use rustc_hash::FxHashMap;
 use scope::ScopeGuard;
 use smol_str::SmolStr;
@@ -86,23 +86,23 @@ impl LambdaCtx {
 /// - `TrackedFormal::WithDefault` may be missing in the passed attribute set—
 ///   in which case a `default_expr` will be evaluated and placed in the formal
 ///   argument's local variable slot.
-enum TrackedFormal {
+enum TrackedFormal<'a> {
 	NoDefault {
 		local_idx: LocalIdx,
-		pattern_entry: ast::PatEntry,
+		pattern_entry: ast::PatEntry<'a>,
 	},
 	WithDefault {
 		local_idx: LocalIdx,
 		/// Extra phantom local used for coordinating runtime dispatching not observable to
 		/// the language user. Detailed description in `compile_param_pattern()`.
 		finalise_request_idx: LocalIdx,
-		default_expr: ast::Expr,
-		pattern_entry: ast::PatEntry,
+		default_expr: ast::Expr<'a>,
+		pattern_entry: ast::PatEntry<'a>,
 	},
 }
 
-impl TrackedFormal {
-	fn pattern_entry(&self) -> &ast::PatEntry {
+impl<'a> TrackedFormal<'a> {
+	fn pattern_entry(&self) -> &ast::PatEntry<'a> {
 		match self {
 			TrackedFormal::NoDefault { pattern_entry, .. } => pattern_entry,
 			TrackedFormal::WithDefault { pattern_entry, .. } => pattern_entry,
@@ -312,11 +312,11 @@ impl Compiler<'_, '_> {
 	/// Emit bytecode for path interpolation parts in reverse order.
 	/// Literals become string constants, interpolations are compiled
 	/// and coerced to strings.
-	pub(super) fn emit_path_ipol_parts<T: ToSpan>(
+	pub(super) fn emit_path_ipol_parts<'a, T: ToSpan>(
 		&mut self,
 		slot: LocalIdx,
 		node: &T,
-		parts: impl DoubleEndedIterator<Item = InterpolPart<PathContent>>,
+		parts: impl DoubleEndedIterator<Item = InterpolPart<'a, ast::SyntaxToken<'a>>>,
 	) {
 		for part in parts.rev() {
 			match part {
@@ -428,9 +428,6 @@ impl Compiler<'_, '_> {
 			}),
 
 			ast::Expr::CurPos(curpos) => self.compile_cur_pos(curpos),
-
-			ast::Expr::Root(_) => unreachable!("there cannot be more than one root"),
-			ast::Expr::Error(_) => unreachable!("compile is only called on validated trees"),
 		}
 	}
 
@@ -456,7 +453,7 @@ impl Compiler<'_, '_> {
 
 			ast::LiteralKind::Uri(u) => {
 				self.emit_warning(node, WarningKind::DeprecatedLiteralURL);
-				Value::from(u.syntax().text())
+				Value::from(u.text())
 			}
 		};
 
@@ -662,10 +659,8 @@ impl Compiler<'_, '_> {
 	/// scope at the `-` token. A literal operand of the builtin folds.
 	fn compile_negation(&mut self, slot: LocalIdx, op: &ast::UnaryOp) {
 		let token = op
-			.syntax()
-			.children_with_tokens()
-			.filter_map(|child| child.into_token())
-			.find(|token| token.kind() == rnix::SyntaxKind::TOKEN_SUB)
+			.own_tokens()
+			.find(|token| token.kind() == SyntaxKind::TOKEN_SUB)
 			.unwrap();
 		let operand = op.expr().unwrap();
 		let shadowed = self
@@ -675,13 +670,13 @@ impl Compiler<'_, '_> {
 		if !shadowed && let ast::Expr::Literal(literal) = &operand {
 			match literal.kind() {
 				ast::LiteralKind::Integer(i) => {
-					if let Ok(value) = i.value() {
+					if let Ok(value) = i.value::<i64>() {
 						self.emit_constant(Value::Integer(-value), op);
 						return;
 					}
 				}
 				ast::LiteralKind::Float(f) => {
-					if let Ok(value) = f.value() {
+					if let Ok(value) = f.value::<f64>() {
 						self.emit_constant(Value::Float(0.0 - value), op);
 						return;
 					}
@@ -713,13 +708,11 @@ impl Compiler<'_, '_> {
 			// feature-flagged, due to its experimental status.
 			BinOpKind::PipeRight | BinOpKind::PipeLeft => {
 				let token = op
-					.syntax()
-					.children_with_tokens()
-					.filter_map(|x| x.into_token())
+					.own_tokens()
 					.find(|x| {
 						matches!(
 							x.kind(),
-							rnix::SyntaxKind::TOKEN_PIPE_RIGHT | rnix::SyntaxKind::TOKEN_PIPE_LEFT
+							SyntaxKind::TOKEN_PIPE_RIGHT | SyntaxKind::TOKEN_PIPE_LEFT
 						)
 					})
 					.unwrap();
@@ -740,7 +733,7 @@ impl Compiler<'_, '_> {
 				} else {
 					op.lhs().unwrap()
 				};
-				self.compile(slot, function.clone());
+				self.compile(slot, function);
 				self.emit_force(&function);
 				self.push_op(Op::Call, &token);
 				return;
@@ -764,19 +757,17 @@ impl Compiler<'_, '_> {
 		if let Some(primop) = primop {
 			if self.globals.contains_key(primop) {
 				let token = op
-					.syntax()
-					.children_with_tokens()
-					.filter_map(|child| child.into_token())
+					.own_tokens()
 					.find(|token| {
 						matches!(
 							token.kind(),
-							rnix::SyntaxKind::TOKEN_SUB
-								| rnix::SyntaxKind::TOKEN_MUL
-								| rnix::SyntaxKind::TOKEN_DIV
-								| rnix::SyntaxKind::TOKEN_LESS
-								| rnix::SyntaxKind::TOKEN_LESS_OR_EQ
-								| rnix::SyntaxKind::TOKEN_MORE
-								| rnix::SyntaxKind::TOKEN_MORE_OR_EQ
+							SyntaxKind::TOKEN_SUB
+								| SyntaxKind::TOKEN_MUL
+								| SyntaxKind::TOKEN_DIV
+								| SyntaxKind::TOKEN_LESS
+								| SyntaxKind::TOKEN_LESS_OR_EQ
+								| SyntaxKind::TOKEN_MORE
+								| SyntaxKind::TOKEN_MORE_OR_EQ
 						)
 					})
 					.unwrap();
@@ -854,10 +845,8 @@ impl Compiler<'_, '_> {
 			BinOpKind::MoreOrEq => self.push_op(Op::MoreOrEq, op),
 			BinOpKind::Concat => self.push_op(
 				Op::Concat,
-				&op.syntax()
-					.children_with_tokens()
-					.filter_map(|child| child.into_token())
-					.find(|token| token.kind() == rnix::SyntaxKind::TOKEN_CONCAT)
+				&op.own_tokens()
+					.find(|token| token.kind() == SyntaxKind::TOKEN_CONCAT)
 					.unwrap(),
 			),
 			BinOpKind::NotEqual => {
@@ -885,10 +874,8 @@ impl Compiler<'_, '_> {
 		self.push_context(
 			"in the left operand of the AND (&&) operator",
 			&node
-				.syntax()
-				.children_with_tokens()
-				.filter_map(|x| x.into_token())
-				.find(|x| x.kind() == rnix::SyntaxKind::TOKEN_AND_AND)
+				.own_tokens()
+				.find(|x| x.kind() == SyntaxKind::TOKEN_AND_AND)
 				.unwrap(),
 		);
 		self.compile_forced(slot, node.lhs().unwrap());
@@ -900,10 +887,8 @@ impl Compiler<'_, '_> {
 		let end_idx = self.push_op(
 			Op::JumpIfFalse,
 			&node
-				.syntax()
-				.children_with_tokens()
-				.filter_map(|x| x.into_token())
-				.find(|x| x.kind() == rnix::SyntaxKind::TOKEN_AND_AND)
+				.own_tokens()
+				.find(|x| x.kind() == SyntaxKind::TOKEN_AND_AND)
 				.unwrap(),
 		);
 		self.push_u16(0);
@@ -915,10 +900,8 @@ impl Compiler<'_, '_> {
 		self.push_context(
 			"in the right operand of the AND (&&) operator",
 			&node
-				.syntax()
-				.children_with_tokens()
-				.filter_map(|x| x.into_token())
-				.find(|x| x.kind() == rnix::SyntaxKind::TOKEN_AND_AND)
+				.own_tokens()
+				.find(|x| x.kind() == SyntaxKind::TOKEN_AND_AND)
 				.unwrap(),
 		);
 		self.push_op(Op::Pop, node);
@@ -1116,7 +1099,7 @@ impl Compiler<'_, '_> {
 		}
 
 		// Push the set onto the stack
-		self.compile(slot, set.clone());
+		self.compile(slot, set);
 		if self.optimise_select(&path) {
 			return;
 		}
@@ -1248,7 +1231,7 @@ impl Compiler<'_, '_> {
 		while let ast::Expr::Paren(paren) = &condition {
 			condition = paren.expr().unwrap();
 		}
-		let text = crate::show_expr(&condition, &self.root_dir);
+		let text = crate::show_ast::show(&condition, &self.root_dir);
 		match &condition {
 			ast::Expr::BinOp(op) if op.operator() == Some(ast::BinOpKind::Equal) => {
 				self.compile(slot, op.lhs().unwrap());
@@ -1490,7 +1473,7 @@ impl Compiler<'_, '_> {
 					self.patch_jump(jump_to_default);
 
 					// Does not need to thunked since compile() already does so when necessary
-					self.compile(idx, default_expr.clone());
+					self.compile(idx, *default_expr);
 
 					self.emit_constant(Value::FinaliseRequest(true), default_expr);
 
@@ -1767,7 +1750,7 @@ impl Compiler<'_, '_> {
 	/// error trace, and so does `with`: nothing may run while a `with` of this
 	/// frame is on the VM's with-stack.
 	fn compile_forced(&mut self, slot: LocalIdx, expr: ast::Expr) {
-		let mut inner = expr.clone();
+		let mut inner = expr;
 		while let ast::Expr::Paren(ref paren) = inner {
 			inner = paren.expr().unwrap();
 		}
@@ -1821,22 +1804,22 @@ impl Compiler<'_, '_> {
 		while let ast::Expr::Paren(paren) = &function {
 			function = paren.expr().unwrap();
 		}
-		let operator = |syntax: &rnix::SyntaxNode, kinds: &[rnix::SyntaxKind]| {
-			syntax
-				.children_with_tokens()
-				.filter_map(|child| child.into_token())
-				.find(|token| kinds.contains(&token.kind()))
-		};
-		use rnix::SyntaxKind::*;
+		fn operator<'a>(
+			mut tokens: ast::OwnTokens<'a>,
+			kinds: &[SyntaxKind],
+		) -> Option<ast::SyntaxToken<'a>> {
+			tokens.find(|token| kinds.contains(&token.kind()))
+		}
+		use SyntaxKind::*;
 		let token = match &function {
 			_ if !matches!(node.lambda(), Some(ast::Expr::Paren(_))) => None,
 			ast::Expr::Apply(inner) => return self.call_position(inner),
 			ast::Expr::BinOp(op) => operator(
-				op.syntax(),
+				op.own_tokens(),
 				&[TOKEN_SUB, TOKEN_MUL, TOKEN_DIV, TOKEN_LESS, TOKEN_MORE],
 			),
 			ast::Expr::UnaryOp(op) if op.operator() == Some(ast::UnaryOpKind::Negate) => {
-				operator(op.syntax(), &[TOKEN_SUB])
+				operator(op.own_tokens(), &[TOKEN_SUB])
 			}
 			_ => None,
 		};
@@ -1921,7 +1904,7 @@ impl Compiler<'_, '_> {
 	/// several operations related to attribute sets, where
 	/// identifiers are used as string keys.
 	fn emit_literal_ident(&mut self, ident: &ast::Ident) {
-		self.emit_constant(Value::String(ident.clone().into()), ident);
+		self.emit_constant(Value::String(ident.text().into()), ident);
 	}
 
 	/// Patch the jump instruction at the given index, setting its
@@ -2017,13 +2000,11 @@ impl Compiler<'_, '_> {
 	/// CppNix's lexer rejects a string literal with a NUL byte, showing the
 	/// unescaped text of a `"` string or the raw text of an indented string.
 	fn check_str_nul(&mut self, node: &ast::Str) {
-		let multiline = rowan::ast::AstNode::syntax(node)
-			.first_token()
-			.is_some_and(|token| token.text() == "''");
+		let multiline = node.is_multiline();
 		for (index, part) in node.parts().enumerate() {
 			if let ast::InterpolPart::Literal(literal) = part {
-				let mut raw = literal.syntax().text();
-				let mut start = literal.syntax().text_range().start();
+				let mut raw = literal.text();
+				let mut start = literal.text_range().start();
 				// CppNix's `''` token takes the spaces and line feed after it.
 				if multiline && index == 0 {
 					let spaces = raw.len() - raw.trim_start_matches(' ').len();
@@ -2060,17 +2041,15 @@ impl Compiler<'_, '_> {
 /// The parts of a string literal with escapes interpreted. In a `"` string,
 /// CppNix's `unescapeStr` reads an unescaped carriage return, alone or
 /// followed by a line feed, as a line feed; `rnix` keeps it.
-pub(crate) fn normalized_str_parts(node: &ast::Str) -> Vec<ast::InterpolPart<String>> {
+pub(crate) fn normalized_str_parts<'a>(node: &ast::Str<'a>) -> Vec<ast::InterpolPart<'a, String>> {
 	let mut parts = node.normalized_parts();
-	let multiline = rowan::ast::AstNode::syntax(node)
-		.first_token()
-		.is_some_and(|token| token.text() == "''");
+	let multiline = node.is_multiline();
 	if multiline {
 		return parts;
 	}
 	for (part, raw) in parts.iter_mut().zip(node.parts()) {
 		if let (ast::InterpolPart::Literal(value), ast::InterpolPart::Literal(raw)) = (part, raw) {
-			let raw = raw.syntax().text();
+			let raw = raw.text();
 			if raw.contains('\r') {
 				*value = unescape_str(raw);
 			}
@@ -2080,7 +2059,7 @@ pub(crate) fn normalized_str_parts(node: &ast::Str) -> Vec<ast::InterpolPart<Str
 }
 
 /// CppNix's `unescapeStr` for the text of a `"` string.
-fn unescape_str(raw: &str) -> String {
+pub(crate) fn unescape_str(raw: &str) -> String {
 	let mut out = String::with_capacity(raw.len());
 	let mut chars = raw.chars().peekable();
 	while let Some(c) = chars.next() {
@@ -2136,7 +2115,7 @@ fn expr_static_attr_str(node: &ast::Attr) -> Option<SmolStr> {
 }
 
 /// Check whether a path contains any interpolated expressions.
-fn is_interpolated_path(parts: &[InterpolPart<PathContent>]) -> bool {
+fn is_interpolated_path(parts: &[InterpolPart<'_, ast::SyntaxToken<'_>>]) -> bool {
 	parts
 		.iter()
 		.any(|part| matches!(part, ast::InterpolPart::Interpolation(_)))
@@ -2156,17 +2135,6 @@ fn compile_src_builtin(
 ) -> Value {
 	use std::fmt::Write;
 
-	let parsed = rnix::ast::Root::parse(code);
-
-	if !parsed.errors().is_empty() {
-		let mut out = format!("BUG: code for source-builtin '{name}' had parser errors");
-		for error in parsed.errors() {
-			writeln!(out, "{error}").unwrap();
-		}
-
-		panic!("{}", out);
-	}
-
 	let file = source.add_file(
 		if name == "derivation" {
 			"«nix-internal»/derivation-internal.nix".to_owned()
@@ -2178,8 +2146,15 @@ fn compile_src_builtin(
 	let weak = weak.clone();
 
 	Value::Thunk(Thunk::new_suspended_native(Box::new(move || {
+		let Some(tree) = crate::syntax::parse(file.source()) else {
+			let mut out = format!("BUG: code for source-builtin '{name}' had parser errors");
+			for error in crate::syntax::errors(file.source()) {
+				writeln!(out, "{error}").unwrap();
+			}
+			panic!("{}", out);
+		};
 		let result = compile(
-			&parsed.tree().expr().unwrap(),
+			&tree.expr(),
 			None,
 			weak.upgrade().unwrap(),
 			None,
@@ -2324,7 +2299,7 @@ pub fn compile(
 
 	let root_span = c.span_for(expr);
 	let root_slot = c.scope_mut().declare_phantom(root_span, false);
-	c.compile(root_slot, expr.clone());
+	c.compile(root_slot, *expr);
 
 	// The final operation of any top-level Nix program must always be
 	// `OpForce`. A thunk should not be returned to the user in an

@@ -6,21 +6,25 @@ use super::*;
 use ast::Expr;
 
 /// Optimise the given expression where possible.
-pub(super) fn optimise_expr(c: &mut Compiler, slot: LocalIdx, expr: ast::Expr) -> ast::Expr {
+pub(super) fn optimise_expr<'a>(
+	c: &mut Compiler,
+	slot: LocalIdx,
+	expr: ast::Expr<'a>,
+) -> ast::Expr<'a> {
 	match expr {
 		Expr::BinOp(_) => optimise_bin_op(c, slot, expr),
 		_ => expr,
 	}
 }
 
-enum LitBool {
-	Expr(Expr),
-	True(Expr),
-	False(Expr),
+enum LitBool<'a> {
+	Expr(Expr<'a>),
+	True(Expr<'a>),
+	False(Expr<'a>),
 }
 
 /// Is this a literal boolean, or something else?
-fn is_lit_bool(expr: ast::Expr) -> LitBool {
+fn is_lit_bool(expr: ast::Expr<'_>) -> LitBool<'_> {
 	if let ast::Expr::Ident(ident) = &expr {
 		match ident.ident_token().unwrap().text() {
 			"true" => LitBool::True(expr),
@@ -33,7 +37,7 @@ fn is_lit_bool(expr: ast::Expr) -> LitBool {
 }
 
 /// Detect useless binary operations (i.e. useless bool comparisons).
-fn optimise_bin_op(c: &mut Compiler, slot: LocalIdx, expr: ast::Expr) -> ast::Expr {
+fn optimise_bin_op<'a>(c: &mut Compiler, slot: LocalIdx, expr: ast::Expr<'a>) -> ast::Expr<'a> {
 	use ast::BinOpKind;
 
 	// bail out of this check if the user has overridden either `true`

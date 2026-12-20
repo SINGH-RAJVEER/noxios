@@ -31,7 +31,8 @@ pub struct SourceCode(
 	Rc<RefCell<rustc_hash::FxHashMap<codemap::Pos, String>>>,
 );
 
-type SourceCheck = dyn Fn(&rnix::ast::Expr, &codemap::File) -> Result<(), crate::ErrorKind>;
+type SourceCheck =
+	dyn Fn(&crate::syntax::ast::Expr<'_>, &codemap::File) -> Result<(), crate::ErrorKind>;
 
 impl std::fmt::Debug for SourceCode {
 	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -157,7 +158,8 @@ impl SourceCode {
 	/// The callback belongs to this source map, so independent evaluations do not share policy.
 	pub fn with_source_check(
 		mut self,
-		check: impl Fn(&rnix::ast::Expr, &codemap::File) -> Result<(), crate::ErrorKind> + 'static,
+		check: impl Fn(&crate::syntax::ast::Expr<'_>, &codemap::File) -> Result<(), crate::ErrorKind>
+		+ 'static,
 	) -> Self {
 		self.2 = Some(Rc::new(check));
 		self
@@ -165,7 +167,7 @@ impl SourceCode {
 
 	pub(crate) fn check(
 		&self,
-		expr: &rnix::ast::Expr,
+		expr: &crate::syntax::ast::Expr<'_>,
 		file: &codemap::File,
 	) -> crate::EvalResult<()> {
 		if let Some(check) = &self.2 {

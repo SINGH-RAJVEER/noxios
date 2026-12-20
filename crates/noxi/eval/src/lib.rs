@@ -30,6 +30,7 @@ mod pretty_ast;
 mod show_ast;
 mod source;
 mod spans;
+pub mod syntax;
 mod systems;
 mod upvalues;
 mod value;
@@ -550,9 +551,6 @@ pub struct EvaluationResult {
 	/// Warnings that occurred during evaluation. Warnings are not critical, but
 	/// should be addressed either to modernise code or improve performance.
 	pub warnings: Vec<EvalWarning>,
-
-	/// AST node that was parsed from the code (on success only).
-	pub expr: Option<rnix::ast::Expr>,
 }
 
 impl<'co, 'ro, 'env, IO> Evaluation<'co, 'ro, 'env, IO> {
@@ -771,25 +769,17 @@ fn parse_compile_internal(
 	env: Option<&FxHashMap<SmolStr, Value>>,
 	compiler_observer: OptionalCompilerObserver<'_>,
 ) -> Option<Rc<Lambda>> {
-	let parsed = rnix::ast::Root::parse(code);
-	let parse_errors = parsed.errors();
-
-	if !parse_errors.is_empty() {
+	let Some(tree) = syntax::parse(code) else {
 		result.errors.push(Error::new(
-			ErrorKind::ParseErrors(parse_errors.to_vec()),
+			ErrorKind::ParseErrors(syntax::errors(code)),
 			file.span,
 			source,
 		));
 		return None;
-	}
-
-	// At this point we know that the code is free of parse errors and
-	// we can continue to compile it. The expression is persisted in
-	// the result, in case the caller needs it for something.
-	result.expr = parsed.tree().expr();
+	};
 
 	let compiler_result = match compiler::compile(
-		result.expr.as_ref().unwrap(),
+		&tree.expr(),
 		location,
 		globals,
 		env,

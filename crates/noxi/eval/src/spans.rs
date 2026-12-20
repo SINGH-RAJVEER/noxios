@@ -2,8 +2,8 @@
 //! error reporting.
 
 use codemap::{File, Span};
-use rnix::ast;
-use rowan::ast::AstNode;
+
+use crate::syntax::ast;
 
 /// Trait implemented by all types from which we can retrieve a span.
 pub trait ToSpan {
@@ -23,13 +23,13 @@ impl ToSpan for rnix::TextRange {
 	}
 }
 
-impl ToSpan for rnix::SyntaxToken {
+impl ToSpan for ast::SyntaxToken<'_> {
 	fn span_for(&self, file: &File) -> Span {
 		self.text_range().span_for(file)
 	}
 }
 
-impl ToSpan for rnix::SyntaxNode {
+impl<'a, T: ast::AstNode<'a>> ToSpan for T {
 	fn span_for(&self, file: &File) -> Span {
 		self.text_range().span_for(file)
 	}
@@ -61,49 +61,3 @@ where
 		}
 	}
 }
-
-/// Generates a `ToSpan` implementation for a type implementing
-/// `rowan::AstNode`. This is impossible to do as a blanket
-/// implementation because `rustc` forbids these implementations for
-/// traits from third-party crates due to a belief that semantic
-/// versioning truly could work (it doesn't).
-macro_rules! expr_to_span {
-	( $type:path ) => {
-		impl ToSpan for $type {
-			fn span_for(&self, file: &File) -> Span {
-				self.syntax().span_for(file)
-			}
-		}
-	};
-}
-
-expr_to_span!(ast::Expr);
-expr_to_span!(ast::Apply);
-expr_to_span!(ast::Assert);
-expr_to_span!(ast::Attr);
-expr_to_span!(ast::AttrSet);
-expr_to_span!(ast::Attrpath);
-expr_to_span!(ast::AttrpathValue);
-expr_to_span!(ast::BinOp);
-expr_to_span!(ast::HasAttr);
-expr_to_span!(ast::Ident);
-expr_to_span!(ast::IdentParam);
-expr_to_span!(ast::IfElse);
-expr_to_span!(ast::Inherit);
-expr_to_span!(ast::Interpol);
-expr_to_span!(ast::Lambda);
-expr_to_span!(ast::LegacyLet);
-expr_to_span!(ast::LetIn);
-expr_to_span!(ast::List);
-expr_to_span!(ast::Literal);
-expr_to_span!(ast::PatBind);
-expr_to_span!(ast::PathAbs);
-expr_to_span!(ast::PathRel);
-expr_to_span!(ast::PathHome);
-expr_to_span!(ast::PathSearch);
-expr_to_span!(ast::Pattern);
-expr_to_span!(ast::Select);
-expr_to_span!(ast::Str);
-expr_to_span!(ast::UnaryOp);
-expr_to_span!(ast::With);
-expr_to_span!(ast::CurPos);

@@ -4,10 +4,8 @@ use std::collections::BTreeMap;
 use std::fmt::Write;
 use std::path::{Path, PathBuf};
 
-use rnix::ast::{self, AstToken, HasEntry, InterpolPart, PathContent};
-use rowan::ast::AstNode;
-
 use crate::compiler::normalized_str_parts;
+use crate::syntax::ast::{self, HasEntry, InterpolPart};
 
 fn string(value: &str) -> String {
 	let mut out = String::from("\"");
@@ -358,7 +356,7 @@ impl Printer<'_> {
 		Name::Dynamic(self.str(s))
 	}
 
-	fn bindings(&self, entries: &impl HasEntry) -> Bindings {
+	fn bindings<'a>(&self, entries: &impl HasEntry<'a>) -> Bindings {
 		let mut out = Bindings::default();
 		for entry in entries.entries() {
 			match entry {
@@ -390,10 +388,7 @@ impl Printer<'_> {
 	}
 
 	fn is_indented(s: &ast::Str) -> bool {
-		s.syntax().children_with_tokens().any(|child| {
-			matches!(child, rowan::NodeOrToken::Token(t)
-				if t.kind() == rnix::SyntaxKind::TOKEN_STRING_START && t.text() == "''")
-		})
+		s.is_multiline()
 	}
 
 	/// Whether `expr` is an `ExprString` once parsed.
@@ -420,22 +415,19 @@ impl Printer<'_> {
 				raw.clear();
 			}
 		};
-		for child in s.syntax().children_with_tokens() {
+		for child in s.parts() {
 			match child {
-				rowan::NodeOrToken::Token(t)
-					if t.kind() == rnix::SyntaxKind::TOKEN_STRING_CONTENT =>
-				{
+				InterpolPart::Literal(t) => {
 					raw.push_str(t.text());
 				}
-				rowan::NodeOrToken::Node(n) => {
+				InterpolPart::Interpolation(i) => {
 					flush(&mut raw, &mut es);
-					let expr = ast::Interpol::cast(n).and_then(|i| i.expr()).unwrap();
+					let expr = i.expr().unwrap();
 					es.push(IndPart::Code {
-						text: self.expr(expr.clone()).show(),
+						text: self.expr(expr).show(),
 						is_string: self.is_string(&expr),
 					});
 				}
-				rowan::NodeOrToken::Token(_) => {}
 			}
 		}
 		flush(&mut raw, &mut es);
@@ -499,7 +491,7 @@ impl Printer<'_> {
 		)
 	}
 
-	fn path(&self, parts: Vec<InterpolPart<PathContent>>, home: bool) -> String {
+	fn path(&self, parts: Vec<InterpolPart<'_, ast::SyntaxToken<'_>>>, home: bool) -> String {
 		let interpolated = parts
 			.iter()
 			.any(|p| matches!(p, InterpolPart::Interpolation(_)));
@@ -507,7 +499,7 @@ impl Printer<'_> {
 		for (index, part) in parts.into_iter().enumerate() {
 			shown.push(match part {
 				InterpolPart::Literal(part) if index == 0 => {
-					let literal = part.syntax().text().to_string();
+					let literal = part.text().to_string();
 					let path = if home {
 						PathBuf::from(std::env::var_os("HOME").unwrap_or_default())
 							.join(literal.trim_start_matches("~/"))
@@ -522,7 +514,7 @@ impl Printer<'_> {
 					}
 					path
 				}
-				InterpolPart::Literal(part) => string(&part.syntax().text().to_string()),
+				InterpolPart::Literal(part) => string(part.text()),
 				InterpolPart::Interpolation(i) => self.expr(i.expr().unwrap()).show(),
 			});
 		}
@@ -537,11 +529,10 @@ impl Printer<'_> {
 		let show = |expr| self.expr(expr).show();
 		let text = match expr {
 			ast::Expr::Paren(p) => return self.expr(p.expr().unwrap()),
-			ast::Expr::Root(r) => return self.expr(r.expr().unwrap()),
 			ast::Expr::Ident(i) => identifier(&i.to_string()),
 			ast::Expr::CurPos(_) => "__curPos".to_owned(),
 			ast::Expr::Literal(l) => match l.kind() {
-				ast::LiteralKind::Integer(i) => i.value().unwrap().to_string(),
+				ast::LiteralKind::Integer(i) => i.value::<i64>().unwrap().to_string(),
 				ast::LiteralKind::Float(f) => {
 					let mut out = String::new();
 					write!(out, "{}", crate::Value::Float(f.value().unwrap())).unwrap();
@@ -552,7 +543,7 @@ impl Printer<'_> {
 					}
 					out
 				}
-				ast::LiteralKind::Uri(u) => string(u.syntax().text()),
+				ast::LiteralKind::Uri(u) => string(u.text()),
 			},
 			ast::Expr::Str(s) => self.str(&s),
 			ast::Expr::PathAbs(p) => self.path(p.parts(), false),
@@ -564,7 +555,6 @@ impl Printer<'_> {
 					.call(Expr::Text(string(
 						p.content()
 							.unwrap()
-							.syntax()
 							.text()
 							.trim_start_matches('<')
 							.trim_end_matches('>'),
@@ -710,7 +700,6 @@ impl Printer<'_> {
 					),
 				}
 			}
-			ast::Expr::Error(_) => unreachable!("only print validated expressions"),
 		};
 		Expr::Text(text)
 	}
@@ -718,8 +707,15 @@ impl Printer<'_> {
 
 /// Print a successfully compiled expression as CppNix's `--parse` does.
 /// `base` is the absolute source directory, or the working directory for stdin.
-pub fn show_expr(expr: &ast::Expr, base: &Path) -> String {
-	Printer { base }.expr(expr.clone()).show()
+pub(crate) fn show(expr: &ast::Expr, base: &Path) -> String {
+	Printer { base }.expr(*expr).show()
+}
+
+/// [`show`] for source text that compiled, which `--parse` prints.
+pub fn show_expr(code: &str, base: &Path) -> String {
+	let code = crate::line_endings::normalize(code);
+	let tree = crate::syntax::parse(&code).expect("the expression compiled");
+	show(&tree.expr(), base)
 }
 
 /// Print the path in an attribute-selection trace.

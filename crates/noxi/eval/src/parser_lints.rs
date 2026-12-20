@@ -3,11 +3,9 @@
 
 use std::fmt::Write;
 
-use rnix::{
-	SyntaxKind::*,
-	ast::{self, AstToken, InterpolPart},
-};
-use rowan::ast::AstNode;
+use rnix::SyntaxKind::*;
+
+use crate::syntax::ast::{self, AstNode, InterpolPart};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Severity {
@@ -81,14 +79,10 @@ impl Settings {
 	/// Check text without compiling or evaluating it. Malformed syntax is left to the parser.
 	pub fn check_text(&self, code: &str) -> Vec<Diagnostic> {
 		let code = crate::line_endings::normalize(code);
-		let parsed = ast::Root::parse(&code);
-		if !parsed.errors().is_empty() {
-			return Vec::new();
+		match crate::syntax::parse(&code) {
+			Some(tree) => self.check(&tree.expr()),
+			None => Vec::new(),
 		}
-		parsed
-			.tree()
-			.expr()
-			.map_or_else(Vec::new, |expr| self.check(&expr))
 	}
 
 	pub fn check(&self, expr: &ast::Expr) -> Vec<Diagnostic> {
@@ -100,23 +94,23 @@ impl Settings {
 			return Vec::new();
 		}
 		let mut out = Vec::new();
-		for node in expr.syntax().descendants() {
+		for node in expr.descendants() {
 			let offset = || u32::from(node.text_range().start()) as usize;
 			let diagnostic = match node.kind() {
 				NODE_PATH_ABS if self.absolute_paths != Severity::Ignore => {
-					let path = ast::PathAbs::cast(node.clone()).unwrap();
+					let path = node.cast::<ast::PathAbs>().unwrap();
 					self.path(path.parts(), self.absolute_paths, "absolute", offset())
 				}
 				NODE_PATH_HOME if self.absolute_paths != Severity::Ignore => {
-					let path = ast::PathHome::cast(node.clone()).unwrap();
+					let path = node.cast::<ast::PathHome>().unwrap();
 					self.path(path.parts(), self.absolute_paths, "home", offset())
 				}
 				NODE_PATH_REL if self.short_paths != Severity::Ignore => {
-					let path = ast::PathRel::cast(node.clone()).unwrap();
+					let path = node.cast::<ast::PathRel>().unwrap();
 					self.path(path.parts(), self.short_paths, "relative", offset())
 				}
 				NODE_LITERAL if self.urls != Severity::Ignore => {
-					match ast::Literal::cast(node.clone()).unwrap().kind() {
+					match node.cast::<ast::Literal>().unwrap().kind() {
 						ast::LiteralKind::Uri(uri) => Some(Diagnostic {
 							severity: self.urls,
 							message: format!(
@@ -126,7 +120,7 @@ impl Settings {
 								} else {
 									"discouraged"
 								},
-								uri.syntax().text()
+								uri.text()
 							),
 							offset: offset(),
 							excerpt: true,
@@ -135,22 +129,22 @@ impl Settings {
 					}
 				}
 				NODE_APPLY => {
-					let apply = ast::Apply::cast(node.clone()).unwrap();
-					if !matches!(apply.argument(), Some(ast::Expr::Ident(ref ident)) if is_or_ident(&ident.syntax().green()))
+					let apply = node.cast::<ast::Apply>().unwrap();
+					if !matches!(apply.argument(), Some(ast::Expr::Ident(ident)) if ident.text() == "or")
 					{
 						continue;
 					}
 					let consumed = node.parent().is_some_and(|parent| {
-						if ast::List::can_cast(parent.kind()) {
+						if parent.kind() == NODE_LIST {
 							return true;
 						}
-						if let Some(outer) = ast::Apply::cast(parent.clone()) {
-							return outer.argument().is_some_and(|arg| arg.syntax() == &node);
+						if let Some(outer) = parent.cast::<ast::Apply>() {
+							return outer.argument().is_some_and(|arg| arg.id() == node.id());
 						}
-						if let Some(select) = ast::Select::cast(parent) {
+						if let Some(select) = parent.cast::<ast::Select>() {
 							return select
 								.default_expr()
-								.is_some_and(|arg| arg.syntax() == &node);
+								.is_some_and(|arg| arg.id() == node.id());
 						}
 						false
 					});
@@ -173,7 +167,7 @@ impl Settings {
 
 	fn path(
 		&self,
-		parts: Vec<InterpolPart<ast::PathContent>>,
+		parts: Vec<InterpolPart<'_, ast::SyntaxToken<'_>>>,
 		severity: Severity,
 		kind: &str,
 		offset: usize,
@@ -184,7 +178,7 @@ impl Settings {
 		let Some(InterpolPart::Literal(first)) = parts.first() else {
 			return None;
 		};
-		let literal = first.syntax().text();
+		let literal = first.text();
 		let message = if kind == "relative" {
 			if literal.starts_with('.') {
 				return None;
@@ -206,35 +200,7 @@ impl Settings {
 	}
 }
 
-fn is_or_ident(node: &rowan::GreenNodeData) -> bool {
-	if u32::from(node.text_len()) != 2 {
-		return false;
-	}
-	let mut children = node.children();
-	if let Some(rowan::NodeOrToken::Token(token)) = children.next()
-		&& children.next().is_none()
-	{
-		return token.text() == "or";
-	}
-	false
-}
-
 fn has_or_ident(expr: &ast::Expr) -> bool {
-	let root = expr.syntax().green();
-	let mut stack = vec![root.children()];
-	while let Some(children) = stack.last_mut() {
-		match children.next() {
-			Some(rowan::NodeOrToken::Node(node)) => {
-				if node.kind().0 == NODE_IDENT as u16 && is_or_ident(node) {
-					return true;
-				}
-				stack.push(node.children());
-			}
-			Some(rowan::NodeOrToken::Token(_)) => {}
-			None => {
-				stack.pop();
-			}
-		}
-	}
-	false
+	expr.descendants()
+		.any(|node| node.kind() == NODE_IDENT && node.text() == "or")
 }

@@ -1,5 +1,55 @@
 # Performance architecture and optimization plan
 
+## A compact syntax tree, 2026-12-21
+
+The evaluator no longer lowers from rnix's rowan tree. [`syntax`](../crates/noxi/eval/src/syntax/mod.rs) parses into three flat arrays: the tokens without trivia, the nodes with their first and last token, and one list of child node ids. Its parser is a port of rnix 0.14.0's grammar over `rnix::tokenize`, and it rejects every source in which rnix reports an error. rnix then reparses that source only to produce the error messages. The compiler, `--parse` and the parser lints walk [`syntax::ast`](../crates/noxi/eval/src/syntax/ast.rs), typed `Copy` views that use rnix's names. Walking rowan's tree allocated a cursor on every step, and that cost appeared in the profiles under lowering, not parsing.
+
+The new tree has to stay identical to rnix's, so debug builds compare the kind and range of every node in each parse with rnix's tree, and check that rnix also rejects each source the parser rejects. The ignored test `syntax::tests::corpus_matches_rnix` runs the same comparison over a list of files named by `NOXI_SYNTAX_CORPUS`:
+
+- All 44,765 `.nix` files in the locked Nixpkgs match.
+- Of the repository's 1,811 files, 1,740 match and the other 71 are rejected by both parsers.
+
+On that Nixpkgs corpus, `syntax::bench::corpus_parse_speed` in a release build parses 142 MB/s, against rnix's 44 MB/s. rnix's tokenizer is now about 70% of the new parser's time.
+
+Single `eval-profile.py --mode stat` runs of PGO builds with passing oracles. The baseline is the build of `stswvrvw`, the "Strict operands in the frame" column of the lowering table below:
+
+| Workload | Baseline | Compact tree | Change |
+| --- | --- | --- | --- |
+| EVAL-08 instructions | 89.17 G | 80.84 G | -9.3% |
+| EVAL-08 cycles | 48.65 G | 44.78 G | -8.0% |
+| EVAL-PKG-PATHS instructions | 5.12 G | 4.26 G | -16.8% |
+| EVAL-PKG-PATHS cycles | 2.64 G | 2.26 G | -14.4% |
+
+A five-pair run against CppNix 2.35.2 (`benchmarks/run.py --samples 5`) passed its host check. Five pairs are exploratory:
+
+| Workload | CppNix | Noxi | CppNix / Noxi time [95% CI] | CppNix / Noxi peak RSS [95% CI] |
+| --- | --- | --- | --- | --- |
+| EVAL-07 | 0.296 s · 163 MiB | 0.555 s · 198 MiB | 0.543 [0.516, 0.571] | 0.810 [0.787, 0.829] |
+| EVAL-08 | 3.313 s · 986 MiB | 9.242 s · 1,674 MiB | 0.358 [0.351, 0.365] | 0.585 [0.579, 0.591] |
+
+The 2026-12-14 run gave 0.426 and 0.317. That run predates both this change and the two lowering changes, and its host check failed. Peak RSS did not move (1,680 MiB then, 1,674 MiB now on EVAL-08).
+
+The build matched all 10,210 generated language cases, the 582 evaluator tests and the upstream language fixtures. The next parser step is a byte-level tokenizer to replace `rnix::tokenize`. It must produce the same token stream as rnix, and that can be checked the same way.
+
+## Where captures come from, and what is left to win, 2026-12-15
+
+An `eval-diagnostics` build of `stswvrvw`, with temporary counters in `populate_upvalues`, classified every capture on both workloads. The counters are kept as a patch, `target/perf-r4/capture-source-counters.patch`, outside the source tree.
+
+| | EVAL-08 | EVAL-PKG-PATHS |
+| --- | ---: | ---: |
+| Capture arrays built | 21.3 M | 0.64 M |
+| Values copied from the parent's captures | 51.3 M (79%) | 1.39 M (76%) |
+| Values copied from the stack | 13.3 M (20%) | 0.39 M (22%) |
+| Deferred recursive captures | 0.46 M | 0.04 M |
+| Arrays taking only parent captures, unchanged in index | 6.4 M (30%) | 0.14 M (22%) |
+| Arrays taking another subset of parent captures | 4.4 M (21%) | 0.16 M (25%) |
+| Arrays mixing stack and parent captures | 6.0 M (28%) | 0.13 M (21%) |
+| Mean size of a parent-only array / of its parent's | 2.5 / 10.2 | 3.0 / 21.4 |
+
+Most copies pass a value through from the enclosing frame's captures, but a child rarely takes all of them. 95% of stack captures are made in function bodies, 60% of them of the argument. Holding the parent's array instead of copying would therefore keep four to seven times more values alive than the child uses, and peak RSS is set by what stays alive. Sharing whole and prefix arrays removes at most the 27 million copies made for parent-only arrays, about 40% of capture work, a few percent of time. The data does not support moving `let` and function scopes into heap environments as the next step, nor the earlier estimate that environment sharing would save 200 to 250 MB.
+
+Categorised by the leaf function of each sample, the frame-pointer profile of EVAL-08 taken before PGO divides as follows. `execute_bytecode` with the code inlined into it takes 22.9%, spread over many lines with no line above 4%. Frame transitions (`begin_force`, `finish_force`, `closure_frame`, `take_direct_frame`, `run_lambda`) take 10.1%. Parsing takes 9.2% and lowering 2.3%; inclusive of their allocations, imports take 17.0%. Allocation and freeing take 8.9%, captures 6.9%, `Value` clones 6.6% and drops 5.3%. Generator resumption takes 5.3% and attribute sets 4.8%. No single cost explains the factor of 2.2 by which Noxi's instruction count exceeds CppNix's: the bytecode loop, its frame stack, reference counting and the rnix parser each cost a share of the same size. Reaching CppNix's instruction count would take changes of the size of the execution model itself, such as entering thunks by native recursion instead of through the frame stack, or a parser that builds the lowered form without a lossless syntax tree.
+
 ## Lowering costs after PGO, 2026-12-15
 
 Two lowering changes, each measured on a PGO build with one `eval-profile.py --mode stat` run and passing oracles. The baseline is the PGO build after the rebase onto `f7274181`. Cycle counts vary by about 1% between runs; instruction counts are stable.

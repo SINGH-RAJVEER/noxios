@@ -6,15 +6,14 @@
 
 use std::iter::Peekable;
 
-use rnix::ast::HasEntry;
-use rowan::ast::AstChildren;
+use crate::syntax::ast::HasEntry;
 use rustc_hash::FxHashSet;
 
 use crate::spans::{EntireFile, OrEntireFile};
 
 use super::{scope::ScopeGuard, *};
 
-type PeekableAttrs = Peekable<AstChildren<ast::Attr>>;
+type PeekableAttrs<'a> = Peekable<ast::AstChildren<'a, ast::Attr<'a>>>;
 
 /// The attribute through which a recursive set overrides its own values.
 const OVERRIDES: &str = "__overrides";
@@ -41,7 +40,7 @@ impl BindingsKind {
 // Internal representation of an attribute set used for merging sets, or
 // inserting nested keys.
 #[derive(Clone)]
-struct AttributeSet {
+struct AttributeSet<'a> {
 	/// Original span at which this set was first encountered.
 	span: Span,
 
@@ -49,28 +48,28 @@ struct AttributeSet {
 	kind: BindingsKind,
 
 	/// All inherited entries
-	inherits: Vec<ast::Inherit>,
+	inherits: Vec<ast::Inherit<'a>>,
 
 	/// All internal entries
-	entries: Vec<AttributeEntry>,
+	entries: Vec<AttributeEntry<'a>>,
 }
 
 #[derive(Clone)]
-struct AttributeEntry {
+struct AttributeEntry<'a> {
 	span: Span,
 	lowered_from: Option<Span>,
-	remaining_path: PeekableAttrs,
-	expr: ast::Expr,
+	remaining_path: PeekableAttrs<'a>,
+	expr: ast::Expr<'a>,
 }
 
-impl ToSpan for AttributeSet {
+impl ToSpan for AttributeSet<'_> {
 	fn span_for(&self, _: &codemap::File) -> Span {
 		self.span
 	}
 }
 
-impl AttributeSet {
-	fn from_ast(c: &Compiler, node: &ast::AttrSet) -> Self {
+impl<'a> AttributeSet<'a> {
+	fn from_ast(c: &Compiler, node: &ast::AttrSet<'a>) -> Self {
 		AttributeSet {
 			span: c.span_for(node),
 
@@ -99,9 +98,9 @@ impl AttributeSet {
 
 // Data structures to track the bindings observed in the second pass, and
 // forward the information needed to compile their value.
-enum Binding {
+enum Binding<'a> {
 	InheritFrom {
-		namespace: ast::Expr,
+		namespace: ast::Expr<'a>,
 		name: SmolStr,
 		span: Span,
 		/// Index into [`TrackedBindings::namespaces`] when the namespace
@@ -110,16 +109,16 @@ enum Binding {
 	},
 
 	Plain {
-		expr: ast::Expr,
+		expr: ast::Expr<'a>,
 	},
 
-	Set(AttributeSet),
+	Set(AttributeSet<'a>),
 }
 
-impl Binding {
+impl<'a> Binding<'a> {
 	/// Merge the provided value into the current binding, or emit an
 	/// error if this turns out to be impossible.
-	fn merge(&mut self, c: &mut Compiler, mut entry: AttributeEntry) {
+	fn merge(&mut self, c: &mut Compiler, mut entry: AttributeEntry<'a>) {
 		match self {
 			Binding::InheritFrom { name, span, .. } => {
 				c.emit_error(span, ErrorKind::UnmergeableInherit { name: name.clone() })
@@ -208,7 +207,7 @@ impl Binding {
 	}
 }
 
-enum KeySlot {
+enum KeySlot<'a> {
 	/// There is no key slot (`let`-expressions do not emit their key).
 	None { name: SmolStr },
 
@@ -217,16 +216,16 @@ enum KeySlot {
 
 	/// The key is dynamic, i.e. only known at runtime, and must be compiled
 	/// into its slot.
-	Dynamic { slot: LocalIdx, attr: ast::Attr },
+	Dynamic { slot: LocalIdx, attr: ast::Attr<'a> },
 }
 
-struct TrackedBinding {
-	key_slot: KeySlot,
+struct TrackedBinding<'a> {
+	key_slot: KeySlot<'a>,
 	value_slot: LocalIdx,
-	binding: Binding,
+	binding: Binding<'a>,
 }
 
-impl TrackedBinding {
+impl TrackedBinding<'_> {
 	/// Does this binding match the given key?
 	///
 	/// Used to determine which binding to merge another one into.
@@ -239,16 +238,16 @@ impl TrackedBinding {
 	}
 }
 
-struct TrackedBindings {
-	bindings: Vec<TrackedBinding>,
+struct TrackedBindings<'a> {
+	bindings: Vec<TrackedBinding<'a>>,
 
 	/// Namespaces of `inherit (e) a b ...` with several names. As in
 	/// CppNix, each is evaluated once, through a phantom local bound after
 	/// all other values; its slot is recorded once declared.
-	namespaces: Vec<(ast::Expr, Option<LocalIdx>)>,
+	namespaces: Vec<(ast::Expr<'a>, Option<LocalIdx>)>,
 }
 
-impl TrackedBindings {
+impl<'a> TrackedBindings<'a> {
 	fn new() -> Self {
 		TrackedBindings {
 			bindings: vec![],
@@ -265,9 +264,9 @@ impl TrackedBindings {
 	fn try_merge(
 		&mut self,
 		c: &mut Compiler,
-		name: &ast::Attr,
-		mut entry: AttributeEntry,
-	) -> Result<(), AttributeEntry> {
+		name: &ast::Attr<'a>,
+		mut entry: AttributeEntry<'a>,
+	) -> Result<(), AttributeEntry<'a>> {
 		// If the path has no more entries, and if the entry is not an
 		// attribute set literal, the entry can not be merged.
 		if entry.remaining_path.peek().is_none() && !matches!(&entry.expr, ast::Expr::AttrSet(_)) {
@@ -312,7 +311,7 @@ impl TrackedBindings {
 	}
 
 	/// Add a completely new binding to the tracked bindings.
-	fn track_new(&mut self, key_slot: KeySlot, value_slot: LocalIdx, binding: Binding) {
+	fn track_new(&mut self, key_slot: KeySlot<'a>, value_slot: LocalIdx, binding: Binding<'a>) {
 		self.bindings.push(TrackedBinding {
 			key_slot,
 			value_slot,
@@ -323,24 +322,29 @@ impl TrackedBindings {
 
 /// Wrapper around the `ast::HasEntry` trait as that trait can not be
 /// implemented for custom types.
-trait HasEntryProxy {
-	fn inherits(&self) -> Box<dyn Iterator<Item = ast::Inherit>>;
+trait HasEntryProxy<'t> {
+	fn inherits(&self) -> Box<dyn Iterator<Item = ast::Inherit<'t>> + 't>;
 
-	fn attributes<'a>(
+	fn attributes<'f>(
 		&self,
-		file: &'a codemap::File,
-	) -> Box<dyn Iterator<Item = AttributeEntry> + 'a>;
+		file: &'f codemap::File,
+	) -> Box<dyn Iterator<Item = AttributeEntry<'t>> + 'f>
+	where
+		't: 'f;
 }
 
-impl<N: HasEntry> HasEntryProxy for N {
-	fn inherits(&self) -> Box<dyn Iterator<Item = ast::Inherit>> {
+impl<'t, N: HasEntry<'t>> HasEntryProxy<'t> for N {
+	fn inherits(&self) -> Box<dyn Iterator<Item = ast::Inherit<'t>> + 't> {
 		Box::new(ast::HasEntry::inherits(self))
 	}
 
-	fn attributes<'a>(
+	fn attributes<'f>(
 		&self,
-		file: &'a codemap::File,
-	) -> Box<dyn Iterator<Item = AttributeEntry> + 'a> {
+		file: &'f codemap::File,
+	) -> Box<dyn Iterator<Item = AttributeEntry<'t>> + 'f>
+	where
+		't: 'f,
+	{
 		Box::new(
 			ast::HasEntry::attrpath_values(self).map(move |entry| AttributeEntry {
 				span: entry.span_for(file),
@@ -352,15 +356,18 @@ impl<N: HasEntry> HasEntryProxy for N {
 	}
 }
 
-impl HasEntryProxy for AttributeSet {
-	fn inherits(&self) -> Box<dyn Iterator<Item = ast::Inherit>> {
+impl<'t> HasEntryProxy<'t> for AttributeSet<'t> {
+	fn inherits(&self) -> Box<dyn Iterator<Item = ast::Inherit<'t>> + 't> {
 		Box::new(self.inherits.clone().into_iter())
 	}
 
-	fn attributes<'a>(
+	fn attributes<'f>(
 		&self,
-		_: &'a codemap::File,
-	) -> Box<dyn Iterator<Item = AttributeEntry> + 'a> {
+		_: &'f codemap::File,
+	) -> Box<dyn Iterator<Item = AttributeEntry<'t>> + 'f>
+	where
+		't: 'f,
+	{
 		Box::new(self.entries.clone().into_iter())
 	}
 }
@@ -369,23 +376,23 @@ impl HasEntryProxy for AttributeSet {
 impl Compiler<'_, '_> {
 	/// Compile all inherits of a node with entries that do *not* have a
 	/// namespace to inherit from, and return the remaining ones that do.
-	fn compile_plain_inherits<N>(
+	fn compile_plain_inherits<'t, N>(
 		&mut self,
 		slot: LocalIdx,
 		kind: BindingsKind,
 		count: &mut usize,
 		declared: &mut FxHashSet<SmolStr>,
 		node: &N,
-	) -> Vec<(ast::Expr, SmolStr, Span)>
+	) -> Vec<(ast::Expr<'t>, SmolStr, Span)>
 	where
-		N: ToSpan + HasEntryProxy,
+		N: ToSpan + HasEntryProxy<'t>,
 	{
 		// Pass over all inherits, resolving only those without namespaces.
 		// Since they always resolve in a higher scope, we can just compile and
 		// declare them immediately.
 		//
 		// Inherits with namespaces are returned to the caller.
-		let mut inherit_froms: Vec<(ast::Expr, SmolStr, Span)> = vec![];
+		let mut inherit_froms: Vec<(ast::Expr<'t>, SmolStr, Span)> = vec![];
 
 		for inherit in node.inherits() {
 			if inherit.attrs().peekable().peek().is_none() {
@@ -492,24 +499,19 @@ impl Compiler<'_, '_> {
 	/// This only ensures that the locals stack is aware of the inherits, it
 	/// does not yet emit bytecode that places them on the stack. This is up to
 	/// the owner of the `bindings` vector, which this function will populate.
-	fn declare_namespaced_inherits(
+	fn declare_namespaced_inherits<'t>(
 		&mut self,
 		kind: BindingsKind,
-		inherit_froms: Vec<(ast::Expr, SmolStr, Span)>,
-		bindings: &mut TrackedBindings,
+		inherit_froms: Vec<(ast::Expr<'t>, SmolStr, Span)>,
+		bindings: &mut TrackedBindings<'t>,
 	) {
 		for (from, name, span) in inherit_froms {
-			let node = rowan::ast::AstNode::syntax(&from).clone();
-			let names = inherit_froms_count(&node);
+			let names = inherit_froms_count(&from);
 			let shared = (names > 1).then(|| {
-				match bindings
-					.namespaces
-					.iter()
-					.position(|(e, _)| *rowan::ast::AstNode::syntax(e) == node)
-				{
+				match bindings.namespaces.iter().position(|(e, _)| *e == from) {
 					Some(idx) => idx,
 					None => {
-						bindings.namespaces.push((from.clone(), None));
+						bindings.namespaces.push((from, None));
 						bindings.namespaces.len() - 1
 					}
 				}
@@ -558,7 +560,7 @@ impl Compiler<'_, '_> {
 	/// them above every value.
 	fn declare_shared_namespaces(&mut self, bindings: &mut TrackedBindings) {
 		for idx in 0..bindings.namespaces.len() {
-			let expr = bindings.namespaces[idx].0.clone();
+			let expr = bindings.namespaces[idx].0;
 			let span = self.span_for(&expr);
 			let slot = self.scope_mut().declare_phantom(span, false);
 			bindings.namespaces[idx].1 = Some(slot);
@@ -588,21 +590,21 @@ impl Compiler<'_, '_> {
 				self.push_op(Op::GetUpvalue, namespace);
 				self.push_uvarint(upvalue.0 as u64);
 			}
-			None => self.compile(slot, namespace.clone()),
+			None => self.compile(slot, *namespace),
 		}
 	}
 
 	/// Declare all regular bindings (i.e. `key = value;`) in a bindings scope,
 	/// but do not yet compile their values.
-	fn declare_bindings<N>(
+	fn declare_bindings<'t, N>(
 		&mut self,
 		kind: BindingsKind,
 		count: &mut usize,
-		bindings: &mut TrackedBindings,
+		bindings: &mut TrackedBindings<'t>,
 		declared: &mut FxHashSet<SmolStr>,
 		node: &N,
 	) where
-		N: ToSpan + HasEntryProxy,
+		N: ToSpan + HasEntryProxy<'t>,
 	{
 		for mut entry in node.attributes(self.file) {
 			let key = entry.remaining_path.next().unwrap();
@@ -849,9 +851,14 @@ impl Compiler<'_, '_> {
 		}
 	}
 
-	fn compile_bindings<N>(&mut self, slot: LocalIdx, kind: BindingsKind, node: &N) -> ScopeGuard
+	fn compile_bindings<'t, N>(
+		&mut self,
+		slot: LocalIdx,
+		kind: BindingsKind,
+		node: &N,
+	) -> ScopeGuard
 	where
-		N: ToSpan + HasEntryProxy,
+		N: ToSpan + HasEntryProxy<'t>,
 	{
 		let mut count = 0;
 		let scope_guard = self.scope_mut().begin_scope("compile_bindings");
@@ -1073,12 +1080,11 @@ impl Compiler<'_, '_> {
 
 /// The number of names an `inherit (e) ...` clause with namespace `node`
 /// inherits.
-fn inherit_froms_count(node: &rnix::SyntaxNode) -> usize {
-	use rowan::ast::AstNode;
+fn inherit_froms_count(node: &ast::Expr) -> usize {
 	// The namespace expression is inside the `(e)` node of the clause.
 	node.parent()
 		.and_then(|from| from.parent())
-		.and_then(ast::Inherit::cast)
+		.and_then(|inherit| inherit.cast::<ast::Inherit>())
 		.map_or(1, |inherit| inherit.attrs().count())
 }
 
@@ -1112,14 +1118,14 @@ pub(super) fn check_duplicates(
 		}
 	}
 	fn entries(
-		syntax: &rnix::SyntaxNode,
+		syntax: ast::AnyNode<'_>,
 		tree: &mut Node,
 		prefix: Option<&Prefix<'_>>,
-		visited: &mut FxHashSet<rnix::TextSize>,
+		visited: &mut FxHashSet<u32>,
 		file: &codemap::File,
 		source: &SourceCode,
 	) -> EvalResult<()> {
-		for child in syntax.children() {
+		for child in syntax.child_nodes() {
 			let mut binding = |mut attrs: &mut dyn Iterator<Item = ast::Attr>,
 			                   value: Option<ast::Expr>| {
 				let Some(first_attr) = attrs.next() else {
@@ -1160,23 +1166,23 @@ pub(super) fn check_duplicates(
 					));
 				}
 				if let Some(ast::Expr::AttrSet(set)) = value {
-					visited.insert(set.syntax().text_range().start());
+					visited.insert(set.id());
 					let next_prefix = (!node.children.is_empty()
 						&& (prefix.is_some() || !first_name.is_empty() || !rest.is_empty()))
 					.then_some(&full);
-					entries(set.syntax(), node, next_prefix, visited, file, source)?;
+					entries(set.any(), node, next_prefix, visited, file, source)?;
 				} else {
 					node.defined = Some(pos);
 				}
 				Ok(())
 			};
 			match child.kind() {
-				rnix::SyntaxKind::NODE_ATTRPATH_VALUE => {
-					let entry = ast::AttrpathValue::cast(child).unwrap();
+				SyntaxKind::NODE_ATTRPATH_VALUE => {
+					let entry = child.cast::<ast::AttrpathValue>().unwrap();
 					binding(&mut entry.attrpath().unwrap().attrs(), entry.value())?;
 				}
-				rnix::SyntaxKind::NODE_INHERIT => {
-					for attr in ast::Inherit::cast(child).unwrap().attrs() {
+				SyntaxKind::NODE_INHERIT => {
+					for attr in child.cast::<ast::Inherit>().unwrap().attrs() {
 						binding(&mut std::iter::once(attr), None)?;
 					}
 				}
@@ -1186,14 +1192,14 @@ pub(super) fn check_duplicates(
 		Ok(())
 	}
 	let mut visited = FxHashSet::default();
-	for syntax in expr.syntax().descendants() {
+	for syntax in expr.descendants() {
 		if matches!(
 			syntax.kind(),
-			rnix::SyntaxKind::NODE_ATTR_SET | rnix::SyntaxKind::NODE_LET_IN
-		) && !visited.remove(&syntax.text_range().start())
+			SyntaxKind::NODE_ATTR_SET | SyntaxKind::NODE_LET_IN
+		) && !visited.remove(&syntax.id())
 		{
 			entries(
-				&syntax,
+				syntax,
 				&mut Node::default(),
 				None,
 				&mut visited,

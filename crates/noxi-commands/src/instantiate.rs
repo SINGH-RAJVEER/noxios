@@ -1463,13 +1463,7 @@ pub fn parse(options: &Options, cwd: &Path, stdout: &mut dyn Write) -> ExitCode 
 			}
 			return ExitCode::FAILURE;
 		}
-		if writeln!(
-			stdout,
-			"{}",
-			noxi_eval::show_expr(result.expr.as_ref().unwrap(), base)
-		)
-		.is_err()
-		{
+		if writeln!(stdout, "{}", noxi_eval::show_expr(&code, base)).is_err() {
 			return ExitCode::FAILURE;
 		}
 	}

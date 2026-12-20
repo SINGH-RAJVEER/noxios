@@ -3,7 +3,6 @@
 //! See [`NixString`] for more information about the internals of string values
 
 use bstr::{BStr, BString, ByteSlice, Chars};
-use rnix::ast;
 #[cfg(feature = "no_leak")]
 use rustc_hash::FxHashSet;
 use rustc_hash::FxHasher;
@@ -608,12 +607,6 @@ impl From<String> for NixString {
 impl From<Box<str>> for NixString {
 	fn from(s: Box<str>) -> Self {
 		s.into_boxed_bytes().into()
-	}
-}
-
-impl From<ast::Ident> for NixString {
-	fn from(ident: ast::Ident) -> Self {
-		ident.ident_token().unwrap().text().into()
 	}
 }
 
