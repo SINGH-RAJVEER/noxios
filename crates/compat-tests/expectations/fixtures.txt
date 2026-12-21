@@ -203,29 +203,29 @@ pass:upstream_functional tests/functional/flakes/bundle.sh
 pass:upstream_functional tests/functional/flakes/check.sh
 pass:upstream_functional tests/functional/flakes/circular.sh
 pass:upstream_functional tests/functional/flakes/commit-lock-file-summary.sh
-gap tests/functional/flakes/config.sh # : test failed: The post hook should have ran
+pass:upstream_functional tests/functional/flakes/config.sh
 pass:upstream_functional tests/functional/flakes/debugger.sh
-gap tests/functional/flakes/develop.sh # main in develop.sh:148: error: cannot find flake 'flake:nixpkgs' in the flake registries
+pass:upstream_functional tests/functional/flakes/develop.sh
 pass:upstream_functional tests/functional/flakes/dubious-query.sh
 pass:upstream_functional tests/functional/flakes/edit.sh
 pass:upstream_functional tests/functional/flakes/eval-cache.sh
-pass tests/functional/flakes/flake-in-submodule.sh
+pass:upstream_functional tests/functional/flakes/flake-in-submodule.sh
 gap tests/functional/flakes/flakes.sh # main in flakes.sh:437: error: path "flakes/path:$ROOT/tmp/nix-test/flakes/flakes/store/HASH-flake1" is not in the Nix store
-pass tests/functional/flakes/follow-paths.sh
+pass:upstream_functional tests/functional/flakes/follow-paths.sh
 pass:upstream_functional tests/functional/flakes/get-flake.sh
 pass:upstream_functional tests/functional/flakes/init.sh
 pass:upstream_functional tests/functional/flakes/inputs.sh
 pass:upstream_functional tests/functional/flakes/mercurial.sh
 pass:upstream_functional tests/functional/flakes/non-flake-inputs.sh
 pass:upstream_functional tests/functional/flakes/old-lockfiles.sh
-pass tests/functional/flakes/prefetch.sh
+pass:upstream_functional tests/functional/flakes/prefetch.sh
 pass:upstream_functional tests/functional/flakes/relative-paths-lockfile.sh
 pass:upstream_functional tests/functional/flakes/relative-paths.sh
 pass:upstream_functional tests/functional/flakes/run.sh
 pass:upstream_functional tests/functional/flakes/search-root.sh
-gap tests/functional/flakes/shebang.sh # main in shebang.sh:103: error: '$ROOT/tmp/nix-test/flakes/shebang/nonFlake/shebang.sh' is not a recognised command
-gap tests/functional/flakes/show.sh # main in show.sh:102: error: cannot build '$ROOT/tmp/nix-test/flakes/show/store/HASH-foo.drv^out' during evaluation because the option 'allow-import-from-derivation' is disabled
-pass tests/functional/flakes/source-paths.sh
+pass:upstream_functional tests/functional/flakes/shebang.sh
+pass:upstream_functional tests/functional/flakes/show.sh
+pass:upstream_functional tests/functional/flakes/source-paths.sh
 pass:upstream_functional tests/functional/flakes/symlink-paths.sh
 pass:upstream_functional tests/functional/flakes/trace-ifd.sh
 pass:upstream_functional tests/functional/flakes/type-error-fallback.sh
@@ -274,7 +274,7 @@ pass:upstream_functional tests/functional/multiple-outputs-substitute-failure.sh
 pass:upstream_functional tests/functional/multiple-outputs.sh
 pass:upstream_functional tests/functional/nar-access.sh
 gap tests/functional/nars.sh # main in nars.sh:99: --restore does not apply use-case-hack
-gap tests/functional/nested-sandboxing.sh # main in nested-sandboxing.sh:24:
+pass:upstream_functional tests/functional/nested-sandboxing.sh
 pass:upstream_functional tests/functional/nix-build.sh
 pass:upstream_functional tests/functional/nix-channel.sh
 pass:upstream_functional tests/functional/nix-collect-garbage-d.sh

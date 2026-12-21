@@ -280,9 +280,9 @@ tests/functional/flakes/check.sh pass pass pass
 tests/functional/flakes/circular.sh pass pass pass
 tests/functional/flakes/commit-lock-file-summary.sh pass pass pass
 tests/functional/flakes/common.sh support
-tests/functional/flakes/config.sh gap fail pass # : test failed: The post hook should have ran
+tests/functional/flakes/config.sh pass pass pass
 tests/functional/flakes/debugger.sh pass pass pass
-tests/functional/flakes/develop.sh gap fail pass # main in develop.sh:148: error: cannot find flake 'flake:nixpkgs' in the flake registries
+tests/functional/flakes/develop.sh pass pass pass
 tests/functional/flakes/dubious-query.sh pass pass pass
 tests/functional/flakes/edit.sh pass pass pass
 tests/functional/flakes/eval-cache.sh pass pass pass
@@ -301,8 +301,8 @@ tests/functional/flakes/relative-paths-lockfile.sh pass pass pass
 tests/functional/flakes/relative-paths.sh pass pass pass
 tests/functional/flakes/run.sh pass pass pass
 tests/functional/flakes/search-root.sh pass pass pass
-tests/functional/flakes/shebang.sh gap fail pass # main in shebang.sh:103: error: '$ROOT/tmp/nix-test/flakes/shebang/nonFlake/shebang.sh' is not a recognised command
-tests/functional/flakes/show.sh gap fail pass # main in show.sh:102: error: cannot build '$ROOT/tmp/nix-test/flakes/show/store/HASH-foo.drv^out' during evaluation because the option 'allow-import-from-derivation' is disabled
+tests/functional/flakes/shebang.sh pass pass pass
+tests/functional/flakes/show.sh pass pass pass
 tests/functional/flakes/source-paths.sh pass pass pass
 tests/functional/flakes/symlink-paths.sh pass pass pass
 tests/functional/flakes/trace-ifd.sh pass pass pass
