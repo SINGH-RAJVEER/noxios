@@ -198,7 +198,16 @@ impl EvaluatorStore {
 		}
 		let client = config.http.clone().unwrap_or_else(|| Rc::new(http::Native));
 		drop(config);
-		client.request(request)
+		let response = client.request(request);
+		noxi_store::trace::event(|| {
+			serde_json::json!({
+				"event": "request",
+				"url": request.url,
+				"status": response.as_ref().ok().map(|response| response.status),
+				"error": response.as_ref().err().map(|error| error.to_string()),
+			})
+		});
+		response
 	}
 
 	/// The flag, user, system and global registries, read once.
@@ -326,6 +335,15 @@ pub(crate) fn get_accessor(store: &EvaluatorStore, input: &Input) -> Result<(Mou
 		check_locks(input.clone(), &mut result)?;
 		Ok((mount, result))
 	})();
+	noxi_store::trace::source(
+		|| input.display(),
+		false,
+		|| input.get_source_path().is_some_and(|path| path.exists()),
+		result
+			.as_ref()
+			.map(|(mount, _)| mount.root.as_path())
+			.map_err(|error: &Error| error.to_string()),
+	);
 	result.map_err(|error: Error| {
 		error.trace(format!("while fetching the input '{}'", input.display()))
 	})
@@ -457,6 +475,18 @@ pub(crate) fn mount_input(
 	};
 	let (path, nar_hash) = add_tree(store, input, mount, worktree.as_deref())?;
 	store.allow_store_path(&path);
+	let stored = std::path::PathBuf::from(path.to_absolute_path());
+	noxi_store::trace::source(
+		|| original.display(),
+		false,
+		|| {
+			// A registry may lead to a local source.
+			[&*original, &*input]
+				.iter()
+				.any(|input| input.get_source_path().is_some_and(|path| path.exists()))
+		},
+		Ok(&stored),
+	);
 	input
 		.attrs
 		.insert("narHash".into(), Attr::String(nar_hash.to_sri_string()));

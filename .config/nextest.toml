@@ -7,6 +7,7 @@
 filter = """
 binary(reference_gc)
 | binary(reference_collect_garbage)
+| binary(store_reclaim)
 | test(garbage_collection_through_the_daemon_matches_the_reference)
 | test(indirect_roots_through_the_daemon_match_the_reference)
 | test(every_protocol_version_matches_the_reference)

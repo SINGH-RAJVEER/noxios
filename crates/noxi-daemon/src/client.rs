@@ -1106,6 +1106,7 @@ impl Store for DaemonStore {
 		paths: &[DerivedPath],
 		mode: BuildMode,
 	) -> noxi_store::Result<()> {
+		noxi_store::trace::realising(self, paths)?;
 		self.with_conn(|conn| {
 			let targets: Vec<String> = paths.iter().map(legacy_string).collect();
 			conn.to
@@ -1139,6 +1140,7 @@ impl Store for DaemonStore {
 				Err(error) => Err(error),
 			};
 		}
+		noxi_store::trace::realising(self, paths)?;
 		let targets: Vec<String> = paths.iter().map(legacy_string).collect();
 		let results = self.with_conn(|conn| {
 			if conn.version < version(1, 34) {
@@ -1203,6 +1205,7 @@ impl Store for DaemonStore {
 		paths: &[DerivedPath],
 		mode: BuildMode,
 	) -> noxi_store::Result<noxi_store::KeyedBuildResults> {
+		noxi_store::trace::realising(self, paths)?;
 		let targets: Vec<String> = paths.iter().map(legacy_string).collect();
 		let results = self.with_conn(|conn| {
 			if conn.version < version(1, 34) {
@@ -1265,6 +1268,7 @@ impl Store for DaemonStore {
 	}
 
 	fn ensure_path(&self, path: &StorePath) -> noxi_store::Result<()> {
+		noxi_store::trace::realising(self, &[DerivedPath::Opaque(path.clone())])?;
 		self.path_op(op::ENSURE_PATH, path, |conn| conn.from.read_u64().map(drop))
 	}
 }

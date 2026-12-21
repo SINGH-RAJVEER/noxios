@@ -6,6 +6,7 @@
 //! [`sandbox`] with results compared against the reference, and is connected to the experimental diverted-store commands. It is not
 //! qualified as a system build engine.
 
+pub mod artifact_diff;
 pub mod backend;
 pub mod buildenv;
 pub mod cache_store;
@@ -19,6 +20,7 @@ pub mod missing;
 pub mod options;
 pub mod recursive;
 pub mod refscan;
+pub mod replay;
 pub mod sandbox;
 pub mod seccomp;
 pub mod settings;

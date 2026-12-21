@@ -17,5 +17,7 @@ noxi-events = { path = "../noxi-events", version = "0.0.1" }
 noxi-system = { path = "../noxi-system", version = "0.0.5" }
 
 [dev-dependencies]
+libc.workspace = true
 noxi-test-support = { path = "../noxi-test-support" }
+serde_json.workspace = true
 tempfile.workspace = true

@@ -74,6 +74,8 @@ pub struct SandboxSpec<'a> {
 	pub require_drop_supplementary_groups: bool,
 	pub filter_syscalls: bool,
 	pub build_dir_in_sandbox: PathBuf,
+	/// Where the builder starts, if not in `build_dir_in_sandbox`.
+	pub working_dir: Option<PathBuf>,
 	/// Run instead of `builder`.
 	pub builtin: Option<Builtin<'a>>,
 	/// Run instead of `builder`, without a chroot (`chroot` is false), in
@@ -86,6 +88,11 @@ pub struct SandboxSpec<'a> {
 	pub env: Vec<Vec<u8>>,
 	pub max_silent_time: u64,
 	pub timeout: u64,
+	/// For a shell in the sandbox of a failed build: give the program its
+	/// output's pseudoterminal as controlling terminal and standard input,
+	/// and call this with the master again and again while it runs. Builds
+	/// read from `/dev/null` and have no terminal.
+	pub terminal: Option<&'a dyn Fn(RawFd)>,
 }
 
 /// How the builder process ended.
@@ -94,6 +101,11 @@ pub struct ExitStatus(pub libc::c_int);
 impl ExitStatus {
 	pub fn success(&self) -> bool {
 		libc::WIFEXITED(self.0) && libc::WEXITSTATUS(self.0) == 0
+	}
+
+	/// The exit code, unless a signal ended the process.
+	pub fn code(&self) -> Option<u8> {
+		libc::WIFEXITED(self.0).then(|| libc::WEXITSTATUS(self.0) as u8)
 	}
 
 	/// CppNix's `statusToString`.
@@ -370,6 +382,9 @@ pub fn run_cancellable(
 		if cancelled() {
 			return Err(BuildError::Cancelled);
 		}
+		if let Some(terminal) = spec.terminal {
+			terminal(reader.fd.as_raw_fd());
+		}
 		let wait = Some(
 			poll_timeout(spec, start, last_output)
 				.unwrap_or(Duration::from_millis(100))
@@ -616,7 +631,11 @@ impl ChildPlan {
 		Ok(Self {
 			root: cpath(&spec.chroot_root)?,
 			store_in_root: cpath(&spec.chroot_root.join(store_rel))?,
-			build_dir: cpath(&spec.build_dir_in_sandbox)?,
+			build_dir: cpath(
+				spec.working_dir
+					.as_ref()
+					.unwrap_or(&spec.build_dir_in_sandbox),
+			)?,
 			builder,
 			argv,
 			envp: spec
@@ -958,6 +977,9 @@ fn child_setup(sync_read: RawFd, spec: &SandboxSpec<'_>, plan: &ChildPlan) -> io
 	// An external builder reports that it started itself.
 	if spec.external.is_none() {
 		write_stderr(b"\x02\n");
+	}
+	if spec.terminal.is_some() {
+		crate::replay::attach_terminal()?;
 	}
 	Ok(())
 }

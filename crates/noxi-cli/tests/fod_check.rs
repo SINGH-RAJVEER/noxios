@@ -1,0 +1,259 @@
+//! `noxi fod check` on sources that move, change and disappear.
+mod common;
+
+use std::fs;
+use std::process::Command;
+
+use common::{Fixture, ok, text};
+use serde_json::Value;
+
+/// The hash of `path` as `nix hash` prints it, with `mode` `file` or `path`.
+fn hash(fixture: &Fixture, mode: &str, path: &str) -> String {
+	ok(fixture.noxi(&["hash", mode, &fixture.path(path).to_string_lossy()]))
+}
+
+/// Write a project whose package fetches `url` with `hash`.
+fn write(fixture: &Fixture, url: &str, hash: &str, more: &str) {
+	fs::write(
+		fixture.path("project/default.nix"),
+		format!(
+			"{{\n\tsource = derivation {{\n\t\tname = \"source\";\n\t\tsystem = \"builtin\";\n\t\tbuilder = \"builtin:fetchurl\";\n\t\turl = \"{url}\";\n\t\toutputHash = \"{hash}\";\n\t\t{more}\n\t}};\n}}\n"
+		),
+	)
+	.unwrap();
+}
+
+const FLAT: &str = "outputHashMode = \"flat\";";
+const RECURSIVE: &str = "outputHashMode = \"recursive\";";
+
+fn check(fixture: &Fixture, more: &[&str]) -> (Option<i32>, Value) {
+	let mut args = vec!["fod", "check", "--json", "--file", ".", "source"];
+	args.extend(more);
+	let output = fixture.noxi(&args);
+	let json: Value = serde_json::from_slice(&output.stdout)
+		.unwrap_or_else(|_| panic!("{}", text(&output.stderr)));
+	assert_eq!(json["fixedOutputs"].as_array().unwrap().len(), 1, "{json}");
+	(output.status.code(), json["fixedOutputs"][0].clone())
+}
+
+#[test]
+fn a_moved_source_with_an_old_hash_is_reused_until_verified() {
+	let fixture = Fixture::new();
+	let server = fixture.serve();
+	let (one, two) = (format!("{server}/one"), format!("{server}/two"));
+	fs::write(fixture.path("one"), "version one\n").unwrap();
+	fs::write(fixture.path("two"), "version two\n").unwrap();
+	let old = hash(&fixture, "file", "one");
+	let new = hash(&fixture, "file", "two");
+	write(&fixture, &one, &old, FLAT);
+	assert_eq!(check(&fixture, &[]).1["origin"], "absent");
+	let build = [
+		"build",
+		"--no-link",
+		"--print-out-paths",
+		"--file",
+		".",
+		"source",
+	];
+	let output = ok(fixture.noxi(&build));
+	assert_eq!(
+		check(&fixture, &[]).1["origin"],
+		"fetched-by-this-derivation"
+	);
+	let (code, report) = check(&fixture, &["--verify"]);
+	assert_eq!(
+		(code, &report["verification"]["result"]),
+		(Some(0), &"matches".into())
+	);
+
+	write(&fixture, &two, &old, FLAT);
+	// This is the trap: the build succeeds with the old contents.
+	assert_eq!(ok(fixture.noxi(&build)), output);
+	let (code, report) = check(&fixture, &[]);
+	assert_eq!(code, Some(0));
+	assert_eq!(report["origin"], "source-changed", "{report}");
+	assert_eq!(report["reusesOldContent"], true);
+	assert_eq!(report["changes"][0]["attribute"], "url");
+	assert!(
+		report["changes"][0]["then"]
+			.as_str()
+			.unwrap()
+			.ends_with("/one")
+	);
+	assert!(
+		report["changes"][0]["now"]
+			.as_str()
+			.unwrap()
+			.ends_with("/two")
+	);
+
+	let (code, report) = check(&fixture, &["--verify"]);
+	assert_eq!(code, Some(102), "{report}");
+	let found = &report["verification"];
+	assert_eq!(found["result"], "mismatch");
+	assert_eq!(found["specified"], old.as_str());
+	assert_eq!(found["got"], new.as_str());
+	assert_eq!(found["modeEstablished"], false);
+	assert_eq!(
+		found["locations"],
+		serde_json::json!([{
+			"file": fixture.path("project/default.nix"),
+			"line": 7, "column": 17, "old": old, "new": new,
+		}])
+	);
+	// The check leaves the store's contents alone.
+	assert_eq!(fs::read(fixture.real(&output)).unwrap(), b"version one\n");
+	let shown = text(
+		&fixture
+			.noxi(&["fod", "check", "--verify", "--file", ".", "source"])
+			.stdout,
+	);
+	assert!(shown.contains("the old content is reused"), "{shown}");
+	assert!(shown.contains("default.nix:7:17"), "{shown}");
+
+	fs::remove_file(fixture.path("two")).unwrap();
+	let (code, report) = check(&fixture, &["--verify"]);
+	assert_eq!(code, Some(1), "a source that is gone is not a wrong hash");
+	assert_eq!(report["verification"]["result"], "failed");
+	// The recorded derivation is what says where the contents came from.
+	write(&fixture, &one, &old, FLAT);
+	let drv = check(&fixture, &[]).1["drvPath"]
+		.as_str()
+		.unwrap()
+		.to_owned();
+	ok(fixture.noxi(&["store", "delete", "--ignore-liveness", &drv]));
+	write(&fixture, &two, &old, FLAT);
+	let (_, report) = check(&fixture, &[]);
+	assert_eq!(report["origin"], "unknown", "{report}");
+	assert_eq!(report["reusesOldContent"], Value::Null);
+	assert!(
+		report["reason"]
+			.as_str()
+			.unwrap()
+			.contains("not in the store any more")
+	);
+}
+
+#[test]
+fn a_hash_of_the_other_fetch_mode_is_recognized() {
+	let fixture = Fixture::new();
+	let url = format!("{}/source.tar.gz", fixture.serve());
+	fs::create_dir_all(fixture.path("tree/top")).unwrap();
+	fs::write(fixture.path("tree/top/file"), "contents\n").unwrap();
+	assert!(
+		Command::new("tar")
+			.args(["-czf"])
+			.arg(fixture.path("source.tar.gz"))
+			.arg("-C")
+			.arg(fixture.path("tree"))
+			.arg("top")
+			.status()
+			.unwrap()
+			.success()
+	);
+	let flat = hash(&fixture, "file", "source.tar.gz");
+	let unpacked = hash(&fixture, "path", "tree/top");
+	let as_tree = hash(&fixture, "path", "source.tar.gz");
+
+	for (specified, mode, got, says) in [
+		(
+			&unpacked,
+			FLAT,
+			&flat,
+			"of the unpacked contents (recursive)",
+		),
+		(
+			&flat,
+			RECURSIVE,
+			&as_tree,
+			"of the file as downloaded (flat)",
+		),
+		(&as_tree, FLAT, &flat, "a file tree of one file"),
+	] {
+		write(&fixture, &url, specified, mode);
+		let (code, report) = check(&fixture, &["--verify"]);
+		let found = &report["verification"];
+		assert_eq!(code, Some(102), "{report}");
+		assert_eq!(found["got"], got.as_str());
+		assert_eq!(found["modeEstablished"], true, "{report}");
+		assert!(found["mode"].as_str().unwrap().contains(says), "{report}");
+	}
+
+	// The replacement is spelled the way the expression spells its hash.
+	let spelled = |hash: &str| {
+		ok(fixture.noxi(&[
+			"hash",
+			"convert",
+			"--hash-algo",
+			"sha256",
+			"--to",
+			"nix32",
+			hash,
+		]))
+	};
+	write(
+		&fixture,
+		&url,
+		&spelled(&unpacked),
+		&format!("{FLAT} outputHashAlgo = \"sha256\";"),
+	);
+	let (_, report) = check(&fixture, &["--verify"]);
+	let location = &report["verification"]["locations"][0];
+	assert_eq!(location["old"], spelled(&unpacked));
+	assert_eq!(location["new"], spelled(&flat));
+}
+
+#[test]
+fn inputs_are_checked_through_the_package_that_uses_them() {
+	let fixture = Fixture::new();
+	let one = format!("{}/one", fixture.serve());
+	fs::write(fixture.path("one"), "one\n").unwrap();
+	let hash = hash(&fixture, "file", "one");
+	write(&fixture, &one, &hash, FLAT);
+	let middle = fixture.derivation(
+		"middle",
+		"echo $source > $out",
+		"source = (import ./default.nix).source;",
+	);
+	let top = fixture.derivation("top", "echo $middle > $out", &format!("middle = {middle};"));
+	let run = |expression: &str, more: &[&str]| {
+		let mut args = vec!["fod", "check", "--json", "--impure", "--expr", expression];
+		args.extend(more);
+		let report: Value = serde_json::from_str(&ok(fixture.noxi(&args))).unwrap();
+		report["fixedOutputs"].as_array().unwrap().len()
+	};
+	assert_eq!(run(&middle, &[]), 1);
+	assert_eq!(run(&top, &[]), 0);
+	assert_eq!(run(&top, &["--recursive"]), 1);
+}
+
+#[test]
+fn a_source_that_only_the_script_names_is_not_called_the_same() {
+	let fixture = Fixture::new();
+	fs::write(fixture.path("made"), "made\n").unwrap();
+	let hash = hash(&fixture, "file", "made");
+	let made = |script: &str| {
+		fixture.derivation(
+			"made",
+			script,
+			&format!("outputHashMode = \"flat\"; outputHash = \"{hash}\";"),
+		)
+	};
+	fixture.build(&made("echo made > $out"), &[]);
+	let args = ["fod", "check", "--json", "--impure", "--expr"];
+	let output = fixture
+		.command(std::path::Path::new(env!("CARGO_BIN_EXE_noxi")))
+		.args(args)
+		.arg(made("echo other > $out"))
+		.output()
+		.unwrap();
+	let report: Value = serde_json::from_str(&ok(output)).unwrap();
+	let report = &report["fixedOutputs"][0];
+	assert_eq!(report["origin"], "unknown", "{report}");
+	assert!(
+		report["reason"]
+			.as_str()
+			.unwrap()
+			.contains("another derivation")
+	);
+}

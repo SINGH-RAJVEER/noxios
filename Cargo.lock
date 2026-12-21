@@ -1613,10 +1613,12 @@ dependencies = [
 name = "noxi"
 version = "0.0.5"
 dependencies = [
+ "libc",
  "noxi-commands",
  "noxi-events",
  "noxi-system",
  "noxi-test-support",
+ "serde_json",
  "tempfile",
 ]
 

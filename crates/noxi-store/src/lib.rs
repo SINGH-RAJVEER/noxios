@@ -23,6 +23,7 @@ pub mod error;
 pub mod gc;
 pub mod git;
 pub mod keys;
+pub mod liveness;
 mod local;
 pub mod local_overlay;
 pub mod lock;
@@ -35,6 +36,7 @@ pub mod optimise;
 pub mod path_info;
 pub mod profiles;
 mod quick_ack;
+pub mod trace;
 pub mod unix_socket;
 mod xz;
 

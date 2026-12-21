@@ -426,6 +426,24 @@ impl Settings {
 		all.into_iter()
 	}
 
+	/// Give `name`, a canonical name, another value unless it was overridden,
+	/// as `main.cc` assigns to settings. The daemon is not told.
+	pub fn assume(&mut self, name: &'static str, value: &str) {
+		if self.ignored.contains(name)
+			|| self.values.get(name).is_some_and(|entry| entry.overridden)
+		{
+			return;
+		}
+		self.values.insert(
+			name,
+			Entry {
+				value: value.to_owned(),
+				replaces_default: true,
+				overridden: false,
+			},
+		);
+	}
+
 	/// Clear every setting's overridden flag, as `loadConfFile` does after
 	/// the system nix.conf.
 	pub fn reset_overridden(&mut self) {

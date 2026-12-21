@@ -16,6 +16,7 @@ pub mod hash;
 mod help;
 mod inspection;
 mod keys;
+mod native;
 mod operations;
 mod prefetch;
 mod profile;
@@ -182,11 +183,8 @@ impl args::Program for Program {
 	) -> Result<(), Failure> {
 		match flag.name {
 			"help" | "version" => {}
-			"offline" | "no-net" => {
-				self.settings
-					.set("substitute", "false")
-					.map_err(|e| e.to_string())?;
-			}
+			// These take effect once the whole command line is read.
+			"offline" | "no-net" => {}
 			"print-build-logs" => nix_compat::log::set_print_build_logs(true),
 			"refresh" => {
 				// `nix`'s `--refresh` handling in `main.cc`.
@@ -246,6 +244,28 @@ fn apply_setting_flag(
 	match settings.apply_flag(&canonical, || iter.next()) {
 		Some(result) => result.map_err(|e| Failure::Usage(e.to_string())),
 		None => Err(unsupported(&canonical)),
+	}
+}
+
+/// Change the settings that say how to use the network if it is not `wanted`
+/// or there is none, as `main.cc` does: those that were not
+/// overridden.
+fn limit_network(settings: &mut Settings, wanted: bool) {
+	if wanted {
+		if have_internet() {
+			return;
+		}
+		warn("you don't have Internet access; disabling some network-dependent features");
+	}
+	let forever = u32::MAX.to_string();
+	for (name, value) in [
+		("substitute", "false"),
+		("tarball-ttl", &forever),
+		("filetransfer-retry-attempts", "0"),
+		("connect-timeout", "1"),
+		("narinfo-cache-meta-ttl", &forever),
+	] {
+		settings.assume(name, value);
 	}
 }
 
@@ -616,7 +636,7 @@ pub fn main(mut settings: Settings, mut args: Vec<String>) -> Result<ExitCode, F
 		match args.as_slice() {
 			_ if args.is_empty() || args == ["--help"] || args == ["-h"] => {
 				println!(
-					"Usage: noxi <command>\n\nProject commands: flake, develop, print-dev-env, env\nPackage commands: build, eval, run, shell, search, profile, store, why\nSystem commands: system, install, snapshot, settings, explain"
+					"Usage: noxi <command>\n\nProject commands: flake, develop, print-dev-env, env\nPackage commands: build, eval, run, shell, search, profile, store, why\nInspection commands: store why-alive, store reclaim, build-replay, build-diff, fod check, offline check\nSystem commands: system, install, snapshot, settings, explain"
 				);
 				return Ok(ExitCode::SUCCESS);
 			}
@@ -624,6 +644,7 @@ pub fn main(mut settings: Settings, mut args: Vec<String>) -> Result<ExitCode, F
 				Some(request) => why = Some(request),
 				None => return Ok(ExitCode::SUCCESS),
 			},
+			_ if native::handles(&args) => return native::run(settings, args),
 			[group, action, rest @ ..] if group == "env" => match action.as_str() {
 				"init" if rest.is_empty() => return devenv::init(std::path::Path::new(".")),
 				"show" | "lock" if rest.is_empty() => {
@@ -692,18 +713,8 @@ pub fn main(mut settings: Settings, mut args: Vec<String>) -> Result<ExitCode, F
 	if let Some(feature) = top.command.feature {
 		gate(&program.settings, feature)?;
 	}
-	if !program.flags.contains_key("offline")
-		&& !program.flags.contains_key("no-net")
-		&& !have_internet()
-	{
-		warn("you don't have Internet access; disabling some network-dependent features");
-		if program.settings.get("substitute").is_none() {
-			program
-				.settings
-				.set("substitute", "false")
-				.map_err(|e| e.to_string())?;
-		}
-	}
+	let network = !program.flags.contains_key("offline") && !program.flags.contains_key("no-net");
+	limit_network(&mut program.settings, network);
 	let level = levels.pop().expect("a selected command");
 	if level.command.is_multi() {
 		return Err(requires_subcommand(level.command.path));

@@ -1,0 +1,911 @@
+//! `noxi store why-alive` and `noxi store reclaim`: which roots keep a path,
+//! and what giving a root up frees.
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+
+use nix_compat::store_path::{StorePath, store_dir};
+use noxi_store::gc::{GcAction, GcOptions};
+use noxi_store::liveness::{
+	self, Edge, Graph, Measure, PathSet, Root, RootKind, Usage, uninspected_processes,
+};
+use noxi_store::{Store, profiles};
+use serde_json::{Value, json};
+
+use super::super::command_store::print_json;
+use super::{Arguments, local_time, plural, size};
+use crate::cli::Failure;
+
+pub(super) const WHY_ALIVE_USAGE: &str = "Usage: noxi store why-alive [--json] [--all] PATH...
+
+Show the garbage collector roots that keep each store path, and the shortest
+way from each root to the path. PATH is a store path or a link to one.
+
+  --all   show every root instead of the nearest ten
+  --json  print every root as JSON";
+
+pub(super) const RECLAIM_USAGE: &str =
+	"Usage: noxi store reclaim [--json] [--all] [--delete [--include-current]] [TARGET...]
+
+Show what giving up garbage collector roots frees. TARGET is one of:
+
+  a root           a result link, or a generation link such as PROFILE-12-link
+  a profile        every generation of it but the current one
+  a directory      every root in it, such as the ones of a project
+  a store path     every root that keeps it
+
+Without a TARGET, list what each root holds. Nothing is deleted without
+--delete.
+
+  --delete           remove the roots and the store paths only they kept
+  --include-current  let --delete give up the current generation of a profile
+                     outside the store's and the user's profile directories
+  --all              do not shorten lists
+  --json             print JSON";
+
+/// How many entries a list has without `--all`.
+const SHORT: usize = 10;
+
+/// A store with its roots and what they keep.
+pub(super) struct View {
+	store: std::rc::Rc<dyn Store>,
+	/// Whether this process looks for the roots itself, not a daemon.
+	local: bool,
+	pub(super) graph: Graph,
+	pub(super) roots: Vec<Root>,
+	alive: PathSet,
+	real_store: PathBuf,
+	state_dir: PathBuf,
+}
+
+impl View {
+	pub(super) fn open(args: &Arguments) -> Result<Self, Failure> {
+		let parsed = &args.parsed;
+		let uri = crate::store::store_uri(parsed.value("store"), &parsed.settings);
+		if noxi_store::local_overlay::is_overlay(&uri) {
+			return Err(Failure::Error(
+				"roots and sizes of an overlay store are not supported: deleting there also depends on the lower store".into(),
+			));
+		}
+		let opened = super::super::command_store::open(parsed)?;
+		let (real_store, state_dir) = super::locations(&opened);
+		let store = opened.store;
+		let mut log = |message: &str| {
+			nix_compat::log::logger::log(nix_compat::log::VerbosityLevel::Talkative, message)
+		};
+		let roots = liveness::classify(&store.find_roots(false, &mut log)?, &state_dir);
+		let graph = Graph::load(
+			store.as_ref(),
+			parsed.settings.get_bool("keep-outputs", false),
+			parsed.settings.get_bool("keep-derivations", true),
+		)?;
+		let alive = graph.alive(roots.iter().map(|root| &root.path));
+		Ok(Self {
+			local: store.local_store().is_some(),
+			store,
+			graph,
+			roots,
+			alive,
+			real_store,
+			state_dir,
+		})
+	}
+
+	/// Processes whose use of store paths nobody looked at.
+	fn uninspected(&self) -> usize {
+		if self.local {
+			uninspected_processes()
+		} else {
+			0
+		}
+	}
+
+	fn protected(&self) -> BTreeSet<StorePath> {
+		self.roots.iter().map(|root| root.path.clone()).collect()
+	}
+}
+
+/// What a process does with a store path, from the `/proc` file it is in.
+fn process_use(using: &str) -> String {
+	match using.split_once('/').unwrap_or((using, "")) {
+		("exe", _) => "its executable".into(),
+		("cwd", _) => "its working directory".into(),
+		("maps", _) => "a mapped file".into(),
+		("environ", _) => "its environment".into(),
+		("fd", number) => format!("open file {number}"),
+		_ => using.into(),
+	}
+}
+
+fn process_name(pid: u32) -> String {
+	if pid == std::process::id() {
+		return "this command".into();
+	}
+	fs::read_to_string(format!("/proc/{pid}/comm"))
+		.map(|name| name.trim_end().to_owned())
+		.unwrap_or_else(|_| "exited".into())
+}
+
+fn describe(root: &Root) -> String {
+	match &root.kind {
+		RootKind::Generation {
+			number, current, ..
+		} => format!(
+			"{} (generation {number}{})",
+			root.source,
+			if *current { ", current" } else { "" }
+		),
+		RootKind::Direct => format!("{} (root in the state directory)", root.source),
+		RootKind::Indirect => format!("{} (indirect root)", root.source),
+		RootKind::Process { pid, using } => format!(
+			"process {pid} ({}), through {}",
+			process_name(*pid),
+			process_use(using)
+		),
+		RootKind::Kernel => format!("{} (kernel setting)", root.source),
+		RootKind::Temporary { pid: Some(pid) } => {
+			format!(
+				"process {pid} ({}), as a temporary root",
+				process_name(*pid)
+			)
+		}
+		RootKind::Temporary { pid: None } => "a temporary root".into(),
+		RootKind::Hidden => "a root the daemon does not name to this user".into(),
+	}
+}
+
+fn root_json(root: &Root) -> Value {
+	let mut value = json!({
+		"source": root.source,
+		"path": root.path.to_absolute_path(),
+	});
+	let (kind, extra) = match &root.kind {
+		RootKind::Generation {
+			profile,
+			number,
+			current,
+		} => (
+			"generation",
+			json!({"profile": profile, "generation": number, "current": current}),
+		),
+		RootKind::Direct => ("direct", json!({})),
+		RootKind::Indirect => ("indirect", json!({})),
+		RootKind::Process { pid, using } => (
+			"process",
+			json!({"pid": pid, "name": process_name(*pid), "using": using}),
+		),
+		RootKind::Kernel => ("kernel", json!({})),
+		RootKind::Temporary { pid } => ("temporary", json!({"pid": pid})),
+		RootKind::Hidden => ("hidden", json!({})),
+	};
+	value["kind"] = kind.into();
+	for (key, field) in extra.as_object().into_iter().flatten() {
+		value[key] = field.clone();
+	}
+	value
+}
+
+fn edge_words(edge: Edge) -> &'static str {
+	match edge {
+		Edge::Reference => "refers to",
+		Edge::Deriver => "was built by (keep-derivations)",
+		Edge::Output => "has the output (keep-outputs)",
+	}
+}
+
+fn edge_name(edge: Edge) -> &'static str {
+	match edge {
+		Edge::Reference => "reference",
+		Edge::Deriver => "deriver",
+		Edge::Output => "output",
+	}
+}
+
+fn uninspected_note(count: usize) -> String {
+	format!(
+		"{} could not be inspected; store paths only they use look unused here",
+		plural(count, "process of another user", "processes of other users")
+	)
+}
+
+pub(super) fn why_alive(args: Arguments) -> Result<ExitCode, Failure> {
+	if args.parsed.operands.is_empty() {
+		return Err(Failure::Usage(
+			"store why-alive needs at least one store path".into(),
+		));
+	}
+	let cwd = std::env::current_dir()?;
+	let targets = args
+		.parsed
+		.operands
+		.iter()
+		.map(|operand| crate::paths::follow_links_to_store_path(&cwd, operand))
+		.collect::<Result<Vec<_>, _>>()?;
+	let view = View::open(&args)?;
+	let uninspected = view.uninspected();
+	let mut reports = Vec::new();
+	for (index, target) in targets.iter().enumerate() {
+		let node = view.graph.node(target).ok_or_else(|| {
+			Failure::Error(format!("path '{}' is not valid", target.to_absolute_path()))
+		})?;
+		let ways = view.graph.ways_to(node);
+		let mut keepers: Vec<_> = view
+			.roots
+			.iter()
+			.filter_map(|root| Some((ways.from(&root.path)?, root)))
+			.collect();
+		keepers.sort_by_key(|(way, root)| (way.len(), *root));
+		if args.has("json") {
+			reports.push(json!({
+				"path": target.to_absolute_path(),
+				"alive": !keepers.is_empty(),
+				"roots": keepers.iter().map(|(way, root)| {
+					let mut value = root_json(root);
+					value["chain"] = way.iter().map(|(edge, path)| json!({
+						"edge": edge_name(*edge),
+						"path": path.to_absolute_path(),
+					})).collect();
+					value
+				}).collect::<Vec<_>>(),
+			}));
+			continue;
+		}
+		if index > 0 {
+			println!();
+		}
+		let name = target.to_absolute_path();
+		if keepers.is_empty() {
+			println!("{name} is not kept by any root; the next collection deletes it");
+			continue;
+		}
+		println!(
+			"{name} is kept by {}",
+			plural(keepers.len(), "root", "roots")
+		);
+		let shown = if args.has("all") {
+			keepers.len()
+		} else {
+			SHORT
+		};
+		for (way, root) in keepers.iter().take(shown) {
+			println!("\n{}", describe(root));
+			println!("  {}", root.path.to_absolute_path());
+			for (edge, path) in way {
+				println!("  {} {}", edge_words(*edge), path.to_absolute_path());
+			}
+		}
+		if keepers.len() > shown {
+			println!(
+				"\nand {} further away (--all shows them)",
+				plural(keepers.len() - shown, "root", "roots")
+			);
+		}
+	}
+	if args.has("json") {
+		print_json(
+			&args.parsed,
+			&json!({"paths": reports, "uninspectedProcesses": uninspected}),
+		)?;
+	} else if uninspected > 0 {
+		println!("\nnote: {}", uninspected_note(uninspected));
+	}
+	Ok(ExitCode::SUCCESS)
+}
+
+/// `link` with its directory resolved, but not the link itself.
+fn resolved(link: &Path) -> PathBuf {
+	match (link.parent().map(fs::canonicalize), link.file_name()) {
+		(Some(Ok(parent)), Some(name)) => parent.join(name),
+		_ => link.to_owned(),
+	}
+}
+
+/// The roots `target` names, as indices into `view.roots`.
+fn select(view: &View, target: &str) -> Result<BTreeSet<usize>, Failure> {
+	let path = crate::instantiate::absolute_path(&std::env::current_dir()?, Path::new(target));
+	let choose = |test: &dyn Fn(&Root) -> bool| -> BTreeSet<usize> {
+		view.roots
+			.iter()
+			.enumerate()
+			.filter(|(_, root)| test(root))
+			.map(|(index, _)| index)
+			.collect()
+	};
+	if path.starts_with(store_dir()) {
+		let store_path = crate::paths::follow_links_to_store_path(Path::new("/"), target)?;
+		let node = view
+			.graph
+			.node(&store_path)
+			.ok_or_else(|| Failure::Error(format!("path '{target}' is not valid")))?;
+		let ways = view.graph.ways_to(node);
+		let keepers = choose(&|root| ways.from(&root.path).is_some());
+		if keepers.is_empty() {
+			return Err(Failure::Error(format!(
+				"no root keeps '{target}'; the next collection deletes it"
+			)));
+		}
+		return Ok(keepers);
+	}
+	let link = resolved(&path);
+	let same = choose(&|root| root.link().is_some_and(|root| resolved(root) == link));
+	if !same.is_empty() {
+		return Ok(same);
+	}
+	let metadata = fs::symlink_metadata(&path)
+		.map_err(|e| Failure::Error(format!("cannot read '{}': {e}", path.display())))?;
+	if metadata.is_symlink() {
+		let (generations, current) = profiles::find_generations(&path)?;
+		if current.is_some() {
+			let old = choose(
+				&|root| matches!(&root.kind, RootKind::Generation { profile, current: false, .. } if resolved(profile) == link),
+			);
+			if old.is_empty() {
+				return Err(Failure::Error(format!(
+					"profile '{}' has {} and no older one to give up",
+					path.display(),
+					if generations.len() == 1 {
+						"only its current generation"
+					} else {
+						"no generation that is a root besides the current one"
+					}
+				)));
+			}
+			return Ok(old);
+		}
+	}
+	if let Ok(directory) = fs::canonicalize(&path)
+		&& directory.is_dir()
+		&& !directory.starts_with(&view.real_store)
+	{
+		let inside = choose(&|root| {
+			root.link()
+				.is_some_and(|link| resolved(link).starts_with(&directory))
+		});
+		if inside.is_empty() {
+			return Err(Failure::Error(format!(
+				"no garbage collector root is in '{}'",
+				path.display()
+			)));
+		}
+		return Ok(inside);
+	}
+	Err(Failure::Error(format!(
+		"'{}' is not a garbage collector root of this store",
+		path.display()
+	)))
+}
+
+/// The name a list shows for what holds a root: a process once, however many
+/// paths it uses.
+fn owner(root: &Root) -> String {
+	match &root.kind {
+		RootKind::Process { pid, .. } | RootKind::Temporary { pid: Some(pid) } => {
+			format!("process {pid} ({})", process_name(*pid))
+		}
+		RootKind::Kernel => "kernel settings".into(),
+		RootKind::Hidden => "roots the daemon does not name".into(),
+		_ => describe(root),
+	}
+}
+
+/// Roots grouped by [`owner`].
+fn owners<'a>(roots: impl IntoIterator<Item = &'a Root>) -> BTreeMap<String, Vec<&'a Root>> {
+	let mut owners: BTreeMap<String, Vec<&Root>> = BTreeMap::new();
+	for root in roots {
+		owners.entry(owner(root)).or_default().push(root);
+	}
+	owners
+}
+
+fn usage_json(paths: usize, usage: &Usage) -> Value {
+	json!({
+		"paths": paths,
+		"contentBytes": usage.content,
+		"freedBytes": usage.freed,
+		"diskBytes": usage.disk,
+		"retainedBytes": usage.retained(),
+		"collectorReportedBytes": usage.reported,
+	})
+}
+
+fn names(graph: &Graph, set: &PathSet) -> Vec<String> {
+	set.iter()
+		.map(|node| graph.path(node).to_string())
+		.collect()
+}
+
+fn measured(
+	view: &View,
+	measure: &mut Measure,
+	names: impl IntoIterator<Item = String>,
+) -> Result<Usage, Failure> {
+	let names: Vec<String> = names.into_iter().collect();
+	measure
+		.usage(names.iter().map(String::as_str))
+		.map_err(|error| {
+			Failure::Error(format!(
+				"cannot measure files in '{}': {error}",
+				view.real_store.display()
+			))
+		})
+}
+
+/// The generations a selection gives up, by profile, and those that stay.
+struct Rollback {
+	profile: PathBuf,
+	lost: Vec<(u64, i64, StorePath)>,
+	remaining: Vec<u64>,
+	current: Option<u64>,
+}
+
+fn rollbacks(selected: &[&Root]) -> Result<Vec<Rollback>, Failure> {
+	let mut lost: BTreeMap<&Path, BTreeMap<u64, &Root>> = BTreeMap::new();
+	for root in selected {
+		if let RootKind::Generation {
+			profile, number, ..
+		} = &root.kind
+		{
+			lost.entry(profile).or_default().insert(*number, root);
+		}
+	}
+	let mut rollbacks = Vec::new();
+	for (profile, numbers) in lost {
+		let (generations, current) = profiles::find_generations(profile)?;
+		let (gone, remaining): (Vec<_>, Vec<_>) = generations
+			.into_iter()
+			.partition(|generation| numbers.contains_key(&generation.number));
+		rollbacks.push(Rollback {
+			profile: profile.to_owned(),
+			lost: gone
+				.iter()
+				.map(|generation| {
+					(
+						generation.number,
+						generation.creation_time,
+						numbers[&generation.number].path.clone(),
+					)
+				})
+				.collect(),
+			remaining: remaining.iter().map(|g| g.number).collect(),
+			current,
+		});
+	}
+	Ok(rollbacks)
+}
+
+pub(super) fn reclaim(args: Arguments) -> Result<ExitCode, Failure> {
+	if args.has("include-current") && !args.has("delete") {
+		return Err(Failure::Usage(
+			"'--include-current' only applies to '--delete'".into(),
+		));
+	}
+	if args.parsed.operands.is_empty() {
+		if args.has("delete") {
+			return Err(Failure::Usage(
+				"store reclaim --delete needs a root, profile, directory or store path".into(),
+			));
+		}
+		return overview(&args);
+	}
+	let view = View::open(&args)?;
+	let mut indices = BTreeSet::new();
+	for target in &args.parsed.operands {
+		indices.extend(select(&view, target)?);
+	}
+	let (mut selected, mut others) = (Vec::new(), Vec::new());
+	for (index, root) in view.roots.iter().enumerate() {
+		if indices.contains(&index) {
+			selected.push(root);
+		} else {
+			others.push(root);
+		}
+	}
+	let held = view.graph.alive(selected.iter().map(|root| &root.path));
+	let still_alive = view.graph.alive(others.iter().map(|root| &root.path));
+	let exclusive = held.minus(&still_alive);
+	let shared = held.intersection(&still_alive);
+	let mut measure = Measure::new(&view.real_store);
+	let usage = measured(&view, &mut measure, names(&view.graph, &exclusive))?;
+	let protected = view.protected();
+	let garbage = measure.garbage(&view.graph, &view.alive, &protected)?;
+	let kept: BTreeSet<StorePath> = others.iter().map(|root| root.path.clone()).collect();
+	let collected = measure.garbage(&view.graph, &still_alive, &kept)?;
+	let garbage_usage = measured(&view, &mut measure, garbage.iter().cloned())?;
+	let collected_usage = measured(&view, &mut measure, collected.iter().cloned())?;
+	let mut sharers: Vec<(String, usize, u64)> = owners(others.iter().copied())
+		.into_iter()
+		.map(|(owner, roots)| {
+			let common = view
+				.graph
+				.alive(roots.iter().map(|root| &root.path))
+				.intersection(&shared);
+			(owner, common.len(), view.graph.nar_size(&common))
+		})
+		.filter(|(_, paths, _)| *paths > 0)
+		.collect();
+	sharers.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
+	let rollbacks = rollbacks(&selected)?;
+	let uninspected = view.uninspected();
+
+	if args.has("delete") {
+		check_deletable(&view, &selected, args.has("include-current"))?;
+	}
+	let mut report = json!({
+		"roots": selected.iter().map(|root| root_json(root)).collect::<Vec<_>>(),
+		"exclusive": usage_json(exclusive.len(), &usage),
+		"shared": {
+			"paths": shared.len(),
+			"narBytes": view.graph.nar_size(&shared),
+			"with": sharers.iter().map(|(owner, paths, bytes)| json!({
+				"owner": owner, "paths": paths, "narBytes": bytes,
+			})).collect::<Vec<_>>(),
+		},
+		"rollback": rollbacks.iter().map(|rollback| json!({
+			"profile": rollback.profile,
+			"lost": rollback.lost.iter().map(|(number, created, path)| json!({
+				"generation": number,
+				"created": created,
+				"path": path.to_absolute_path(),
+			})).collect::<Vec<_>>(),
+			"remaining": rollback.remaining,
+			"current": rollback.current,
+		})).collect::<Vec<_>>(),
+		"garbageNow": usage_json(garbage.len(), &garbage_usage),
+		"fullCollection": usage_json(collected.len(), &collected_usage),
+		"uninspectedProcesses": uninspected,
+	});
+	report["exclusive"]["storePaths"] = exclusive
+		.iter()
+		.map(|node| view.graph.path(node).to_absolute_path())
+		.collect();
+
+	if !args.has("json") {
+		let shown = if args.has("all") { usize::MAX } else { SHORT };
+		println!("Giving up {}:", plural(selected.len(), "root", "roots"));
+		print_list(
+			selected.iter().map(|root| {
+				format!(
+					"{}\n    -> {}",
+					describe(root),
+					root.path.to_absolute_path()
+				)
+			}),
+			shown,
+		);
+		println!(
+			"\nNo other root keeps {}, {} of files.",
+			plural(exclusive.len(), "store path", "store paths"),
+			size(usage.content)
+		);
+		println!(
+			"Deleting them frees {} ({} of disk blocks).",
+			size(usage.freed),
+			size(usage.disk)
+		);
+		if usage.retained() > 0 {
+			println!(
+				"{} stays on disk, hard-linked from paths that are kept.",
+				size(usage.retained())
+			);
+		}
+		if shared.is_empty() {
+			println!("Nothing it keeps is shared with other roots.");
+		} else {
+			println!(
+				"\n{} of {} (NAR size) stay, also kept by:",
+				plural(shared.len(), "store path", "store paths"),
+				size(view.graph.nar_size(&shared))
+			);
+			print_list(
+				sharers.iter().map(|(owner, paths, bytes)| {
+					format!(
+						"{owner}: {}, {}",
+						plural(*paths, "path", "paths"),
+						size(*bytes)
+					)
+				}),
+				shown,
+			);
+		}
+		for rollback in &rollbacks {
+			println!(
+				"\nGenerations of {} that can no longer be restored:",
+				rollback.profile.display()
+			);
+			print_list(
+				rollback.lost.iter().map(|(number, created, path)| {
+					format!(
+						"{number}, created {}: {}",
+						local_time(*created),
+						path.to_absolute_path()
+					)
+				}),
+				shown,
+			);
+			println!(
+				"  Remaining: {}",
+				if rollback.remaining.is_empty() {
+					"none".into()
+				} else {
+					rollback
+						.remaining
+						.iter()
+						.map(|number| {
+							if Some(*number) == rollback.current {
+								format!("{number} (current)")
+							} else {
+								number.to_string()
+							}
+						})
+						.collect::<Vec<_>>()
+						.join(", ")
+				}
+			);
+		}
+		println!(
+			"\nA full collection afterwards would delete {} and report {} freed; {} of them {} garbage already.",
+			plural(collected.len(), "store path", "store paths"),
+			size(collected_usage.reported),
+			garbage.len(),
+			if garbage.len() == 1 { "is" } else { "are" }
+		);
+		if uninspected > 0 {
+			println!("note: {}", uninspected_note(uninspected));
+		}
+	}
+	if args.has("delete") {
+		let deleted = delete(&view, &selected, &exclusive, &still_alive)?;
+		report["deleted"] = json!({
+			"paths": deleted.paths,
+			"collectorReportedBytes": deleted.bytes_freed,
+		});
+		if !args.has("json") {
+			println!(
+				"\n{} deleted, {} freed as the collector counts it",
+				plural(deleted.paths.len(), "store path", "store paths"),
+				size(deleted.bytes_freed)
+			);
+		}
+	}
+	if args.has("json") {
+		print_json(&args.parsed, &report)?;
+	}
+	Ok(ExitCode::SUCCESS)
+}
+
+fn print_list(lines: impl ExactSizeIterator<Item = String>, shown: usize) {
+	let count = lines.len();
+	for line in lines.take(shown) {
+		println!("  {line}");
+	}
+	if count > shown {
+		println!("  and {} more (--all shows them)", count - shown);
+	}
+}
+
+/// Refuse roots `--delete` cannot or must not remove.
+fn check_deletable(view: &View, selected: &[&Root], current: bool) -> Result<(), Failure> {
+	let user_profiles = std::env::var_os("XDG_STATE_HOME")
+		.map(PathBuf::from)
+		.unwrap_or_else(|| profiles::home_dir().join(".local/state"))
+		.join("nix");
+	for root in selected {
+		let RootKind::Generation {
+			profile,
+			current: true,
+			..
+		} = &root.kind
+		else {
+			if root.link().is_none() {
+				return Err(Failure::Error(format!(
+					"cannot give up {}: it is not a link that can be removed",
+					describe(root)
+				)));
+			}
+			continue;
+		};
+		if profile.starts_with(&view.state_dir) || profile.starts_with(&user_profiles) {
+			return Err(Failure::Error(format!(
+				"refusing to remove {}: switch the profile to another generation first",
+				describe(root)
+			)));
+		}
+		if !current {
+			return Err(Failure::Error(format!(
+				"refusing to remove {}: add --include-current to give up the profile's current generation as well",
+				describe(root)
+			)));
+		}
+	}
+	Ok(())
+}
+
+/// Remove the selected links and collect what only they kept.
+fn delete(
+	view: &View,
+	selected: &[&Root],
+	exclusive: &PathSet,
+	still_alive: &PathSet,
+) -> Result<noxi_store::gc::GcResults, Failure> {
+	for root in selected {
+		let link = root.link().expect("checked before");
+		let _lock = match &root.kind {
+			RootKind::Generation {
+				profile, current, ..
+			} => {
+				let lock = profiles::lock_profile(profile)?;
+				let is_current = fs::read_link(profile)
+					.is_ok_and(|target| target.file_name() == link.file_name());
+				if is_current != *current {
+					return Err(Failure::Error(format!(
+						"profile '{}' switched generations meanwhile; nothing more was removed",
+						profile.display()
+					)));
+				}
+				Some(lock)
+			}
+			_ => None,
+		};
+		// The link may have been replaced since the roots were read.
+		let target = fs::read_link(link)?;
+		if StorePath::from_absolute_path_full(&target)
+			.ok()
+			.is_none_or(|(path, _)| path != root.path)
+		{
+			return Err(Failure::Error(format!(
+				"'{}' points to '{}' now; nothing more was removed",
+				link.display(),
+				target.display()
+			)));
+		}
+		fs::remove_file(link)?;
+		if let RootKind::Generation {
+			profile,
+			current: true,
+			..
+		} = &root.kind
+		{
+			fs::remove_file(profile)?;
+		}
+		nix_compat::log::logger::log(
+			nix_compat::log::VerbosityLevel::Notice,
+			&format!("removed '{}'", link.display()),
+		);
+	}
+	// The collector looks for roots again and keeps whatever is alive by then.
+	let mut options = GcOptions::new(GcAction::DeleteDead);
+	options.paths = Some(
+		view.graph
+			.with_dead_referrers(exclusive, still_alive)
+			.iter()
+			.map(|node| view.graph.path(node).clone())
+			.collect(),
+	);
+	let mut log = |message: &str| {
+		nix_compat::log::logger::log(nix_compat::log::VerbosityLevel::Talkative, message)
+	};
+	Ok(view.store.collect_garbage(&options, &mut log)?)
+}
+
+/// What each root holds.
+fn overview(args: &Arguments) -> Result<ExitCode, Failure> {
+	let view = View::open(args)?;
+	let owners = owners(&view.roots);
+	// The owners that keep each path: none, one, or more than one.
+	let (mut once, mut twice) = (view.graph.empty(), view.graph.empty());
+	let mut held = Vec::new();
+	for roots in owners.values() {
+		let alive = view.graph.alive(roots.iter().map(|root| &root.path));
+		twice.union(&once.intersection(&alive));
+		once.union(&alive);
+		held.push(alive);
+	}
+	let mut measure = Measure::new(&view.real_store);
+	let mut rows = Vec::new();
+	for ((owner, roots), alive) in owners.iter().zip(&held) {
+		let exclusive = alive.minus(&twice);
+		let shared = alive.intersection(&twice);
+		let usage = measured(&view, &mut measure, names(&view.graph, &exclusive))?;
+		rows.push((
+			owner,
+			roots,
+			exclusive.len(),
+			usage,
+			view.graph.nar_size(&shared),
+		));
+	}
+	rows.sort_by(|a, b| b.3.freed.cmp(&a.3.freed).then_with(|| a.0.cmp(b.0)));
+
+	// Old generations and projects usually hold more together than one by one.
+	let mut groups: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+	for (index, root) in view.roots.iter().enumerate() {
+		if let RootKind::Generation {
+			profile,
+			current: false,
+			..
+		} = &root.kind
+		{
+			groups
+				.entry(format!("old generations of {}", profile.display()))
+				.or_default()
+				.push(index);
+		} else if let Some(project) = root.project() {
+			groups
+				.entry(format!("roots in {}", project.display()))
+				.or_default()
+				.push(index);
+		}
+	}
+	let mut together = Vec::new();
+	for (name, indices) in groups {
+		if indices.len() < 2 {
+			continue;
+		}
+		let (inside, outside): (Vec<_>, Vec<_>) = view
+			.roots
+			.iter()
+			.enumerate()
+			.partition(|(index, _)| indices.contains(index));
+		let exclusive = view
+			.graph
+			.alive(inside.iter().map(|(_, root)| &root.path))
+			.minus(&view.graph.alive(outside.iter().map(|(_, root)| &root.path)));
+		let usage = measured(&view, &mut measure, names(&view.graph, &exclusive))?;
+		together.push((name, indices.len(), exclusive.len(), usage));
+	}
+	together.sort_by(|a, b| b.3.freed.cmp(&a.3.freed).then_with(|| a.0.cmp(&b.0)));
+
+	let garbage = measure.garbage(&view.graph, &view.alive, &view.protected())?;
+	let garbage_usage = measured(&view, &mut measure, garbage.iter().cloned())?;
+	let uninspected = view.uninspected();
+	if args.has("json") {
+		let value = json!({
+			"owners": rows.iter().map(|(owner, roots, paths, usage, shared)| json!({
+				"owner": owner,
+				"roots": roots.iter().map(|root| root_json(root)).collect::<Vec<_>>(),
+				"exclusive": usage_json(*paths, usage),
+				"sharedNarBytes": shared,
+			})).collect::<Vec<_>>(),
+			"groups": together.iter().map(|(name, roots, paths, usage)| json!({
+				"group": name,
+				"roots": roots,
+				"exclusive": usage_json(*paths, usage),
+			})).collect::<Vec<_>>(),
+			"garbageNow": usage_json(garbage.len(), &garbage_usage),
+			"uninspectedProcesses": uninspected,
+		});
+		print_json(&args.parsed, &value)?;
+		return Ok(ExitCode::SUCCESS);
+	}
+	let shown = if args.has("all") {
+		usize::MAX
+	} else {
+		2 * SHORT
+	};
+	println!("Freed by giving up one root, and what it shares with others (NAR size):");
+	print_list(
+		rows.iter().map(|(owner, _, _, usage, shared)| {
+			format!("{:>10}  {:>10}  {owner}", size(usage.freed), size(*shared))
+		}),
+		shown,
+	);
+	if !together.is_empty() {
+		println!("\nFreed by giving up several roots together:");
+		print_list(
+			together.iter().map(|(name, roots, _, usage)| {
+				format!("{:>10}  {roots} {name}", size(usage.freed))
+			}),
+			shown,
+		);
+	}
+	println!(
+		"\nGarbage already: {}, {}",
+		plural(garbage.len(), "store path", "store paths"),
+		size(garbage_usage.freed)
+	);
+	if uninspected > 0 {
+		println!("note: {}", uninspected_note(uninspected));
+	}
+	Ok(ExitCode::SUCCESS)
+}

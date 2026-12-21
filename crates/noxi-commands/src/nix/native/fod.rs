@@ -1,0 +1,786 @@
+//! `noxi fod check`: whether fixed outputs still are what their derivations
+//! say to fetch, and what a wrong hash is the hash of.
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+
+use nix_compat::nixcpp::hash::{self, Hash, HashFormat};
+use nix_compat::nixhash::{HashAlgo, NixHashDigester};
+use nix_compat::store_path::StorePath;
+use noxi_glue::fetch::http::{Client, Native, Request};
+use noxi_store::{BuildMode, DerivedPath, Store};
+use serde_json::{Value, json};
+
+use super::super::command_store::print_json;
+use super::super::expression;
+use super::{Arguments, plural};
+use crate::cli::Failure;
+
+pub(super) const USAGE: &str =
+	"Usage: noxi fod check [--json] [--verify] [--recursive] INSTALLABLE...
+
+Show which fixed-output derivations would reuse content that another URL or
+revision was fetched for. Nix identifies fetched content by its name and hash
+alone, so changing where it comes from without changing the hash fetches
+nothing. An installable that is not fetched itself stands for its inputs.
+
+  --verify     fetch again and compare. On a mismatch, show the hash to use,
+               where the old one is written, and whether it is the hash of the
+               file as downloaded or of its unpacked contents
+  --recursive  check everything the installables are built from
+  --json       print JSON
+
+The exit status is 102 if a hash is wrong and 1 if a source cannot be fetched.";
+
+/// The status of CppNix for a wrong hash.
+const MISMATCH: u8 = 102;
+
+/// Attributes that say where fetchers of nixpkgs and Nix get content from.
+const SOURCE: &[&str] = &[
+	"url",
+	"urls",
+	"rev",
+	"tag",
+	"ref",
+	"branchName",
+	"revision",
+	"owner",
+	"repo",
+	"module",
+	"cvsRoot",
+	"sparseCheckout",
+	"fetchSubmodules",
+	"leaveDotGit",
+	"fetchLFS",
+	"src",
+	"srcs",
+	"imageName",
+	"imageDigest",
+];
+
+/// The largest file a hash is looked for in.
+const LARGEST_SOURCE: u64 = 4 << 20;
+
+type Attributes = BTreeMap<String, String>;
+
+/// A derivation's variables as text, with structured attributes among them.
+fn attributes(store: &dyn Store, drv: &StorePath) -> Result<Option<Attributes>, Failure> {
+	let derivation = store.read_build_derivation(drv)?;
+	if !derivation.is_fixed() {
+		return Ok(None);
+	}
+	let mut attributes = Attributes::new();
+	for (name, value) in derivation.basic.environment() {
+		if name.as_slice() == b"__json" {
+			let Ok(Value::Object(json)) = serde_json::from_slice(value) else {
+				continue;
+			};
+			for (name, value) in json {
+				let text = match value {
+					Value::String(text) => text,
+					Value::Array(items) => items
+						.iter()
+						.map(|item| {
+							item.as_str()
+								.map_or_else(|| item.to_string(), str::to_owned)
+						})
+						.collect::<Vec<_>>()
+						.join(" "),
+					value => value.to_string(),
+				};
+				attributes.insert(name, text);
+			}
+		} else {
+			attributes.insert(
+				String::from_utf8_lossy(name).into_owned(),
+				String::from_utf8_lossy(value).into_owned(),
+			);
+		}
+	}
+	Ok(Some(attributes))
+}
+
+/// What is known about where a present output came from.
+enum Origin {
+	/// There is no output, so it will be fetched.
+	Absent,
+	/// This derivation fetched it.
+	Same,
+	/// Another derivation with the same source did.
+	SameSource(StorePath),
+	/// Another derivation did, with these attributes: name, then, now.
+	Changed(StorePath, Vec<(String, Option<String>, Option<String>)>),
+	/// The store does not say.
+	Unknown(String),
+}
+
+impl Origin {
+	fn name(&self) -> &'static str {
+		match self {
+			Self::Absent => "absent",
+			Self::Same => "fetched-by-this-derivation",
+			Self::SameSource(_) => "same-source",
+			Self::Changed(..) => "source-changed",
+			Self::Unknown(_) => "unknown",
+		}
+	}
+}
+
+/// A place the wrong hash is written.
+struct Location {
+	file: PathBuf,
+	line: usize,
+	column: usize,
+	old: String,
+	new: String,
+}
+
+enum Verified {
+	/// It was not asked for.
+	Not,
+	Matches,
+	Mismatch {
+		specified: String,
+		got: String,
+		mode: String,
+		/// What the specified hash is of, if that was found out.
+		established: bool,
+		locations: Vec<Location>,
+		searched: Option<PathBuf>,
+	},
+	Failed(String),
+}
+
+struct Checked {
+	drv: StorePath,
+	output: Option<StorePath>,
+	attributes: Attributes,
+	origin: Origin,
+	verified: Verified,
+}
+
+pub(super) fn check(args: Arguments) -> Result<ExitCode, Failure> {
+	let targets = match expression::targets(&args.parsed)? {
+		Ok(targets) => targets,
+		Err(code) => return Ok(code),
+	};
+	let store = targets.store.as_ref();
+	let mut roots = BTreeSet::new();
+	for path in &targets.paths {
+		match path {
+			DerivedPath::Built { drv, .. } => {
+				roots.insert(drv.clone());
+			}
+			DerivedPath::Opaque(path) if path.name().ends_with(".drv") => {
+				roots.insert(path.clone());
+			}
+			DerivedPath::Opaque(path) => {
+				return Err(Failure::Error(format!(
+					"'{}' is not a derivation",
+					path.to_absolute_path()
+				)));
+			}
+		}
+	}
+	let mut candidates = BTreeSet::new();
+	if args.has("recursive") {
+		candidates.extend(
+			store
+				.compute_closure(&roots)?
+				.into_iter()
+				.filter(|path| path.name().ends_with(".drv")),
+		);
+	} else {
+		for drv in &roots {
+			candidates.insert(drv.clone());
+			let derivation = store.read_build_derivation(drv)?;
+			if !derivation.is_fixed() {
+				candidates.extend(derivation.basic.input_derivations().keys().cloned());
+			}
+		}
+	}
+	let mut checked = Vec::new();
+	for drv in candidates {
+		if let Some(attributes) = attributes(store, &drv)? {
+			let output = store
+				.query_partial_derivation_output_map(&drv)?
+				.into_values()
+				.flatten()
+				.next();
+			let origin = origin(store, &drv, output.as_ref(), &attributes)?;
+			let verified = if args.has("verify") {
+				verify(&args, store, &drv, &origin, &attributes)?
+			} else {
+				Verified::Not
+			};
+			checked.push(Checked {
+				drv,
+				output,
+				attributes,
+				origin,
+				verified,
+			});
+		}
+	}
+	if args.has("json") {
+		print_json(
+			&args.parsed,
+			&json!({"fixedOutputs": checked.iter().map(to_json).collect::<Vec<_>>()}),
+		)?;
+	} else if checked.is_empty() {
+		println!(
+			"no fixed-output derivation among {}",
+			if args.has("recursive") {
+				"the installables' inputs"
+			} else {
+				"the installables and their direct inputs (--recursive looks further)"
+			}
+		);
+	} else {
+		for (index, item) in checked.iter().enumerate() {
+			if index > 0 {
+				println!();
+			}
+			show(item, args.has("verify"));
+		}
+	}
+	let any = |test: fn(&Verified) -> bool| checked.iter().any(|item| test(&item.verified));
+	Ok(if any(|v| matches!(v, Verified::Mismatch { .. })) {
+		ExitCode::from(MISMATCH)
+	} else if any(|v| matches!(v, Verified::Failed(_))) {
+		ExitCode::FAILURE
+	} else {
+		ExitCode::SUCCESS
+	})
+}
+
+/// How the source attributes of two derivations differ.
+fn changes(then: &Attributes, now: &Attributes) -> Vec<(String, Option<String>, Option<String>)> {
+	SOURCE
+		.iter()
+		.filter(|name| then.get(**name) != now.get(**name))
+		.map(|name| {
+			(
+				(*name).to_owned(),
+				then.get(*name).cloned(),
+				now.get(*name).cloned(),
+			)
+		})
+		.collect()
+}
+
+fn origin(
+	store: &dyn Store,
+	drv: &StorePath,
+	output: Option<&StorePath>,
+	now: &Attributes,
+) -> Result<Origin, Failure> {
+	let Some(output) = output else {
+		return Ok(Origin::Absent);
+	};
+	let Some(info) = store.query_path_info(output)? else {
+		return Ok(Origin::Absent);
+	};
+	let reason = match &info.deriver {
+		// A path keeps the derivation that made it when others name it too.
+		Some(deriver) if deriver == drv => return Ok(Origin::Same),
+		Some(deriver) if store.is_valid_path(deriver)? => {
+			return Ok(match attributes(store, deriver)? {
+				Some(then) => {
+					let changes = changes(&then, now);
+					if !SOURCE.iter().any(|name| now.contains_key(*name)) {
+						Origin::Unknown(format!(
+							"it was fetched by another derivation, '{}', and neither names its source in an attribute",
+							deriver.to_absolute_path()
+						))
+					} else if changes.is_empty() {
+						Origin::SameSource(deriver.clone())
+					} else {
+						Origin::Changed(deriver.clone(), changes)
+					}
+				}
+				None => Origin::Unknown(format!(
+					"it was made by '{}', which does not fetch",
+					deriver.to_absolute_path()
+				)),
+			});
+		}
+		Some(deriver) => format!(
+			"it was fetched by '{}', which is not in the store any more",
+			deriver.to_absolute_path()
+		),
+		None => "the store does not record what fetched it".into(),
+	};
+	// Another derivation with this output shows that sources did change, but
+	// not which of them was fetched.
+	let mut others = Vec::new();
+	for other in store.query_valid_derivers(output)? {
+		if other != *drv
+			&& let Some(then) = attributes(store, &other)?
+			&& let Some((name, Some(value), _)) = changes(&then, now)
+				.into_iter()
+				.find(|change| change.1.is_some())
+		{
+			others.push(format!("{name} {value}"));
+		}
+	}
+	Ok(Origin::Unknown(if others.is_empty() {
+		reason
+	} else {
+		format!(
+			"{reason}; other derivations for it have {}",
+			others.join(", ")
+		)
+	}))
+}
+
+fn verify(
+	args: &Arguments,
+	store: &dyn Store,
+	drv: &StorePath,
+	origin: &Origin,
+	attributes: &Attributes,
+) -> Result<Verified, Failure> {
+	let mode = if matches!(origin, Origin::Absent) {
+		BuildMode::Normal
+	} else {
+		BuildMode::Check
+	};
+	let target = [DerivedPath::Built {
+		drv: drv.clone(),
+		outputs: Default::default(),
+	}];
+	let Err(error) = store.build_paths_with_mode(&target, mode) else {
+		return Ok(Verified::Matches);
+	};
+	let message = error.to_string();
+	let line = |label: &str| {
+		message.lines().find_map(|line| {
+			line.trim()
+				.strip_prefix(label)
+				.map(|hash| hash.trim().to_owned())
+		})
+	};
+	let (Some(specified), Some(got)) = (line("specified:"), line("got:")) else {
+		return Ok(Verified::Failed(message));
+	};
+	let parse = |text: &str| hash::parse_any(text, None, true).map_err(|e| e.to_string());
+	let (old, new) = (parse(&specified)?, parse(&got)?);
+	let (mode, established) = hash_mode(&old, attributes);
+	let searched = source_directory(args);
+	let locations = match &searched {
+		Some(directory) => locate(directory, attributes, &old, &new),
+		None => Vec::new(),
+	};
+	Ok(Verified::Mismatch {
+		specified,
+		got,
+		mode,
+		established,
+		locations,
+		searched,
+	})
+}
+
+/// Hash what a function writes.
+fn digest(algo: HashAlgo, data: &[u8]) -> Hash {
+	let mut digester = NixHashDigester::new(algo);
+	digester.update(data);
+	Hash {
+		algo,
+		digest: digester.finalize().digest_as_bytes().to_vec(),
+	}
+}
+
+fn nar_digest(algo: HashAlgo, path: &Path) -> Option<Hash> {
+	let mut nar = Vec::new();
+	noxi_store::nar::dump_path(&mut nar, path).ok()?;
+	Some(digest(algo, &nar))
+}
+
+/// Say which way of hashing the download gives `old`, and whether one does.
+fn hash_mode(old: &Hash, attributes: &Attributes) -> (String, bool) {
+	let recursive = matches!(
+		attributes.get("outputHashMode").map(String::as_str),
+		Some("recursive" | "nar")
+	);
+	let declared = if recursive {
+		"the derivation hashes the contents as a file tree (recursive)"
+	} else {
+		"the derivation hashes the file as downloaded (flat)"
+	};
+	if old.digest.iter().all(|byte| *byte == 0) {
+		return (
+			format!(
+				"{declared}; the specified hash is the placeholder for an unknown one, which an empty string also stands for"
+			),
+			true,
+		);
+	}
+	let urls: Vec<&str> = attributes
+		.get("urls")
+		.or_else(|| attributes.get("url"))
+		.map(|urls| urls.split_whitespace().collect())
+		.unwrap_or_default();
+	let Some(url) = urls.iter().find(|url| {
+		["http://", "https://", "file://"]
+			.iter()
+			.any(|s| url.starts_with(s))
+	}) else {
+		return (
+			format!(
+				"{declared}; what the specified hash is of cannot be established without a plain URL to download"
+			),
+			false,
+		);
+	};
+	let data = match download(url) {
+		Ok(data) => data,
+		Err(error) => {
+			return (
+				format!("{declared}; what the specified hash is of cannot be established: {error}"),
+				false,
+			);
+		}
+	};
+	let mut tried = vec!["the file as downloaded"];
+	if digest(old.algo, &data) == *old {
+		return (
+			format!(
+				"{declared}, but the specified hash is of the file as downloaded (flat): it belongs in fetchurl or builtins.fetchurl, or is what nix-prefetch-url prints without --unpack"
+			),
+			true,
+		);
+	}
+	let as_file = || -> Option<Hash> {
+		let file = tempfile::NamedTempFile::new().ok()?;
+		fs::write(file.path(), &data).ok()?;
+		nar_digest(old.algo, file.path())
+	};
+	if as_file().as_ref() == Some(old) {
+		return (
+			format!(
+				"{declared}, but the specified hash is of the download as a file tree of one file (recursive): it is what nix hash path prints for it"
+			),
+			true,
+		);
+	}
+	tried.push("the file as a tree");
+	if let Ok((mount, _)) = noxi_glue::fetch::unpack_tarball(data) {
+		if nar_digest(old.algo, &mount.root).as_ref() == Some(old) {
+			return (
+				format!(
+					"{declared}, but the specified hash is of the unpacked contents (recursive): it belongs in fetchzip, fetchTarball or fetchFromGitHub, or is what nix-prefetch-url prints with --unpack"
+				),
+				true,
+			);
+		}
+		tried.push("its unpacked contents");
+	}
+	(
+		format!(
+			"{declared}; the specified hash is not of {}, so the source has other contents now or the hash was never right",
+			tried.join(", ")
+		),
+		false,
+	)
+}
+
+fn download(url: &str) -> Result<Vec<u8>, String> {
+	if let Some(path) = url.strip_prefix("file://") {
+		return fs::read(path).map_err(|e| format!("reading '{path}': {e}"));
+	}
+	let response = Native
+		.request(&Request::get(url))
+		.map_err(|e| e.to_string())?;
+	if !(200..300).contains(&response.status) {
+		return Err(format!("'{url}' answered with status {}", response.status));
+	}
+	Ok(response.body)
+}
+
+/// Where the expressions of the installables are, if that is a directory on
+/// this machine.
+fn source_directory(args: &Arguments) -> Option<PathBuf> {
+	let cwd = std::env::current_dir().ok()?;
+	if let Some(file) = args.parsed.value("file") {
+		let file = fs::canonicalize(cwd.join(file)).ok()?;
+		return if file.is_dir() {
+			Some(file)
+		} else {
+			file.parent().map(Path::to_owned)
+		};
+	}
+	if args.parsed.has("expr") {
+		return None;
+	}
+	let operand = args.parsed.operands.first().map_or(".", String::as_str);
+	let reference = operand.split(['#', '?']).next()?;
+	let path = reference.strip_prefix("path:").unwrap_or(reference);
+	let directory = fs::canonicalize(cwd.join(if path.is_empty() { "." } else { path })).ok()?;
+	directory
+		.ancestors()
+		.find(|directory| directory.join("flake.nix").exists())
+		.map(Path::to_owned)
+}
+
+/// Where `old` is written below `directory`, in any encoding.
+fn locate(directory: &Path, attributes: &Attributes, old: &Hash, new: &Hash) -> Vec<Location> {
+	// Longer spellings first, so that a prefix is part of what is replaced.
+	let mut spellings = Vec::new();
+	for (format, prefix) in [
+		(HashFormat::Sri, true),
+		(HashFormat::Nix32, true),
+		(HashFormat::Base16, true),
+		(HashFormat::Nix32, false),
+		(HashFormat::Base16, false),
+		(HashFormat::Base64, false),
+	] {
+		spellings.push((old.to_string(format, prefix), new.to_string(format, prefix)));
+	}
+	if let Some(written) = attributes.get("outputHash")
+		&& !written.is_empty()
+		&& !spellings.iter().any(|(old, _)| old == written)
+		&& let Ok((_, format)) = hash::parse_any_returning_format(written, Some(old.algo), true)
+	{
+		spellings.insert(
+			0,
+			(
+				written.clone(),
+				new.to_string(format, written.contains(':')),
+			),
+		);
+	}
+	let mut locations = Vec::new();
+	let mut pending = vec![directory.to_owned()];
+	while let Some(directory) = pending.pop() {
+		let Ok(entries) = fs::read_dir(&directory) else {
+			continue;
+		};
+		for entry in entries.flatten() {
+			let path = entry.path();
+			let name = entry.file_name();
+			let name = name.to_string_lossy();
+			let Ok(metadata) = entry.metadata() else {
+				continue;
+			};
+			if metadata.is_dir() {
+				if !matches!(
+					name.as_ref(),
+					".git" | ".jj" | ".hg" | "target" | "node_modules"
+				) {
+					pending.push(path);
+				}
+				continue;
+			}
+			let source = [".nix", ".json", ".lock", ".toml", ".yaml", ".yml"]
+				.iter()
+				.any(|extension| name.ends_with(extension));
+			if !source || !metadata.is_file() || metadata.len() > LARGEST_SOURCE {
+				continue;
+			}
+			let Ok(text) = fs::read_to_string(&path) else {
+				continue;
+			};
+			for (index, line) in text.lines().enumerate() {
+				let found = spellings
+					.iter()
+					.find_map(|(old, new)| Some((line.find(old.as_str())?, old, new)));
+				if let Some((at, old, new)) = found {
+					locations.push(Location {
+						file: path.clone(),
+						line: index + 1,
+						column: line[..at].chars().count() + 1,
+						old: old.clone(),
+						new: new.clone(),
+					});
+				}
+			}
+		}
+	}
+	locations.sort_by(|a, b| (&a.file, a.line).cmp(&(&b.file, b.line)));
+	locations
+}
+
+fn source(attributes: &Attributes) -> String {
+	["urls", "url", "rev", "tag"]
+		.iter()
+		.filter_map(|name| {
+			Some((
+				name,
+				attributes.get(*name).filter(|value| !value.is_empty())?,
+			))
+		})
+		.fold((String::new(), false), |(mut text, seen), (name, value)| {
+			let url = name.starts_with("url");
+			if !(url && seen) {
+				if !text.is_empty() {
+					text.push(' ');
+				}
+				if !url {
+					text.push_str(name);
+					text.push(' ');
+				}
+				text.push_str(value);
+			}
+			(text, seen || url)
+		})
+		.0
+}
+
+/// Where a fixed output comes from, for lists of sources.
+pub(super) fn source_of(store: &dyn Store, drv: &StorePath) -> Result<String, Failure> {
+	let source = attributes(store, drv)?.map(|attributes| source(&attributes));
+	Ok(match source {
+		Some(source) if !source.is_empty() => source,
+		_ => "its derivation does not name a source in an attribute".into(),
+	})
+}
+
+fn show(item: &Checked, asked: bool) {
+	println!("{}", item.drv.to_absolute_path());
+	let source = source(&item.attributes);
+	println!(
+		"  source    {}",
+		if source.is_empty() {
+			"not named by an attribute"
+		} else {
+			&source
+		}
+	);
+	if let Some(output) = &item.output {
+		println!("  output    {}", output.to_absolute_path());
+	}
+	match &item.origin {
+		Origin::Absent => println!("  present   no; a build fetches it"),
+		Origin::Same => println!("  present   yes, fetched by this derivation"),
+		Origin::SameSource(drv) => println!(
+			"  present   yes, fetched from the same source by {}",
+			drv.to_absolute_path()
+		),
+		Origin::Changed(drv, changes) => {
+			println!("  present   yes, but fetched from another source; the old content is reused");
+			println!("            fetched by {}", drv.to_absolute_path());
+			for (name, then, now) in changes {
+				let value =
+					|value: &Option<String>| value.clone().unwrap_or_else(|| "(not set)".into());
+				println!("            {name} was {}", value(then));
+				println!("            {}  is  {}", " ".repeat(name.len()), value(now));
+			}
+			if !asked {
+				println!("            --verify fetches it again and compares");
+			}
+		}
+		Origin::Unknown(reason) => {
+			println!("  present   yes, and reused; what it was fetched from is unknown: {reason}")
+		}
+	}
+	match &item.verified {
+		Verified::Not => {}
+		Verified::Matches => println!("  verified  fetched now, and the hash is right"),
+		Verified::Failed(error) => {
+			println!("  verified  no, fetching failed:");
+			for line in error.lines() {
+				println!("            {line}");
+			}
+		}
+		Verified::Mismatch {
+			specified,
+			got,
+			mode,
+			locations,
+			searched,
+			..
+		} => {
+			println!("  verified  no, the source has another hash");
+			println!("            specified {specified}");
+			println!("            got       {got}");
+			println!("  hash      {mode}");
+			match (locations.as_slice(), searched) {
+				([], Some(directory)) => println!(
+					"  written   not found below {}; it may be computed or come from an input",
+					directory.display()
+				),
+				([], None) => println!(
+					"  written   unknown: the expression is not from a directory on this machine"
+				),
+				(locations, _) => {
+					if locations.len() > 1 {
+						println!(
+							"  written   in {}; check which belong to this source",
+							plural(locations.len(), "place", "places")
+						);
+					}
+					for location in locations {
+						println!(
+							"  written   {}:{}:{}",
+							location.file.display(),
+							location.line,
+							location.column
+						);
+						println!("            replace   {}", location.old);
+						println!("            with      {}", location.new);
+					}
+				}
+			}
+		}
+	}
+}
+
+fn to_json(item: &Checked) -> Value {
+	let mut value = json!({
+		"drvPath": item.drv.to_absolute_path(),
+		"output": item.output.as_ref().map(StorePath::to_absolute_path),
+		"source": SOURCE
+			.iter()
+			.filter_map(|name| Some(((*name).to_owned(), json!(item.attributes.get(*name)?))))
+			.collect::<serde_json::Map<_, _>>(),
+		"origin": item.origin.name(),
+		"reusesOldContent": match &item.origin {
+			Origin::Changed(..) => json!(true),
+			Origin::Unknown(_) => Value::Null,
+			_ => json!(false),
+		},
+	});
+	match &item.origin {
+		Origin::SameSource(drv) => value["fetchedBy"] = drv.to_absolute_path().into(),
+		Origin::Changed(drv, changes) => {
+			value["fetchedBy"] = drv.to_absolute_path().into();
+			value["changes"] = changes
+				.iter()
+				.map(|(name, then, now)| json!({"attribute": name, "then": then, "now": now}))
+				.collect();
+		}
+		Origin::Unknown(reason) => value["reason"] = reason.as_str().into(),
+		_ => {}
+	}
+	value["verification"] = match &item.verified {
+		Verified::Not => Value::Null,
+		Verified::Matches => json!({"result": "matches"}),
+		Verified::Failed(error) => json!({"result": "failed", "error": error}),
+		Verified::Mismatch {
+			specified,
+			got,
+			mode,
+			established,
+			locations,
+			searched,
+		} => json!({
+			"result": "mismatch",
+			"specified": specified,
+			"got": got,
+			"mode": mode,
+			"modeEstablished": established,
+			"searched": searched,
+			"locations": locations.iter().map(|location| json!({
+				"file": location.file,
+				"line": location.line,
+				"column": location.column,
+				"old": location.old,
+				"new": location.new,
+			})).collect::<Vec<_>>(),
+		}),
+	};
+	value
+}

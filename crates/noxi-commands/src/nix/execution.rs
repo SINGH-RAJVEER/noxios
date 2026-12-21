@@ -291,6 +291,12 @@ pub(super) fn exec_store(parsed: &Parsed, mut child: Command) -> Result<ExitCode
 	let Some(real) = crate::store::execution_store_dir(&uri, &parsed.settings)? else {
 		return Err(unsupported("execution with non-local stores"));
 	};
+	if noxi_store::trace::stops_before_program() {
+		return found_program(&child, real.as_deref());
+	}
+	noxi_store::trace::event(
+		|| serde_json::json!({"event": "program", "program": child.get_program().to_string_lossy()}),
+	);
 	if let Some(real) = real {
 		let program = child.get_program().to_owned();
 		let args: Vec<_> = child.get_args().map(|arg| arg.to_owned()).collect();
@@ -323,6 +329,58 @@ pub(super) fn exec_store(parsed: &Parsed, mut child: Command) -> Result<ExitCode
 		"unable to execute '{program}': {}",
 		child.exec()
 	)))
+}
+
+/// Stand in for starting `child`: fail if its program is not there, in the
+/// store at `real` if that is not at its logical place.
+fn found_program(child: &Command, real: Option<&Path>) -> Result<ExitCode, Failure> {
+	use std::os::unix::fs::PermissionsExt;
+	use std::path::PathBuf;
+	let physical =
+		|path: &Path| match (real, path.strip_prefix(nix_compat::store_path::store_dir())) {
+			// The program sees the host's store too, under the one at `real`.
+			(Some(real), Ok(rest)) if fs::symlink_metadata(real.join(rest)).is_ok() => {
+				real.join(rest)
+			}
+			_ => path.to_owned(),
+		};
+	// Links in the store lead to its logical place.
+	let runnable = |path: &Path| {
+		let mut path = path.to_owned();
+		for _ in 0..64 {
+			match fs::read_link(physical(&path)) {
+				Ok(target) => path = path.parent().unwrap_or(Path::new("/")).join(target),
+				Err(_) => {
+					return fs::metadata(physical(&path)).is_ok_and(|metadata| {
+						metadata.is_file() && metadata.permissions().mode() & 0o111 != 0
+					});
+				}
+			}
+		}
+		false
+	};
+	let program = Path::new(child.get_program());
+	let candidates: Vec<PathBuf> = if program.components().count() > 1 {
+		vec![program.to_owned()]
+	} else {
+		let path = child
+			.get_envs()
+			.find(|(name, _)| *name == "PATH")
+			.map(|(_, value)| value.map(ToOwned::to_owned))
+			.unwrap_or_else(|| std::env::var_os("PATH"))
+			.unwrap_or_default();
+		std::env::split_paths(&path)
+			.map(|directory| directory.join(program))
+			.collect()
+	};
+	let Some(found) = candidates.iter().find(|path| runnable(path)) else {
+		return Err(Failure::Error(format!(
+			"unable to execute '{}': there is no such program",
+			program.display()
+		)));
+	};
+	noxi_store::trace::event(|| serde_json::json!({"event": "program", "program": found}));
+	Ok(ExitCode::SUCCESS)
 }
 
 /// `chrootHelper`'s path for a missing logical store directory: make a

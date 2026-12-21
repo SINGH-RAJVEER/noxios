@@ -1,0 +1,511 @@
+//! `noxi offline check`: commands that need the network, staged ones, and
+//! ones whose evidence a collection or a daemon would spoil.
+mod common;
+
+use std::fs;
+use std::path::Path;
+use std::process::{Child, Command, Stdio};
+
+use common::{Fixture, fails, ok, text};
+use serde_json::{Value, json};
+
+/// The JSON report of checking `command` with the flags `flags`.
+fn check(fixture: &Fixture, flags: &[&str], command: &[&str]) -> (Option<i32>, Value) {
+	let mut args = vec!["offline", "check", "--json"];
+	args.extend(flags);
+	args.push("--");
+	args.extend(command);
+	let output = fixture.noxi(&args);
+	(
+		output.status.code(),
+		serde_json::from_slice(&output.stdout)
+			.unwrap_or_else(|_| panic!("{}", text(&output.stderr))),
+	)
+}
+
+/// The names of what a report says is missing, of one kind.
+fn missing(report: &Value, kind: &str) -> Vec<String> {
+	report["missing"]
+		.as_array()
+		.unwrap_or_else(|| panic!("{report}"))
+		.iter()
+		.filter(|entry| entry["kind"] == kind)
+		.map(|entry| entry["name"].as_str().unwrap().to_owned())
+		.collect()
+}
+
+fn pack(fixture: &Fixture, name: &str, file: &str, contents: &str) {
+	let tree = fixture.path(&format!("tree-{name}/top"));
+	fs::create_dir_all(&tree).unwrap();
+	fs::write(tree.join(file), contents).unwrap();
+	assert!(
+		Command::new("tar")
+			.arg("-czf")
+			.arg(fixture.path(&format!("{name}.tar.gz")))
+			.arg("-C")
+			.arg(tree.parent().unwrap())
+			.arg("top")
+			.status()
+			.unwrap()
+			.success()
+	);
+}
+
+fn collect(fixture: &Fixture) {
+	ok(fixture.noxi(&["store", "gc"]));
+}
+
+/// A flake with an input it uses and one it does not, whose package has a
+/// source to download and a program that reads the URL in `PING`.
+struct Project {
+	fixture: Fixture,
+	url: String,
+}
+
+impl Project {
+	fn new() -> Self {
+		let fixture = Fixture::new();
+		let url = fixture.serve();
+		pack(&fixture, "used", "text", "from the input");
+		pack(&fixture, "unused", "text", "never read");
+		fs::write(fixture.path("data"), "from the source\n").unwrap();
+		fs::write(fixture.path("ping"), "pong\n").unwrap();
+		let hash = ok(fixture.noxi(&["hash", "file", &fixture.path("data").to_string_lossy()]));
+		// The busybox stays when the store is collected.
+		std::os::unix::fs::symlink(
+			&fixture.busybox,
+			fixture.path("root/nix/var/nix/gcroots/busybox"),
+		)
+		.unwrap();
+		let package = fixture.derivation(
+			"package",
+			r#"
+				mkdir -p $out/bin
+				cat $input/text $src > $out/text
+				echo '#!'$PATH/sh > $out/bin/package
+				echo "$PATH/wget -q -O - $url/ping" >> $out/bin/package
+				chmod +x $out/bin/package
+			"#,
+			&format!(
+				"url = \"{url}\"; input = used; src = derivation {{ name = \"data\"; system = \"builtin\"; builder = \"builtin:fetchurl\"; url = \"{url}/data\"; outputHashMode = \"flat\"; outputHash = \"{hash}\"; }};"
+			),
+		);
+		fs::write(
+			fixture.path("project/flake.nix"),
+			format!(
+				"{{\n\tinputs.used = {{ url = \"{url}/used.tar.gz\"; flake = false; }};\n\tinputs.unused = {{ url = \"{url}/unused.tar.gz\"; flake = false; }};\n\toutputs = {{ self, used, unused }}: {{\n\t\tpackages.x86_64-linux.default = {package};\n\t}};\n}}\n"
+			),
+		)
+		.unwrap();
+		let project = Self { fixture, url };
+		ok(project
+			.fixture
+			.noxi(&["flake", "lock", &project.reference()]));
+		project.forget();
+		project
+	}
+
+	fn reference(&self) -> String {
+		format!("path:{}", self.fixture.path("project").display())
+	}
+
+	/// Remove what evaluations left behind.
+	fn forget(&self) {
+		let _ = fs::remove_dir_all(self.fixture.path("home/.cache"));
+		collect(&self.fixture);
+	}
+}
+
+#[test]
+fn a_flake_is_staged_and_survives_a_collection() {
+	let project = Project::new();
+	let (fixture, url) = (&project.fixture, &project.url);
+	let reference = project.reference();
+	let build = ["build", "--impure", &reference];
+	let (code, report) = check(fixture, &[], &build);
+	assert_eq!(code, Some(1));
+	assert_eq!(report["result"], "not-ready");
+	// Both locked inputs are listed, and only one is known to be needed.
+	let inputs = report["missing"].as_array().unwrap();
+	assert_eq!(inputs.len(), 2, "{report}");
+	for (name, needed) in [("used", json!(true)), ("unused", Value::Null)] {
+		let input = inputs
+			.iter()
+			.find(|input| {
+				input["name"]
+					.as_str()
+					.unwrap()
+					.starts_with(&format!("{url}/{name}.tar.gz"))
+			})
+			.unwrap_or_else(|| panic!("{report}"));
+		assert_eq!(input["needed"], needed, "{report}");
+		assert!(
+			input["detail"]
+				.as_str()
+				.unwrap()
+				.starts_with(&format!("locked as '{name}'"))
+		);
+	}
+	assert!(!fixture.path("project/result").exists());
+
+	let (code, report) = check(fixture, &["--stage"], &build);
+	assert_eq!(
+		(code, &report["result"]),
+		(Some(0), &json!("ready")),
+		"{report}"
+	);
+	// Nothing the build does not need was fetched.
+	assert_eq!(
+		report["staged"]["downloaded"],
+		json!([format!("{url}/used.tar.gz")])
+	);
+	assert_eq!(report["staged"]["built"].as_array().unwrap().len(), 2);
+	let needs = report["needs"].as_object().unwrap();
+	assert_eq!(needs.len(), 2, "{report}");
+	assert!(
+		needs.values().all(|path| path["rooted"] == true),
+		"{report}"
+	);
+
+	// The roots alone are enough, without any cache of the evaluator.
+	project.forget();
+	let (code, report) = check(fixture, &[], &build);
+	assert_eq!(code, Some(0), "{report}");
+	assert_eq!(report["built"], json!([]));
+
+	let roots = fixture.path("home/.local/state/nix/offline");
+	fs::remove_dir_all(&roots).unwrap();
+	let (code, report) = check(fixture, &[], &build);
+	assert_eq!(code, Some(0));
+	assert!(
+		report["needs"]
+			.as_object()
+			.unwrap()
+			.values()
+			.all(|path| path["rooted"] == false),
+		"{report}"
+	);
+	let shown = text(
+		&fixture
+			.noxi(&["offline", "check", "--", "build", "--impure", &reference])
+			.stdout,
+	);
+	assert!(
+		shown.contains("a garbage collection would remove 2 store paths"),
+		"{shown}"
+	);
+	project.forget();
+	assert_eq!(check(fixture, &[], &build).0, Some(1));
+}
+
+#[test]
+fn a_program_that_needs_the_network_is_found_out_by_running_it() {
+	let project = Project::new();
+	let fixture = &project.fixture;
+	let reference = project.reference();
+	let run = ["run", "--impure", &reference];
+	// It works with the network, which this host has at least on loopback.
+	assert_eq!(ok(fixture.noxi(&run)), "pong");
+	let (code, report) = check(fixture, &[], &run);
+	assert_eq!(code, Some(0), "{report}");
+	assert_eq!(report["program"]["started"], false);
+	let (code, report) = check(fixture, &["--execute"], &run);
+	assert_eq!(code, Some(1), "{report}");
+	assert_eq!(report["program"]["started"], true);
+	// A shell with the package needs no network itself.
+	let shell = ["shell", "--impure", &reference, "--command", "package"];
+	assert_eq!(check(fixture, &[], &shell).0, Some(0));
+	let absent = [
+		"shell",
+		"--impure",
+		&reference,
+		"--command",
+		"no-such-program",
+	];
+	let (code, report) = check(fixture, &[], &absent);
+	assert_eq!(code, Some(1));
+	assert!(
+		report["error"]
+			.as_str()
+			.unwrap()
+			.contains("there is no such program")
+	);
+}
+
+/// The store path of the `bash` on the host.
+fn bash() -> String {
+	let path = std::env::var("PATH").unwrap_or_default();
+	let bash = std::env::split_paths(&format!("/run/current-system/sw/bin:{path}"))
+		.map(|directory| directory.join("bash"))
+		.find(|bash| bash.exists())
+		.expect("bash on the PATH");
+	let bash = fs::canonicalize(bash).unwrap();
+	let package = bash.parent().unwrap().parent().unwrap();
+	assert!(
+		package.starts_with("/nix/store"),
+		"bash is not from a store"
+	);
+	package.to_string_lossy().into_owned()
+}
+
+#[test]
+fn a_development_shell_that_falls_back_says_what_it_did_without() {
+	let fixture = Fixture::new();
+	let url = fixture.serve();
+	fs::write(fixture.path("source"), "source\n").unwrap();
+	let hash = ok(fixture.noxi(&["hash", "file", &fixture.path("source").to_string_lossy()]));
+	let bash = bash();
+	ok(fixture
+		.command(Path::new(env!("CARGO_BIN_EXE_noxi")))
+		.env_remove("NIX_REMOTE")
+		.args(["copy", "--no-check-sigs", "--to", &fixture.store(), &bash])
+		.output()
+		.unwrap());
+	// `develop` takes its interactive shell from nixpkgs, or the one there is.
+	fs::create_dir(fixture.path("nixpkgs")).unwrap();
+	let interactive = fixture.derivation(
+		"interactive",
+		"mkdir -p $out/bin; cat $src > $out/source; ln -s $bash/bin/bash $out/bin/bash",
+		&format!(
+			"bash = builtins.storePath {bash}; src = derivation {{ name = \"source\"; system = \"builtin\"; builder = \"builtin:fetchurl\"; url = \"{url}/source\"; outputHashMode = \"flat\"; outputHash = \"{hash}\"; }};"
+		),
+	);
+	fs::write(
+		fixture.path("nixpkgs/flake.nix"),
+		format!(
+			"{{ outputs = _: {{ legacyPackages.x86_64-linux.bashInteractive = {interactive}; }}; }}"
+		),
+	)
+	.unwrap();
+	let registry = fixture.path("registry.json").to_string_lossy().into_owned();
+	fs::write(
+		&registry,
+		json!({"version": 2, "flakes": [{
+			"from": {"type": "indirect", "id": "nixpkgs"},
+			"to": {"type": "path", "path": fixture.path("nixpkgs")},
+		}]})
+		.to_string(),
+	)
+	.unwrap();
+	let expression = format!(
+		"derivation {{ name = \"dev\"; system = \"x86_64-linux\"; builder = \"${{builtins.storePath {bash}}}/bin/bash\"; args = [ \"-c\" \"echo > $out\" ]; outputs = [ \"out\" ]; PATH = \"${{builtins.storePath {}}}/bin\"; }}",
+		fixture.busybox
+	);
+	let develop = [
+		"develop",
+		"--impure",
+		"--option",
+		"flake-registry",
+		&registry,
+		"--expr",
+		&expression,
+	];
+	let (code, report) = check(&fixture, &[], &develop);
+	assert_eq!(code, Some(0), "{report}");
+	let without = report["wentWithout"].as_array().unwrap();
+	assert_eq!(without.len(), 1, "{report}");
+	assert!(
+		without[0]["name"]
+			.as_str()
+			.unwrap()
+			.ends_with("-interactive")
+	);
+	// A refused build is not counted as one that was made.
+	let built = report["built"].as_array().unwrap();
+	assert!(
+		built.len() == 1 && built[0].as_str().unwrap().ends_with("-dev-env.drv"),
+		"{report}"
+	);
+
+	let (code, report) = check(&fixture, &["--stage"], &develop);
+	assert_eq!(code, Some(0), "{report}");
+	assert_eq!(report["wentWithout"], json!([]));
+	let program = report["program"]["path"].as_str().unwrap();
+	assert!(program.ends_with("-interactive/bin/bash"), "{report}");
+	assert_eq!(report["needs"].as_object().unwrap().len(), 2, "{report}");
+}
+
+#[test]
+fn every_missing_source_is_listed() {
+	let fixture = Fixture::new();
+	let url = fixture.serve();
+	for name in ["one", "two", "three"] {
+		fs::write(fixture.path(name), format!("{name}\n")).unwrap();
+	}
+	let source = |name: &str| {
+		let hash = ok(fixture.noxi(&["hash", "file", &fixture.path(name).to_string_lossy()]));
+		format!(
+			"(derivation {{ name = \"{name}\"; system = \"builtin\"; builder = \"builtin:fetchurl\"; url = \"{url}/{name}\"; outputHashMode = \"flat\"; outputHash = \"{hash}\"; }})"
+		)
+	};
+	fixture.build(&source("three"), &[]);
+	let inner = fixture.derivation(
+		"inner",
+		"cat $src > $out",
+		&format!("src = {};", source("one")),
+	);
+	let outer = fixture.derivation(
+		"outer",
+		"cat $srcs $inner > $out",
+		&format!(
+			"srcs = [ {} {} ]; inner = {inner};",
+			source("two"),
+			source("three")
+		),
+	);
+	let build = ["build", "--impure", "--expr", &outer];
+	let (code, report) = check(&fixture, &[], &build);
+	assert_eq!(code, Some(1));
+	let sources: Vec<_> = report["missing"]
+		.as_array()
+		.unwrap()
+		.iter()
+		.filter(|entry| entry["kind"] == "source")
+		.map(|entry| entry["detail"].as_str().unwrap().to_owned())
+		.collect();
+	assert_eq!(sources.len(), 2, "{report}");
+	assert!(sources.contains(&format!("{url}/one")) && sources.contains(&format!("{url}/two")));
+	let outputs = missing(&report, "output");
+	assert!(
+		outputs.len() == 1 && outputs[0].ends_with("-outer"),
+		"{report}"
+	);
+
+	// With the sources there, the build itself runs in the namespace.
+	fixture.build(&source("one"), &[]);
+	fixture.build(&source("two"), &[]);
+	let (code, report) = check(&fixture, &[], &build);
+	assert_eq!(code, Some(0), "{report}");
+	assert_eq!(report["built"].as_array().unwrap().len(), 2);
+}
+
+#[test]
+fn metadata_a_reference_needs_is_listed() {
+	let fixture = Fixture::new();
+	let url = fixture.serve();
+	pack(
+		&fixture,
+		"dep",
+		"flake.nix",
+		"{ outputs = _: { text = \"hi\"; }; }",
+	);
+	fs::write(
+		fixture.path("registry.json"),
+		json!({"version": 2, "flakes": [{
+			"from": {"type": "indirect", "id": "dep"},
+			"to": {"type": "tarball", "url": format!("{url}/dep.tar.gz")},
+		}]})
+		.to_string(),
+	)
+	.unwrap();
+	let registry = format!("{url}/registry.json");
+	let eval = ["eval", "--option", "flake-registry", &registry, "dep#text"];
+	let (code, report) = check(&fixture, &[], &eval);
+	assert_eq!(code, Some(1));
+	assert_eq!(
+		missing(&report, "metadata"),
+		std::slice::from_ref(&registry),
+		"{report}"
+	);
+	let (code, report) = check(&fixture, &["--stage"], &eval);
+	assert_eq!(code, Some(0), "{report}");
+	assert_eq!(report["staged"]["downloaded"].as_array().unwrap().len(), 2);
+	collect(&fixture);
+	assert_eq!(check(&fixture, &[], &eval).0, Some(0));
+}
+
+struct Daemon(Child);
+
+impl Drop for Daemon {
+	fn drop(&mut self) {
+		let _ = self.0.kill();
+		let _ = self.0.wait();
+	}
+}
+
+#[test]
+fn a_daemon_may_not_lend_its_network() {
+	let fixture = Fixture::new();
+	let url = fixture.serve();
+	fs::write(fixture.path("one"), "one\n").unwrap();
+	let socket = fixture.path("socket");
+	let _daemon = Daemon(
+		fixture
+			.command(Path::new(env!("CARGO_BIN_EXE_noxi")))
+			.env("NIX_DAEMON_SOCKET_PATH", &socket)
+			.arg("daemon")
+			.stderr(Stdio::null())
+			.spawn()
+			.unwrap(),
+	);
+	for _ in 0..200 {
+		if socket.exists() {
+			break;
+		}
+		std::thread::sleep(std::time::Duration::from_millis(50));
+	}
+	let remote = format!(
+		"unix://{}?root={}",
+		socket.display(),
+		fixture.path("root").display()
+	);
+	let hash = ok(fixture.noxi(&["hash", "file", &fixture.path("one").to_string_lossy()]));
+	let package = fixture.derivation(
+		"package",
+		"cat $src > $out",
+		&format!(
+			"src = derivation {{ name = \"one\"; system = \"builtin\"; builder = \"builtin:fetchurl\"; url = \"{url}/one\"; outputHashMode = \"flat\"; outputHash = \"{hash}\"; }};"
+		),
+	);
+	let build = ["build", "--impure", "--expr", &package];
+	let (code, report) = check(&fixture, &["--store", &remote], &build);
+	assert_eq!(code, Some(1), "{report}");
+	assert_eq!(missing(&report, "source").len(), 1, "{report}");
+	assert!(
+		!fs::read_dir(fixture.path("root/nix/store"))
+			.unwrap()
+			.any(|entry| entry
+				.unwrap()
+				.file_name()
+				.to_string_lossy()
+				.ends_with("-one"))
+	);
+	let (code, report) = check(&fixture, &["--store", &remote, "--stage"], &build);
+	assert_eq!(code, Some(0), "{report}");
+	let needs = report["needs"].as_object().unwrap();
+	assert!(
+		needs.len() == 1 && needs.values().all(|path| path["rooted"] == true),
+		"{report}"
+	);
+}
+
+#[test]
+fn what_cannot_be_proven_is_not_called_ready() {
+	let fixture = Fixture::new();
+	// A command that fails for another reason.
+	let error = fails(fixture.noxi(&[
+		"offline",
+		"check",
+		"--stage",
+		"--",
+		"eval",
+		"--expr",
+		"throw \"broken\"",
+	]));
+	assert!(error.contains("fails with the network too"), "{error}");
+	let output = fixture.noxi(&["offline", "check", "--", "store", "gc"]);
+	assert_eq!(output.status.code(), Some(1));
+	assert!(text(&output.stderr).contains("give one of these commands"));
+	// A system that lets nobody make network namespaces.
+	let output = fixture
+		.command(Path::new("unshare"))
+		.args(["--user", "--map-root-user", "sh", "-c"])
+		.arg(
+			"echo 0 > /proc/sys/user/max_net_namespaces && exec \"$0\" offline check -- eval --expr 1",
+		)
+		.arg(env!("CARGO_BIN_EXE_noxi"))
+		.output()
+		.unwrap();
+	assert_eq!(output.status.code(), Some(2), "{}", text(&output.stderr));
+	assert!(text(&output.stdout).starts_with("not proven"));
+}

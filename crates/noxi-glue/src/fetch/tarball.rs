@@ -61,6 +61,25 @@ pub fn download_file(
 	name: &str,
 	headers: &[(String, String)],
 ) -> Result<(Mount, String)> {
+	let result = cached_file(store, url, name, headers);
+	noxi_store::trace::source(
+		|| url.to_owned(),
+		true,
+		|| url.starts_with("file:"),
+		result
+			.as_ref()
+			.map(|(mount, _)| mount.root.as_path())
+			.map_err(|error| error.to_string()),
+	);
+	result
+}
+
+fn cached_file(
+	store: &EvaluatorStore,
+	url: &str,
+	name: &str,
+	headers: &[(String, String)],
+) -> Result<(Mount, String)> {
 	let cache = store.fetch_cache()?;
 	let key: Attrs = [
 		("url".into(), url.into()),

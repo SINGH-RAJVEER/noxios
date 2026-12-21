@@ -1794,3 +1794,75 @@ fn selective_flake_update_keeps_other_git_lock_bytes() {
 	}
 	assert_eq!(results[0], results[1]);
 }
+
+/// Without a network, a download is used however old it is, unless its
+/// lifetime was set.
+#[test]
+fn offline_evaluations_use_expired_downloads() {
+	use std::io::{Read, Write};
+	let reference = PathBuf::from(std::env::var_os("NOXI_REFERENCE_BIN").unwrap()).join("nix");
+	let fixture = noxi_test_support::tempdir().unwrap();
+	fs::create_dir(fixture.path().join("source")).unwrap();
+	fs::write(fixture.path().join("source/file"), "contents").unwrap();
+	let archive = Command::new("tar")
+		.args(["-czf", "-", "-C"])
+		.arg(fixture.path())
+		.arg("source")
+		.output()
+		.unwrap();
+	assert!(archive.status.success());
+	let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+	let url = format!("http://{}/source.tar.gz", listener.local_addr().unwrap());
+	// Each engine downloads once, and then there is no server.
+	let server = std::thread::spawn(move || {
+		for _ in 0..2 {
+			let (mut stream, _) = listener.accept().unwrap();
+			let mut request = Vec::new();
+			let mut buffer = [0; 1024];
+			while !request.ends_with(b"\r\n\r\n") {
+				let count = stream.read(&mut buffer).unwrap();
+				assert!(count > 0);
+				request.extend_from_slice(&buffer[..count]);
+			}
+			write!(
+				stream,
+				"HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+				archive.stdout.len()
+			)
+			.unwrap();
+			stream.write_all(&archive.stdout).unwrap();
+		}
+	});
+	let expression = format!("builtins.readFile (builtins.fetchTarball \"{url}\" + \"/file\")");
+	let engines = [
+		("reference", reference.as_path()),
+		("noxi", Path::new(env!("CARGO_BIN_EXE_nix"))),
+	];
+	let eval = |(name, bin): (&str, &Path), more: &[&str]| {
+		let root = fixture.path().join(name);
+		fs::create_dir_all(&root).unwrap();
+		let mut args = vec!["eval", "--raw", "--impure", "--expr", &expression];
+		args.extend(more);
+		run(bin, &root, &args)
+	};
+	for engine in engines {
+		let output = eval(engine, &[]);
+		assert_eq!(output.stdout, b"contents", "{engine:?} {output:?}");
+	}
+	server.join().unwrap();
+	for engine in engines {
+		let cache = fixture
+			.path()
+			.join(engine.0)
+			.join(".cache/nix/fetcher-cache-v4.sqlite");
+		let expired = rusqlite::Connection::open(cache)
+			.unwrap()
+			.execute("UPDATE Cache SET timestamp = 1", [])
+			.unwrap();
+		assert!(expired > 0);
+		let output = eval(engine, &["--offline"]);
+		assert_eq!(output.stdout, b"contents", "{engine:?} {output:?}");
+		let output = eval(engine, &["--offline", "--tarball-ttl", "0"]);
+		assert!(!output.status.success(), "{engine:?} {output:?}");
+	}
+}

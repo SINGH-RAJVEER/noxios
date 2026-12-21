@@ -45,6 +45,7 @@ use crate::error::{BuildError, FailureStatus, Result};
 use crate::hook::{HookEvent, HookInstance, Hooks, Reply};
 use crate::options::{self, DerivationOptions, DrvRef, OutputChecks, OutputChecksSpec};
 use crate::refscan::scan_for_references;
+use crate::replay;
 use crate::sandbox::{self, Bind, ChrootBinds, SandboxSpec};
 use crate::settings::{BuildSettings, SandboxMode};
 use crate::structured;
@@ -1947,7 +1948,9 @@ impl LocalBuilder<'_> {
 					&build,
 				)
 			});
-		let built = result?;
+		let built = result.inspect_err(|error| {
+			*build.failure.borrow_mut() = Some(error.to_string());
+		})?;
 		build.succeeded.set(true);
 		drop(build);
 		self.run_post_build_hook(drv_path, &built)?;
@@ -2729,7 +2732,7 @@ fn topo_sort<'n>(
 
 /// CppNix's `movePath`: a rename that makes a read-only directory
 /// writable for the duration so its `..` entry can change.
-fn move_path(src: &Path, dst: &Path) -> io::Result<()> {
+pub(crate) fn move_path(src: &Path, dst: &Path) -> io::Result<()> {
 	use std::os::unix::fs::PermissionsExt;
 	let metadata = fs::symlink_metadata(src)?;
 	// SAFETY: geteuid cannot fail.
@@ -2945,6 +2948,8 @@ struct LogTail {
 	lines: std::collections::VecDeque<Vec<u8>>,
 	line: Vec<u8>,
 	pos: usize,
+	/// The phase the builder last said it was in.
+	phase: Option<String>,
 }
 
 impl LogTail {
@@ -2954,6 +2959,7 @@ impl LogTail {
 			lines: Default::default(),
 			line: Vec::new(),
 			pos: 0,
+			phase: None,
 		}
 	}
 
@@ -2983,6 +2989,9 @@ impl LogTail {
 		self.line.truncate(self.pos);
 		let line = std::mem::take(&mut self.line);
 		self.pos = 0;
+		if let Some(phase) = replay::phase_of_line(&line) {
+			self.phase = Some(phase);
+		}
 		let json = line
 			.strip_prefix(b"@nix ")
 			.is_some_and(|rest| serde_json::from_slice::<Value>(rest).is_ok());
@@ -3091,6 +3100,10 @@ struct Build<'b> {
 	input_rewrites: BTreeMap<String, String>,
 	/// Keep the build directory when the build fails.
 	keep_failed: bool,
+	/// The sandbox, for the directory of a build that fails, and the error.
+	record: std::cell::RefCell<Option<Map<String, Value>>>,
+	phase: std::cell::RefCell<Option<String>>,
+	failure: std::cell::RefCell<Option<String>>,
 	succeeded: Cell<bool>,
 	impure_env_vars: BTreeSet<String>,
 	pass_as_file: BTreeSet<String>,
@@ -3193,6 +3206,9 @@ impl<'b> Build<'b> {
 			redirected,
 			input_rewrites,
 			keep_failed: false,
+			record: Default::default(),
+			phase: Default::default(),
+			failure: Default::default(),
 			succeeded: Cell::new(false),
 			impure_env_vars: drv_options.impure_env_vars.clone(),
 			pass_as_file: drv_options.pass_as_file.clone(),
@@ -3618,6 +3634,8 @@ impl<'b> Build<'b> {
 				Some(_) => self.tmp_dir.clone(),
 				None => self.build_top(),
 			},
+			working_dir: None,
+			terminal: None,
 			builder: drv.command().to_vec(),
 			args: drv
 				.arguments()
@@ -3636,6 +3654,17 @@ impl<'b> Build<'b> {
 			max_silent_time: settings.max_silent_time,
 			timeout: settings.timeout,
 		};
+		if self.keep_failed {
+			let unsupported = if self.recursive {
+				Some("its builder calls Nix through a socket that is gone")
+			} else if self.external.is_some() {
+				Some("an external program built it")
+			} else {
+				None
+			};
+			*self.record.borrow_mut() =
+				Some(replay::describe(&spec, &self.impure_env_vars, unsupported));
+		}
 		let mut log_file = self.open_log_file()?;
 		let mut tail = LogTail::new(settings.log_lines);
 		let mut write_error = None;
@@ -3680,6 +3709,7 @@ impl<'b> Build<'b> {
 			user.kill()?;
 		}
 		tail.flush();
+		*self.phase.borrow_mut() = tail.phase.take();
 		if let Some(file) = log_file {
 			file.finish()?;
 		}
@@ -3978,6 +4008,27 @@ impl<'b> Build<'b> {
 
 	fn cleanup(&self) {
 		use std::os::unix::fs::PermissionsExt;
+		if self.keep_failed
+			&& !self.succeeded.get()
+			&& let Some(record) = self.record.take()
+		{
+			let outputs: Vec<(String, PathBuf)> = self
+				.scratch
+				.iter()
+				.filter(|_| !self.direct)
+				.map(|(name, path)| (name.clone(), self.path_in_chroot(path)))
+				.collect();
+			if let Err(error) = replay::keep(
+				&self.top_tmp_dir,
+				record,
+				&outputs,
+				self.phase.borrow().as_deref(),
+				self.failure.borrow().as_deref(),
+				self.build_user.as_ref().map(|user| user.uid),
+			) {
+				tracing::debug!("recording the failed build's sandbox: {error}");
+			}
+		}
 		let _ = fs::set_permissions(&self.top_tmp_dir, fs::Permissions::from_mode(0o000));
 		if self.keep_failed && !self.succeeded.get() {
 			nix_compat::log::logger::log(

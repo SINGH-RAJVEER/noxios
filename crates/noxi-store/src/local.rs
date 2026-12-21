@@ -371,7 +371,7 @@ impl LocalStore {
 		))
 	}
 
-	fn db(&self) -> std::sync::MutexGuard<'_, Connection> {
+	pub(crate) fn db(&self) -> std::sync::MutexGuard<'_, Connection> {
 		self.db.lock().unwrap_or_else(|e| e.into_inner())
 	}
 

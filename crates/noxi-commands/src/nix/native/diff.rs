@@ -1,0 +1,368 @@
+//! `noxi build-diff`: what a second build of a derivation makes differently.
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+
+use nix_compat::store_path::StorePath;
+use noxi_build::artifact_diff::{self, Builds, Cause, Certainty, Finding, Period};
+use noxi_build::replay::Record;
+use noxi_store::{BuildMode, DerivedPath, Store, ValidPathInfo};
+use serde_json::{Value, json};
+
+use super::super::command_store::print_json;
+use super::super::expression;
+use super::{Arguments, build_dir, now, plural};
+use crate::cli::Failure;
+
+pub(super) const USAGE: &str = "Usage: noxi build-diff [--json] [--keep] INSTALLABLE...
+       noxi build-diff [--json] --paths FIRST SECOND
+
+Build a derivation again and show what comes out differently, looking inside
+archives, compressed files, ELF objects and Python bytecode, and why where
+there is evidence. A derivation that was never built is built twice.
+
+  --paths  compare two files or directories instead
+  --keep   keep what the second build made, for a closer look
+  --json   print JSON
+
+The exit status is 104 if something differs. That two builds are the same does
+not show that all are.";
+
+/// The status of CppNix for a build that is not deterministic.
+const DIFFERENT: u8 = 104;
+
+/// The comparison of one output.
+struct Output {
+	name: String,
+	path: String,
+	/// Why it was not compared, or what differs.
+	result: Result<Vec<Finding>, String>,
+	kept: Option<PathBuf>,
+}
+
+fn period(info: Option<&ValidPathInfo>) -> Option<Period> {
+	// A path from elsewhere says when it was copied, not when it was built. A
+	// build registers its outputs as it ends, at most a day after it began.
+	info.filter(|info| info.ultimate).map(|info| Period {
+		start: info.registration_time - 86400,
+		end: info.registration_time + 1,
+	})
+}
+
+pub(super) fn run(mut args: Arguments) -> Result<ExitCode, Failure> {
+	let mut outputs = Vec::new();
+	if args.has("paths") {
+		outputs.push(compare_paths(&args)?);
+	} else {
+		args.parsed
+			.settings
+			.set("keep-failed", "true")
+			.map_err(|e| e.to_string())?;
+		let targets = match expression::targets(&args.parsed)? {
+			Ok(targets) => targets,
+			Err(code) => return Ok(code),
+		};
+		let mut derivations = Vec::new();
+		for path in &targets.paths {
+			match path {
+				DerivedPath::Built { drv, .. } => derivations.push(drv.clone()),
+				DerivedPath::Opaque(path) if path.name().ends_with(".drv") => {
+					derivations.push(path.clone())
+				}
+				DerivedPath::Opaque(path) => {
+					return Err(Failure::Error(format!(
+						"'{}' is not a derivation; '--paths' compares two paths",
+						path.to_absolute_path()
+					)));
+				}
+			}
+		}
+		for drv in derivations {
+			outputs.extend(rebuild(&args, targets.store.as_ref(), &drv)?);
+		}
+	}
+	report(&args, &outputs)
+}
+
+fn compare_paths(args: &Arguments) -> Result<Output, Failure> {
+	let [first, second] = args.parsed.operands.as_slice() else {
+		return Err(Failure::Usage(
+			"'--paths' needs exactly two files or directories".into(),
+		));
+	};
+	let cwd = std::env::current_dir()?;
+	let opened = super::super::command_store::open(&args.parsed)?;
+	let (real_store, _) = super::locations(&opened);
+	let mut periods = [None; 2];
+	let mut real = Vec::new();
+	for (operand, period_of) in [first, second].into_iter().zip(&mut periods) {
+		let path = crate::instantiate::absolute_path(&cwd, Path::new(operand));
+		// A result link stands for what it points to; a store path may be
+		// elsewhere on disk.
+		let store_path = crate::paths::follow_links_to_store_path(&cwd, operand).ok();
+		let whole = store_path.filter(|store_path| {
+			!path.starts_with(nix_compat::store_path::store_dir())
+				|| path == Path::new(&store_path.to_absolute_path())
+		});
+		match whole {
+			Some(store_path) => {
+				*period_of = period(opened.store.query_path_info(&store_path)?.as_ref());
+				real.push(real_store.join(store_path.to_string()));
+			}
+			None => real.push(path),
+		}
+	}
+	let builds = Builds {
+		periods,
+		build_dirs: vec!["/build".into()],
+	};
+	Ok(Output {
+		name: "paths".into(),
+		path: format!("{first} and {second}"),
+		result: Ok(artifact_diff::compare(&real[0], &real[1], &builds)
+			.map_err(|e| Failure::Error(e.to_string()))?),
+		kept: None,
+	})
+}
+
+/// Build `drv` again and compare its outputs.
+fn rebuild(args: &Arguments, store: &dyn Store, drv: &StorePath) -> Result<Vec<Output>, Failure> {
+	let target = [DerivedPath::Built {
+		drv: drv.clone(),
+		outputs: Default::default(),
+	}];
+	store.build_paths(&target)?;
+	let paths: BTreeMap<String, StorePath> = store
+		.query_partial_derivation_output_map(drv)?
+		.into_iter()
+		.filter_map(|(name, path)| Some((name, path?)))
+		.collect();
+	let mut infos = BTreeMap::new();
+	for (name, path) in &paths {
+		infos.insert(name.clone(), store.query_path_info(path)?);
+	}
+	let builds_in = build_dir(&args.parsed)?;
+	let (real_store, _) = super::locations(&super::super::command_store::open(&args.parsed)?);
+	let real = |path: &StorePath| real_store.join(path.to_string());
+	let check = |path: &StorePath| {
+		let mut name = real(path).into_os_string();
+		name.push(".check");
+		PathBuf::from(name)
+	};
+	let start = now();
+	let result = store.build_paths_with_mode(&target, BuildMode::Check);
+	let second = Period {
+		start,
+		end: now() + 1,
+	};
+	let fresh = |path: &Path| {
+		use std::os::unix::fs::MetadataExt;
+		fs::symlink_metadata(path).is_ok_and(|metadata| metadata.ctime() >= start)
+	};
+	let error = match result {
+		Ok(()) => {
+			return Ok(paths
+				.into_iter()
+				.map(|(name, path)| Output {
+					name,
+					path: path.to_absolute_path(),
+					result: Ok(Vec::new()),
+					kept: None,
+				})
+				.collect());
+		}
+		Err(error) => error,
+	};
+	if !paths.values().any(|path| fresh(&check(path))) {
+		return Err(error.into());
+	}
+	// The builder stops at the first output that differs. The others are in
+	// the directory noxi keeps of a failed build.
+	let record = Record::find(&builds_in, &drv.to_absolute_path())
+		.map_err(|e| Failure::Error(e.to_string()))?
+		.into_iter()
+		.find(|record| record.time() as i64 >= start);
+	let kept = record.as_ref().map(Record::outputs).unwrap_or_default();
+	let mut outputs = Vec::new();
+	for (name, path) in &paths {
+		let first = real(path);
+		let info = infos[name].as_ref();
+		let (second_path, result) = if fresh(&check(path)) {
+			(Some(check(path)), Ok(()))
+		} else {
+			match kept.get(name).cloned().flatten() {
+				Some(_) if info.is_some_and(|info| info.ca.is_some()) => (
+					None,
+					Err(
+						"its path depends on its contents, which the builder had not settled"
+							.into(),
+					),
+				),
+				Some(path) => (Some(path), Ok(())),
+				None => (
+					None,
+					Err("the build stopped at another output and did not keep this one".to_owned()),
+				),
+			}
+		};
+		let result = result.and_then(|()| {
+			let builds = Builds {
+				periods: [period(info), Some(second)],
+				build_dirs: vec![
+					args.parsed
+						.settings
+						.get("sandbox-build-dir")
+						.unwrap_or("/build")
+						.to_owned(),
+					builds_in.to_string_lossy().into_owned(),
+				],
+			};
+			let other = second_path.as_deref().expect("found above");
+			artifact_diff::compare(&first, other, &builds).map_err(|e| e.to_string())
+		});
+		outputs.push(Output {
+			name: name.clone(),
+			path: path.to_absolute_path(),
+			result,
+			kept: second_path.filter(|_| args.has("keep")),
+		});
+	}
+	if !args.has("keep") {
+		let mut left = Vec::new();
+		for path in paths.values().map(check).filter(|path| fresh(path)) {
+			if noxi_store::delete_path(&path).is_err() {
+				left.push(path.display().to_string());
+			}
+		}
+		if let Some(record) = record {
+			let directory = record.directory.display().to_string();
+			if record.remove().is_err() {
+				left.push(directory);
+			}
+		}
+		if !left.is_empty() {
+			nix_compat::log::logger::warn(&format!(
+				"cannot remove what the second build left: {}",
+				left.join(", ")
+			));
+		}
+	}
+	Ok(outputs)
+}
+
+fn report(args: &Arguments, outputs: &[Output]) -> Result<ExitCode, Failure> {
+	let mut causes: BTreeMap<Cause, usize> = BTreeMap::new();
+	for finding in outputs
+		.iter()
+		.filter_map(|output| output.result.as_ref().ok())
+		.flatten()
+	{
+		*causes.entry(finding.cause).or_default() += 1;
+	}
+	let different = !causes.is_empty();
+	let unknown = outputs.iter().any(|output| output.result.is_err());
+	if args.has("json") {
+		let value = json!({
+			"different": different,
+			"outputs": outputs.iter().map(|output| {
+				let mut value = json!({
+					"name": output.name,
+					"path": output.path,
+					"compared": output.result.is_ok(),
+					"kept": output.kept,
+				});
+				match &output.result {
+					Ok(findings) => {
+						value["identical"] = findings.is_empty().into();
+						value["differences"] = findings.iter().map(|finding| json!({
+							"path": finding.path,
+							"cause": finding.cause.name(),
+							"certain": finding.cause != Cause::Unexplained
+								&& finding.certainty == Certainty::Certain,
+							"detail": finding.detail,
+							"first": finding.first,
+							"second": finding.second,
+						})).collect();
+					}
+					Err(reason) => {
+						value["identical"] = Value::Null;
+						value["reason"] = reason.as_str().into();
+					}
+				}
+				value
+			}).collect::<Vec<_>>(),
+			"causes": causes
+				.iter()
+				.map(|(cause, count)| (cause.name().to_owned(), json!(count)))
+				.collect::<serde_json::Map<_, _>>(),
+		});
+		print_json(&args.parsed, &value)?;
+	} else {
+		for (index, output) in outputs.iter().enumerate() {
+			if index > 0 {
+				println!();
+			}
+			let findings = match &output.result {
+				Ok(findings) => findings,
+				Err(reason) => {
+					println!("{}  not compared: {reason}", output.path);
+					continue;
+				}
+			};
+			if findings.is_empty() {
+				println!(
+					"{}  the same{}",
+					output.path,
+					if args.has("paths") {
+						""
+					} else {
+						" in two builds"
+					}
+				);
+				continue;
+			}
+			println!(
+				"{}  {}",
+				output.path,
+				plural(findings.len(), "difference", "differences")
+			);
+			if let Some(kept) = &output.kept {
+				println!("  second build kept at {}", kept.display());
+			}
+			let mut sorted: Vec<&Finding> = findings.iter().collect();
+			sorted.sort_by_key(|finding| finding.cause);
+			for finding in sorted {
+				println!(
+					"\n  {}{}  {}",
+					finding.cause.name(),
+					if finding.certainty == Certainty::Likely {
+						" (likely)"
+					} else {
+						""
+					},
+					finding.path
+				);
+				println!("    {}", finding.detail);
+				if !finding.first.is_empty() || !finding.second.is_empty() {
+					println!("    first   {}", finding.first);
+					println!("    second  {}", finding.second);
+				}
+			}
+		}
+		if different {
+			let causes: Vec<String> = causes
+				.iter()
+				.map(|(cause, count)| format!("{count} {}", cause.name()))
+				.collect();
+			println!("\nin all: {}", causes.join(", "));
+		}
+	}
+	Ok(if different {
+		ExitCode::from(DIFFERENT)
+	} else if unknown {
+		ExitCode::FAILURE
+	} else {
+		ExitCode::SUCCESS
+	})
+}
