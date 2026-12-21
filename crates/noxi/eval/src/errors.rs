@@ -153,7 +153,13 @@ pub struct CatchableTrace {
 	/// Whether `traces` are only the frames inside the raising generator,
 	/// to which the VM prepends those of the running evaluation.
 	pub relative: bool,
+	/// The frame stack recorded for [`explain`](crate::explain), if a
+	/// recording was running.
+	pub(crate) capture: crate::explain::CaptureId,
 }
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(std::mem::size_of::<CatchableTrace>() == 88);
 
 impl CatchableErrorKind {
 	/// The error without any captured trace.

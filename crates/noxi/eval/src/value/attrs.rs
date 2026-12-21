@@ -927,6 +927,22 @@ impl NixAttrs {
 		Self::from_sorted(attrs, None)
 	}
 
+	/// This set, a selection from `source`, with the positions its attributes
+	/// have there if the evaluation is recorded for an explanation. CppNix
+	/// keeps them always; `builtins.unsafeGetAttrPos` otherwise returns null
+	/// for such a set.
+	#[inline]
+	pub(crate) fn recorded_positions(self, source: &Self) -> Self {
+		if !crate::explain::recording() || !source.0.has_positions() {
+			return self;
+		}
+		let bindings: Vec<_> = self
+			.iter()
+			.map(|(name, value)| (name.clone(), value.clone(), source.get_attr_pos(name)))
+			.collect();
+		Self::from_iter_with_pos(bindings)
+	}
+
 	/// Returns whether this attr set is a derivation.
 	pub fn is_derivation(&self) -> bool {
 		let Some(Value::String(kind)) = self.select("type") else {

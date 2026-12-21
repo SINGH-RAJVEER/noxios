@@ -223,6 +223,16 @@ impl Builtin {
 		self.0.name
 	}
 
+	/// The arguments the builtin was applied to so far.
+	pub(crate) fn partials(&self) -> &[Value] {
+		&self.0.partials
+	}
+
+	/// Whether one more argument completes the call.
+	pub(crate) fn is_last_argument(&self) -> bool {
+		self.0.partials.len() + 1 == self.0.arg_count
+	}
+
 	/// Whether the builtin has been applied to some of its arguments.
 	pub fn has_partials(&self) -> bool {
 		!self.0.partials.is_empty()

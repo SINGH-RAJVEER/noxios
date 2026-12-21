@@ -19,6 +19,7 @@ mod compiler;
 pub mod diagnostics;
 mod doc_comment;
 mod errors;
+pub mod explain;
 mod io;
 mod line_endings;
 pub mod observer;
@@ -721,7 +722,14 @@ where
 		// If bytecode was returned, there were no errors and the
 		// code is safe to execute.
 
-		let runtime_observer = self.runtime_observer.take();
+		explain::record_source(&source);
+		let mut provenance = explain::context_observer();
+		let runtime_observer = match self.runtime_observer.take() {
+			Some(observer) => Some(observer as &mut dyn RuntimeObserver),
+			None => provenance
+				.as_mut()
+				.map(|observer| observer as &mut dyn RuntimeObserver),
+		};
 
 		let vm_result = run_lambda(
 			self.nix_search_path,
@@ -732,6 +740,9 @@ where
 			lambda,
 			self.mode,
 		);
+		if let Some(observer) = provenance {
+			explain::record_contexts(observer);
+		}
 
 		match vm_result {
 			Ok(mut runtime_result) => {

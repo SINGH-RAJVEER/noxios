@@ -1569,7 +1569,8 @@ mod pure_builtins {
 			return Ok(Value::attrs(NixAttrs::empty()));
 		}
 
-		Ok(Value::attrs(left_set.intersect(&right_set)))
+		let common = left_set.intersect(&right_set);
+		Ok(Value::attrs(common.recorded_positions(&right_set)))
 	}
 
 	#[builtin("isAttrs")]
@@ -1914,7 +1915,8 @@ mod pure_builtins {
 			check_argument(&key, ArgumentType::StringNoCtx, hint)?;
 			names.insert(key.to_str()?);
 		}
-		Ok(Value::attrs(attrs.filter_names(|key| !names.contains(key))))
+		let kept = attrs.filter_names(|key| !names.contains(key));
+		Ok(Value::attrs(kept.recorded_positions(&attrs)))
 	}
 
 	#[builtin("replaceStrings")]

@@ -16,7 +16,7 @@ use crate::Value;
 use crate::chunk::Chunk;
 use crate::generators::VMRequest;
 use crate::opcode::{CodeIdx, Op};
-use crate::value::Lambda;
+use crate::value::{Builtin, Lambda};
 
 /// Implemented by types that wish to observe internal happenings of
 /// the noxi compiler.
@@ -71,8 +71,9 @@ pub trait RuntimeObserver {
 	/// tail call.
 	fn observe_tail_call(&mut self, _frame_at: usize, _: &Rc<Lambda>) {}
 
-	/// Called when the runtime enters a builtin.
-	fn observe_enter_builtin(&mut self, _name: &'static str) {}
+	/// Called when the runtime applies a builtin to the argument on top of
+	/// the stack, which may leave it partially applied.
+	fn observe_enter_builtin(&mut self, _: &Builtin, _stack: &[Value]) {}
 
 	/// Called when the runtime exits a builtin.
 	fn observe_exit_builtin(&mut self, _name: &'static str, _stack: &[Value]) {}
@@ -203,9 +204,9 @@ impl<'o> RuntimeObserver for OptionalRuntimeObserver<'o> {
 	}
 
 	#[inline(always)]
-	fn observe_enter_builtin(&mut self, name: &'static str) {
+	fn observe_enter_builtin(&mut self, builtin: &Builtin, stack: &[Value]) {
 		if let Some(ref mut obs) = self.0 {
-			obs.observe_enter_builtin(name);
+			obs.observe_enter_builtin(builtin, stack);
 		}
 	}
 
@@ -427,9 +428,13 @@ impl<W: Write> RuntimeObserver for TracingObserver<W> {
 		);
 	}
 
-	fn observe_enter_builtin(&mut self, name: &'static str) {
+	fn observe_enter_builtin(&mut self, builtin: &Builtin, _stack: &[Value]) {
 		self.maybe_write_time();
-		let _ = writeln!(&mut self.writer, "=== entering builtin {name} ===");
+		let _ = writeln!(
+			&mut self.writer,
+			"=== entering builtin {} ===",
+			builtin.name()
+		);
 	}
 
 	fn observe_exit_builtin(&mut self, name: &'static str, stack: &[Value]) {

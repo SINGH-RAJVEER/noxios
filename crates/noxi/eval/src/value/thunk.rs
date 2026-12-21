@@ -423,6 +423,7 @@ impl Thunk {
 				// If there was already a blackhole in the thunk, this is an
 				// evaluation cycle.
 				ThunkRepr::Blackhole { forced_at, origin } => {
+					crate::explain::repeated_force(myself.as_ptr() as usize);
 					return Err(ErrorKind::InfiniteRecursion {
 						first_force: forced_at,
 						suspended_at: origin.map(|[suspended_at, _]| suspended_at),
@@ -564,6 +565,7 @@ impl Thunk {
 							span: info.span,
 							message: info.message.clone(),
 							relative: true,
+							capture: info.capture,
 						}),
 					}));
 				}

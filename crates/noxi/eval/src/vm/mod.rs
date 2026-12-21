@@ -10,6 +10,7 @@
 //! yield an error.
 
 mod assertions;
+mod capture;
 pub mod generators;
 mod macros;
 pub(crate) mod native;
@@ -58,6 +59,11 @@ trait GetSpan {
 	fn frame_trace(&self) -> Option<FrameTrace> {
 		None
 	}
+
+	/// The running frame, if this is it.
+	fn frame(&self) -> Option<&BytecodeFrame> {
+		None
+	}
 }
 
 impl<IO> GetSpan for &VM<'_, IO> {
@@ -74,6 +80,10 @@ impl GetSpan for &BytecodeFrame {
 	fn frame_trace(&self) -> Option<FrameTrace> {
 		Some(self.trace.clone())
 	}
+
+	fn frame(&self) -> Option<&BytecodeFrame> {
+		Some(self)
+	}
 }
 
 /// A span in the running frame, which supplies its trace.
@@ -84,6 +94,10 @@ impl GetSpan for (Span, &BytecodeFrame) {
 
 	fn frame_trace(&self) -> Option<FrameTrace> {
 		Some(self.1.trace.clone())
+	}
+
+	fn frame(&self) -> Option<&BytecodeFrame> {
+		Some(self.1)
 	}
 }
 
@@ -119,6 +133,7 @@ impl<T, S: GetSpan, IO> WithSpan<T, S, IO> for Result<T, ErrorKind> {
 			Ok(something) => Ok(something),
 			Err(kind) => {
 				let running = top_span.frame_trace();
+				vm.capture_fatal(top_span.frame(), running.as_ref());
 				let mut error = Error::new(kind, top_span.get_span(), vm.source.clone());
 				let traces = vm.traces(Some(&error), running.as_ref());
 
@@ -961,6 +976,11 @@ where
 						let context = context.to_contextful_str().with_span(span, self)?;
 						let mut trace = Trace::new(None, context.to_str_lossy());
 						trace.always = true;
+						crate::explain::context_message(
+							result.as_ref().map(Value::captured_failure).ok(),
+							frame_id,
+							&trace.hint,
+						);
 						match result {
 							Err(mut error) => {
 								error
@@ -986,6 +1006,10 @@ where
 												.trace()
 												.and_then(|info| info.message.clone()),
 											relative: false,
+											capture: kind
+												.trace()
+												.map(|info| info.capture)
+												.unwrap_or_default(),
 										})
 									}
 								};
@@ -2274,6 +2298,7 @@ where
 							span: info.span,
 							message: info.message.clone(),
 							relative: false,
+							capture: self.capture(info.span, running, info.capture.get()).into(),
 						}),
 					}))
 				}
@@ -2286,6 +2311,7 @@ where
 						span,
 						message,
 						relative: false,
+						capture: self.capture(span, running, None).into(),
 					}),
 				})),
 			},
@@ -2415,7 +2441,9 @@ where
 	}
 
 	fn apply_builtin(&mut self, builtin: Builtin, span: impl FnOnce() -> Span) -> BuiltinResult {
-		self.observer.observe_enter_builtin(builtin.name());
+		if let Some(observer) = &mut self.observer.0 {
+			observer.observe_enter_builtin(&builtin, &self.stack);
+		}
 		builtin.apply_at(self.stack_pop(), span)
 	}
 

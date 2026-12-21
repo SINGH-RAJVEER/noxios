@@ -216,6 +216,7 @@ pub(super) async fn assert_eq_failed(
 			span: None,
 			message: Some(message),
 			relative: true,
+			capture: Default::default(),
 		}),
 	})))
 }

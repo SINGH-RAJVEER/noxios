@@ -188,7 +188,9 @@ impl SourceCode {
 	/// Add a file to the codemap. The returned Arc is managed by the
 	/// codemap internally and can be used like a normal reference.
 	pub fn add_file(&self, name: String, code: String) -> Arc<codemap::File> {
-		self.codemap_mut().add_file(name, code)
+		let file = self.codemap_mut().add_file(name, code);
+		crate::explain::record_file(&file);
+		file
 	}
 
 	pub(crate) fn set_display_name(&self, file: &codemap::File, display: String) {

@@ -827,7 +827,7 @@ fn kind_message(error: &Error) -> (String, Option<Span>, Vec<String>) {
 }
 
 /// The diagnostic CppNix prints for `error`.
-fn error_info(error: &Error) -> ErrorInfo<'_> {
+pub(crate) fn error_info(error: &Error) -> ErrorInfo<'_> {
 	let inner = error.innermost();
 	// CppNix stops at the first error of a file that does not compile.
 	let inner = match &inner.kind {
