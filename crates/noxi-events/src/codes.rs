@@ -40,7 +40,7 @@ pub const CODES: &[Code] = &[
 	Code {
 		id: EVALUATION,
 		summary: "the configuration failed to evaluate",
-		explanation: "Evaluating the Nix expression for the system failed before any build started: a syntax error, an undefined variable or option, a type error, an assertion, or infinite recursion.\n\nThe diagnostic points at the source location when one is known. Nothing was built or activated.",
+		explanation: "Evaluating the Nix expression for the system failed before any build started: a syntax error, an undefined variable or option, a type error, an assertion, or infinite recursion.\n\nThe diagnostic points at the source location when one is known. Nothing was built or activated.\n\n`noxi why FLAKE#nixosConfigurations.HOST.config.system.build.toplevel` evaluates the system again and shows the expression in your files behind the failure, where the values it used were written, and how it was reached.",
 	},
 	Code {
 		id: BUILD,

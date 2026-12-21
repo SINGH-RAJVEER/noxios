@@ -1,0 +1,881 @@
+//! `noxi why`: explain a failed evaluation, or the store dependencies of a
+//! string or derivation.
+
+use std::fmt::Write as _;
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::rc::Rc;
+use std::sync::OnceLock;
+
+use noxi_eval::Value;
+use noxi_eval::explain::{
+	ContextReport, Cycle, Dependency, Failure as Explanation, Hop, Link, Location, Operand, Origin,
+	Recording, Source, Step, StepKind,
+};
+use serde_json::json;
+
+use super::{Parsed, expression};
+use crate::cli::Failure;
+use crate::instantiate;
+
+const USAGE: &str = "\
+Usage: noxi why [OPTION]... [INSTALLABLE]
+       noxi why [OPTION]... --expr EXPR [ATTRPATH]
+       noxi why [OPTION]... --file FILE [ATTRPATH]
+
+Explain an evaluation. If it fails, show the expression in your files behind the failure, where the values it used were written, and the chain of values and calls that led to it. An infinite recursion is shown as the cycle of values that need each other. If it succeeds with a string or derivation, show which store dependencies it carries and how it got each of them.
+
+Options:
+  --json   print the explanation as JSON
+  --full   list every step instead of collapsing those in Nixpkgs and other dependencies
+
+The options of `noxi eval` that select and configure an evaluation work here as well, such as --impure, --arg, -I and --override-input.
+
+The exit status is 1 if the evaluation failed.";
+
+/// The options of the command itself.
+pub(super) struct Request {
+	json: bool,
+	full: bool,
+}
+
+/// Turn the arguments into those of `eval`. `None` if they asked for help,
+/// which has then been printed.
+pub(super) fn arguments(args: &mut Vec<String>) -> Result<Option<Request>, Failure> {
+	let mut request = Request {
+		json: false,
+		full: false,
+	};
+	let mut rest = vec!["eval".to_owned()];
+	let mut given = args.drain(..).skip(1);
+	while let Some(arg) = given.next() {
+		match arg.as_str() {
+			"--help" | "-h" => {
+				println!("{USAGE}");
+				return Ok(None);
+			}
+			"--json" => request.json = true,
+			"--full" => request.full = true,
+			"--raw" | "--write-to" | "--pretty" | "--no-pretty" => {
+				return Err(Failure::Usage(format!("'{arg}' has no meaning for `why`")));
+			}
+			// Their values can look like the options above.
+			"--expr" | "--file" | "-f" | "--apply" => {
+				rest.push(arg);
+				rest.extend(given.next());
+			}
+			"--" => {
+				rest.push(arg);
+				rest.extend(given.by_ref());
+			}
+			_ => rest.push(arg),
+		}
+	}
+	drop(given);
+	*args = rest;
+	Ok(Some(request))
+}
+
+#[noxi_eval::builtin_macros::builtins]
+mod force {
+	use noxi_eval::generators::{self, Gen, GenCo};
+	use noxi_eval::{ErrorKind, Value};
+
+	/// Compute all of `value`, except that a derivation is computed as far as
+	/// building it needs. Its other attributes can lead anywhere in a package
+	/// set, and `nix eval` does not compute them either.
+	#[builtin("why_force")]
+	async fn builtin_why_force(co: GenCo, #[lazy] value: Value) -> Result<Value, ErrorKind> {
+		let budget = generators::request_recursion_budget(&co).await;
+		let mut seen = std::collections::BTreeSet::new();
+		let mut pending = vec![(0, value.clone())];
+		let mut result = None;
+		while let Some((depth, value)) = pending.pop() {
+			if let Value::Thunk(thunk) = &value
+				&& !seen.insert(thunk.as_ptr())
+			{
+				continue;
+			}
+			if depth > budget {
+				return Err(ErrorKind::EvalError(
+					"stack overflow; max-call-depth exceeded".into(),
+				));
+			}
+			let value = generators::request_force(&co, value).await;
+			if value.is_catchable() {
+				return Ok(value);
+			}
+			result.get_or_insert_with(|| value.clone());
+			match value {
+				Value::List(list) => {
+					pending.extend(list.iter().rev().map(|item| (depth + 1, item.clone())));
+				}
+				Value::Attrs(attrs) => {
+					let kind = match attrs.select("type") {
+						Some(kind) => generators::request_force(&co, kind.clone()).await,
+						None => Value::Null,
+					};
+					if kind.is_catchable() {
+						return Ok(kind);
+					}
+					let derivation =
+						matches!(&kind, Value::String(kind) if kind.as_bytes() == b"derivation");
+					if derivation && let Some(path) = attrs.select("drvPath") {
+						pending.push((depth + 1, path.clone()));
+						continue;
+					}
+					let mut items: Vec<_> = attrs
+						.iter_sorted()
+						.map(|(_, item)| (depth + 1, item.clone()))
+						.collect();
+					items.reverse();
+					pending.extend(items);
+				}
+				_ => {}
+			}
+		}
+		Ok(result.unwrap_or(value))
+	}
+}
+
+/// The directory of the flake being evaluated, if it is a local one.
+static FLAKE_DIRECTORY: OnceLock<PathBuf> = OnceLock::new();
+
+/// The local directory a flake reference names.
+fn local_flake(reference: &str) -> Option<PathBuf> {
+	let path = reference.split(['#', '?']).next()?;
+	let path = ["path:", "git+file://", "git+file:"]
+		.iter()
+		.find_map(|scheme| path.strip_prefix(scheme))
+		.unwrap_or(path);
+	let path = Path::new(if path.is_empty() { "." } else { path });
+	path.canonicalize().ok().filter(|path| path.is_dir())
+}
+
+/// Where the user finds `file`: in the working tree of their flake rather
+/// than its copy in the store, if both are the same, or else at the physical
+/// path in a diverted store.
+fn found_at(file: &str) -> Option<String> {
+	let physical = instantiate::physical_path(file);
+	let read = || std::fs::read(physical.as_deref().unwrap_or(file)).ok();
+	let inside = file
+		.strip_prefix(nix_compat::store_path::store_dir_with_slash())
+		.and_then(|path| path.split_once('/'));
+	if let (Some(directory), Some((_, inside))) = (FLAKE_DIRECTORY.get(), inside) {
+		// The copy in the store is of the whole repository around the flake.
+		let local = directory
+			.ancestors()
+			.map(|directory| directory.join(inside))
+			.find(|local| local.is_file())
+			.filter(|local| {
+				std::fs::read(local)
+					.ok()
+					.is_some_and(|text| Some(text) == read())
+			});
+		if let Some(local) = local {
+			return local.to_str().map(str::to_owned);
+		}
+	}
+	physical
+}
+
+pub(super) fn run(parsed: Parsed, request: Request) -> Result<ExitCode, Failure> {
+	if !parsed.has("expr")
+		&& !parsed.has("file")
+		&& let Some(directory) = local_flake(parsed.operands.first().map_or("", String::as_str))
+	{
+		let _ = FLAKE_DIRECTORY.set(directory);
+	}
+	let mut options = expression::options(&parsed, true)?;
+	// The wrapper decides how much is computed.
+	options.strict = false;
+	options.json = false;
+	options.json_display_paths = false;
+	options.apply = Some("__noxi_why_force");
+	let errors = Rc::<std::cell::RefCell<Vec<noxi_eval::Error>>>::default();
+	options.errors = Some(errors.clone());
+	let directory = parsed.eval_dir()?;
+	let evaluate = |options: &instantiate::Options| {
+		instantiate::evaluate_with_builtins(options, &directory, |_| {
+			force::builtins().into_iter().collect()
+		})
+	};
+
+	let recording = Recording::start();
+	let evaluated = evaluate(&options);
+	let value = match evaluated {
+		Ok(evaluated) => evaluated.results.into_iter().next().unwrap_or(Value::Null),
+		Err(code) => {
+			let errors = std::mem::take(&mut *errors.borrow_mut());
+			// Anything but an evaluation error has been printed.
+			let Some(error) = errors.last() else {
+				return Ok(code);
+			};
+			let failure = recording.explain(error);
+			nix_compat::log::logger::stop();
+			print(&if request.json {
+				failure_json(&failure)?
+			} else {
+				failure_text(&failure, request.full)
+			})?;
+			return Ok(code);
+		}
+	};
+	drop(recording);
+
+	// Following dependencies slows the evaluation down several times, so it
+	// is a second one, made only for a value that can have any.
+	let mut recording = None;
+	let mut value = value;
+	if matches!(value, Value::String(_) | Value::Attrs(_)) {
+		options.quiet = true;
+		recording = Some(Recording::with_contexts());
+		value = match evaluate(&options) {
+			Ok(evaluated) => evaluated.results.into_iter().next().unwrap_or(Value::Null),
+			Err(_) => {
+				return Err(Failure::Error(
+					"the evaluation succeeded, but failed when it was repeated to follow store dependencies".into(),
+				));
+			}
+		};
+	}
+	nix_compat::log::logger::stop();
+	let report = recording.and_then(|recording| recording.dependencies(&value));
+	print(&match (report, request.json) {
+		(Some(report), true) => report_json(&report)?,
+		(Some(report), false) => report_text(&report),
+		(None, true) => format!("{:#}\n", json!({ "version": 1, "status": "ok" })),
+		(None, false) => format!("{}\n", no_dependencies(value.type_of())),
+	})?;
+	Ok(ExitCode::SUCCESS)
+}
+
+fn print(text: &str) -> Result<(), Failure> {
+	std::io::stdout().lock().write_all(text.as_bytes())?;
+	Ok(())
+}
+
+fn no_dependencies(kind: &str) -> String {
+	format!(
+		"The evaluation succeeded with a value of type {kind}. Only strings and derivations have store dependencies to explain."
+	)
+}
+
+/// `value` as the content of the report, with files where the user finds them.
+fn versioned(
+	status: &str,
+	value: serde_json::Result<serde_json::Value>,
+) -> Result<String, Failure> {
+	fn physical(value: &mut serde_json::Value) {
+		match value {
+			serde_json::Value::Object(fields) => {
+				for (name, value) in fields {
+					match value {
+						serde_json::Value::String(file) if name == "file" => {
+							if let Some(path) = found_at(file) {
+								*file = path;
+							}
+						}
+						value => physical(value),
+					}
+				}
+			}
+			serde_json::Value::Array(items) => items.iter_mut().for_each(physical),
+			_ => {}
+		}
+	}
+	let mut value = value.map_err(|error| error.to_string())?;
+	physical(&mut value);
+	let mut report = json!({ "version": 1, "status": status });
+	if let (Some(report), serde_json::Value::Object(fields)) = (report.as_object_mut(), value) {
+		report.extend(fields);
+	}
+	Ok(format!("{report:#}\n"))
+}
+
+fn failure_json(failure: &Explanation) -> Result<String, Failure> {
+	versioned("failed", serde_json::to_value(failure))
+}
+
+fn report_json(report: &ContextReport) -> Result<String, Failure> {
+	versioned("ok", serde_json::to_value(report))
+}
+
+/// The path of `file`, relative to the working directory if it is below it.
+fn shown_path(file: &str) -> String {
+	let found = found_at(file);
+	let file = found.as_deref().unwrap_or(file);
+	let relative = std::env::current_dir()
+		.ok()
+		.and_then(|directory| Path::new(file).strip_prefix(directory).ok()?.to_str());
+	match relative {
+		Some(relative) if !relative.is_empty() => relative.to_owned(),
+		_ => file.to_owned(),
+	}
+}
+
+/// The path of a file in someone else's code, without the store directory.
+fn short_path(file: &str) -> String {
+	file.strip_prefix(nix_compat::store_path::store_dir_with_slash())
+		.and_then(|path| path.split_once('-'))
+		.map_or_else(|| shown_path(file), |(_, path)| path.to_owned())
+}
+
+fn at(location: &Location) -> String {
+	format!(
+		"{}:{}:{}",
+		shown_path(&location.file),
+		location.line,
+		location.column
+	)
+}
+
+/// The source line of a location with the expression underlined.
+fn excerpt(out: &mut String, location: &Location, indent: &str) {
+	let line = location.source_line.trim_end();
+	let start = location.column.saturating_sub(1);
+	let number = location.line.to_string();
+	// Tabs keep the marks aligned however wide the terminal shows them.
+	let padding: String = line
+		.chars()
+		.take(start)
+		.map(|c| if c == '\t' { '\t' } else { ' ' })
+		.collect();
+	let rest = line.chars().count().saturating_sub(start).max(1);
+	let _ = writeln!(out, "{indent}{number} | {line}");
+	let _ = writeln!(
+		out,
+		"{indent}{} | {padding}{}",
+		" ".repeat(number.len()),
+		"^".repeat(location.width.min(rest))
+	);
+}
+
+fn count(number: usize, name: &str) -> String {
+	format!("{number} {name}{}", if number == 1 { "" } else { "s" })
+}
+
+/// Write `step`, leaving out where it was needed if that is `waiting`, the
+/// expression just shown, or in code that is not shown.
+fn write_step(out: &mut String, label: &str, step: &Step, waiting: Option<&Location>, full: bool) {
+	let indent = " ".repeat(label.len());
+	let written = match &step.written {
+		Some(written) if step.kind == StepKind::Value => {
+			let quoted = format!("`{}`", written.expression);
+			if step.name.contains(&quoted) {
+				format!("  {}", at(written))
+			} else if step.name.starts_with('`') {
+				format!(" = {quoted}  {}", at(written))
+			} else {
+				format!(": {quoted}  {}", at(written))
+			}
+		}
+		Some(written) => format!("  {}", at(written)),
+		None => String::new(),
+	};
+	let _ = match step.kind {
+		StepKind::Value => writeln!(out, "{label}{}{written}", step.name),
+		StepKind::Call => writeln!(out, "{label}call of {}{written}", step.name),
+		StepKind::Builtin => writeln!(out, "{label}call of {}", step.name),
+		StepKind::Context => writeln!(out, "{label}{}", step.name),
+	};
+	if let Some(needed) = &step.needed_at
+		&& waiting != Some(needed)
+		&& step.written.as_ref() != Some(needed)
+		&& (full
+			|| needed.origin == Origin::User
+			|| step.origin().is_none_or(|origin| origin != Origin::User))
+	{
+		let word = if step.kind == StepKind::Value {
+			"needed"
+		} else {
+			"called"
+		};
+		let _ = writeln!(
+			out,
+			"{indent}{word} by `{}`  {}",
+			needed.expression,
+			at(needed)
+		);
+	}
+	if let Some(waiting) = &step.waiting_for
+		&& step.written.as_ref() != Some(waiting)
+	{
+		let _ = writeln!(
+			out,
+			"{indent}needs `{}`  {}",
+			waiting.expression,
+			at(waiting)
+		);
+	}
+}
+
+/// The most files named for a collapsed run.
+const SHOWN_FILES: usize = 3;
+/// The most entries shown at each end of a long chain.
+const SHOWN_LINKS: usize = 30;
+
+fn write_links(out: &mut String, links: &[Link]) {
+	let mut waiting: Option<&Location> = None;
+	for (index, link) in links.iter().enumerate() {
+		if links.len() > 2 * SHOWN_LINKS
+			&& (SHOWN_LINKS..links.len() - SHOWN_LINKS).contains(&index)
+		{
+			if index == SHOWN_LINKS {
+				let _ = writeln!(
+					out,
+					"       ({} more entries; --json lists them)",
+					links.len() - 2 * SHOWN_LINKS
+				);
+			}
+			waiting = None;
+			continue;
+		}
+		let label = format!("  {:>2}. ", index + 1);
+		let indent = " ".repeat(label.len());
+		match link {
+			Link::Step(step) => {
+				write_step(out, &label, step, waiting, false);
+				waiting = step.waiting_for.as_ref();
+			}
+			Link::Collapsed {
+				steps,
+				files,
+				contexts,
+			} => {
+				waiting = None;
+				if *steps > 0 {
+					let mut names: Vec<String> = files
+						.iter()
+						.take(SHOWN_FILES)
+						.map(|entry| format!("{} ({})", short_path(&entry.file), entry.steps))
+						.collect();
+					if files.len() > SHOWN_FILES {
+						names.push(format!("{} more", files.len() - SHOWN_FILES));
+					}
+					let _ = writeln!(
+						out,
+						"{label}{} outside your files: {}",
+						count(*steps, "step"),
+						names.join(", ")
+					);
+				}
+				for (index, context) in contexts.iter().enumerate() {
+					let lead = if *steps == 0 && index == 0 {
+						&label
+					} else {
+						&indent
+					};
+					let _ = writeln!(out, "{lead}{context}");
+				}
+			}
+			Link::Repeated { links, times } => {
+				waiting = None;
+				let _ = writeln!(
+					out,
+					"{label}the last {} repeated {}",
+					if *links == 1 {
+						"entry".to_owned()
+					} else {
+						format!("{links} entries")
+					},
+					if *times == 1 {
+						"once more".to_owned()
+					} else {
+						format!("{times} more times")
+					}
+				);
+			}
+		}
+	}
+}
+
+fn write_unknown(out: &mut String, unknown: &[String]) {
+	if unknown.is_empty() {
+		return;
+	}
+	let _ = writeln!(out, "\nNot determined:");
+	for reason in unknown {
+		let _ = writeln!(out, "  - {reason}");
+	}
+}
+
+fn write_cycle(out: &mut String, cycle: &Cycle) {
+	let _ = writeln!(
+		out,
+		"\nCycle ({}):",
+		if cycle.steps == 1 {
+			"1 step, which needs its own value".to_owned()
+		} else {
+			format!(
+				"{} steps, each needing the next, and the last needing the first",
+				cycle.steps
+			)
+		}
+	);
+	write_links(out, &cycle.links);
+	let _ = writeln!(out, "       back to 1.");
+	if !cycle.in_user_files {
+		let _ = writeln!(out, "  None of these are in your files.");
+	}
+}
+
+fn write_operands(out: &mut String, operands: &[Operand], direct: bool) {
+	if operands.is_empty() {
+		return;
+	}
+	let _ = writeln!(
+		out,
+		"\n{}",
+		if direct {
+			"Values it used:"
+		} else {
+			"Values of yours that the failing code used:"
+		}
+	);
+	for operand in operands {
+		let _ = write!(out, "  `{}`", operand.expression);
+		for (index, location) in operand.through.iter().enumerate() {
+			let _ = write!(
+				out,
+				"{} `{}`  {}",
+				if index == 0 { " is" } else { "\n    from" },
+				location.expression,
+				at(location)
+			);
+		}
+		let _ = writeln!(out);
+		if !operand.definitions.is_empty() {
+			let _ = writeln!(out, "    is an option, by its name defined or declared at:");
+			for definition in &operand.definitions {
+				let _ = writeln!(out, "      `{}`  {}", definition.expression, at(definition));
+			}
+		}
+		if let Some(set) = &operand.set_at {
+			let whole = operand
+				.expression
+				.chars()
+				.all(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | '\''));
+			let verb = if whole {
+				"is the set with"
+			} else {
+				"was set by"
+			};
+			let _ = writeln!(out, "    {verb} `{}`  {}", set.expression, at(set));
+		}
+		if let Some(reason) = &operand.unknown {
+			let _ = writeln!(out, "    origin not determined: {reason}");
+		}
+	}
+}
+
+fn failure_text(failure: &Explanation, full: bool) -> String {
+	let mut out = String::new();
+	let _ = writeln!(out, "error: {}", failure.message);
+	if !failure.suggestions.is_empty() {
+		let _ = writeln!(out, "Did you mean {}?", failure.suggestions.join(" or "));
+	}
+	// A definition the message names is closer to the cause than the last
+	// expression before the module system took over.
+	let definitions = |out: &mut String| {
+		if !failure.definitions.is_empty() {
+			let _ = writeln!(
+				out,
+				"\nDefinitions in your files that the message is about:"
+			);
+			for definition in &failure.definitions {
+				let _ = writeln!(out, "  {}", at(definition));
+				excerpt(out, definition, "  ");
+			}
+		}
+	};
+	let direct = failure.cause.as_ref().is_some_and(|cause| cause.direct);
+	if !direct {
+		definitions(&mut out);
+		write_operands(&mut out, &failure.operands, direct);
+	}
+	if let Some(cause) = &failure.cause {
+		let binding = match &cause.binding {
+			Some(binding) => format!(", in `{binding}`"),
+			None => String::new(),
+		};
+		let _ = writeln!(
+			out,
+			"\n{} {}{binding}",
+			if cause.direct {
+				"Raised at"
+			} else {
+				"Last expression in your files:"
+			},
+			at(&cause.location)
+		);
+		excerpt(&mut out, &cause.location, "  ");
+		if !cause.direct {
+			let _ = match &failure.raised_at {
+				Some(raised) => writeln!(
+					out,
+					"  The error was raised on its behalf at {}.",
+					at(raised)
+				),
+				None => writeln!(out, "  The error itself has no position in a source file."),
+			};
+		}
+	}
+	if direct {
+		definitions(&mut out);
+		write_operands(&mut out, &failure.operands, direct);
+	}
+	if failure.cause.is_none()
+		&& let Some(raised) = &failure.raised_at
+	{
+		let _ = writeln!(out, "\nThe error was raised at {}.", at(raised));
+	}
+	if let Some(cycle) = &failure.cycle {
+		write_cycle(&mut out, cycle);
+	}
+	if full && !failure.frames.is_empty() {
+		let _ = writeln!(out, "\nEvery step, from the first consumer to the failure:");
+		let mut waiting = None;
+		for (index, step) in failure.frames.iter().enumerate() {
+			write_step(
+				&mut out,
+				&format!("  {:>3}. ", index + 1),
+				step,
+				waiting,
+				true,
+			);
+			waiting = step.waiting_for.as_ref();
+		}
+	} else {
+		let (heading, chain) = match &failure.cycle {
+			Some(cycle) => (
+				"How the cycle was reached, from the first consumer:",
+				&cycle.reached_through,
+			),
+			None => (
+				"How it was reached, from the first consumer to the failure:",
+				&failure.chain,
+			),
+		};
+		if !chain.is_empty() {
+			let _ = writeln!(out, "\n{heading}");
+			write_links(&mut out, chain);
+		}
+		if failure
+			.chain
+			.iter()
+			.any(|link| matches!(link, Link::Collapsed { .. }))
+		{
+			let _ = writeln!(out, "\n--full lists the steps outside your files.");
+		}
+	}
+	write_unknown(&mut out, &failure.unknown);
+	out
+}
+
+fn location(location: Option<&Location>) -> String {
+	location.map_or_else(
+		|| "at an unknown position".to_owned(),
+		|location| format!("at {}", at(location)),
+	)
+}
+
+fn write_source(out: &mut String, source: &Source, indent: &str) {
+	let _ = match source {
+		Source::Derivation {
+			name,
+			location: written,
+		} => writeln!(
+			out,
+			"{indent}from the derivation `{name}`, named {}",
+			location(written.as_ref())
+		),
+		Source::Path { location: written } => writeln!(
+			out,
+			"{indent}from a path copied to the store {}",
+			location(written.as_ref())
+		),
+		Source::Builtin {
+			name,
+			location: written,
+		} => writeln!(
+			out,
+			"{indent}added by `builtins.{name}` {}",
+			location(written.as_ref())
+		),
+		Source::Unknown { reason } => {
+			writeln!(out, "{indent}origin not determined: {reason}")
+		}
+	};
+}
+
+fn write_hop(out: &mut String, hop: &Hop) {
+	let shown = hop.part.as_ref().or(hop.location.as_ref());
+	let expression = shown.map_or(String::new(), |shown| format!(" `{}`", shown.expression));
+	let _ = match hop.operation.as_str() {
+		"attribute" => writeln!(
+			out,
+			"    in the attribute {}",
+			location(hop.location.as_ref())
+		),
+		"interpolation" | "concatenation" => writeln!(
+			out,
+			"    through the {}{} {}",
+			hop.operation,
+			expression,
+			location(shown)
+		),
+		name => writeln!(out, "    through `{name}` {}", location(shown)),
+	};
+	if let Some(caller) = &hop.called_from {
+		let _ = writeln!(
+			out,
+			"      called for `{}` at {}",
+			caller.expression,
+			at(caller)
+		);
+	}
+	if hop.other_parts > 0 {
+		let _ = writeln!(
+			out,
+			"      {} of the same expression carried it as well",
+			count(hop.other_parts, "other part")
+		);
+	}
+	if hop.other_places > 0 {
+		let _ = writeln!(
+			out,
+			"      {} produced the same text; this is the last one",
+			count(hop.other_places, "other place")
+		);
+	}
+}
+
+fn dependency_name(kind: &str, path: &str, output: Option<&String>) -> String {
+	match (kind, output) {
+		(_, Some(output)) => format!("output `{output}` of {path}"),
+		("derivation", None) => format!("{path} and everything needed to build it"),
+		_ => path.to_owned(),
+	}
+}
+
+fn write_dependency(out: &mut String, dependency: &Dependency) {
+	let attribute = match &dependency.attribute {
+		Some(attribute) => format!("`{attribute}`: "),
+		None => String::new(),
+	};
+	let _ = writeln!(
+		out,
+		"\n  {attribute}{}",
+		dependency_name(
+			dependency.kind,
+			&dependency.path,
+			dependency.output.as_ref()
+		)
+	);
+	for hop in &dependency.through {
+		write_hop(out, hop);
+	}
+	write_source(out, &dependency.source, "    ");
+}
+
+fn report_text(report: &ContextReport) -> String {
+	let mut out = String::new();
+	let subject = match report.kind.as_str() {
+		"string" => format!("The string `{}`", report.value),
+		"derivation" => format!("The derivation `{}`", report.value),
+		kind => {
+			let _ = writeln!(out, "{}", no_dependencies(kind));
+			return out;
+		}
+	};
+	if report.dependencies.is_empty() {
+		let _ = writeln!(out, "{subject} has no store dependencies.");
+	} else {
+		let _ = writeln!(
+			out,
+			"{subject} has {}:",
+			match report.dependencies.len() {
+				1 => "1 store dependency".to_owned(),
+				number => format!("{number} store dependencies"),
+			}
+		);
+		for dependency in &report.dependencies {
+			write_dependency(&mut out, dependency);
+		}
+	}
+	if !report.dropped.is_empty() {
+		let _ = writeln!(out, "\nDropped on the way, so it does not depend on them:");
+		for dropped in &report.dropped {
+			let kind = if dropped.output.is_some() {
+				"output"
+			} else {
+				"path"
+			};
+			let _ = writeln!(
+				out,
+				"\n  {}",
+				dependency_name(kind, &dropped.path, dropped.output.as_ref())
+			);
+			let _ = writeln!(
+				out,
+				"    dropped by `builtins.{}` {}",
+				dropped.builtin,
+				location(dropped.location.as_ref())
+			);
+			if let Some(caller) = &dropped.called_from {
+				let _ = writeln!(
+					out,
+					"      called for `{}` at {}",
+					caller.expression,
+					at(caller)
+				);
+			}
+			write_source(&mut out, &dropped.source, "    ");
+		}
+	}
+	write_unknown(&mut out, &report.unknown);
+	out
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	fn rewritten(args: &[&str]) -> (Vec<String>, bool, bool) {
+		let mut args: Vec<String> = args.iter().map(|arg| (*arg).to_owned()).collect();
+		let request = arguments(&mut args)
+			.ok()
+			.flatten()
+			.expect("arguments of an evaluation");
+		(args, request.json, request.full)
+	}
+
+	#[test]
+	fn takes_its_own_options_and_leaves_the_rest_to_eval() {
+		assert_eq!(
+			rewritten(&["why", "--json", "--expr", "--full", "a.b"]),
+			(
+				vec![
+					"eval".into(),
+					"--expr".into(),
+					"--full".into(),
+					"a.b".into()
+				],
+				true,
+				false
+			)
+		);
+		assert_eq!(
+			rewritten(&["why", "--full", ".#x", "--", "--json"]),
+			(
+				vec!["eval".into(), ".#x".into(), "--".into(), "--json".into()],
+				false,
+				true
+			)
+		);
+		let mut raw = vec!["why".to_owned(), "--raw".to_owned()];
+		assert!(matches!(arguments(&mut raw), Err(Failure::Usage(_))));
+	}
+}

@@ -84,6 +84,13 @@ pub struct Options {
 	/// The evaluator's code of each evaluation error printed, such as `E006`,
 	/// for callers that classify failures.
 	pub error_codes: Rc<std::cell::RefCell<Vec<&'static str>>>,
+	/// Collect evaluation errors here instead of printing them.
+	pub errors: Option<Rc<std::cell::RefCell<Vec<noxi_eval::Error>>>>,
+	/// Pass each selection to this function of the driver.
+	pub apply: Option<&'static str>,
+	/// Discard the evaluation's own output, such as `builtins.trace`, when it
+	/// repeats an earlier one.
+	pub quiet: bool,
 	/// Flake registry rewrites supplied on the command line.
 	pub override_flakes: Vec<(String, String)>,
 	/// Select outputs as the modern commands' installables do, instead of
@@ -696,6 +703,9 @@ in __noxi_forceEach [\n",
 			} else if options.raw {
 				selection = format!("(__noxi_raw_output \"nix-instantiate\" {selection})");
 			}
+			if let Some(function) = options.apply {
+				selection = format!("({function} {selection})");
+			}
 			driver.push_str(&selection);
 			driver.push('\n');
 		}
@@ -1038,6 +1048,10 @@ pub(crate) fn evaluate_with_builtins(
 			.compile_only(code, None);
 		if let Some(error) = result.errors.first() {
 			options.error_codes.borrow_mut().push(error.code());
+			if let Some(errors) = &options.errors {
+				errors.borrow_mut().push(error.clone());
+				return Err(ExitCode::FAILURE);
+			}
 			print_evaluation_error(error, &options.settings);
 			return Err(ExitCode::FAILURE);
 		}
@@ -1090,11 +1104,15 @@ pub(crate) fn evaluate_with_builtins(
 	crate::nix::repl::set_max_print_depth(
 		options.settings.get_int("max-call-depth", 10000).max(0) as usize
 	);
+	let quiet = options.quiet;
 	let builder = Evaluation::builder_pure()
 		.with_source_map(source_map)
 		.experimental_features(options.settings.experimental_features())
 		.trace_verbose(options.settings.get_bool("trace-verbose", false))
-		.message_output(|bytes| {
+		.message_output(move |bytes| {
+			if quiet {
+				return;
+			}
 			// CppNix's simple logger preserves color only on suitable terminals.
 			let keep_color = io::stderr().is_terminal()
 				&& std::env::var("TERM").is_ok_and(|term| term != "dumb")
@@ -1103,9 +1121,9 @@ pub(crate) fn evaluate_with_builtins(
 			let bytes = nix_compat::log::filter_ansi_escapes(bytes, !keep_color);
 			let _ = io::stderr().write_all(&bytes);
 		})
-		.warning_output(nix_compat::log::log_enabled(
-			nix_compat::log::VerbosityLevel::Warn,
-		))
+		.warning_output(
+			!quiet && nix_compat::log::log_enabled(nix_compat::log::VerbosityLevel::Warn),
+		)
 		.abort_on_warn(
 			options.settings.get_bool(
 				"abort-on-warn",
@@ -1169,6 +1187,10 @@ pub(crate) fn evaluate_with_builtins(
 		}
 		for error in &result.errors {
 			options.error_codes.borrow_mut().push(error.code());
+			if let Some(errors) = &options.errors {
+				errors.borrow_mut().push(error.clone());
+				continue;
+			}
 			// The flake adapter is command plumbing, not a Nix source call.
 			let command_error = options
 				.flake
@@ -1613,6 +1635,16 @@ pub fn print_evaluation_error(error: &noxi_eval::Error, settings: &Settings) {
 
 /// The diverted store's real directory, when the evaluation's store has one.
 static REAL_STORE_DIR: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+/// The physical path of a source file the evaluator names `file`.
+pub(crate) fn physical_path(file: &str) -> Option<String> {
+	let real = REAL_STORE_DIR.lock().ok()?.clone()?;
+	let relative = file
+		.strip_prefix(nix_compat::store_path::store_dir())?
+		.strip_prefix('/')?;
+	let path = format!("{real}/{relative}");
+	Path::new(&path).exists().then_some(path)
+}
 
 /// CppNix shows a source position in a diverted store at its physical path,
 /// the path its store accessor reads. The evaluator names files by their

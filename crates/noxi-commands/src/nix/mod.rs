@@ -28,6 +28,7 @@ mod store_extra;
 mod table;
 mod transfer;
 mod upgrade;
+mod why;
 
 use crate::cli::{Failure, apply_common_flag, print_setting_warnings};
 use nix_compat::nixcpp::settings::Settings;
@@ -610,14 +611,19 @@ pub fn main(mut settings: Settings, mut args: Vec<String>) -> Result<ExitCode, F
 			.set("nix-path", &noxi_eval::parse_nix_path(&path).join(" "))
 			.map_err(|e| e.to_string())?;
 	}
+	let mut why = None;
 	if settings.native_cli() && std::env::var_os("NIX_GET_COMPLETIONS").is_none() {
 		match args.as_slice() {
 			_ if args.is_empty() || args == ["--help"] || args == ["-h"] => {
 				println!(
-					"Usage: noxi <command>\n\nProject commands: flake, develop, print-dev-env, env\nPackage commands: build, eval, run, shell, search, profile, store\nSystem commands: system, install, snapshot, settings, explain"
+					"Usage: noxi <command>\n\nProject commands: flake, develop, print-dev-env, env\nPackage commands: build, eval, run, shell, search, profile, store, why\nSystem commands: system, install, snapshot, settings, explain"
 				);
 				return Ok(ExitCode::SUCCESS);
 			}
+			[command, ..] if command == "why" => match why::arguments(&mut args)? {
+				Some(request) => why = Some(request),
+				None => return Ok(ExitCode::SUCCESS),
+			},
 			[group, action, rest @ ..] if group == "env" => match action.as_str() {
 				"init" if rest.is_empty() => return devenv::init(std::path::Path::new(".")),
 				"show" | "lock" if rest.is_empty() => {
@@ -797,6 +803,7 @@ pub fn main(mut settings: Settings, mut args: Vec<String>) -> Result<ExitCode, F
 		"upgrade-nix" => upgrade::run(parsed),
 		command if command.starts_with("nar ") => archive::run(parsed),
 		command if command.starts_with("key ") => keys::run(parsed),
+		"eval" if let Some(request) = why => why::run(parsed, request),
 		"eval" => expression::eval(parsed),
 		"build" => expression::build(parsed),
 		"path-info" => command_store::path_info(parsed),

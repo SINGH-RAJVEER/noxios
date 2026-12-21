@@ -32,6 +32,7 @@ From a checkout, `nix run . -- eval --expr '1 + 2'` builds and runs the same com
 | [Native projects and development environments](docs/development-environments.md) | Compatible flake environments, a dedicated devenv equivalent, optional native projects, and built-in server supervision |
 | [noxios Settings](docs/settings.md) | Typed package operations, direct engine use, and declarative persistence |
 | [Rebuild diagnostics and logging](docs/logging.md) | Rebuild phases, event schema, error rendering, output modes, and log tests |
+| [Evaluation explanations](docs/evaluation-explanations.md) | `noxi why`: failure chains, recursion cycles, and the origin of store dependencies |
 | [Performance architecture](docs/performance.md) | Optimization hypotheses, CppNix prior art, compatibility constraints, and implementation order |
 | [Benchmarks against CppNix](docs/performance-benchmarks.md) | Paired measurement protocol and 153 catalog scenarios across 18 families |
 | [Verification and release](docs/verification.md) | Test oracles, differential tests, and release gates |
