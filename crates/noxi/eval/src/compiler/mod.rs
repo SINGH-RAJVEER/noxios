@@ -1914,6 +1914,11 @@ impl Compiler<'_, '_> {
 	/// not known at the time when the jump operation itself is
 	/// emitted.
 	fn patch_jump(&mut self, idx: CodeIdx) {
+		// Dead code emitted no jump, so `idx` points into live code.
+		if self.dead_scope > 0 {
+			return;
+		}
+
 		self.chunk().patch_jump(idx.0);
 	}
 

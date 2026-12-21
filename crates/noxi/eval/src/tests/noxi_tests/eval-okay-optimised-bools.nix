@@ -18,4 +18,9 @@ in
   # useless `&&`
   (false && makeTrue null) # false
   (makeTrue null && false) # false
+
+  # jumps in the dropped operand
+  (true || (makeTrue null || makeFalse null)) # true
+  (false && !(makeTrue null || makeFalse null)) # false
+  (makeTrue null && makeTrue null && (true || (makeTrue null && makeFalse null))) # true
 ]
