@@ -636,7 +636,7 @@ pub fn main(mut settings: Settings, mut args: Vec<String>) -> Result<ExitCode, F
 		match args.as_slice() {
 			_ if args.is_empty() || args == ["--help"] || args == ["-h"] => {
 				println!(
-					"Usage: noxi <command>\n\nProject commands: flake, develop, print-dev-env, env\nPackage commands: build, eval, run, shell, search, profile, store, why\nInspection commands: store why-alive, store reclaim, build-replay, build-diff, fod check, offline check\nSystem commands: system, install, snapshot, settings, explain"
+					"Usage: noxi <command>\n\nProject commands: flake, develop, print-dev-env, env\nPackage commands: build, eval, run, shell, search, package, profile, store, why\nInspection commands: store why-alive, store reclaim, build-replay, build-diff, fod check, offline check\nSystem commands: system, install, snapshot, settings, explain"
 				);
 				return Ok(ExitCode::SUCCESS);
 			}
