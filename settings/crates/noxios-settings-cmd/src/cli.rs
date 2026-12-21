@@ -51,9 +51,14 @@ pub struct GlobalArgs {
 	#[arg(long, global = true, conflicts_with_all = ["host", "home_user"])]
 	pub home_configuration: Option<String>,
 
-	/// Use this nixpkgs channel instead of the saved one.
+	/// Answer from this nixpkgs channel or flake reference instead of the
+	/// nixpkgs your flake.lock pins.
 	#[arg(long, short = 'c', global = true, value_name = "CHANNEL")]
 	pub channel: Option<String>,
+
+	/// Evaluate packages for this platform instead of this machine's.
+	#[arg(long, global = true, value_name = "SYSTEM")]
+	pub system: Option<String>,
 
 	/// Print JSON instead of a table.
 	#[arg(long, global = true)]
@@ -125,7 +130,7 @@ impl From<TargetArg> for Target {
 
 #[derive(Subcommand, Debug)]
 pub enum Command {
-	/// Search a nixpkgs channel.
+	/// Search the nixpkgs your flake.lock pins, or a channel you name.
 	Search(commands::search::SearchArgs),
 
 	/// Add packages and rebuild, or update the package profile once set up.
@@ -189,6 +194,15 @@ pub enum Command {
 		action: commands::telemetry::Action,
 	},
 
+	#[command(flatten)]
+	Package(commands::package::PackageCommand),
+
+	/// Manage applications of your own, without rebuilding any configuration.
+	Apps {
+		#[command(subcommand)]
+		action: commands::apps::Action,
+	},
+
 	/// Print a shell completion script.
 	Completions {
 		/// Shell to generate for.
@@ -243,6 +257,8 @@ impl Cli {
 			Some(Command::Config { action }) => commands::config::run(&action, &self.global).await,
 			Some(Command::Telemetry { action }) => commands::telemetry::run(&action, &self.global),
 			Some(Command::Commit(args)) => commands::commit::run(&args, &self.global),
+			Some(Command::Package(command)) => commands::package::run(&command, &self.global).await,
+			Some(Command::Apps { action }) => commands::apps::run(&action, &self.global).await,
 			Some(Command::Completions { shell }) => {
 				commands::completions::run(shell);
 				Ok(ExitCode::SUCCESS)

@@ -3,12 +3,11 @@ use std::time::Duration;
 use noxios_settings_config::Target;
 use noxios_settings_core::{
 	Enqueued, InstalledFlake, flake_choices,
-	search::{catalog_cache_path, search_packages},
+	search::{SourceChoice, load_catalog, search_packages},
 };
 use noxios_settings_engine::{
 	flakes::{fetch_flake_details, search_flakes},
 	scan::ScanTarget,
-	search::PackageCatalog,
 };
 use tokio::sync::mpsc;
 use tokio::time::sleep;
@@ -60,7 +59,7 @@ pub(crate) fn sync_system(app: &mut App) {
 
 /// Hands `op` to the session and reports what became of it: started, queued
 /// behind the running rebuild, or already waiting.
-fn enqueue(app: &mut App, op: QueuedOp, queued: String, duplicate: String) {
+pub(crate) fn enqueue(app: &mut App, op: QueuedOp, queued: String, duplicate: String) {
 	let outcome = app.session.enqueue(op);
 	report_enqueue(app, outcome, queued, duplicate);
 }
@@ -85,12 +84,7 @@ fn report_enqueue(app: &mut App, outcome: Enqueued, queued: String, duplicate: S
 }
 
 pub(crate) fn install_selected(app: &mut App, tx: &mpsc::Sender<AppEvent>) {
-	if app.package_catalog.as_ref().is_some_and(|catalog| {
-		!catalog
-			.is_current_for(&app.session.engine.config.home_manager_dir())
-			.unwrap_or(false)
-	}) {
-		app.package_catalog = None;
+	if catalog_is_stale(app) {
 		prepare_package_catalog(app, tx.clone());
 		app.status = "The nixpkgs lock changed; refreshing the package catalog first.".into();
 		return;
@@ -418,29 +412,62 @@ pub(crate) fn migrate_all(app: &mut App) {
 	app.clamp_installed_selection();
 }
 
+fn catalog_is_stale(app: &App) -> bool {
+	app.package_catalog
+		.as_ref()
+		.is_some_and(|catalog| !catalog.is_current_for(&app.session.engine.config.config_root()))
+}
+
 pub(crate) fn prepare_package_catalog(app: &mut App, tx: mpsc::Sender<AppEvent>) {
 	if let Some(task) = app.catalog_task.take() {
 		task.abort();
 	}
-
-	let Some(cache_path) = catalog_cache_path() else {
-		app.catalog_loading = false;
-		return;
-	};
-	let config_dir = app.session.engine.config.home_manager_dir();
+	app.package_catalog = None;
+	app.catalog_error = None;
 	app.catalog_loading = true;
+	let config_dir = app.session.engine.config.config_root();
+	let choice = app.source_choice.clone();
 	app.catalog_task = Some(tokio::spawn(async move {
-		match PackageCatalog::load_or_build(&config_dir, &cache_path).await {
-			Ok(catalog) => {
-				let _ = tx
-					.send(AppEvent::CatalogReady(std::sync::Arc::new(catalog)))
-					.await;
-			}
-			Err(error) => {
-				let _ = tx.send(AppEvent::CatalogFailed(error.to_string())).await;
-			}
-		}
+		let event = match load_catalog(&config_dir, &choice, None).await {
+			Ok(catalog) => AppEvent::CatalogReady(std::sync::Arc::new(catalog)),
+			Err(error) => AppEvent::CatalogFailed {
+				choice,
+				error: format!("{error:#}"),
+			},
+		};
+		let _ = tx.send(event).await;
 	}));
+}
+
+/// Moves searches between the locked nixpkgs and the channel in Settings.
+/// This is the only way the interface answers from anything but the lock.
+pub(crate) fn toggle_source(app: &mut App, tx: &mpsc::Sender<AppEvent>) {
+	app.source_choice = match &app.source_choice {
+		SourceChoice::Locked => SourceChoice::Channel(app.session.engine.config.channel.clone()),
+		SourceChoice::Channel(_) => SourceChoice::Locked,
+	};
+	app.results.clear();
+	app.selected = 0;
+	prepare_package_catalog(app, tx.clone());
+	app.status = match &app.source_choice {
+		SourceChoice::Locked => "Searching the nixpkgs your flake.lock pins.".into(),
+		SourceChoice::Channel(name) => {
+			format!("Searching channel {name}, which your configuration does not use.")
+		}
+	};
+}
+
+/// Why searches cannot be answered, and what the user can do about it.
+pub(crate) fn catalog_unavailable(app: &App, error: &str) -> String {
+	match app.source_choice {
+		SourceChoice::Locked => format!(
+			"Package search unavailable: {error}. ctrl-n searches channel {} instead.",
+			app.session.engine.config.channel
+		),
+		SourceChoice::Channel(_) => {
+			format!("Package search unavailable: {error}. ctrl-n returns to your lock.")
+		}
+	}
 }
 
 pub(crate) fn schedule_search(app: &mut App, tx: mpsc::Sender<AppEvent>) {
@@ -461,30 +488,35 @@ pub(crate) fn schedule_search(app: &mut App, tx: mpsc::Sender<AppEvent>) {
 	app.searching = true;
 	app.search_epoch += 1;
 	let epoch = app.search_epoch;
-	let channel = app.session.engine.config.channel.clone();
 	app.latest_query = query.clone();
 
 	if app.catalog_loading {
-		app.status = "Preparing package catalog for your locked nixpkgs revision...".into();
+		app.status = "Preparing the package catalog; this runs once per nixpkgs revision...".into();
 		return;
 	}
 
-	if app.package_catalog.as_ref().is_some_and(|catalog| {
-		!catalog
-			.is_current_for(&app.session.engine.config.home_manager_dir())
-			.unwrap_or(false)
-	}) {
-		app.package_catalog = None;
+	if catalog_is_stale(app) {
 		prepare_package_catalog(app, tx);
 		app.status = "The nixpkgs lock changed; refreshing the package catalog...".into();
 		return;
 	}
 
-	let catalog = app.package_catalog.clone();
+	let Some(catalog) = app.package_catalog.clone() else {
+		app.searching = false;
+		app.results.clear();
+		match app.catalog_error.clone() {
+			Some(error) => app.status = catalog_unavailable(app, &error),
+			None => {
+				app.searching = true;
+				prepare_package_catalog(app, tx);
+			}
+		}
+		return;
+	};
 
 	app.search_task = Some(tokio::spawn(async move {
 		sleep(Duration::from_millis(180)).await;
-		match search_packages(catalog, &channel, query).await {
+		match search_packages(catalog, query).await {
 			Ok(hits) => {
 				let _ = tx.send(AppEvent::SearchDone { epoch, hits }).await;
 			}
@@ -590,6 +622,9 @@ mod tests {
 	use crate::vim::VimInput;
 	use noxios_settings_core::Op;
 	use noxios_settings_engine::flakes::{FlakeDetails, FlakePackage};
+	use noxios_settings_engine::preflight::LockedNixpkgs;
+	use noxios_settings_engine::search::PackageCatalog;
+	use noxios_settings_engine::source::PackageSource;
 	use tokio::sync::{mpsc, oneshot};
 	use tokio::time::timeout;
 
@@ -629,6 +664,7 @@ mod tests {
 		let (tx, _rx) = mpsc::channel(1);
 		let (dropped_tx, dropped_rx) = oneshot::channel();
 		let mut app = test_app();
+		app.package_catalog = Some(channel_catalog("nixos-unstable"));
 		app.input = VimInput::new("ripgrep".into());
 		app.search_task = Some(tokio::spawn(async move {
 			let _guard = NotifyOnDrop(Some(dropped_tx));
@@ -646,6 +682,59 @@ mod tests {
 		assert!(app.searching);
 		assert_eq!(app.latest_query, "ripgrep");
 		assert!(app.search_task.is_some());
+	}
+
+	fn channel_catalog(name: &str) -> std::sync::Arc<PackageCatalog> {
+		let pin = LockedNixpkgs {
+			owner: "NixOS".into(),
+			repo: "nixpkgs".into(),
+			rev: "0123456789abcdef".into(),
+			nar_hash: "sha256-x".into(),
+		};
+		let mut source = PackageSource::pinned(&pin, "x86_64-linux");
+		source.origin = noxios_settings_engine::source::Origin::Channel { name: name.into() };
+		std::sync::Arc::new(PackageCatalog::from_hits_for_test(
+			source,
+			vec![hit("ripgrep")],
+		))
+	}
+
+	#[tokio::test]
+	async fn an_unusable_lock_stops_the_search_until_the_user_picks_a_channel() {
+		let (tx, mut rx) = mpsc::channel(4);
+		let mut app = test_app();
+		let empty = tempfile::tempdir().unwrap();
+		app.session.engine.config.config_dir = Some(empty.path().into());
+		app.input = VimInput::new("ripgrep".into());
+
+		schedule_search(&mut app, tx.clone());
+		let event = timeout(Duration::from_secs(5), rx.recv())
+			.await
+			.unwrap()
+			.unwrap();
+		crate::handlers::handle_app_event(&mut app, &tx, event);
+
+		assert!(app.results.is_empty());
+		assert!(!app.searching);
+		assert!(app.status.contains("flake.lock"), "{}", app.status);
+		assert!(app.status.contains("ctrl-n"), "{}", app.status);
+		assert_eq!(app.source_label(), "locked (unavailable)");
+		// Another keystroke must not reach a channel either.
+		schedule_search(&mut app, tx.clone());
+		assert!(app.search_task.is_none());
+
+		toggle_source(&mut app, &tx);
+		if let Some(task) = app.catalog_task.take() {
+			task.abort();
+		}
+		let channel = app.session.engine.config.channel.clone();
+		assert_eq!(app.source_choice, SourceChoice::Channel(channel.clone()));
+		crate::handlers::handle_app_event(
+			&mut app,
+			&tx,
+			AppEvent::CatalogReady(channel_catalog(&channel)),
+		);
+		assert_eq!(app.source_label(), format!("{channel} 0123456"));
 	}
 
 	#[tokio::test]

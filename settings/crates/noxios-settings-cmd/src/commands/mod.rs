@@ -1,6 +1,7 @@
 //! One module per subcommand.
 
 pub mod apply;
+pub mod apps;
 pub mod commit;
 pub mod completions;
 pub mod config;
@@ -10,6 +11,7 @@ pub mod flake;
 pub mod install;
 pub mod list;
 pub mod migrate;
+pub mod package;
 pub mod profile;
 pub mod remove;
 pub mod resume;
@@ -24,10 +26,11 @@ use std::pin::pin;
 use std::time::Duration;
 
 use anyhow::Result;
-use directories::BaseDirs;
 use noxios_settings_config::Target;
+use noxios_settings_core::search::{SourceChoice, cache_dir, resolve_source};
 use noxios_settings_core::{Engine, scope_matches};
-use noxios_settings_engine::search::{PackageCatalog, SearchHit, search};
+use noxios_settings_engine::search::PackageCatalog;
+use noxios_settings_engine::source::PackageSource;
 use tokio::time::timeout;
 
 use crate::cli::GlobalArgs;
@@ -59,59 +62,48 @@ pub fn target_name(target: Target) -> &'static str {
 	}
 }
 
-/// Searches the way the TUI does: against a catalog built from the exact
-/// nixpkgs revision the target configuration locks, which is the revision an
-/// install would actually resolve against.
+/// Loads the packages every search and install resolves against: those of the
+/// nixpkgs the target configuration locks, or of the channel `--channel` names.
 ///
-/// An explicit `--channel` means the user asked for a particular channel, so
-/// that goes to a live `nix search` instead. So does anything the catalog
-/// cannot handle, rather than failing the command outright.
-pub async fn search_packages(
-	engine: &Engine,
-	global: &GlobalArgs,
-	query: &str,
-) -> Result<Vec<SearchHit>> {
-	if global.channel.is_some() {
-		return search(&engine.config.channel, query).await;
-	}
+/// Both come from the cache the interactive front-ends use, so no two of them
+/// disagree about what is installable. A lock that cannot be used is an error:
+/// answering from a channel instead would describe other packages than an
+/// install would build.
+///
+/// Building a catalog evaluates the whole package set, which a silent command
+/// would look hung for, so this says so once the work has visibly not
+/// finished.
+pub async fn catalog(engine: &Engine, global: &GlobalArgs) -> Result<PackageCatalog> {
+	const GRACE: Duration = Duration::from_secs(2);
 
-	match catalog(engine).await {
-		Ok(catalog) => Ok(catalog.search(query)),
-		Err(error) => {
-			eprintln!("Note: {error}; searching {} live.", engine.config.channel);
-			search(&engine.config.channel, query).await
+	let source = package_source(engine, global).await?;
+	let cache = cache_dir()?;
+	let mut work = pin!(PackageCatalog::load_or_build(&source, &cache));
+	match timeout(GRACE, &mut work).await {
+		Ok(result) => result,
+		Err(_) => {
+			eprintln!("Preparing the package catalog for {source}. This runs once per revision.");
+			work.await
 		}
 	}
 }
 
-/// The same catalog the TUI prepares, from the same cache file, so the two
-/// front-ends never disagree about what is installable.
-///
-/// Building one evaluates the whole package set and takes minutes, which a
-/// silent command would look hung for. Rather than guess from the cache file
-/// whether that is about to happen, this says so only once the work has
-/// visibly not finished: a cached load and a lock file the catalog cannot use
-/// both return well inside the grace period and print nothing.
-async fn catalog(engine: &Engine) -> Result<PackageCatalog> {
-	const GRACE: Duration = Duration::from_secs(2);
-
-	let base =
-		BaseDirs::new().ok_or_else(|| anyhow::anyhow!("cannot locate the cache directory"))?;
-	let cache_path = base
-		.cache_dir()
-		.join("noxios-settings")
-		.join("package-catalog.json");
-
-	let config_dir = engine.config.home_manager_dir();
-	let mut work = pin!(PackageCatalog::load_or_build(&config_dir, &cache_path));
-	match timeout(GRACE, &mut work).await {
-		Ok(result) => result,
-		Err(_) => {
-			eprintln!(
-				"Preparing the package catalog for your locked nixpkgs revision. This runs once \
-                 per revision."
-			);
-			work.await
-		}
-	}
+/// The nixpkgs this invocation is about, from `--channel` and `--system`.
+pub async fn package_source(engine: &Engine, global: &GlobalArgs) -> Result<PackageSource> {
+	let choice = global
+		.channel
+		.clone()
+		.map_or(SourceChoice::Locked, SourceChoice::Channel);
+	resolve_source(
+		&engine.config.config_root(),
+		&choice,
+		global.system.as_deref(),
+	)
+	.await
+	.map_err(|error| match choice {
+		SourceChoice::Locked => error.context(
+			"no locked nixpkgs to answer from; lock your configuration, or name a channel with --channel",
+		),
+		SourceChoice::Channel(_) => error,
+	})
 }

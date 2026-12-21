@@ -13,3 +13,8 @@ path = "src/main.rs"
 
 [dependencies]
 noxios-settings-cmd = { path = "../noxios-settings-cmd" }
+
+[dev-dependencies]
+rusqlite = { version = "0.40.2", features = ["bundled"] }
+serde_json = { workspace = true }
+tempfile = { workspace = true }

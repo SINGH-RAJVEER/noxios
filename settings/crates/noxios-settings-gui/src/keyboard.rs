@@ -48,6 +48,7 @@ shortcuts! {
 	NextResult, "next-result", "Next result", "Lists", ["down", "j"];
 	PreviousResult, "previous-result", "Previous result", "Lists", ["up", "k"];
 	Activate, "activate", "Install / open options / edit", "Lists", ["enter"];
+	AskPackage, "ask-package", "Ask about the selected package", "Lists", ["ctrl-p"];
 	Remove, "remove", "Remove selected package / flake", "Installed", ["delete"];
 	Migrate, "migrate", "Migrate selected declaration", "Installed", ["m"];
 	MigrateAcross, "migrate-across", "Migrate selected declaration to the other target", "Installed", ["o"];
@@ -520,6 +521,7 @@ impl SettingsApp {
 							| Page::Queue
 					)
 			}
+			AskPackage => normal && matches!(self.page, Page::Packages | Page::Installed),
 			Remove | Migrate | MigrateAcross | MigrateAll => {
 				!other_input && self.page == Page::Installed && self.keyboard.mode != Mode::Visual
 			}
@@ -621,6 +623,7 @@ impl SettingsApp {
 				self.move_result(if action == NextResult { 1 } else { -1 }, window, cx)
 			}
 			Activate => self.activate_result(window, cx),
+			AskPackage => self.ask_about_selection(window, cx),
 			Remove | Migrate | MigrateAcross => self.installed_action(action, window, cx),
 			MigrateAll => self.migrate_all(window, cx),
 			ApplyOptions => self.apply_options(window, cx),

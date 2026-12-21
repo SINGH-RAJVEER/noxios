@@ -8,8 +8,8 @@ description = "Headless engine behind noxios-settings: manifest mutation, config
 
 [features]
 # Helpers for front-end tests, including simulated builds and isolated settings.
-test-util = []
-telemetry-receiver = ["dep:axum", "dep:rusqlite"]
+test-util = ["noxios-settings-engine/test-util"]
+telemetry-receiver = ["dep:axum"]
 
 [dependencies]
 noxios-settings-config = { path = "../noxios-settings-config" }
@@ -23,11 +23,14 @@ reqwest = { workspace = true }
 rustls = { workspace = true }
 webpki-roots = { workspace = true }
 axum = { version = "0.8.9", default-features = false, features = ["http1", "json", "tokio"], optional = true }
-rusqlite = { version = "0.40.2", features = ["bundled"], optional = true }
+rusqlite = { version = "0.40.2", features = ["bundled"] }
+thiserror = { workspace = true }
+libc = { workspace = true }
 
 tempfile = { workspace = true }
 
 [dev-dependencies]
+noxios-settings-engine = { path = "../noxios-settings-engine", features = ["test-util"] }
 tokio = { workspace = true, features = ["net", "test-util"] }
 
 [[example]]

@@ -5,6 +5,7 @@ mod nav;
 mod nixos;
 mod ops;
 mod options;
+mod report;
 mod repository;
 mod shortcuts;
 mod state;

@@ -307,17 +307,21 @@ async fn worker(
 	}
 }
 
-fn http_client(https_only: bool) -> reqwest::Result<reqwest::Client> {
+/// The TLS setup every HTTP client of this crate uses.
+pub(crate) fn tls_config() -> rustls::ClientConfig {
 	let roots = rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-	let tls = rustls::ClientConfig::builder_with_provider(
+	rustls::ClientConfig::builder_with_provider(
 		rustls::crypto::aws_lc_rs::default_provider().into(),
 	)
 	.with_safe_default_protocol_versions()
 	.expect("AWS-LC supports the default TLS versions")
 	.with_root_certificates(roots)
-	.with_no_client_auth();
+	.with_no_client_auth()
+}
+
+fn http_client(https_only: bool) -> reqwest::Result<reqwest::Client> {
 	reqwest::Client::builder()
-		.use_preconfigured_tls(tls)
+		.use_preconfigured_tls(tls_config())
 		.https_only(https_only)
 		.redirect(reqwest::redirect::Policy::none())
 		.referer(false)

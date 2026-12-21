@@ -1,0 +1,261 @@
+//! `noxios-settings apps`: applications one user owns, in a profile of their
+//! own that no system or Home Manager rebuild touches.
+
+use std::collections::BTreeSet;
+use std::process::ExitCode;
+
+use anyhow::Result;
+use clap::{Args, Subcommand};
+use noxios_settings_core::applications::{Allow, Applications, Change};
+use noxios_settings_core::providers::Environment;
+use noxios_settings_engine::source::{PackageSource, host_system};
+
+use crate::apply::{ApplyOpts, Plan, confirm_for, execute};
+use crate::cli::GlobalArgs;
+use crate::commands::package::show;
+use crate::commands::package_source;
+
+#[derive(Subcommand, Debug)]
+pub enum Action {
+	/// Show the applications, their generations, and what else provides them.
+	#[command(visible_alias = "status")]
+	List,
+
+	/// Add applications, building only their environment.
+	Add {
+		/// Packages, by attribute.
+		#[arg(required = true, num_args = 1.., value_name = "PACKAGE")]
+		packages: Vec<String>,
+
+		/// Take these applications from this nixpkgs commit and keep them there.
+		#[arg(long, value_name = "COMMIT")]
+		revision: Option<String>,
+
+		/// Allow these applications although they are unfree.
+		#[arg(long)]
+		allow_unfree: bool,
+
+		/// Allow these applications although nixpkgs marks them insecure.
+		#[arg(long)]
+		allow_insecure: bool,
+
+		#[command(flatten)]
+		opts: Opts,
+	},
+
+	/// Remove applications.
+	#[command(visible_alias = "rm")]
+	Remove {
+		#[arg(required = true, num_args = 1.., value_name = "PACKAGE")]
+		packages: Vec<String>,
+
+		#[command(flatten)]
+		opts: Opts,
+	},
+
+	/// Move applications to the nixpkgs you lock now, or to --channel. Without
+	/// names, every application moves except those added with --revision.
+	Update {
+		#[arg(value_name = "PACKAGE")]
+		packages: Vec<String>,
+
+		#[command(flatten)]
+		opts: Opts,
+	},
+
+	/// Go back to an earlier generation.
+	Rollback {
+		/// The generation to activate instead of the previous one.
+		#[arg(value_name = "GENERATION")]
+		generation: Option<u32>,
+
+		/// Leave the declaration as it is. The next change then builds from it
+		/// again.
+		#[arg(long)]
+		keep_declaration: bool,
+
+		/// Do not ask first.
+		#[arg(long, short = 'y')]
+		yes: bool,
+	},
+
+	/// Put the applications on PATH for every session through your
+	/// configuration, or print a line for a shell startup file.
+	Connect {
+		/// Print the shell line and change nothing.
+		#[arg(long)]
+		print: bool,
+
+		#[command(flatten)]
+		apply: ApplyOpts,
+	},
+}
+
+#[derive(Args, Debug, Clone, Default)]
+pub struct Opts {
+	/// Show the plan and change nothing.
+	#[arg(long)]
+	pub dry_run: bool,
+
+	/// Build the environment without saving or activating it.
+	#[arg(long, conflicts_with = "dry_run")]
+	pub build_only: bool,
+
+	/// Do not ask first.
+	#[arg(long, short = 'y')]
+	pub yes: bool,
+}
+
+pub async fn run(action: &Action, global: &GlobalArgs) -> Result<ExitCode> {
+	let applications = Applications::from_process()?;
+	let environment = Environment::from_process()?;
+	match action {
+		Action::List => {
+			let status = applications.status(&environment)?;
+			show(global, &status, &status.view())?;
+			Ok(ExitCode::SUCCESS)
+		}
+		Action::Add {
+			packages,
+			revision,
+			allow_unfree,
+			allow_insecure,
+			opts,
+		} => {
+			let source = match revision {
+				Some(revision) => {
+					let system = match &global.system {
+						Some(system) => system.clone(),
+						None => host_system()?,
+					};
+					Some(
+						PackageSource::channel(
+							&format!("github:NixOS/nixpkgs/{revision}"),
+							&system,
+						)
+						.await?,
+					)
+				}
+				// An explicit channel means these applications, not the scope.
+				None if global.channel.is_some() && applications.declaration()?.is_some() => {
+					Some(package_source(&global.engine()?, global).await?)
+				}
+				None => None,
+			};
+			let allow: BTreeSet<Allow> = [
+				allow_unfree.then_some(Allow::Unfree),
+				allow_insecure.then_some(Allow::Insecure),
+			]
+			.into_iter()
+			.flatten()
+			.collect();
+			let changes: Vec<Change> = packages
+				.iter()
+				.map(|attr| Change::Add {
+					attr: attr.clone(),
+					allow: allow.clone(),
+					source: source.clone(),
+				})
+				.collect();
+			change(&applications, &environment, global, &changes, opts).await
+		}
+		Action::Remove { packages, opts } => {
+			let changes: Vec<Change> = packages
+				.iter()
+				.map(|attr| Change::Remove { attr: attr.clone() })
+				.collect();
+			change(&applications, &environment, global, &changes, opts).await
+		}
+		Action::Update { packages, opts } => {
+			let source = match &global.channel {
+				Some(_) => Some(package_source(&global.engine()?, global).await?),
+				None => None,
+			};
+			let changes = [Change::Update {
+				attrs: packages.clone(),
+				source,
+			}];
+			change(&applications, &environment, global, &changes, opts).await
+		}
+		Action::Rollback {
+			generation,
+			keep_declaration,
+			yes,
+		} => {
+			if !confirm_for(*yes, "your user applications", "Switch the generation?")? {
+				eprintln!("Nothing changed.");
+				return Ok(ExitCode::SUCCESS);
+			}
+			let applied = applications
+				.rollback(*generation, !keep_declaration, &environment)
+				.await?;
+			show(global, &applied, &applied.view())?;
+			Ok(ExitCode::SUCCESS)
+		}
+		Action::Connect { print, apply } => {
+			if *print {
+				println!("{}", applications.shell_line());
+				return Ok(ExitCode::SUCCESS);
+			}
+			let mut engine = global.engine()?;
+			let scope = engine.config.target;
+			let op = applications.connect(&engine, scope);
+			execute(
+				&mut engine,
+				Plan {
+					scope,
+					summary: vec![op.label()],
+					ops: vec![op],
+				},
+				apply,
+				&global.telemetry,
+			)
+			.await
+		}
+	}
+}
+
+async fn change(
+	applications: &Applications,
+	environment: &Environment,
+	global: &GlobalArgs,
+	changes: &[Change],
+	opts: &Opts,
+) -> Result<ExitCode> {
+	let engine = global.engine()?;
+	// Only the first application needs the configuration's nixpkgs; after that
+	// the scope has its own.
+	let fallback = match applications.declaration()? {
+		Some(_) => None,
+		None if changes
+			.iter()
+			.any(|change| matches!(change, Change::Add { .. })) =>
+		{
+			Some(package_source(&engine, global).await?)
+		}
+		None => None,
+	};
+	let plan = applications
+		.plan(&engine.config, environment, fallback.as_ref(), changes)
+		.await?;
+	if opts.dry_run {
+		show(global, &plan, &plan.view())?;
+		return Ok(ExitCode::SUCCESS);
+	}
+	eprint!("{}", plan.view().to_text());
+	if opts.build_only {
+		let built = applications.build(&plan).await?;
+		show(global, &built, &built.view())?;
+		return Ok(ExitCode::SUCCESS);
+	}
+	if !plan.changed {
+		return Ok(ExitCode::SUCCESS);
+	}
+	if !confirm_for(opts.yes, "your user applications", "Make this change?")? {
+		eprintln!("Nothing changed.");
+		return Ok(ExitCode::SUCCESS);
+	}
+	let applied = applications.apply(&plan, environment).await?;
+	show(global, &applied, &applied.view())?;
+	Ok(ExitCode::SUCCESS)
+}

@@ -18,7 +18,7 @@ use gpui_kit::{
 };
 use noxios_settings_config::{IndentStyle, NixFormat, TabLabels, Target, config_dir_from_env};
 use noxios_settings_core::progress::{StepKind, StepState};
-use noxios_settings_core::search::{catalog_cache_path, search_packages};
+use noxios_settings_core::search::{SourceChoice, load_catalog, search_packages};
 use noxios_settings_core::{
 	BuildEnded, Engine, Enqueued, InstalledFlake, Op, Restored, Session, flake_choices,
 };
@@ -103,7 +103,12 @@ pub struct SettingsApp {
 	pub searching: bool,
 	search_epoch: u64,
 	search_task: Option<Task<()>>,
-	catalog: Option<Arc<PackageCatalog>>,
+	pub(crate) catalog: Option<Arc<PackageCatalog>>,
+	/// Which nixpkgs searches answer from: the locked one until the user asks
+	/// for the configured channel.
+	pub source_choice: SourceChoice,
+	/// Why there is no catalog, when loading it failed.
+	pub catalog_error: Option<String>,
 	pub catalog_loading: bool,
 	catalog_task: Option<Task<()>>,
 
@@ -135,6 +140,8 @@ pub struct SettingsApp {
 	/// The value field for the selected option's text editor.
 	pub option_input: Entity<InputState>,
 	pub nixos: crate::nixos::NixosView,
+	/// The open questions about a package.
+	pub reports: Option<Entity<crate::reports::Reports>>,
 	pub nixos_filter: Entity<InputState>,
 	/// The value field for the selected NixOS option's text editor.
 	pub nixos_input: Entity<InputState>,
@@ -331,6 +338,8 @@ impl SettingsApp {
 			search_epoch: 0,
 			search_task: None,
 			catalog: None,
+			source_choice: SourceChoice::Locked,
+			catalog_error: None,
 			catalog_loading: false,
 			catalog_task: None,
 			flake_input,
@@ -354,6 +363,7 @@ impl SettingsApp {
 			options_filter,
 			option_input,
 			nixos: crate::nixos::NixosView::default(),
+			reports: None,
 			nixos_filter,
 			nixos_input,
 			nixos_input_dirty: false,
@@ -460,44 +470,64 @@ impl SettingsApp {
 
 	// ── nixpkgs search ──────────────────────────────────────────────────
 
-	/// Loads the package catalog for the locked nixpkgs, building it the
-	/// first time, so searches stop shelling out to `nix search`.
+	/// Loads the package catalog of the chosen nixpkgs, building it the first
+	/// time. A failure is shown; it never turns into a search elsewhere.
 	pub fn prepare_catalog(&mut self, cx: &mut Context<Self>) {
-		let Some(cache_path) = catalog_cache_path() else {
-			return;
-		};
 		let config_dir = self.session.config_dir();
+		let choice = self.source_choice.clone();
+		self.catalog = None;
+		self.catalog_error = None;
 		self.catalog_loading = true;
 		let job = self
 			.runtime
-			.spawn(async move { PackageCatalog::load_or_build(&config_dir, &cache_path).await });
+			.spawn(async move { load_catalog(&config_dir, &choice, None).await });
 		self.catalog_task = Some(cx.spawn(async move |this, cx| {
 			let result = match job.await {
-				Ok(result) => result.map_err(|error| error.to_string()),
+				Ok(result) => result.map_err(|error| format!("{error:#}")),
 				Err(error) => Err(error.to_string()),
 			};
 			let _ = this.update(cx, |this, cx| {
 				this.catalog_loading = false;
 				this.catalog_task = None;
-				match result {
-					Ok(catalog) => {
-						let revision: String = catalog.revision().chars().take(12).collect();
-						this.catalog = Some(Arc::new(catalog));
-						this.status = format!("Package catalog ready at {revision}.").into();
-					}
-					Err(error) => {
-						this.catalog = None;
-						this.status =
-							format!("Package catalog unavailable; using live search: {error}")
-								.into();
-					}
-				}
-				if this.searching {
-					this.schedule_search(cx);
-				}
-				cx.notify();
+				this.on_catalog(result, cx);
 			});
 		}));
+		cx.notify();
+	}
+
+	pub(crate) fn on_catalog(
+		&mut self,
+		result: Result<PackageCatalog, String>,
+		cx: &mut Context<Self>,
+	) {
+		match result {
+			Ok(catalog) => {
+				self.status = format!("Searching {}.", catalog.source()).into();
+				self.catalog = Some(Arc::new(catalog));
+				self.catalog_error = None;
+			}
+			Err(error) => {
+				self.catalog = None;
+				self.status = format!("Package search unavailable: {error}").into();
+				self.catalog_error = Some(error);
+			}
+		}
+		if self.searching {
+			self.schedule_search(cx);
+		}
+		cx.notify();
+	}
+
+	/// Chooses the nixpkgs searches answer from. Only this moves a search away
+	/// from the lock.
+	pub fn set_source(&mut self, choice: SourceChoice, cx: &mut Context<Self>) {
+		if self.source_choice == choice && self.catalog_error.is_none() {
+			return;
+		}
+		self.source_choice = choice;
+		self.results.clear();
+		self.searching = !self.search_input.read(cx).value().trim().is_empty();
+		self.prepare_catalog(cx);
 	}
 
 	fn schedule_search(&mut self, cx: &mut Context<Self>) {
@@ -514,17 +544,16 @@ impl SettingsApp {
 		self.searching = true;
 		if self.catalog_loading {
 			self.set_status(
-				"Preparing the package catalog for your locked nixpkgs revision...",
+				"Preparing the package catalog; this runs once per nixpkgs revision...",
 				cx,
 			);
 			return;
 		}
-		if self.catalog.as_ref().is_some_and(|catalog| {
-			!catalog
-				.is_current_for(&self.session.config_dir())
-				.unwrap_or(false)
-		}) {
-			self.catalog = None;
+		if self
+			.catalog
+			.as_ref()
+			.is_some_and(|catalog| !catalog.is_current_for(&self.session.config_dir()))
+		{
 			self.prepare_catalog(cx);
 			self.set_status(
 				"The nixpkgs lock changed; refreshing the package catalog...",
@@ -533,8 +562,20 @@ impl SettingsApp {
 			return;
 		}
 
-		let catalog = self.catalog.clone();
-		let channel = self.session.engine.config.channel.clone();
+		let Some(catalog) = self.catalog.clone() else {
+			self.searching = false;
+			self.results.clear();
+			match self.catalog_error.clone() {
+				Some(error) => {
+					self.set_status(format!("Package search unavailable: {error}"), cx);
+				}
+				None => {
+					self.searching = true;
+					self.prepare_catalog(cx);
+				}
+			}
+			return;
+		};
 		let runtime = self.runtime.clone();
 		cx.notify();
 		self.search_task = Some(cx.spawn(async move |this, cx| {
@@ -542,7 +583,7 @@ impl SettingsApp {
 				.timer(Duration::from_millis(180))
 				.await;
 			let label = query.clone();
-			let job = runtime.spawn(async move { search_packages(catalog, &channel, query).await });
+			let job = runtime.spawn(async move { search_packages(catalog, query).await });
 			let result = match job.await {
 				Ok(result) => result.map_err(|error| error.to_string()),
 				Err(error) => Err(error.to_string()),
@@ -1262,7 +1303,10 @@ impl SettingsApp {
 			return;
 		}
 		self.session.engine.config.channel = channel.to_string();
-		self.save_config(format!("Live search uses {channel}."), cx);
+		self.save_config(format!("Channel searches use {channel}."), cx);
+		if matches!(self.source_choice, SourceChoice::Channel(_)) {
+			self.set_source(SourceChoice::Channel(channel.to_string()), cx);
+		}
 	}
 
 	pub fn set_theme(&mut self, name: &str, window: &mut Window, cx: &mut Context<Self>) {

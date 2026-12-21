@@ -643,6 +643,26 @@ impl Engine {
 			Op::MigrateFlakePackage { input, package, .. } => {
 				return self.migrate_flake_package(input, package, scope, reporter);
 			}
+			Op::Pin {
+				package, locked, ..
+			} => {
+				self.edit_overrides(scope, reporter, |overrides, manifest| {
+					manifest.remove(package);
+					overrides.pins.insert(package.clone(), locked.clone());
+					Ok(())
+				})?;
+			}
+			Op::Unpin { package, .. } => {
+				self.edit_overrides(scope, reporter, |overrides, manifest| {
+					anyhow::ensure!(
+						overrides.pins.remove(package).is_some(),
+						"{package} is not pinned for {}",
+						scope.label()
+					);
+					manifest.add(package);
+					Ok(())
+				})?;
+			}
 			Op::SetOptions { changes, .. } => {
 				return self.apply_settings(changes, scope, reporter);
 			}
@@ -665,6 +685,37 @@ impl Engine {
 		if main_file.exists() {
 			git_track(&main_file, reporter);
 		}
+		Ok(())
+	}
+}
+
+impl Engine {
+	/// Changes `scope`'s overrides module and its package manifest together,
+	/// and makes sure the main file imports the module. The caller writes the
+	/// manifest.
+	pub(crate) fn edit_overrides(
+		&mut self,
+		scope: Target,
+		reporter: &mut dyn Reporter,
+		edit: impl FnOnce(
+			&mut noxios_settings_engine::overrides::Overrides,
+			&mut Manifest,
+		) -> Result<()>,
+	) -> Result<()> {
+		let file = noxios_settings_engine::overrides::OverridesFile::new(
+			self.config.overrides_file_for(scope),
+		);
+		let mut overrides = file.load()?;
+		let mut manifest = self.manifest_for(scope).clone();
+		edit(&mut overrides, &mut manifest)?;
+		file.write(
+			&overrides,
+			scope == Target::HomeManager,
+			&self.config.nix_format,
+		)?;
+		*self.manifest_for_mut(scope) = manifest;
+		note_import(&self.config.main_file_for(scope), file.path(), reporter);
+		git_track(file.path(), reporter);
 		Ok(())
 	}
 }

@@ -6,6 +6,10 @@ license.workspace = true
 publish = false
 description = "Nix search, managed-file writer, flake discovery, and rebuild runner behind noxios-settings"
 
+[features]
+# Constructors for tests in other crates.
+test-util = []
+
 [dependencies]
 anyhow = { workspace = true }
 thiserror = { workspace = true }

@@ -17,6 +17,7 @@ use gpui_kit::{
 };
 use noxios_settings_config::{Config, Target};
 use noxios_settings_core::rebuild::{ASKPASS_ENV, ASKPASS_LIBRARY_PATH_ENV};
+use noxios_settings_core::search::SourceChoice;
 use noxios_settings_core::telemetry::{Interface, Telemetry};
 use noxios_settings_core::{Engine, Escalation, Session};
 use tracing_subscriber::EnvFilter;
@@ -33,6 +34,7 @@ use crate::{askpass, rendering};
 struct Args {
 	#[arg(long, short = 't', value_parser = ["home-manager", "hm", "home", "nixos", "system", "nixos-system"])]
 	target: Option<String>,
+	/// Search this nixpkgs channel instead of the nixpkgs your flake.lock pins.
 	#[arg(long, short = 'c')]
 	channel: Option<String>,
 	/// Start with bundled Lavapipe and skip hardware renderer selection.
@@ -118,9 +120,10 @@ fn run(args: Args) -> Result<()> {
 			Target::NixosSystem
 		};
 	}
-	if let Some(channel) = args.channel {
-		config.channel = channel;
-	}
+	let choice = args.channel.map_or(SourceChoice::Locked, |channel| {
+		config.channel.clone_from(&channel);
+		SourceChoice::Channel(channel)
+	});
 	let engine = Engine::for_interface(config)?;
 	let helper = std::env::current_exe().context("locating the noxios-settings executable")?;
 	let telemetry = Telemetry::new(Interface::Gui, handle.clone());
@@ -153,6 +156,7 @@ fn run(args: Args) -> Result<()> {
 						window_telemetry.refresh();
 						let view = cx.new(|cx| {
 							let mut app = SettingsApp::new(session, build_rx, handle, window, cx);
+							app.source_choice = choice;
 							app.prepare_catalog(cx);
 							app
 						});

@@ -7,22 +7,29 @@
 //! through rebuilds for the interactive front-ends; front-ends own
 //! presentation, not policy.
 
+pub mod applications;
 pub mod config_migration;
 pub mod configurations;
 mod dendritic_ops;
 pub mod engine;
 pub mod failure;
+pub mod file_index;
 pub mod flakes;
 pub mod hardware;
+mod http;
+pub mod inquiry;
 pub mod legacy;
 pub mod op;
 pub mod options;
+pub mod package_info;
 pub mod preflight;
 pub mod profile;
 pub mod progress;
+pub mod providers;
 pub mod quick;
 pub mod rebuild;
 pub mod report;
+pub mod report_view;
 pub mod search;
 pub mod session;
 pub mod settings_pages;
@@ -33,6 +40,7 @@ pub mod telemetry;
 pub mod test_support;
 pub mod text_motion;
 pub mod vcs;
+pub mod versions;
 
 pub use dendritic_ops::apply_managed_migration;
 pub use engine::{Engine, ImportState, ManagedPackage, scan_externals, scan_target, scope_matches};

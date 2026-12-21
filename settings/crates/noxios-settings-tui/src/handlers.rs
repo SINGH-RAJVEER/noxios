@@ -1,7 +1,9 @@
 use crossterm::event::{Event as CtEvent, KeyCode, KeyEventKind, KeyModifiers};
 use noxios_settings_config::{IndentStyle, InputMode};
+use noxios_settings_core::search::SourceChoice;
 use noxios_settings_core::{BuildEnded, flake_choices};
 use noxios_settings_engine::search::MAX_SEARCH_RESULTS;
+use noxios_settings_engine::source::Origin;
 use tokio::sync::mpsc;
 
 use crate::app::{
@@ -60,6 +62,11 @@ fn handle_key_event(app: &mut App, tx: &mpsc::Sender<AppEvent>, ev: CtEvent) {
 		&& key.code != KeyCode::Char('d')
 	{
 		input.clear_pending_d();
+	}
+
+	if app.report.is_some() {
+		crate::report::handle_key(app, tx, key);
+		return;
 	}
 
 	if key.code == KeyCode::Char('r') && key.modifiers.contains(KeyModifiers::CONTROL) {
@@ -151,6 +158,19 @@ fn handle_key_event(app: &mut App, tx: &mpsc::Sender<AppEvent>, ev: CtEvent) {
 	}
 
 	match key.code {
+		KeyCode::Char('n')
+			if app.tab == Tab::Search && key.modifiers.contains(KeyModifiers::CONTROL) =>
+		{
+			crate::ops::toggle_source(app, tx);
+			return;
+		}
+		KeyCode::Char('p')
+			if matches!(app.tab, Tab::Search | Tab::Installed)
+				&& key.modifiers.contains(KeyModifiers::CONTROL) =>
+		{
+			crate::report::open(app);
+			return;
+		}
 		KeyCode::Tab => {
 			cycle_tab(app);
 			if app.tab == Tab::Vcs {
@@ -502,6 +522,11 @@ fn select_setting(app: &mut App, tx: &mpsc::Sender<AppEvent>) {
 		}
 		SettingsPage::Channel => {
 			app.session.engine.config.channel = CHANNELS[app.settings_cursor].to_string();
+			if matches!(app.source_choice, SourceChoice::Channel(_)) {
+				app.source_choice =
+					SourceChoice::Channel(app.session.engine.config.channel.clone());
+				crate::ops::prepare_package_catalog(app, tx.clone());
+			}
 			format!("Channel set to {}.", app.session.engine.config.channel)
 		}
 		SettingsPage::NixIndent => {
@@ -630,20 +655,34 @@ pub(crate) fn handle_app_event(app: &mut App, tx: &mpsc::Sender<AppEvent>, ev: A
 			}
 		}
 		AppEvent::CatalogReady(catalog) => {
+			// A catalog finished just before the user switched sources.
+			let wanted = match (&app.source_choice, &catalog.source().origin) {
+				(SourceChoice::Locked, Origin::Locked { .. }) => true,
+				(SourceChoice::Channel(wanted), Origin::Channel { name }) => wanted == name,
+				_ => false,
+			};
+			if !wanted {
+				return;
+			}
 			app.catalog_task = None;
 			app.catalog_loading = false;
-			let revision: String = catalog.revision().chars().take(12).collect();
+			app.catalog_error = None;
+			let source = catalog.source().to_string();
 			app.package_catalog = Some(catalog);
 			if app.input.value().is_empty()
 				&& !app.session.is_building()
 				&& app.session.last_error.is_none()
 			{
-				app.status = format!("Package catalog ready at {revision}.");
+				app.status = format!("Searching {source}.");
 			} else if !app.input.value().is_empty() {
 				schedule_search(app, tx.clone());
 			}
 		}
-		AppEvent::CatalogFailed(error) => {
+		AppEvent::Report { epoch, answer } => crate::report::on_answer(app, epoch, *answer),
+		AppEvent::CatalogFailed { choice, error } => {
+			if choice != app.source_choice {
+				return;
+			}
 			app.catalog_task = None;
 			app.catalog_loading = false;
 			app.package_catalog = None;
@@ -651,10 +690,10 @@ pub(crate) fn handle_app_event(app: &mut App, tx: &mpsc::Sender<AppEvent>, ev: A
 				&& !app.session.is_building()
 				&& app.session.last_error.is_none()
 			{
-				app.status =
-					format!("Package catalog unavailable; live search will be used: {error}");
-			} else if !app.input.value().is_empty() {
-				app.status = format!("Package catalog unavailable; using live search: {error}");
+				app.status = crate::ops::catalog_unavailable(app, &error);
+			}
+			app.catalog_error = Some(error);
+			if !app.input.value().is_empty() {
 				schedule_search(app, tx.clone());
 			}
 		}

@@ -7,13 +7,16 @@ pub mod format;
 pub mod hardware;
 pub mod inline;
 pub mod manifest;
+pub mod nix_cli;
 pub mod nix_log;
 pub mod options;
 pub mod overrides;
+pub mod package_status;
 pub mod preflight;
 pub mod scan;
 pub mod search;
 pub mod settings;
+pub mod source;
 pub mod system_options;
 pub mod wiring;
 
@@ -31,5 +34,5 @@ pub use scan::{
 	ExternalFlakePackage, ExternalPackage, ScanTarget, remove_flake_package_from_source,
 	remove_from_source, scan, scan_flake_packages,
 };
-pub use search::{SearchHit, search};
+pub use search::SearchHit;
 pub use settings::{OptionPath, SettingValue, SettingsFile, SettingsManifest};

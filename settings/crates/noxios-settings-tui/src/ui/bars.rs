@@ -141,8 +141,8 @@ pub(super) fn draw_tab_strip(f: &mut Frame, area: Rect, app: &App) {
 	}
 
 	let context = Line::from(vec![
-		Span::styled("channel ", dim),
-		Span::styled(app.channel().to_string(), t.name_style()),
+		Span::styled("nixpkgs ", dim),
+		Span::styled(app.source_label(), t.name_style()),
 		Span::styled("  target ", dim),
 		Span::styled(app.target_label().to_string(), t.title_style()),
 		Span::raw(" "),
@@ -153,14 +153,23 @@ pub(super) fn draw_tab_strip(f: &mut Frame, area: Rect, app: &App) {
 }
 
 fn context_pills_width(app: &App) -> usize {
-	// Keep channel/target visible without dedicating a full top bar to them.
-	18 + app.channel().chars().count() + app.target_label().chars().count()
+	// Keep the package source and target visible without dedicating a full top bar to them.
+	18 + app.source_label().chars().count() + app.target_label().chars().count()
 }
 
 pub(super) fn draw_footer(f: &mut Frame, area: Rect, app: &App) {
 	let t = app.theme();
 	let status = app.status.as_str();
-	let keys = format!("{}  ctrl-r VCS", context_keys(app));
+	let keys = match app.report {
+		Some(_) => "↑↓/j/k select  ↵ choose  pgup/pgdn scroll  esc back".to_owned(),
+		None if matches!(app.tab, Tab::Search | Tab::Installed)
+			&& matches!(app.mode, Mode::Browsing)
+			&& !app.options_panel_active() =>
+		{
+			format!("{}  ctrl-p package  ctrl-r VCS", context_keys(app))
+		}
+		None => format!("{}  ctrl-r VCS", context_keys(app)),
+	};
 
 	let inner_width = area.width as usize;
 	let keys_len = keys.chars().count();

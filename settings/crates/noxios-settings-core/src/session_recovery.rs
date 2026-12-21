@@ -7,7 +7,6 @@ use std::path::PathBuf;
 
 use noxios_settings_config::{CheckLevel, Target};
 use noxios_settings_engine::failure::{FailureKind, RebuildFailure, pname};
-use noxios_settings_engine::overrides::OverridesFile;
 use noxios_settings_engine::preflight::read_locked_nixpkgs;
 use noxios_settings_engine::search::SearchHit;
 
@@ -179,29 +178,20 @@ impl Session {
 			&mut noxios_settings_engine::Manifest,
 		),
 	) -> Result<(), String> {
-		let file = OverridesFile::new(self.engine.config.overrides_file_for(scope));
-		let mut overrides = file.load().map_err(|error| format!("{error:#}"))?;
 		let before = self.engine.manifest_for(scope).clone();
-		edit(&mut overrides, self.engine.manifest_for_mut(scope));
-		let written = file
-			.write(
-				&overrides,
-				scope == Target::HomeManager,
-				&self.engine.config.nix_format,
-			)
+		let mut reporter = LogReporter::new();
+		let written = self
+			.engine
+			.edit_overrides(scope, &mut reporter, |overrides, manifest| {
+				edit(overrides, manifest);
+				Ok(())
+			})
 			.and_then(|()| self.engine.write_manifest(scope).map(|_| ()));
+		self.log.extend(reporter.into_lines());
 		if let Err(error) = written {
 			*self.engine.manifest_for_mut(scope) = before;
 			return Err(format!("{error:#}"));
 		}
-		let mut reporter = LogReporter::new();
-		crate::engine::note_import(
-			&self.engine.config.main_file_for(scope),
-			file.path(),
-			&mut reporter,
-		);
-		crate::engine::git_track(file.path(), &mut reporter);
-		self.log.extend(reporter.into_lines());
 		Ok(())
 	}
 

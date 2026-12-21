@@ -12,6 +12,7 @@ use crossterm::terminal::{
 };
 use futures::StreamExt;
 use noxios_settings_config::{DEFAULT_CHANNEL, IndentStyle, InputMode, Target};
+use noxios_settings_core::search::SourceChoice;
 use noxios_settings_core::{Engine, InstalledFlake, ManagedPackage, Session};
 #[cfg(test)]
 use noxios_settings_engine::Manifest;
@@ -116,8 +117,17 @@ pub(crate) enum AppEvent {
 		epoch: u64,
 		error: String,
 	},
+	/// A question about a package was answered, or a user application change
+	/// ended.
+	Report {
+		epoch: u64,
+		answer: Box<std::result::Result<noxios_settings_core::report_view::ReportView, String>>,
+	},
 	CatalogReady(Arc<PackageCatalog>),
-	CatalogFailed(String),
+	CatalogFailed {
+		choice: SourceChoice,
+		error: String,
+	},
 	FlakeSearchDone {
 		epoch: u64,
 		hits: Vec<FlakeHit>,
@@ -200,6 +210,8 @@ pub(crate) struct App {
 	pub(crate) status: String,
 	pub(crate) mode: Mode,
 	pub(crate) tab: Tab,
+	/// Questions about a package, open over the current tab.
+	pub(crate) report: Option<crate::report::Panel>,
 	pub(crate) search_epoch: u64,
 	pub(crate) latest_query: String,
 	pub(crate) should_quit: bool,
@@ -209,6 +221,11 @@ pub(crate) struct App {
 	pub(crate) searching: bool,
 	pub(crate) search_task: Option<JoinHandle<()>>,
 	pub(crate) package_catalog: Option<Arc<PackageCatalog>>,
+	/// Which nixpkgs searches answer from: the locked one until the user asks
+	/// for the configured channel.
+	pub(crate) source_choice: SourceChoice,
+	/// Why there is no catalog, when loading it failed.
+	pub(crate) catalog_error: Option<String>,
 	pub(crate) catalog_loading: bool,
 	pub(crate) catalog_task: Option<JoinHandle<()>>,
 	pub(crate) spinner_frame: usize,
@@ -295,6 +312,7 @@ impl App {
 			status,
 			mode: Mode::Browsing,
 			tab: Tab::Search,
+			report: None,
 			search_epoch: 0,
 			latest_query: String::new(),
 			should_quit: false,
@@ -304,6 +322,8 @@ impl App {
 			searching: false,
 			search_task: None,
 			package_catalog: None,
+			source_choice: SourceChoice::Locked,
+			catalog_error: None,
 			catalog_loading: false,
 			catalog_task: None,
 			spinner_frame: 0,
@@ -336,8 +356,24 @@ impl App {
 		tabs
 	}
 
-	pub(crate) fn channel(&self) -> &str {
-		&self.session.engine.config.channel
+	/// The nixpkgs searches answer from, short enough for the tab strip.
+	pub(crate) fn source_label(&self) -> String {
+		let origin = match &self.source_choice {
+			SourceChoice::Locked => "locked",
+			SourceChoice::Channel(name) => name,
+		};
+		match &self.package_catalog {
+			Some(catalog) => format!(
+				"{origin} {}",
+				catalog
+					.source()
+					.revision
+					.as_deref()
+					.map_or("(no revision)", |rev| rev.get(..7).unwrap_or(rev))
+			),
+			None if self.catalog_error.is_some() => format!("{origin} (unavailable)"),
+			None => origin.to_owned(),
+		}
 	}
 
 	pub(crate) fn target_label(&self) -> &'static str {
@@ -479,10 +515,18 @@ impl App {
 }
 
 pub async fn run() -> Result<()> {
-	run_with_config(noxios_settings_config::Config::load_or_default()?).await
+	run_with_config(
+		noxios_settings_config::Config::load_or_default()?,
+		SourceChoice::Locked,
+	)
+	.await
 }
 
-pub async fn run_with_config(config: noxios_settings_config::Config) -> Result<()> {
+/// Runs the interface, searching the nixpkgs `choice` names.
+pub async fn run_with_config(
+	config: noxios_settings_config::Config,
+	choice: SourceChoice,
+) -> Result<()> {
 	let engine = Engine::for_interface(config)?;
 
 	enable_raw_mode()?;
@@ -491,7 +535,7 @@ pub async fn run_with_config(config: noxios_settings_config::Config) -> Result<(
 	let backend = CrosstermBackend::new(stdout);
 	let mut terminal = Terminal::new(backend)?;
 
-	let result = event_loop(&mut terminal, engine).await;
+	let result = event_loop(&mut terminal, engine, choice).await;
 
 	disable_raw_mode()?;
 	execute!(
@@ -507,6 +551,7 @@ pub async fn run_with_config(config: noxios_settings_config::Config) -> Result<(
 async fn event_loop(
 	terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
 	engine: Engine,
+	choice: SourceChoice,
 ) -> Result<()> {
 	let telemetry = noxios_settings_core::telemetry::Telemetry::new(
 		noxios_settings_core::telemetry::Interface::Tui,
@@ -518,6 +563,7 @@ async fn event_loop(
 	let mut app = App::from_session(session);
 	let (tx, mut rx) = mpsc::channel::<AppEvent>(128);
 	state::restore(&mut app);
+	app.source_choice = choice;
 	prepare_package_catalog(&mut app, tx.clone());
 	let mut term_events = EventStream::new();
 	let mut spinner_tick = tokio::time::interval(Duration::from_millis(80));
@@ -555,7 +601,7 @@ async fn event_loop(
 			Some(build_ev) = build_rx.recv() => {
 				handle_app_event(&mut app, &tx, AppEvent::Build(build_ev));
 			}
-			_ = spinner_tick.tick(), if app.searching || app.catalog_loading || app.flake_searching || app.flake_detail_loading || app.nixos.loading || app.nixos.inspecting || app.options_loading() || app.session.is_building() || app.repository.busy => {
+			_ = spinner_tick.tick(), if app.searching || app.catalog_loading || app.flake_searching || app.flake_detail_loading || app.nixos.loading || app.nixos.inspecting || app.options_loading() || app.session.is_building() || app.repository.busy || crate::report::busy(&app) => {
 				app.spinner_frame = app.spinner_frame.wrapping_add(1);
 			}
 		}

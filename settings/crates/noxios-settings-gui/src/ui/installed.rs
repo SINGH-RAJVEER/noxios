@@ -104,6 +104,7 @@ pub fn render(app: &mut SettingsApp, cx: &mut Context<SettingsApp>) -> AnyElemen
 							})
 							.child(name_cell(&package.name))
 							.child(Tag::secondary().xsmall().child(scope.tag()))
+							.child(why_button(index, &package.name, cx))
 							.child(
 								Button::new(("options-managed", index))
 									.small()
@@ -220,6 +221,11 @@ pub fn render(app: &mut SettingsApp, cx: &mut Context<SettingsApp>) -> AnyElemen
 									.xsmall()
 									.child(target_of(package.scope).tag()),
 							)
+							.child(why_button(
+								managed_count + flake_count + index,
+								&package.name,
+								cx,
+							))
 							.child(
 								Button::new(("options-external", index))
 									.small()
@@ -242,6 +248,20 @@ pub fn render(app: &mut SettingsApp, cx: &mut Context<SettingsApp>) -> AnyElemen
 		.child(filter)
 		.child(div().flex_1().min_h_0().child(body))
 		.into_any_element()
+}
+
+/// Opens the questions about an installed package, such as which profiles hold
+/// it and which other versions exist.
+fn why_button(row: usize, name: &str, cx: &mut Context<SettingsApp>) -> Button {
+	let name = name.to_owned();
+	Button::new(("ask-installed", row))
+		.small()
+		.ghost()
+		.icon(IconName::Info)
+		.label("Details")
+		.on_click(cx.listener(move |this, _, window, cx| {
+			this.ask_about(Some(name.clone()), window, cx);
+		}))
 }
 
 /// Migrate into the package's own target. Hovering a migratable one opens a

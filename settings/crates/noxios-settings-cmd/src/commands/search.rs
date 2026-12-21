@@ -1,13 +1,15 @@
-//! `noxios-settings search` — query a nixpkgs channel.
+//! `noxios-settings search`: query the locked nixpkgs, or a named channel.
 
 use std::process::ExitCode;
+use std::time::Instant;
 
 use anyhow::Result;
 use clap::Args;
+use noxios_settings_engine::source::Origin;
 use serde::Serialize;
 
 use crate::cli::GlobalArgs;
-use crate::commands::{package_status, search_packages};
+use crate::commands::{catalog, package_status};
 use crate::render;
 
 #[derive(Args, Debug)]
@@ -19,6 +21,10 @@ pub struct SearchArgs {
 	/// Show at most this many results.
 	#[arg(long, short = 'n', default_value_t = 30, value_name = "COUNT")]
 	pub limit: usize,
+
+	/// Report how long loading the catalog and the query took.
+	#[arg(long)]
+	pub timings: bool,
 }
 
 #[derive(Serialize)]
@@ -29,12 +35,34 @@ struct Row {
 	description: String,
 	/// `managed`, `external`, or `-`, relative to the active target.
 	status: &'static str,
+	/// The nixpkgs revision this package comes from, or null when the lock
+	/// records none.
+	revision: Option<String>,
+	/// The platform it was evaluated for.
+	system: String,
+	/// Where that nixpkgs was chosen: the lock, or a named channel.
+	source: Origin,
 }
 
 pub async fn run(args: &SearchArgs, global: &GlobalArgs) -> Result<ExitCode> {
 	let engine = global.engine()?;
 	let query = args.query.join(" ");
-	let hits = search_packages(&engine, global, &query).await?;
+	let catalog = catalog(&engine, global).await?;
+	let source = catalog.source().clone();
+	let started = Instant::now();
+	let hits = catalog.search(&query);
+	let elapsed = started.elapsed();
+	eprintln!("Searching {source}.");
+	if args.timings {
+		let load = catalog.load();
+		eprintln!(
+			"{} {} packages in {:.3} s; searched them in {:.3} ms.",
+			if load.cached { "Loaded" } else { "Evaluated" },
+			catalog.len(),
+			load.elapsed.as_secs_f64(),
+			elapsed.as_secs_f64() * 1000.0
+		);
+	}
 
 	let rows: Vec<Row> = hits
 		.into_iter()
@@ -45,6 +73,9 @@ pub async fn run(args: &SearchArgs, global: &GlobalArgs) -> Result<ExitCode> {
 			pname: hit.pname,
 			version: hit.version,
 			description: hit.description,
+			revision: source.revision.clone(),
+			system: source.system.clone(),
+			source: source.origin.clone(),
 		})
 		.collect();
 
@@ -54,7 +85,7 @@ pub async fn run(args: &SearchArgs, global: &GlobalArgs) -> Result<ExitCode> {
 	}
 
 	if rows.is_empty() {
-		eprintln!("No packages in {} matched {query}.", engine.config.channel);
+		eprintln!("No package in {source} matched {query}.");
 		return Ok(ExitCode::SUCCESS);
 	}
 

@@ -8,6 +8,7 @@ mod native;
 mod nixos;
 mod options;
 mod rendering;
+mod reports;
 mod repository;
 mod theme;
 mod ui;

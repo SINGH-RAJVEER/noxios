@@ -112,4 +112,5 @@ pub(crate) fn draw(f: &mut Frame, app: &App) {
 	if app.flake_picker.is_some() {
 		flakes::draw_output_picker(f, app);
 	}
+	crate::report::draw(f, app);
 }

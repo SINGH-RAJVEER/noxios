@@ -31,4 +31,5 @@ serde_json = { workspace = true }
 directories = { workspace = true }
 
 [dev-dependencies]
+tempfile = { workspace = true }
 noxios-settings-core = { path = "../noxios-settings-core", features = ["test-util"] }

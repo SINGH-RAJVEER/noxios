@@ -200,7 +200,7 @@ fn nix_section(app: &SettingsApp, cx: &mut Context<SettingsApp>) -> AnyElement {
 	))
 	.child(setting(
 		"Channel",
-		"Used by live search when the package catalog is unavailable.",
+		"Searched only when you choose the channel on the nixpkgs page.",
 		channels,
 		cx,
 	))

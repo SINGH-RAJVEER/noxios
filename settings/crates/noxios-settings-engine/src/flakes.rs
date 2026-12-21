@@ -499,7 +499,7 @@ fn output_name_score(query: &str, name: &str) -> u64 {
 
 /// Catches a shortened name (`zen` for `zen-browser`) and a small typo
 /// (`ripgerp` for `ripgrep`) in two already normalized names.
-fn names_are_similar(query: &str, name: &str) -> bool {
+pub fn names_are_similar(query: &str, name: &str) -> bool {
 	let (query_len, name_len) = (query.len(), name.len());
 	if name_len >= 3 && (query.starts_with(name) || query.ends_with(name)) {
 		return true;
@@ -514,7 +514,7 @@ fn names_are_similar(query: &str, name: &str) -> bool {
 
 /// Edit distance counting an adjacent swap as one edit. Normalized names are
 /// ASCII, so this can work on bytes.
-fn edit_distance(a: &str, b: &str) -> usize {
+pub fn edit_distance(a: &str, b: &str) -> usize {
 	let (a, b) = (a.as_bytes(), b.as_bytes());
 	let mut before_previous = vec![0; b.len() + 1];
 	let mut previous: Vec<usize> = (0..=b.len()).collect();
@@ -620,7 +620,7 @@ async fn repository_revision(repo: &str) -> Result<String> {
 	Ok(commit.sha)
 }
 
-fn nix_system() -> Option<&'static str> {
+pub(crate) fn nix_system() -> Option<&'static str> {
 	match (std::env::consts::ARCH, std::env::consts::OS) {
 		("x86_64", "linux") => Some("x86_64-linux"),
 		("aarch64", "linux") => Some("aarch64-linux"),

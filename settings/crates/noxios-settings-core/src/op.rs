@@ -3,6 +3,7 @@
 use noxios_settings_config::Target;
 use noxios_settings_engine::flakes::{FlakeDetails, FlakeOutputKind};
 use noxios_settings_engine::manifest::FlakeOutput;
+use noxios_settings_engine::preflight::LockedNixpkgs;
 use noxios_settings_engine::search::SearchHit;
 use noxios_settings_engine::wiring::attr_name;
 use serde::{Deserialize, Serialize};
@@ -267,6 +268,18 @@ pub enum Op {
 		package: String,
 		scope: Target,
 	},
+	/// Takes a package from the nixpkgs in `locked` instead of the
+	/// configuration's own, adding it if it is not installed.
+	Pin {
+		package: String,
+		scope: Target,
+		locked: LockedNixpkgs,
+	},
+	/// Takes a pinned package from the configuration's own nixpkgs again.
+	Unpin {
+		package: String,
+		scope: Target,
+	},
 	/// Sets or unsets package options in noxios-settings's settings module. Queuing
 	/// another for the same scope merges into the waiting one, so staged
 	/// edits share a rebuild.
@@ -293,6 +306,8 @@ impl Op {
 			| Op::Migrate { scope, .. }
 			| Op::MigrateAcross { scope, .. }
 			| Op::MigrateFlakePackage { scope, .. }
+			| Op::Pin { scope, .. }
+			| Op::Unpin { scope, .. }
 			| Op::SetOptions { scope, .. } => *scope,
 		}
 	}
@@ -310,6 +325,19 @@ impl Op {
 				Op::SetupProfile { .. } | Op::TeardownProfile { .. },
 			) => true,
 			(Op::Install { hit: a, .. }, Op::Install { hit: b, .. }) => a.attr == b.attr,
+			(
+				Op::Pin {
+					package: a,
+					locked: a_locked,
+					..
+				},
+				Op::Pin {
+					package: b,
+					locked: b_locked,
+					..
+				},
+			) => a == b && a_locked == b_locked,
+			(Op::Unpin { package: a, .. }, Op::Unpin { package: b, .. }) => a == b,
 			(
 				Op::InstallFlake {
 					repo: a,
@@ -445,6 +473,13 @@ impl Op {
 			Op::MigrateFlakePackage { input, package, .. } => {
 				format!("migrate {input}#{package} [{tag}]")
 			}
+			Op::Pin {
+				package, locked, ..
+			} => format!(
+				"pin {package} to nixpkgs {} [{tag}]",
+				noxios_settings_engine::source::short(&locked.rev)
+			),
+			Op::Unpin { package, .. } => format!("unpin {package} [{tag}]"),
 			Op::SetOptions { changes, .. } => match changes.as_slice() {
 				[only] => format!("set {} [{tag}]", only.label()),
 				rest => format!("set {} options [{tag}]", rest.len()),

@@ -22,7 +22,54 @@ noxi settings install ripgrep --dry-run
 noxi settings list
 ```
 
-Package search uses the selected configuration's locked nixpkgs when its catalog can be loaded. The live images pin a store path so that catalog lookup can use the bundled source. A configured channel is available as a fallback. The packaged commands point evaluation, search, flake locking, and profile operations at noxi's Nix-compatible binaries. System activation calls `noxi system switch`. The build view streams plain diagnostics. Usage reporting has no configured destination.
+The live images pin a store path so that package search can use the bundled source. The packaged commands point evaluation, search, flake locking, and profile operations at noxi's Nix-compatible binaries. System activation calls `noxi system switch`. The build view streams plain diagnostics. Usage reporting has no configured destination.
+
+## Packages
+
+Search and every question below answer from the nixpkgs that the configuration's `flake.lock` pins, and each answer names its revision and platform. Settings never switches to a channel on its own: without a usable lock, search stops with the reason. Choose a channel with `--channel`, `ctrl-n` in the TUI, or the source buttons on the desktop's nixpkgs page. `--system` asks about another platform.
+
+```console
+noxi settings search ripgrep --timings
+noxi settings info ripgrep
+noxi settings provides --update dig
+noxi settings why rg
+noxi settings versions ripgrep --history
+noxi settings pin ripgrep --revision 43cfbab572cc --target home-manager
+noxi settings unpin ripgrep --target home-manager
+noxi settings apps add ripgrep
+```
+
+The first search on a revision evaluates the whole package set and stores a catalog for that revision and platform. Later searches read the catalog. On one x86_64-linux machine, for 113,453 packages, three first loads took 30.2 to 37.6 seconds and three cached loads 0.22 to 0.28 seconds; matching a query took 0.05 to 0.06 seconds. `--timings` prints these numbers for your machine.
+
+In the TUI, `ctrl-p` on the nixpkgs and Installed tabs opens these questions for the selected package. On the desktop, use **Details** on a row or `ctrl-p`. Both show the same report as the command line, with buttons for the next steps. Commands accept `--json`.
+
+Without Settings, `noxi package search REGEX...` searches the nixpkgs locked by the nearest `flake.lock`. It takes the same regular expressions as `nix search`, and `--flake`, `--input`, and `--system` choose another lock, input, or platform. It prints the revision and platform before and after the results and fails when there is no lock. `noxi search` keeps the behavior of `nix search` and answers from the reference it is given.
+
+### Availability and maintenance
+
+`noxi settings info PACKAGE` reports what nixpkgs records: a missing attribute, a removal message, a deprecated alias, a broken or insecure mark, an unfree license, an unsupported platform, recorded problems, and declared maintainers. "No declared maintainer" describes nixpkgs, not the upstream project, whose activity is not checked. Alternatives are listed only after Settings has evaluated them, and each says why it is suggested. The command exits with 1 when the package is not usable as it is.
+
+### Which package provides a command
+
+`noxi settings provides COMMAND` names the package and the output that contains `bin/COMMAND`. It uses the index that NixOS channel releases ship, so `--update` downloads the release made from your locked revision (about 42 MB) and keeps the index. Many nixpkgs commits never became a release. In that case the command says so; `--update --from nixos-unstable` accepts the index of the newest release instead, and every answer then says that the revisions differ.
+
+Each candidate is checked against the files of the exact output at your revision, from the local store or the configured binary caches. A candidate whose files cannot be read is shown as not confirmed. The index covers executables in `bin` of packages that Hydra built for the platform. It does not cover libraries, other files, unfree packages, or packages of your own.
+
+### Why a package is installed
+
+`noxi settings why NAME` takes a package or a command. It lists every copy on `PATH` in order and marks the one that runs, then each profile that holds the package: the system, NixOS user packages, Home Manager, `nix profile`, `nix-env`, the default profile, the Settings profiles, and user applications. It names the declaration that asks for the package, how to remove it, and older generations that still hold it. `--evaluate` also evaluates the package lists of the target configuration, which finds packages that modules add. The report ends with what it could not check, such as shell aliases and the `PATH` of other sessions.
+
+### Other versions of a package
+
+`noxi settings versions PACKAGE` lists versions with the nixpkgs revision that supplies each: the lock and other nixpkgs inputs in it, any channel named with `--from`, and with `--history` the commits that changed the package, read from GitHub. Versions from commit messages are marked as not evaluated.
+
+`noxi settings pin PACKAGE --revision COMMIT` (or `--from CHANNEL`) evaluates that version for this platform before writing anything. A package that is missing, broken, unavailable for the platform, or refused by your nixpkgs settings is not pinned. Missing binary caches and recorded problems are warnings. The pin goes into the generated overrides module, and a package that was already listed moves there instead of being installed twice. `unpin` moves it back, and `pins` lists all pins. A pin is part of the configuration, so it takes effect with a rebuild, also when quick install is on.
+
+### User applications
+
+`noxi settings apps` manages applications for your user alone, without evaluating or switching a NixOS or Home Manager configuration. See [scoped application builds](scoped-application-builds.md).
+
+## Applying changes
 
 Apply currently saves the managed declarations before requesting a build. Before switching a flake configuration, Settings dry-runs its build, so an evaluation error stops the switch before anything is built or activated. It also warns when the store has less than 2 GiB free or when no binary cache has a managed package. A full flake update checks the new lock first and restores the previous lock if the configuration would no longer evaluate. Turn the dry run and the update check off with `noxi settings config set preflight-eval false`.
 

@@ -277,30 +277,44 @@ fn owner(path: &str) -> Option<String> {
 }
 
 /// The package a removal message suggests instead, from nixpkgs's
-/// phrasings: `renamed to/replaced by 'x'`, `Use 'x' instead`, and
-/// `Consider using 'x' instead`.
+/// phrasings: `renamed to/replaced by 'x'`, `Use 'x' instead`, `Consider
+/// using x instead`, and `in favor of 'x'`.
 #[must_use]
 pub fn replacement(message: &str) -> Option<String> {
-	[
-		"renamed to/replaced by",
-		"renamed to",
-		"Consider using",
-		"Use",
-	]
-	.iter()
-	.find_map(|lead| {
-		let rest = &message[message.find(lead)? + lead.len()..];
-		let rest = rest.trim_start();
-		let close = match rest.chars().next()? {
-			'\'' => '\'',
-			'`' => '`',
-			'"' => '"',
-			_ => return None,
+	const LEADS: [&str; 10] = [
+		"renamed to/replaced by ",
+		"renamed to ",
+		"consider using ",
+		"please use ",
+		"consider ",
+		"in favor of ",
+		"in favour of ",
+		"superseded by ",
+		"replaced by ",
+		"use ",
+	];
+	// ASCII lowercasing keeps byte offsets valid for the original text.
+	let lower = message.to_ascii_lowercase();
+	LEADS.iter().find_map(|lead| {
+		let at = lower.match_indices(lead).map(|(at, _)| at).find(|at| {
+			// Not the end of a word, as in "because ".
+			!lower[..*at].ends_with(|ch: char| ch.is_ascii_alphanumeric())
+		})?;
+		let rest = message[at + lead.len()..].trim_start();
+		let name = match rest.chars().next()? {
+			quote @ ('\'' | '`' | '"') => rest[1..].split(quote).next()?,
+			// Without quotes only "use x instead" is certain to be a name.
+			_ => rest.split_once(" instead")?.0,
 		};
-		let inner = &rest[1..];
-		let name = &inner[..inner.find(close)?];
-		(!name.is_empty() && !name.contains(' ')).then(|| name.to_string())
+		is_attr(name).then(|| name.to_string())
 	})
+}
+
+fn is_attr(name: &str) -> bool {
+	!name.is_empty()
+		&& name
+			.chars()
+			.all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.' | '+' | '\''))
 }
 
 /// A nixpkgs alias throw: `<attr> has been removed ...` or
@@ -333,5 +347,40 @@ pub fn pname(name_version: &str) -> &str {
 }
 
 #[cfg(test)]
-#[path = "failure_tests.rs"]
-mod tests;
+mod tests {
+	use super::*;
+	#[test]
+	fn replacements_are_read_from_the_phrasings_nixpkgs_uses() {
+		for (message, name) in [
+			("'a4term' has been renamed to/replaced by 'a4'", Some("a4")),
+			(
+				"'brise' has been removed. Use 'rime-data' instead.",
+				Some("rime-data"),
+			),
+			("'x' has been removed, use 'finder' instead", Some("finder")),
+			(
+				"'x' was removed upstream. Consider using pass instead",
+				Some("pass"),
+			),
+			(
+				"'barrier' is unmaintained. Consider 'deskflow' or 'input-leap' instead.",
+				Some("deskflow"),
+			),
+			(
+				"'autoconf213' has been removed in favor of 'autoconf'",
+				Some("autoconf"),
+			),
+			("'x' has been removed because it was unmaintained", None),
+			(
+				"'autobase' is a Node library, use buildNpmPackage for that",
+				None,
+			),
+			(
+				"'x' was superseded by built-in systemd uaccess rules.",
+				None,
+			),
+		] {
+			assert_eq!(replacement(message).as_deref(), name, "{message}");
+		}
+	}
+}

@@ -34,7 +34,22 @@ const GROUPS: &[Group] = &[
 			("↑ / ↓", "Move selection", Modes::Both),
 			("j / k", "Move selection in Normal mode", Modes::Vim),
 			("enter", "Install, or open package options", Modes::Both),
+			(
+				"ctrl-n",
+				"Search the lock / the channel in Settings",
+				Modes::Both,
+			),
+			("ctrl-p", "Ask about the selected package", Modes::Both),
 			("pgup / pgdn", "Scroll flake details", Modes::Both),
+		],
+	),
+	(
+		"Package questions",
+		&[
+			("↑ / ↓ / j / k", "Move between next steps", Modes::Both),
+			("enter", "Take the selected step", Modes::Both),
+			("pgup / pgdn", "Scroll the answer", Modes::Both),
+			("esc", "Stop waiting, go back, close", Modes::Both),
 		],
 	),
 	(

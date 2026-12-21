@@ -221,14 +221,20 @@ fn confirm_action(opts: &ApplyOpts, scope: Target, action: &str) -> Result<bool>
 
 /// Asks `prompt` unless `yes`, refusing outright without a terminal.
 pub(crate) fn confirm(yes: bool, scope: Target, prompt: &str) -> Result<bool> {
+	confirm_for(
+		yes,
+		&format!("your {} configuration", target_name(scope)),
+		prompt,
+	)
+}
+
+/// [`confirm`] for a change to `what`.
+pub(crate) fn confirm_for(yes: bool, what: &str, prompt: &str) -> Result<bool> {
 	if yes {
 		return Ok(true);
 	}
 	if !std::io::stdin().is_terminal() {
-		bail!(
-			"refusing to change your {} configuration without a terminal to ask at; pass --yes",
-			target_name(scope)
-		);
+		bail!("refusing to change {what} without a terminal to ask at; pass --yes");
 	}
 
 	eprint!("{prompt} [y/N] ");

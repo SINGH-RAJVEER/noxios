@@ -129,6 +129,19 @@ pub(super) fn entries(op: &Op, changed_files: &[PathBuf]) -> Vec<JournalEntry> {
 				"Move declared package output {package} from flake input {input} into noxios Settings management for {scope}."
 			),
 		)],
+		Op::Pin {
+			package, locked, ..
+		} => vec![(
+			format!("pin {package} for {scope}"),
+			format!(
+				"Take package {package} for {scope} from {}/{} at {}.",
+				locked.owner, locked.repo, locked.rev
+			),
+		)],
+		Op::Unpin { package, .. } => vec![(
+			format!("unpin {package} for {scope}"),
+			format!("Take package {package} for {scope} from the configuration's nixpkgs again."),
+		)],
 		Op::SetOptions { changes, .. } => changes
 			.iter()
 			.map(|change| {

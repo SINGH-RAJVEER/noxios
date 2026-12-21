@@ -1,10 +1,40 @@
 # Scoped application builds
 
+## User applications
+
+`noxi settings apps` implements the user scope. The machine and project scopes below are planned.
+
+```console
+noxi settings apps add ripgrep --dry-run
+noxi settings apps add ripgrep
+noxi settings apps add jq --revision 43cfbab572cc6333b7431921eb79ae0027d921e3
+noxi settings apps update
+noxi settings apps remove ripgrep
+noxi settings apps rollback
+noxi settings apps connect
+```
+
+The scope has its own declaration, `applications.nix` beside the other Settings files, and its own profile, `~/.local/state/nix/profiles/noxios-applications`. The declaration records the nixpkgs revision it uses. The first application takes the revision from your `flake.lock`; after that the scope moves only with `apps update`. An application added with `--revision` keeps its own nixpkgs until you update it by name.
+
+Every change is planned first and shown with its downloads, local builds, and other scopes that already have the package. Applying it builds only the application environment, saves the declaration, evaluates the saved file again, and switches the profile when both agree. A plan is refused when the declaration or the profile changed after it was made. A failed evaluation, build, or switch leaves both as they were, and an interrupted change is undone by the next command. `--build-only` builds without saving. The result records the running system and the boot default, which an application change never touches.
+
+`apps rollback` activates an earlier generation and restores its declaration. `--keep-declaration` leaves the declaration, and `apps list` then shows that the two differ. `apps list` also shows which executables another scope provides and which copy runs. Unfree and insecure packages need `--allow-unfree` or `--allow-insecure`, for that application only.
+
+The profile has to be on `PATH`. `apps connect` proposes that as a separate configuration change (`environment.profiles` on NixOS, `home.sessionPath` for Home Manager) and it needs one rebuild. `apps connect --print` prints a line for a shell startup file instead. On NixOS, `environment.profiles` also covers desktop entries; `home.sessionPath` covers commands only. Services, wrappers, and settings that a NixOS module adds are never part of an application; the plan says when nixpkgs has a module of the same name.
+
+The TUI and the desktop application offer the same operations through `ctrl-p` and **Details**.
+
+### What a machine scope still needs
+
+- An owner with administrator authority for a shared declaration and for a profile under `/nix/var/nix/profiles`, with sudo limited to that profile.
+- That profile in `environment.profiles`, which takes one system generation, and a check that reports a missing entry instead of rebuilding.
+- Evidence that the profile survives reboots, ordinary rebuilds, and garbage collection with the system's retention policy.
+
 ## Planned capability
 
 Users must be able to add, update, or remove an application in a selected scope without building or activating a complete NixOS system generation. The planner evaluates an independent application declaration and realizes its package closure and profile. It reuses existing store paths and trusted cache substitutes; local builds cover missing dependencies and the affected profile output. A scoped build can still build dependencies, including shared libraries.
 
-This is a planned native extension after the package-manager MVP. Reference-compatible profiles, builds, shells, and NixOS activation remain in the unchanged compatibility gate. It uses the noxi engine and Settings's shared operations and is not implemented support.
+Reference-compatible profiles, builds, shells, and NixOS activation remain in the unchanged compatibility gate. It uses the noxi engine and Settings's shared operations. Only the user scope is implemented.
 
 ## Scopes
 
