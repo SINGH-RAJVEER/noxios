@@ -2,6 +2,8 @@
 
 The [root plan](PLAN.md) states the sole product direction: qualify the drop-in package manager first, then build the OS on it. The [MVP todo](TODO.md) tracks the work and release evidence. The documents in [docs/](docs/) define what the replacement engine and later OS must do and how their claims are verified. They are design specifications, not statements that the current workspace already implements the behavior.
 
+The [Nix user experience comparison](NIX-PAIN-POINTS.md) maps reported problems in the language, package manager and NixOS to noxi implementations. The [gap list](NIX-GAPS.md) separates missing capabilities from unfinished work.
+
 ## Try the preview
 
 The `noxi` preview exposes the supported modern commands with flakes enabled by default. Create a standalone project with `noxi flake init` and define its development shell in [devenv.nix](docs/development-environments.md#standalone-projects). Existing `flake.nix` projects use the standard flake interface. See [distribution](docs/distribution.md) for packaging and qualification status.

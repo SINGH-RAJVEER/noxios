@@ -1,5 +1,7 @@
 # Product and architecture specification
 
+For a dated assessment of current behavior, see the [Nix user experience comparison](../NIX-PAIN-POINTS.md) and the [separate list of missing and partial capabilities](../NIX-GAPS.md).
+
 ## Product
 
 The first deliverable is noxi as an independently installable drop-in replacement for CppNix on the qualified existing-system target. It must preserve the supported reference release's commands, configuration, store and daemon behavior, and public interfaces before it can carry the 100% compatibility claim. A later deliverable is an installable NixOS-derived operating system whose package manager is noxi. That system must rebuild and maintain itself with the qualified engine. The distribution retains the Nix language, Nixpkgs package and module definitions, and NixOS system generation model. The initial reference is CppNix 2.35.2, recorded in the [compatibility matrix](compatibility-matrix.md); the exact Nixpkgs revision and platform matrix must be fixed before implementation claims are measured. [NixOS manual](https://nixos.org/manual/nixos/stable/)
@@ -70,6 +72,6 @@ Kubernetes owns Pod scheduling and assigned runtime objects. Topology adapters c
 
 ## Repository ownership
 
-`crates/noxi/` currently contains selected vendored Rust crates, including evaluation and Nix format code. Their source revision and license are recorded in `crates/noxi/PROVENANCE.md`. The extracted `crates/noxi-hash/` crate owns Nix hash values and Nix base32 encoding; `crates/noxi-flakeref/` owns flake reference parsing and formatting. `nix-compat` reexports their existing module paths. `tests/nix/` contains reference tests and fixtures, and `crates/compat-tests/` has initial derivation classification tests. Settings currently lives in a separate checkout, so this repo does not yet contain its future engine integration. New project-owned Rust modules and NixOS distribution definitions should live outside the imported trees. The CppNix test snapshot is the 2.35.2 release, pinned in `tests/nix-snapshot.lock`.
+`crates/noxi/` currently contains selected vendored Rust crates, including evaluation and Nix format code. Their source revision and license are recorded in `crates/noxi/PROVENANCE.md`. The extracted `crates/noxi-hash/` crate owns Nix hash values and Nix base32 encoding. `crates/noxi-flakeref/` owns flake reference parsing and formatting. `nix-compat` reexports their existing module paths. `tests/nix/` contains reference tests and fixtures, and `crates/compat-tests/` has initial derivation classification tests. [Settings](settings.md) lives in the [settings workspace](../settings/) in this repository. Its packaged commands call noxi for evaluation, package operations and system activation. New project-owned Rust modules and NixOS distribution definitions should live outside the imported trees. The CppNix test snapshot is the 2.35.2 release, pinned in `tests/nix-snapshot.lock`.
 
 No design choice here assumes an alternative store metadata format can replace an existing CppNix store database in place. That requires a separate compatibility result.
