@@ -55,6 +55,7 @@ const COMMANDS: &[Native] = &[
 			("all", Takes::Nothing),
 			("delete", Takes::Nothing),
 			("include-current", Takes::Nothing),
+			("include-system", Takes::Nothing),
 		],
 		installables: false,
 		run: liveness::reclaim,
@@ -262,10 +263,14 @@ pub(super) fn run(settings: Settings, mut args: Vec<String>) -> Result<ExitCode,
 		operands: level.handler.operands,
 		command_base: None,
 	};
-	super::limit_network(
-		&mut parsed.settings,
-		!parsed.flags.contains_key("offline") && !parsed.flags.contains_key("no-net"),
-	);
+	// `offline check` uses no network itself, and its runs of the command
+	// decide for themselves.
+	if command.words != ["offline", "check"] {
+		super::limit_network(
+			&mut parsed.settings,
+			!parsed.flags.contains_key("offline") && !parsed.flags.contains_key("no-net"),
+		);
+	}
 	noxi_store::narinfo_disk_cache::configure(&parsed.settings);
 	ensure_diverted_root(&parsed)?;
 	(command.run)(Arguments { parsed, own })

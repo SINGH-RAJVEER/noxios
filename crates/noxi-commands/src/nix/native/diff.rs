@@ -236,9 +236,19 @@ fn rebuild(args: &Arguments, store: &dyn Store, drv: &StorePath) -> Result<Vec<O
 			}
 		}
 		if let Some(record) = record {
+			let build = record.directory.join("build");
 			let directory = record.directory.display().to_string();
 			if record.remove().is_err() {
 				left.push(directory);
+			} else {
+				// The build said it kept the directory for this comparison.
+				nix_compat::log::logger::log(
+					nix_compat::log::VerbosityLevel::Error,
+					&format!(
+						"note: removed build directory \"{}\" again; --keep keeps it",
+						build.display()
+					),
+				);
 			}
 		}
 		if !left.is_empty() {

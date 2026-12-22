@@ -257,3 +257,52 @@ fn a_source_that_only_the_script_names_is_not_called_the_same() {
 			.contains("another derivation")
 	);
 }
+
+#[test]
+fn a_substituter_does_not_stand_in_for_a_source_that_is_gone() {
+	let fixture = Fixture::new();
+	let url = format!("{}/one", fixture.serve());
+	fs::write(fixture.path("one"), "one\n").unwrap();
+	let hash = hash(&fixture, "file", "one");
+	write(&fixture, &url, &hash, FLAT);
+	let output = ok(fixture.noxi(&[
+		"build",
+		"--no-link",
+		"--print-out-paths",
+		"--file",
+		".",
+		"source",
+	]));
+	let cache = format!("file://{}", fixture.path("cache").display());
+	ok(fixture.noxi(&["copy", "--to", &cache, &output]));
+	ok(fixture.noxi(&["store", "delete", &output]));
+	fs::remove_file(fixture.path("one")).unwrap();
+	let substituting = [
+		"--option",
+		"substituters",
+		&cache,
+		"--option",
+		"require-sigs",
+		"false",
+	];
+	let shown = text(
+		&fixture
+			.noxi(
+				&[
+					&["fod", "check", "--file", ".", "source"][..],
+					&substituting,
+				]
+				.concat(),
+			)
+			.stdout,
+	);
+	assert!(shown.contains("or a substituter provides it"), "{shown}");
+	let (code, report) = check(&fixture, &[&["--verify"][..], &substituting].concat());
+	assert_eq!(code, Some(1), "{report}");
+	assert_eq!(report["verification"]["result"], "failed", "{report}");
+	assert_eq!(report["verification"]["substitution"], false, "{report}");
+	assert!(
+		!fixture.real(&output).exists(),
+		"the check took the output from the cache"
+	);
+}

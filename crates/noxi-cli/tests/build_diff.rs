@@ -44,6 +44,11 @@ fn diff(fixture: &Fixture, expression: &str, more: &[&str]) -> (Option<i32>, Val
 	let mut args = vec!["build-diff", "--json", "--impure", "--expr", expression];
 	args.extend(more);
 	let output = fixture.noxi(&args);
+	let said = text(&output.stderr);
+	// The build keeps its directory for the comparison, which removes it again.
+	if said.contains("keeping build directory") && !more.contains(&"--keep") {
+		assert!(said.contains("removed build directory"), "{said}");
+	}
 	(
 		output.status.code(),
 		serde_json::from_slice(&output.stdout)

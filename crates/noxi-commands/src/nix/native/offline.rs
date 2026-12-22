@@ -900,7 +900,13 @@ fn show(args: &Arguments, shown: &str, report: &Report, staged: Option<&Staged>)
 		}
 		return;
 	}
-	println!("not ready: `{shown}` does not work without a network");
+	if report.missing.iter().any(|entry| entry.needed) {
+		println!("not ready: `{shown}` does not work without a network");
+	} else {
+		println!(
+			"not ready: `{shown}` failed without a network, but nothing it asked for needed one, so it may fail with a network too"
+		);
+	}
 	for (kind, title) in [
 		("input", "flake inputs and fetched sources"),
 		("metadata", "metadata and files"),
@@ -930,7 +936,7 @@ fn show(args: &Arguments, shown: &str, report: &Report, staged: Option<&Staged>)
 		}
 	}
 	if !report.missing.iter().any(|entry| entry.needed) {
-		println!("  no request of it explains why; its own error is the only evidence");
+		println!("  its own error is the only evidence of the cause");
 	}
 	if report
 		.missing

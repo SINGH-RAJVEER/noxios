@@ -91,6 +91,29 @@ impl Client for Native {
 	}
 }
 
+/// Write the body of a GET of `url` to `writer` as it arrives: its length, or
+/// nothing once more than `limit` bytes came.
+pub fn download_to(url: &str, writer: &mut dyn std::io::Write, limit: u64) -> Result<Option<u64>> {
+	use std::io::Read;
+	let config = ureq::Agent::config_builder()
+		.http_status_as_error(false)
+		.timeout_connect(Some(std::time::Duration::from_secs(30)))
+		.build();
+	let agent: ureq::Agent = config.into();
+	let response = agent
+		.get(url)
+		.header("User-Agent", "Nix/2.35.2")
+		.call()
+		.map_err(|e| Error::new(e.to_string()))?;
+	let status = response.status().as_u16();
+	if !(200..300).contains(&status) {
+		return Err(Error::new(format!("'{url}' answered with status {status}")));
+	}
+	let mut body = response.into_body().into_reader().take(limit + 1);
+	let copied = std::io::copy(&mut body, writer).map_err(|e| Error::new(e.to_string()))?;
+	Ok((copied <= limit).then_some(copied))
+}
+
 /// CppNix's FileTransferError includes small bodies and HTML error responses.
 pub fn download_error(url: &str, response: &Response) -> Error {
 	let mut message = format!("unable to download '{url}': HTTP error {}", response.status);

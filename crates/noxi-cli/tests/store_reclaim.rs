@@ -362,10 +362,58 @@ fn a_daemon_and_the_keep_settings_give_the_same_graph() {
 		let mut preview = ask(&["store", "reclaim", &store.old, "--json"]);
 		// A daemon does not say what it could not inspect.
 		preview["uninspectedProcesses"] = Value::Null;
+		// Nor does it say what it keeps.
+		assert_eq!(
+			preview["keepSettings"]["collectorMayDiffer"],
+			remote.is_some()
+		);
+		preview["keepSettings"] = Value::Null;
 		preview["exclusive"]["storePaths"] =
 			serde_json::json!(strings(&preview["exclusive"]["storePaths"]));
 		previews.push(preview);
 	}
 	assert_eq!(previews[0], previews[1]);
 	assert!(strings(&previews[0]["exclusive"]["storePaths"]).contains(&store.old));
+}
+
+#[test]
+fn a_system_link_that_the_state_directory_names_is_not_removed() {
+	let store = Store::new();
+	// How NixOS keeps its systems: `gcroots/booted-system -> /run/booted-system`.
+	let run = store.fixture.path("run");
+	fs::create_dir(&run).unwrap();
+	let system = run.join("booted-system");
+	symlink(&store.tool, &system).unwrap();
+	let named = store.fixture.path("root/nix/var/nix/gcroots/booted-system");
+	symlink(&system, &named).unwrap();
+	let alive = store.json(&["store", "why-alive", &store.tool, "--json"]);
+	let roots = alive["paths"][0]["roots"].as_array().unwrap();
+	let root = roots
+		.iter()
+		.find(|root| root["through"] == system.to_str().unwrap())
+		.unwrap_or_else(|| panic!("{alive}"));
+	assert_eq!(root["kind"], "direct", "{alive}");
+	assert_eq!(root["source"], named.to_str().unwrap(), "{alive}");
+
+	let reclaim = |args: &[&str]| {
+		let mut line = vec!["store", "reclaim", "--delete"];
+		line.extend(args);
+		store.fixture.noxi(&line)
+	};
+	let error = fails(reclaim(&[run.to_str().unwrap()]));
+	assert!(error.contains("--include-system"), "{error}");
+	// The project's own link could go, but nothing goes while another cannot.
+	let error = fails(reclaim(&[&store.tool]));
+	assert!(error.contains("--include-system"), "{error}");
+	assert!(system.is_symlink() && named.is_symlink());
+	assert!(store.fixture.path("project/tool").is_symlink());
+	assert!(store.fixture.real(&store.tool).exists());
+
+	ok(reclaim(&[&store.tool, "--include-system"]));
+	assert!(!named.is_symlink() && !store.fixture.path("project/tool").is_symlink());
+	assert!(!store.fixture.real(&store.tool).exists());
+	assert!(
+		system.is_symlink(),
+		"the system link itself is never removed"
+	);
 }

@@ -2,13 +2,13 @@
 //! say to fetch, and what a wrong hash is the hash of.
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use nix_compat::nixcpp::hash::{self, Hash, HashFormat};
 use nix_compat::nixhash::{HashAlgo, NixHashDigester};
 use nix_compat::store_path::StorePath;
-use noxi_glue::fetch::http::{Client, Native, Request};
 use noxi_store::{BuildMode, DerivedPath, Store};
 use serde_json::{Value, json};
 
@@ -61,6 +61,13 @@ const SOURCE: &[&str] = &[
 
 /// The largest file a hash is looked for in.
 const LARGEST_SOURCE: u64 = 4 << 20;
+
+/// The largest download whose hash is worked out in other fetch modes.
+const LARGEST_PROBE: u64 = 1 << 30;
+
+/// The largest download unpacked to try the hash of its contents, which
+/// needs the whole archive in memory.
+const LARGEST_UNPACK: u64 = 256 << 20;
 
 type Attributes = BTreeMap<String, String>;
 
@@ -238,11 +245,17 @@ pub(super) fn check(args: Arguments) -> Result<ExitCode, Failure> {
 			}
 		);
 	} else {
+		// Whether a build that is not a check may take outputs from a cache.
+		let settings = &args.parsed.settings;
+		let substitutes = settings.get_bool("substitute", true)
+			&& !settings
+				.get_list("substituters", &["https://cache.nixos.org/"])
+				.is_empty();
 		for (index, item) in checked.iter().enumerate() {
 			if index > 0 {
 				println!();
 			}
-			show(item, args.has("verify"));
+			show(item, args.has("verify"), substitutes);
 		}
 	}
 	let any = |test: fn(&Verified) -> bool| checked.iter().any(|item| test(&item.verified));
@@ -347,12 +360,66 @@ fn verify(
 	} else {
 		BuildMode::Check
 	};
+	// The inputs, such as the fetcher's tools, may come from substituters.
+	let derivation = store.read_build_derivation(drv)?;
+	let mut inputs: Vec<DerivedPath> = derivation
+		.basic
+		.input_derivations()
+		.iter()
+		.map(|(input, outputs)| DerivedPath::Built {
+			drv: input.clone(),
+			outputs: outputs.iter().map(ToString::to_string).collect(),
+		})
+		.collect();
+	inputs.extend(
+		derivation
+			.basic
+			.input_sources()
+			.iter()
+			.cloned()
+			.map(DerivedPath::Opaque),
+	);
+	if !inputs.is_empty()
+		&& let Err(error) = store.build_paths(&inputs)
+	{
+		return Ok(Verified::Failed(format!(
+			"realising its inputs failed: {error}"
+		)));
+	}
+	// The output itself may not: a cache would stand in for a source that
+	// moved or is gone.
+	let mut settings = args.parsed.settings.clone();
+	for (name, value) in [("substitute", "false"), ("substituters", "")] {
+		settings.set(name, value).map_err(|e| e.to_string())?;
+	}
+	let uri = crate::store::store_uri(args.parsed.value("store"), &settings);
+	let unsubstituted = crate::store::open(&uri, &settings)?
+		.ok_or_else(|| Failure::Error(format!("cannot open the store '{uri}' to build in")))?
+		.store;
 	let target = [DerivedPath::Built {
 		drv: drv.clone(),
 		outputs: Default::default(),
 	}];
-	let Err(error) = store.build_paths_with_mode(&target, mode) else {
-		return Ok(Verified::Matches);
+	let Err(error) = unsubstituted.build_paths_with_mode(&target, mode) else {
+		// A daemon may substitute regardless of what its client asks.
+		let output = store
+			.query_partial_derivation_output_map(drv)?
+			.into_values()
+			.flatten()
+			.next();
+		let built = match &output {
+			Some(output) => store
+				.query_path_info(output)?
+				.is_some_and(|info| info.ultimate),
+			None => false,
+		};
+		return Ok(if built {
+			Verified::Matches
+		} else {
+			Verified::Failed(
+				"the store has the output now, but did not record that it built it; a substituter may have provided it, so the source was not fetched".into(),
+			)
+		});
 	};
 	let message = error.to_string();
 	let line = |label: &str| {
@@ -383,20 +450,54 @@ fn verify(
 	})
 }
 
-/// Hash what a function writes.
-fn digest(algo: HashAlgo, data: &[u8]) -> Hash {
-	let mut digester = NixHashDigester::new(algo);
-	digester.update(data);
-	Hash {
-		algo,
-		digest: digester.finalize().digest_as_bytes().to_vec(),
+/// A writer that hashes what it is given.
+struct Digesting(NixHashDigester);
+
+impl Digesting {
+	fn new(algo: HashAlgo) -> Self {
+		Self(NixHashDigester::new(algo))
+	}
+
+	fn finish(self, algo: HashAlgo) -> Hash {
+		Hash {
+			algo,
+			digest: self.0.finalize().digest_as_bytes().to_vec(),
+		}
 	}
 }
 
+impl Write for Digesting {
+	fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+		self.0.update(data);
+		Ok(data.len())
+	}
+
+	fn flush(&mut self) -> io::Result<()> {
+		Ok(())
+	}
+}
+
+/// A writer that gives everything to two writers.
+struct Both<A, B>(A, B);
+
+impl<A: Write, B: Write> Write for Both<A, B> {
+	fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+		self.0.write_all(data)?;
+		self.1.write_all(data)?;
+		Ok(data.len())
+	}
+
+	fn flush(&mut self) -> io::Result<()> {
+		self.0.flush()?;
+		self.1.flush()
+	}
+}
+
+/// The hash of the NAR of `path`, which is never held in memory.
 fn nar_digest(algo: HashAlgo, path: &Path) -> Option<Hash> {
-	let mut nar = Vec::new();
-	noxi_store::nar::dump_path(&mut nar, path).ok()?;
-	Some(digest(algo, &nar))
+	let mut digesting = Digesting::new(algo);
+	noxi_store::nar::dump_path(&mut digesting, path).ok()?;
+	Some(digesting.finish(algo))
 }
 
 /// Say which way of hashing the download gives `old`, and whether one does.
@@ -435,17 +536,30 @@ fn hash_mode(old: &Hash, attributes: &Attributes) -> (String, bool) {
 			false,
 		);
 	};
-	let data = match download(url) {
-		Ok(data) => data,
-		Err(error) => {
-			return (
-				format!("{declared}; what the specified hash is of cannot be established: {error}"),
-				false,
-			);
+	let unknown = |reason: String| {
+		(
+			format!("{declared}; what the specified hash is of cannot be established: {reason}"),
+			false,
+		)
+	};
+	// The download goes to a file as it arrives, hashed on the way.
+	let mut file = match tempfile::NamedTempFile::new() {
+		Ok(file) => file,
+		Err(error) => return unknown(format!("making a temporary file: {error}")),
+	};
+	let mut flat = Digesting::new(old.algo);
+	let length = match download(url, &mut Both(&mut flat, file.as_file_mut())) {
+		Ok(Some(length)) => length,
+		Ok(None) => {
+			return unknown(format!(
+				"the download is larger than {} MiB, so it was not hashed in other ways",
+				LARGEST_PROBE >> 20
+			));
 		}
+		Err(error) => return unknown(error),
 	};
 	let mut tried = vec!["the file as downloaded"];
-	if digest(old.algo, &data) == *old {
+	if flat.finish(old.algo) == *old {
 		return (
 			format!(
 				"{declared}, but the specified hash is of the file as downloaded (flat): it belongs in fetchurl or builtins.fetchurl, or is what nix-prefetch-url prints without --unpack"
@@ -453,12 +567,7 @@ fn hash_mode(old: &Hash, attributes: &Attributes) -> (String, bool) {
 			true,
 		);
 	}
-	let as_file = || -> Option<Hash> {
-		let file = tempfile::NamedTempFile::new().ok()?;
-		fs::write(file.path(), &data).ok()?;
-		nar_digest(old.algo, file.path())
-	};
-	if as_file().as_ref() == Some(old) {
+	if nar_digest(old.algo, file.path()).as_ref() == Some(old) {
 		return (
 			format!(
 				"{declared}, but the specified hash is of the download as a file tree of one file (recursive): it is what nix hash path prints for it"
@@ -467,7 +576,12 @@ fn hash_mode(old: &Hash, attributes: &Attributes) -> (String, bool) {
 		);
 	}
 	tried.push("the file as a tree");
-	if let Ok((mount, _)) = noxi_glue::fetch::unpack_tarball(data) {
+	let mut untried = "";
+	if length > LARGEST_UNPACK {
+		untried = "; its unpacked contents were not tried, as the download is larger than 256 MiB";
+	} else if let Ok(data) = fs::read(file.path())
+		&& let Ok((mount, _)) = noxi_glue::fetch::unpack_tarball(data)
+	{
 		if nar_digest(old.algo, &mount.root).as_ref() == Some(old) {
 			return (
 				format!(
@@ -480,24 +594,23 @@ fn hash_mode(old: &Hash, attributes: &Attributes) -> (String, bool) {
 	}
 	(
 		format!(
-			"{declared}; the specified hash is not of {}, so the source has other contents now or the hash was never right",
+			"{declared}; the specified hash is not of {}, so the source has other contents now or the hash was never right{untried}",
 			tried.join(", ")
 		),
 		false,
 	)
 }
 
-fn download(url: &str) -> Result<Vec<u8>, String> {
+/// Write what `url` holds to `writer`: its length, or nothing if it is
+/// longer than [`LARGEST_PROBE`].
+fn download(url: &str, writer: &mut dyn Write) -> Result<Option<u64>, String> {
 	if let Some(path) = url.strip_prefix("file://") {
-		return fs::read(path).map_err(|e| format!("reading '{path}': {e}"));
+		let file = fs::File::open(path).map_err(|e| format!("reading '{path}': {e}"))?;
+		let copied = io::copy(&mut file.take(LARGEST_PROBE + 1), writer)
+			.map_err(|e| format!("reading '{path}': {e}"))?;
+		return Ok((copied <= LARGEST_PROBE).then_some(copied));
 	}
-	let response = Native
-		.request(&Request::get(url))
-		.map_err(|e| e.to_string())?;
-	if !(200..300).contains(&response.status) {
-		return Err(format!("'{url}' answered with status {}", response.status));
-	}
-	Ok(response.body)
+	noxi_glue::fetch::http::download_to(url, writer, LARGEST_PROBE).map_err(|e| e.to_string())
 }
 
 /// Where the expressions of the installables are, if that is a directory on
@@ -638,7 +751,7 @@ pub(super) fn source_of(store: &dyn Store, drv: &StorePath) -> Result<String, Fa
 	})
 }
 
-fn show(item: &Checked, asked: bool) {
+fn show(item: &Checked, asked: bool, substitutes: bool) {
 	println!("{}", item.drv.to_absolute_path());
 	let source = source(&item.attributes);
 	println!(
@@ -653,6 +766,9 @@ fn show(item: &Checked, asked: bool) {
 		println!("  output    {}", output.to_absolute_path());
 	}
 	match &item.origin {
+		Origin::Absent if substitutes => {
+			println!("  present   no; a build fetches it, or a substituter provides it")
+		}
 		Origin::Absent => println!("  present   no; a build fetches it"),
 		Origin::Same => println!("  present   yes, fetched by this derivation"),
 		Origin::SameSource(drv) => println!(
@@ -678,9 +794,11 @@ fn show(item: &Checked, asked: bool) {
 	}
 	match &item.verified {
 		Verified::Not => {}
-		Verified::Matches => println!("  verified  fetched now, and the hash is right"),
+		Verified::Matches => {
+			println!("  verified  fetched now, and the hash is right, without substituters")
+		}
 		Verified::Failed(error) => {
-			println!("  verified  no, fetching failed:");
+			println!("  verified  no, fetching failed (substituters were not used):");
 			for line in error.lines() {
 				println!("            {line}");
 			}
@@ -757,8 +875,10 @@ fn to_json(item: &Checked) -> Value {
 	}
 	value["verification"] = match &item.verified {
 		Verified::Not => Value::Null,
-		Verified::Matches => json!({"result": "matches"}),
-		Verified::Failed(error) => json!({"result": "failed", "error": error}),
+		Verified::Matches => json!({"result": "matches", "substitution": false}),
+		Verified::Failed(error) => {
+			json!({"result": "failed", "error": error, "substitution": false})
+		}
 		Verified::Mismatch {
 			specified,
 			got,

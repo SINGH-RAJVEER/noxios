@@ -322,3 +322,97 @@ fn a_shell_gets_the_terminal() {
 	assert_eq!(child.wait().unwrap().code(), Some(5));
 	ok(failed.replay(&["--command", "true"]));
 }
+
+#[test]
+fn a_record_is_trusted_only_as_its_build_left_it() {
+	use std::os::unix::fs::PermissionsExt;
+	let failed = Failed::new("");
+	fails(failed.fixture.noxi(&[
+		"build",
+		"--no-link",
+		"--keep-failed",
+		"--file",
+		failed.file.to_str().unwrap(),
+	]));
+	let kept = failed.kept()[0].clone();
+	// What the failed build wrote to its outputs is only for its user.
+	let outputs = fs::metadata(kept.join("outputs")).unwrap();
+	assert_eq!(outputs.permissions().mode() & 0o077, 0);
+	let real: Value =
+		serde_json::from_slice(&fs::read(kept.join("noxi-replay.json")).unwrap()).unwrap();
+	fs::write(failed.fixture.path("home/secret"), "planted-secret\n").unwrap();
+	let builds = failed.fixture.path("root/nix/var/nix/builds");
+	let plant = |name: &str, change: &dyn Fn(&mut Value)| {
+		let directory = builds.join(name);
+		fs::create_dir_all(directory.join("build")).unwrap();
+		let mut record = real.clone();
+		change(&mut record);
+		fs::write(directory.join("noxi-replay.json"), record.to_string()).unwrap();
+		directory
+	};
+	let home = failed.fixture.path("home");
+	let future = plant("nix-future", &|record| {
+		record["time"] = 4_000_000_000u64.into();
+		record["network"] = true.into();
+		record["binds"].as_array_mut().unwrap().push(
+			serde_json::json!({"optional": false, "present": true, "source": home, "target": "/x"}),
+		);
+	});
+	// The newest record is the real one, as the planted one claims a time to come.
+	let replay = parse(&failed.replay(&["--json", "--command", "sh", "-c", "cat /x/secret; true"]));
+	assert!(
+		!replay["output"]
+			.as_str()
+			.unwrap()
+			.contains("planted-secret"),
+		"{replay}"
+	);
+	assert_eq!(replay["failedAt"], real["time"], "{replay}");
+	let refused = |directory: &Path| {
+		fails(failed.fixture.noxi(&[
+			"build-replay",
+			directory.to_str().unwrap(),
+			"--command",
+			"true",
+		]))
+	};
+	assert!(refused(&future).contains("in the future"));
+	let network = plant("nix-network", &|record| record["network"] = true.into());
+	assert!(
+		refused(&network).contains("network"),
+		"{}",
+		refused(&network)
+	);
+	let mounted = plant("nix-mounted", &|record| {
+		record["binds"].as_array_mut().unwrap().push(
+			serde_json::json!({"optional": false, "present": true, "source": home, "target": "/x"}),
+		);
+	});
+	assert!(
+		refused(&mounted).contains("sandbox-paths"),
+		"{}",
+		refused(&mounted)
+	);
+	let writable = plant("nix-writable", &|_| {});
+	fs::set_permissions(
+		writable.join("noxi-replay.json"),
+		fs::Permissions::from_mode(0o666),
+	)
+	.unwrap();
+	assert!(
+		refused(&writable).contains("others can write"),
+		"{}",
+		refused(&writable)
+	);
+	let replay = parse(&failed.fixture.noxi(&[
+		"build-replay",
+		plant("nix-copy", &|_| {}).to_str().unwrap(),
+		"--json",
+		"--command",
+		"true",
+	]));
+	assert_eq!(
+		replay["exitCode"], 0,
+		"a copy its user made is still theirs"
+	);
+}

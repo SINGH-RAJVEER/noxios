@@ -1,9 +1,12 @@
 //! `noxi build-replay`: a shell or a command in the sandbox of a failed build.
+use std::fs;
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use noxi_build::replay::{self, Program, Record};
+use nix_compat::store_path::StorePath;
+use noxi_build::replay::{self, Allowed, Program, Record};
+use noxi_build::settings::BuildSettings;
 use noxi_store::DerivedPath;
 use serde_json::json;
 
@@ -32,13 +35,13 @@ that of the command.";
 /// The record of the failed build `args` name, building it if none is kept.
 fn record(args: &mut Arguments) -> Result<Record, Failure> {
 	if let [operand] = args.parsed.operands.as_slice()
-		&& let directory = Path::new(operand)
+		&& let directory = std::env::current_dir()?.join(operand)
 		&& directory.is_dir()
 		&& !args.parsed.has("expr")
 		&& !args.parsed.has("file")
-		&& let Ok(record) = Record::read(&std::env::current_dir()?.join(directory))
+		&& Record::kept_in(&directory).is_some()
 	{
-		return Ok(record);
+		return Record::read(&directory).map_err(|e| Failure::Error(e.to_string()));
 	}
 	args.parsed
 		.settings
@@ -128,7 +131,8 @@ pub(super) fn run(mut args: Arguments) -> Result<ExitCode, Failure> {
 	});
 	let temporary = beside.map_or_else(std::env::temp_dir, Path::to_owned);
 	let error = |error: noxi_build::BuildError| Failure::Error(error.to_string());
-	let replay = replay::prepare(record, &temporary).map_err(error)?;
+	let allowed = allowed(&args, &record)?;
+	let replay = replay::prepare(record, &temporary, &allowed).map_err(error)?;
 	let record = replay.record();
 	let program = if let Some(command) = args.own.get("command") {
 		Program::Command(command.clone())
@@ -200,6 +204,36 @@ pub(super) fn run(mut args: Arguments) -> Result<ExitCode, Failure> {
 		eprintln!("{what} {}", status.describe());
 	}
 	Ok(exit_code(&status))
+}
+
+/// What the sandbox of `record` may have, by its derivation and the settings.
+fn allowed(args: &Arguments, record: &Record) -> Result<Allowed, Failure> {
+	let opened = super::super::command_store::open(&args.parsed)?;
+	let (real_store, _) = super::locations(&opened);
+	let drv = StorePath::from_absolute_path(record.drv_path().as_bytes())
+		.map_err(|e| Failure::Error(format!("the record names no derivation: {e}")))?;
+	let network = match opened.store.read_build_derivation(&drv) {
+		Ok(derivation) => derivation.is_fixed() || derivation.is_impure(),
+		Err(_) => false,
+	};
+	let settings = BuildSettings::from_settings(&args.parsed.settings);
+	let mut host: Vec<(PathBuf, PathBuf)> = settings
+		.sandbox_paths
+		.iter()
+		.map(|path| (PathBuf::from(&path.target), PathBuf::from(&path.source)))
+		.collect();
+	if network
+		&& let Some(file) = settings
+			.ca_file()
+			.and_then(|file| fs::canonicalize(file).ok())
+	{
+		host.push((PathBuf::from("/etc/ssl/certs/ca-certificates.crt"), file));
+	}
+	Ok(Allowed {
+		network,
+		host,
+		real_store,
+	})
 }
 
 fn exit_code(status: &noxi_build::sandbox::ExitStatus) -> ExitCode {

@@ -13,7 +13,7 @@ use std::fs::{self, File};
 use std::io::{self, Read};
 use std::os::fd::{FromRawFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::UNIX_EPOCH;
@@ -130,12 +130,27 @@ pub(crate) fn keep(
 	build_uid: Option<u32>,
 ) -> io::Result<()> {
 	let mut kept = Map::new();
+	// SAFETY: geteuid cannot fail.
+	let root = unsafe { libc::geteuid() } == 0;
 	for (name, path) in outputs {
 		if fs::symlink_metadata(path).is_err() {
 			continue;
 		}
+		// CppNix discards what a failed build wrote to its outputs, which may
+		// hold what a fetcher was given. They stay readable only by the user
+		// who built, and a daemon, which builds for other users, keeps none.
+		if root {
+			kept.insert(
+				name.clone(),
+				json!({"name": path.file_name().map(|name| name.to_string_lossy()), "kept": false}),
+			);
+			continue;
+		}
 		let directory = top.join(OUTPUTS);
-		fs::create_dir_all(&directory)?;
+		if !directory.is_dir() {
+			fs::DirBuilder::new().mode(0o700).create(&directory)?;
+			fs::set_permissions(&directory, fs::Permissions::from_mode(0o700))?;
+		}
 		let file = path.file_name().expect("a store path").to_owned();
 		// A rename only: copying a large output would delay the failure.
 		let result = crate::local::move_path(path, &directory.join(&file));
@@ -183,6 +198,26 @@ fn read_own(path: &Path, uid: u32) -> Option<Vec<u8>> {
 	Some(contents)
 }
 
+/// How far ahead of this machine's clock a record's time may be.
+const CLOCK_SKEW: u64 = 300;
+
+/// Why a file of `owner` with `mode` is not to be trusted by `caller`, if it
+/// is not. The process that ran the build writes the record: the user in a
+/// store of their own, root for a daemon. The build user never does, and
+/// trusting a build user the record names would let the record vouch for
+/// itself.
+pub(crate) fn untrusted(what: &str, owner: u32, mode: u32, caller: u32) -> Option<String> {
+	if owner != caller && owner != 0 {
+		Some(format!(
+			"{what} belongs to uid {owner}, which is neither this user nor root"
+		))
+	} else if mode & 0o022 != 0 {
+		Some(format!("others can write to {what}"))
+	} else {
+		None
+	}
+}
+
 /// The sandbox of a failed build and what the build left.
 pub struct Record {
 	/// The kept directory `nix-PID-N`.
@@ -194,21 +229,55 @@ impl Record {
 	/// The record in `directory`, which may also be the `build` directory in
 	/// it that the failure message names.
 	pub fn read(directory: &Path) -> Result<Self> {
-		let directory = if directory.join(RECORD).exists() {
-			directory.to_owned()
-		} else {
-			match directory.parent() {
-				Some(parent) if parent.join(RECORD).exists() => parent.to_owned(),
-				_ => {
-					return Err(BuildError::Other(format!(
-						"'{}' has no record of a sandbox; only builds noxi ran with '--keep-failed' leave one",
-						directory.display()
-					)));
-				}
-			}
+		let Some(directory) = Self::kept_in(directory) else {
+			return Err(BuildError::Other(format!(
+				"'{}' has no record of a sandbox; only builds noxi ran with '--keep-failed' leave one",
+				directory.display()
+			)));
 		};
 		let file = directory.join(RECORD);
-		let json: Value = serde_json::from_slice(&fs::read(&file)?)
+		let refuse = |reason: String| {
+			Err(BuildError::Other(format!(
+				"not using '{}': {reason}",
+				file.display()
+			)))
+		};
+		// SAFETY: getuid cannot fail.
+		let caller = unsafe { libc::getuid() };
+		// The directory and the record are checked and read through the same
+		// descriptors, so neither can be swapped in between.
+		let opened = fs::OpenOptions::new()
+			.read(true)
+			.custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+			.open(&directory)?;
+		let metadata = opened.metadata()?;
+		if let Some(reason) = untrusted("its directory", metadata.uid(), metadata.mode(), caller) {
+			return refuse(reason);
+		}
+		let name = CString::new(RECORD).expect("no NUL");
+		// SAFETY: both are valid, and the descriptor returned is owned below.
+		let fd = unsafe {
+			libc::openat(
+				std::os::fd::AsRawFd::as_raw_fd(&opened),
+				name.as_ptr(),
+				libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+			)
+		};
+		if fd < 0 {
+			return refuse(io::Error::last_os_error().to_string());
+		}
+		// SAFETY: openat returned a new descriptor.
+		let mut opened = unsafe { File::from_raw_fd(fd) };
+		let metadata = opened.metadata()?;
+		if !metadata.is_file() {
+			return refuse("it is not a regular file".into());
+		}
+		if let Some(reason) = untrusted("it", metadata.uid(), metadata.mode(), caller) {
+			return refuse(reason);
+		}
+		let mut contents = Vec::new();
+		opened.by_ref().take(16 << 20).read_to_end(&mut contents)?;
+		let json: Value = serde_json::from_slice(&contents)
 			.map_err(|e| BuildError::Other(format!("reading '{}': {e}", file.display())))?;
 		if json["version"] != VERSION {
 			return Err(BuildError::Other(format!(
@@ -216,7 +285,24 @@ impl Record {
 				file.display()
 			)));
 		}
+		let time = json["time"].as_u64().unwrap_or(0);
+		if time > now() + CLOCK_SKEW {
+			return refuse(format!(
+				"it says the build failed in the future, {time} seconds after 1970"
+			));
+		}
 		Ok(Self { directory, json })
+	}
+
+	/// The kept directory `directory` is or is in, which has a record.
+	pub fn kept_in(directory: &Path) -> Option<PathBuf> {
+		if directory.join(RECORD).exists() {
+			return Some(directory.to_owned());
+		}
+		directory
+			.parent()
+			.filter(|parent| parent.join(RECORD).exists())
+			.map(Path::to_owned)
 	}
 
 	/// The records in `build_dir` of failed builds of `drv_path`, the newest
@@ -333,9 +419,22 @@ fn plural(count: usize, one: &str, many: &str) -> String {
 	format!("{count} {}", if count == 1 { one } else { many })
 }
 
+/// What a replay may give its sandbox, from the derivation and the settings
+/// as they are now rather than from the record.
+pub struct Allowed {
+	/// Whether the derivation may use the network: it is fixed-output or
+	/// impure.
+	pub network: bool,
+	/// The host paths that sandboxes get now, as targets and sources:
+	/// `sandbox-paths`, and the certificates of builds with the network.
+	pub host: Vec<(PathBuf, PathBuf)>,
+	/// Where the files of the store are on this machine.
+	pub real_store: PathBuf,
+}
+
 /// Set up the sandbox of `record` over copies of what the build left, below
 /// `temporary`.
-pub fn prepare(record: Record, temporary: &Path) -> Result<Replay> {
+pub fn prepare(record: Record, temporary: &Path, allowed: &Allowed) -> Result<Replay> {
 	let refuse = |message: String| Err(BuildError::Other(message));
 	// The sandbox's user would be root outside it, and everything root owns
 	// would be writable.
@@ -359,6 +458,13 @@ pub fn prepare(record: Record, temporary: &Path) -> Result<Replay> {
 			record.directory.join("build").display()
 		));
 	}
+	if record.json["network"] != false && !allowed.network {
+		return refuse(format!(
+			"the record gives the sandbox the network, which '{}' does not have, as it is neither fixed-output nor impure; not using '{}'",
+			record.drv_path(),
+			record.directory.join(RECORD).display()
+		));
+	}
 	let invalid = || {
 		BuildError::Other(format!(
 			"'{}' is damaged",
@@ -373,6 +479,21 @@ pub fn prepare(record: Record, temporary: &Path) -> Result<Replay> {
 	for bind in record.json["binds"].as_array().ok_or_else(invalid)? {
 		let path = |name: &str| bind[name].as_str().map(PathBuf::from).ok_or_else(invalid);
 		let (target, source) = (path("target")?, path("source")?);
+		let permitted = match target.strip_prefix(store_dir()) {
+			Ok(name) => source == target || source == allowed.real_store.join(name),
+			Err(_) => allowed
+				.host
+				.iter()
+				.any(|(to, from)| *to == target && *from == source),
+		};
+		if !permitted {
+			return refuse(format!(
+				"the record mounts '{}' at '{}', which neither the store nor the sandbox-paths setting has now; not using '{}'",
+				source.display(),
+				target.display(),
+				record.directory.join(RECORD).display()
+			));
+		}
 		let optional = bind["optional"] == true;
 		let present = source.exists();
 		if !present && !optional {
@@ -491,7 +612,7 @@ impl Replay {
 					&mut problems,
 				)?,
 				None => self.differences.push(format!(
-					"what the build had written to output '{name}' is gone"
+					"what the build had written to output '{name}' was not kept or is gone"
 				)),
 			}
 		}
@@ -1172,6 +1293,18 @@ pub(crate) fn attach_terminal() -> io::Result<()> {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn only_the_caller_and_root_may_have_written_a_record() {
+		assert_eq!(untrusted("it", 1000, 0o100644, 1000), None);
+		assert_eq!(untrusted("it", 0, 0o40755, 1000), None);
+		// A build user, or anyone else, may not vouch for a record.
+		assert!(untrusted("it", 30001, 0o100644, 1000).is_some());
+		assert!(untrusted("it", 1001, 0o100600, 1000).is_some());
+		for mode in [0o100664, 0o100646, 0o40777] {
+			assert!(untrusted("it", 1000, mode, 1000).is_some());
+		}
+	}
 
 	#[test]
 	fn phases_come_from_messages_and_lines() {

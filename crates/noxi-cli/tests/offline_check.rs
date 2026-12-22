@@ -509,3 +509,24 @@ fn what_cannot_be_proven_is_not_called_ready() {
 	assert_eq!(output.status.code(), Some(2), "{}", text(&output.stderr));
 	assert!(text(&output.stdout).starts_with("not proven"));
 }
+
+#[test]
+fn a_failure_no_request_explains_is_not_put_on_the_network() {
+	let fixture = Fixture::new();
+	let output = fixture.noxi(&[
+		"offline",
+		"check",
+		"--",
+		"eval",
+		"--expr",
+		"throw \"broken anyway\"",
+	]);
+	assert_eq!(output.status.code(), Some(1));
+	let shown = text(&output.stdout);
+	assert!(
+		shown.contains("nothing it asked for needed one, so it may fail with a network too"),
+		"{shown}"
+	);
+	assert!(shown.contains("broken anyway"), "{shown}");
+	assert!(!text(&output.stderr).contains("Internet access"));
+}

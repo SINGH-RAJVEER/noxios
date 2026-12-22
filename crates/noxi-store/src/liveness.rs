@@ -9,12 +9,12 @@
 //! [`Usage`] measures files instead of trusting NAR sizes, because hard links
 //! made by `optimise` and links into live paths change what a deletion frees.
 
-use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs;
 use std::io;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirEntryExt, MetadataExt};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use nix_compat::store_path::StorePath;
 
@@ -293,10 +293,15 @@ pub enum RootKind {
 		number: u64,
 		current: bool,
 	},
-	/// A link in the store's own `gcroots` or `profiles` directory.
-	Direct,
-	/// A link elsewhere, registered under `gcroots/auto`.
-	Indirect,
+	/// A link in the store's own `gcroots` or `profiles` directory. A link in
+	/// `gcroots` may point at a link elsewhere, as NixOS's
+	/// `gcroots/booted-system -> /run/booted-system` does; the source is then
+	/// the link in `gcroots`, and `through` the link it points at.
+	Direct { through: Option<PathBuf> },
+	/// A link elsewhere. `registered` says that a link in `gcroots/auto`
+	/// points at it, as one made with `--out-link` has; otherwise how the
+	/// collector came to it is not known.
+	Indirect { registered: bool },
 	/// A running process uses the path: its executable, working directory, an
 	/// open or mapped file, or its environment.
 	Process { pid: u32, using: String },
@@ -321,7 +326,7 @@ impl Root {
 	/// The link that can be removed to give up the root.
 	pub fn link(&self) -> Option<&Path> {
 		match self.kind {
-			RootKind::Generation { .. } | RootKind::Direct | RootKind::Indirect => {
+			RootKind::Generation { .. } | RootKind::Direct { .. } | RootKind::Indirect { .. } => {
 				Some(Path::new(&self.source))
 			}
 			_ => None,
@@ -331,7 +336,7 @@ impl Root {
 	/// The directory an indirect link is in, without the hidden directory a
 	/// development tool keeps its links in.
 	pub fn project(&self) -> Option<&Path> {
-		if self.kind != RootKind::Indirect {
+		if !matches!(self.kind, RootKind::Indirect { .. }) {
 			return None;
 		}
 		let mut directory = Path::new(&self.source).parent()?;
@@ -349,12 +354,30 @@ impl Root {
 
 /// Tell apart the roots `find_roots` returned for a store with `state_dir`.
 pub fn classify(roots: &Roots, state_dir: &Path) -> Vec<Root> {
+	let links = gcroots_links(state_dir);
 	let mut classified = Vec::new();
 	for (path, sources) in roots {
 		for source in sources {
+			let (kind, source) = match classify_source(source, state_dir) {
+				RootKind::Indirect { .. } => match links.get(Path::new(source)) {
+					Some((link, false)) => (
+						RootKind::Direct {
+							through: Some(PathBuf::from(source)),
+						},
+						link.to_string_lossy().into_owned(),
+					),
+					found => (
+						RootKind::Indirect {
+							registered: found.is_some(),
+						},
+						source.clone(),
+					),
+				},
+				kind => (kind, source.clone()),
+			};
 			classified.push(Root {
-				kind: classify_source(source, state_dir),
-				source: source.clone(),
+				kind,
+				source,
 				path: path.clone(),
 			});
 		}
@@ -398,10 +421,61 @@ fn classify_source(source: &str, state_dir: &Path) -> RootKind {
 		};
 	}
 	if link.starts_with(state_dir) {
-		RootKind::Direct
+		RootKind::Direct { through: None }
 	} else {
-		RootKind::Indirect
+		RootKind::Indirect { registered: false }
 	}
+}
+
+/// The links in `gcroots` that point outside the store, by what they point
+/// at, which the collector follows to a link to the store. The flag says the
+/// link is in `gcroots/auto`; a link elsewhere in `gcroots` wins over one
+/// there for the same target.
+fn gcroots_links(state_dir: &Path) -> BTreeMap<PathBuf, (PathBuf, bool)> {
+	let top = state_dir.join("gcroots");
+	let auto = top.join("auto");
+	let mut links: BTreeMap<PathBuf, (PathBuf, bool)> = BTreeMap::new();
+	let mut pending = vec![top];
+	while let Some(directory) = pending.pop() {
+		let Ok(entries) = fs::read_dir(&directory) else {
+			continue;
+		};
+		for entry in entries.flatten() {
+			let path = entry.path();
+			let Ok(metadata) = fs::symlink_metadata(&path) else {
+				continue;
+			};
+			if metadata.is_dir() {
+				pending.push(path);
+				continue;
+			}
+			let Ok(target) = fs::read_link(&path) else {
+				continue;
+			};
+			// `absPath`: relative to the link's directory, without `.` and `..`.
+			let mut absolute = PathBuf::new();
+			for component in directory.join(target).components() {
+				match component {
+					Component::ParentDir => {
+						absolute.pop();
+					}
+					Component::CurDir => {}
+					component => absolute.push(component),
+				}
+			}
+			if absolute.starts_with(nix_compat::store_path::store_dir()) {
+				continue;
+			}
+			let in_auto = path.starts_with(&auto);
+			if !links
+				.get(&absolute)
+				.is_some_and(|(_, auto)| !auto || in_auto)
+			{
+				links.insert(absolute, (path, in_auto));
+			}
+		}
+	}
+	links
 }
 
 /// The profile and number of a `PROFILE-N-link` whose profile is there.
@@ -674,10 +748,13 @@ mod tests {
 			);
 		}
 		// A link named like a generation of a profile that is not there.
-		assert_eq!(kind("/home/a/x-1-link"), RootKind::Indirect);
+		assert_eq!(
+			kind("/home/a/x-1-link"),
+			RootKind::Indirect { registered: false }
+		);
 		assert_eq!(
 			kind(state.join("gcroots/kept").to_str().unwrap()),
-			RootKind::Direct
+			RootKind::Direct { through: None }
 		);
 		assert_eq!(
 			kind("/proc/12/fd/3"),
@@ -689,6 +766,59 @@ mod tests {
 		assert_eq!(kind("/proc/sys/kernel/modprobe"), RootKind::Kernel);
 		assert_eq!(kind("{temp:9}"), RootKind::Temporary { pid: Some(9) });
 		assert_eq!(kind("{censored}"), RootKind::Hidden);
+	}
+
+	#[test]
+	fn a_link_the_state_directory_points_at_is_a_direct_root() {
+		let dir = noxi_test_support::tempdir().unwrap();
+		let state = dir.path().join("state");
+		fs::create_dir_all(state.join("gcroots/auto")).unwrap();
+		let system = dir.path().join("run/booted-system");
+		let project = dir.path().join("project/result");
+		let both = dir.path().join("both");
+		for link in [&system, &project, &both] {
+			fs::create_dir_all(link.parent().unwrap()).unwrap();
+			std::os::unix::fs::symlink("/nix/store/x", link).unwrap();
+		}
+		let gcroots = state.join("gcroots");
+		std::os::unix::fs::symlink(&system, gcroots.join("booted-system")).unwrap();
+		std::os::unix::fs::symlink(&project, gcroots.join("auto/a")).unwrap();
+		std::os::unix::fs::symlink(&both, gcroots.join("auto/b")).unwrap();
+		std::os::unix::fs::symlink(&both, gcroots.join("both")).unwrap();
+		let path = StorePath::from_bytes(b"00000000000000000000000000000000-x").unwrap();
+		let sources = [&system, &project, &both, &dir.path().join("elsewhere")]
+			.map(|link| link.to_str().unwrap().to_owned());
+		let roots = Roots::from([(path, sources.iter().cloned().collect())]);
+		let found: BTreeSet<(RootKind, String)> = classify(&roots, &state)
+			.into_iter()
+			.map(|root| (root.kind, root.source))
+			.collect();
+		let source = |path: PathBuf| path.to_str().unwrap().to_owned();
+		assert_eq!(
+			found,
+			BTreeSet::from([
+				(
+					RootKind::Direct {
+						through: Some(system.clone())
+					},
+					source(gcroots.join("booted-system"))
+				),
+				(
+					RootKind::Indirect { registered: true },
+					source(project.clone())
+				),
+				(
+					RootKind::Direct {
+						through: Some(both.clone())
+					},
+					source(gcroots.join("both"))
+				),
+				(
+					RootKind::Indirect { registered: false },
+					source(dir.path().join("elsewhere"))
+				),
+			])
+		);
 	}
 
 	#[test]
