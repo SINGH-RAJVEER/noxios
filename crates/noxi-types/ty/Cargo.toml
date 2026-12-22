@@ -1,0 +1,23 @@
+[package]
+name = "noxi-types-ty"
+version = "0.0.1"
+edition = "2021"
+license = "GPL-3.0-or-later"
+repository = "https://github.com/noxide-project/noxi"
+description = "Type representation of noxi's Nix type checker, from tix"
+
+[lib]
+name = "lang_ty"
+doctest = false
+
+[dependencies]
+derive_more = { version = "1", features = ["debug", "from"] }
+hashbrown = "0.17"
+la-arena = "0.3.1"
+rustc-hash = "2.1"
+serde = { version = "1", features = ["derive"], optional = true }
+smol_str = "0.3.2"
+stacker = "0.1"
+
+[features]
+serde = ["dep:serde", "smol_str/serde"]

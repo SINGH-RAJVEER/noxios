@@ -1,0 +1,21 @@
+// =============================================================================
+// .tix declaration file grammar
+// =============================================================================
+//
+// Type-expression rules come from type_expr.pest (shared with comment.pest
+// via a second #[grammar] attribute). WHITESPACE here includes newlines, so
+// declarations and type bodies may span multiple lines.
+
+WHITESPACE = _{ " " | "\t" | "\r\n" | "\n" }
+
+// Regular comments start with `#` but NOT `##` (which are doc comments).
+COMMENT    = _{ !("##") ~ "#" ~ (!"\n" ~ ANY)* }
+
+// Entry point
+tix_file = { SOI ~ tix_declaration* ~ EOI }
+
+tix_declaration = _{ type_alias_decl | val_decl | module_decl }
+
+type_alias_decl = { doc_block? ~ source_annotation? ~ "type" ~ user_type ~ type_params? ~ "=" ~ type_expr ~ ";" }
+val_decl        = { doc_block? ~ source_annotation? ~ "val" ~ identifier ~ "::" ~ type_expr ~ ";" }
+module_decl     = { doc_block? ~ source_annotation? ~ "module" ~ identifier ~ "{" ~ tix_declaration* ~ "}" }

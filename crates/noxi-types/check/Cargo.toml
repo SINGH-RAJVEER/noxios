@@ -1,0 +1,35 @@
+[package]
+name = "noxi-types-check"
+version = "0.0.1"
+edition = "2021"
+license = "GPL-3.0-or-later"
+repository = "https://github.com/noxide-project/noxi"
+description = "Type inference of noxi's Nix type checker, from tix"
+
+[lib]
+name = "lang_check"
+doctest = false
+test = false
+
+[dependencies]
+comment_parser = { package = "noxi-types-comment", version = "0.0.1", path = "../comment" }
+dashmap = "6"
+derive_more = { version = "1", features = ["debug", "from"] }
+itertools = "0.14"
+la-arena = "0.3.1"
+lang_ast = { package = "noxi-types-ast", version = "0.0.1", path = "../ast" }
+lang_ty = { package = "noxi-types-ty", version = "0.0.1", path = "../ty" }
+log = "0.4"
+miette = "7.4"
+parking_lot = "0.12"
+petgraph = "0.7"
+rnix = "0.11"
+rustc-hash = "2.1"
+smallvec = { version = "1", features = ["union"] }
+smol_str = "0.3.2"
+stacker = "0.1"
+thiserror = "2"
+tracing = "0.1"
+
+[build-dependencies]
+comment_parser = { package = "noxi-types-comment", version = "0.0.1", path = "../comment" }

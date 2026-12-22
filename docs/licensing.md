@@ -16,6 +16,7 @@ Code copied or adapted from other projects is distributed as part of noxi under 
 | CppNix 2.35.2, https://github.com/NixOS/nix | `2c73b59da29606068c0c98db015dd3a66955525d` | LGPL-2.1-or-later | `imported-drv-to-derivation.nix` in `noxi-eval`; `derivation.nix`, `fetchurl.nix` and `call-flake.nix` in `noxi-glue`; `schema.sql` and `ca-specific-schema.sql` in `noxi-store`; `get-env.sh` in `noxi-commands`; the setting descriptions in `config-settings.json` in `noxi-build` |
 | Nix 2.3.16 | `8c5b39875edb3b88f5825cc76d1cae91b3afd130` | LGPL-2.1-or-later | Most language test cases in `crates/noxi/eval/src/tests/nix_tests`, through Snix |
 | devenv, https://github.com/cachix/devenv | `50b339bab7c7cfefd7786c2ee9f31b2afd6d486c` | Apache-2.0 | The module bootstrap in `crates/noxi-commands/src/nix/devenv.nix` |
+| tix, https://github.com/JRMurr/tix | `dc1325b13600a978c5bd357ba7e512716dcfbda4` | MIT | The `noxi-types-*` crates in `crates/noxi-types`, and `noxi types check` |
 | NixBox | nightly `nightly-20261213T200302Z.168` | GPL-3.0-or-later (from 0.5.4) | The noxios Settings workspace in `settings/` |
 | nix-init and nurl, https://github.com/nix-community | see `crates/noxi-cli/PROVENANCE.md` | MPL-2.0 | The approach of `noxi package init` in `crates/noxi-cli/src/package/init.rs`, which is MPL-2.0 (`crates/noxi-cli/LICENSE.mpl`) |
 

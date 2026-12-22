@@ -1,6 +1,7 @@
 use std::{env, path::PathBuf, process::ExitCode};
 
 mod package;
+mod types;
 
 // The mimalloc global allocator is declared once, in `noxi-commands`, which
 // this binary links through `noxi-system`.
@@ -32,6 +33,7 @@ fn main() -> ExitCode {
 		}
 		Some("explain") => return explain(native.collect()),
 		Some("package") => return package::main(native.collect()),
+		Some("types") => return types::main(native.collect()),
 		Some(command @ ("lint" | "names" | "fix" | "lsp")) => {
 			return noxi_analysis::main(command, native.collect());
 		}

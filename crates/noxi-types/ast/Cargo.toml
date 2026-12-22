@@ -1,0 +1,27 @@
+[package]
+name = "noxi-types-ast"
+version = "0.0.1"
+edition = "2021"
+license = "GPL-3.0-or-later"
+repository = "https://github.com/noxide-project/noxi"
+description = "Lowering and name resolution of noxi's Nix type checker, from tix"
+
+[lib]
+name = "lang_ast"
+doctest = false
+test = false
+
+[dependencies]
+comment_parser = { package = "noxi-types-comment", version = "0.0.1", path = "../comment" }
+derive_more = { version = "1", features = ["debug", "from"] }
+la-arena = "0.3.1"
+lang_ty = { package = "noxi-types-ty", version = "0.0.1", path = "../ty" }
+log = "0.4"
+ordered-float = "4.6"
+petgraph = "0.7"
+rnix = "0.11"
+rowan = "0.15"
+rustc-hash = "2.1"
+smol_str = "0.3.2"
+stacker = "0.1"
+tracing = "0.1"

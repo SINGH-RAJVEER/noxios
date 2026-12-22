@@ -2,6 +2,10 @@
 resolver = "3"
 
 members = [
+	"crates/noxi-types/ast",
+	"crates/noxi-types/check",
+	"crates/noxi-types/comment",
+	"crates/noxi-types/ty",
 	"crates/noxi/eval",
 	"crates/noxi/eval/builtin-macros",
 	"crates/noxi/nix-compat",

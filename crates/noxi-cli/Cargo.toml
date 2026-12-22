@@ -12,13 +12,17 @@ name = "noxi"
 path = "src/main.rs"
 
 [dependencies]
+serde_json.workspace = true
+comment_parser = { package = "noxi-types-comment", version = "0.0.1", path = "../noxi-types/comment" }
+lang_ast = { package = "noxi-types-ast", version = "0.0.1", path = "../noxi-types/ast" }
+lang_check = { package = "noxi-types-check", version = "0.0.1", path = "../noxi-types/check" }
+lang_ty = { package = "noxi-types-ty", version = "0.0.1", path = "../noxi-types/ty" }
 noxi-analysis = { path = "../noxi-analysis", version = "0.0.1" }
 noxi-commands = { path = "../noxi-commands", version = "0.0.5" }
 noxi-events = { path = "../noxi-events", version = "0.0.1" }
 noxi-flakeref = { path = "../noxi-flakeref", version = "0.0.3" }
 noxi-system = { path = "../noxi-system", version = "0.0.5" }
 regex.workspace = true
-serde_json.workspace = true
 toml = "1.1"
 
 [dev-dependencies]

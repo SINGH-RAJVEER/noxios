@@ -1,0 +1,14 @@
+// =============================================================================
+// Doc comment annotation grammar
+// =============================================================================
+//
+// Type-expression rules come from type_expr.pest (shared with tix_decl.pest
+// via a second #[grammar] attribute). WHITESPACE here deliberately excludes
+// newlines: doc.rs finds annotation lines and joins a fenced declaration's
+// continuation lines before parsing each one here.
+
+WHITESPACE = _{ " " | "\t" }
+NEWLINE    = _{ "\r\n" | "\n" }
+
+// One declaration, e.g. `mapMe :: [a] -> (a -> b) -> [b]`.
+type_line = { SOI ~ identifier ~ "::" ~ type_expr ~ EOI }
