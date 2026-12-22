@@ -28,8 +28,8 @@ let
 	notices = lib.fileset.toSource {
 		root = ../.;
 		fileset = lib.fileset.unions (
-			[ (lib.fileset.fileFilter (file: builtins.elem file.name [ "LICENSE" "COPYING" "NOTICE" "PROVENANCE.md" ]) ../crates) ]
-			++ lib.filter builtins.pathExists [ ../THIRD_PARTY.md ../LICENSE ../NOTICE ]
+			[ (lib.fileset.fileFilter (file: builtins.elem file.name [ "LICENSE" "PROVENANCE.md" ]) ../crates) ]
+			++ lib.filter builtins.pathExists [ ../LICENSE ]
 		);
 	};
 	# noxi uses libarchive to unpack archives and for binary cache
@@ -105,7 +105,7 @@ let
 		meta = {
 			description = if replacement then "Unqualified noxi replacement layout for disposable VMs" else "noxi preview evaluator";
 			platforms = [ "x86_64-linux" ];
-			license = lib.licenses.gpl3Only;
+			license = lib.licenses.gpl3Plus;
 			mainProgram = "noxi";
 		};
 	};

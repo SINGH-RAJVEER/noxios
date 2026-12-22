@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: LGPL-2.1-or-later
+# SPDX-License-Identifier: GPL-3.0-or-later
 # From CppNix 2.35.2, src/libflake/call-flake.nix. See PROVENANCE.md.
 # This is a helper to callFlake() to lazily fetch flake inputs.
 

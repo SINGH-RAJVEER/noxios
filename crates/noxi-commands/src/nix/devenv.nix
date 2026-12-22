@@ -1,6 +1,6 @@
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: GPL-3.0-or-later
 # Noxi adaptation of the bootstrap logic in cachix/devenv's bootstrapLib.nix at
-# 50b339bab7c7cfefd7786c2ee9f31b2afd6d486c (Apache-2.0).
+# 50b339bab7c7cfefd7786c2ee9f31b2afd6d486c.
 { root, yaml, inputs, system, operation }:
 let
 	lib = inputs.nixpkgs.lib or (import (inputs.nixpkgs.outPath + "/lib"));

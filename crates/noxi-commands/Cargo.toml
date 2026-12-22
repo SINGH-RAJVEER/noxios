@@ -4,7 +4,7 @@ version = "0.0.5"
 rust-version.workspace = true
 edition = "2024"
 description = "CppNix-compatible command implementations for noxi"
-license = "GPL-3.0-only"
+license = "GPL-3.0-or-later"
 repository = "https://github.com/SINGH-RAJVEER/nix-rs"
 
 # Named like the CppNix commands they replace, so they are not installed by

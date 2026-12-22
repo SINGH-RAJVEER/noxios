@@ -52,7 +52,7 @@ rustPlatform.buildRustPackage {
 	'';
 	meta = {
 		description = "Built-in settings for noxios";
-		license = lib.licenses.asl20;
+		license = lib.licenses.gpl3Plus;
 		platforms = lib.platforms.linux;
 	};
 }

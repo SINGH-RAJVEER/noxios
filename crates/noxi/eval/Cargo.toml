@@ -4,7 +4,7 @@ version = "0.0.5"
 edition = "2024"
 rust-version.workspace = true
 description = "Nix language parser, compiler and bytecode evaluator for noxi, derived from snix-eval"
-license = "GPL-3.0-only"
+license = "GPL-3.0-or-later"
 repository = "https://github.com/SINGH-RAJVEER/nix-rs"
 
 [lib]

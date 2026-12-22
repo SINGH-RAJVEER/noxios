@@ -2,7 +2,7 @@
 //! `nix config show` prints and what a build hook is sent.
 //!
 //! config-settings.json contains the setting metadata from that release's
-//! GlobalConfig::toJSON (LGPL-2.1-or-later; see PROVENANCE.md).
+//! GlobalConfig::toJSON (see PROVENANCE.md).
 //! Machine-dependent defaults and constructor assignments are supplied here,
 //! before configuration overrides.
 

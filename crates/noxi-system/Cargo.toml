@@ -4,7 +4,7 @@ version = "0.0.5"
 rust-version.workspace = true
 edition = "2024"
 description = "Native noxi flake update, system rebuild and snapshot operations"
-license = "GPL-3.0-only"
+license = "GPL-3.0-or-later"
 repository = "https://github.com/SINGH-RAJVEER/nix-rs"
 
 [dependencies]

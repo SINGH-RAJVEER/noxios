@@ -4,7 +4,7 @@ version = "0.0.3"
 edition = "2024"
 rust-version.workspace = true
 description = "Procedural macros for noxi Nix protocol serialization, derived from Snix"
-license = "GPL-3.0-only"
+license = "GPL-3.0-or-later"
 repository = "https://github.com/SINGH-RAJVEER/nix-rs"
 
 [lib]

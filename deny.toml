@@ -1,8 +1,7 @@
 # cargo-deny license policy for the noxi preview dependency graph.
 #
-# Run with `just licenses`. The accepted set matches about.toml, which generates
-# THIRD_PARTY.md. Licenses here are all compatible with distributing the
-# GPL-3.0-only binary; see docs/licensing.md for the review.
+# Run with `just licenses`. Every license here is compatible with distributing
+# noxi under GPL-3.0-or-later; see docs/licensing.md.
 
 [graph]
 targets = ["x86_64-unknown-linux-gnu"]
@@ -17,7 +16,7 @@ allow = [
 	"bzip2-1.0.6",
 	"CC0-1.0",
 	"CDLA-Permissive-2.0",
-	"GPL-3.0-only",
+	"GPL-3.0-or-later",
 	"ISC",
 	"MIT",
 	"MIT-0",

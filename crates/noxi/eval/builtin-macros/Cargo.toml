@@ -5,7 +5,7 @@ authors = ["Griffin Smith <root@gws.fyi>"]
 edition = "2024"
 rust-version.workspace = true
 description = "Procedural macros for defining noxi-eval builtins, derived from snix-eval-builtin-macros"
-license = "GPL-3.0-only"
+license = "GPL-3.0-or-later"
 repository = "https://github.com/SINGH-RAJVEER/nix-rs"
 
 [dependencies]

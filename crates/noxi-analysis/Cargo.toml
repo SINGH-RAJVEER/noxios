@@ -4,7 +4,7 @@ version = "0.0.1"
 rust-version.workspace = true
 edition = "2024"
 description = "Static analysis, rewrites and a language server for Nix code in noxi"
-license = "GPL-3.0-only"
+license = "GPL-3.0-or-later"
 repository = "https://github.com/SINGH-RAJVEER/nix-rs"
 
 [dependencies]

@@ -1,4 +1,4 @@
-# CppNix 2.35.2 src/libexpr/imported-drv-to-derivation.nix (LGPL-2.1-or-later).
+# CppNix 2.35.2 src/libexpr/imported-drv-to-derivation.nix.
 attrs@{ drvPath, outputs, name, ... }:
 let
 	commonAttrs = (builtins.listToAttrs outputsList) // {
