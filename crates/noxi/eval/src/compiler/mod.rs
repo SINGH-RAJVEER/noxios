@@ -147,6 +147,13 @@ const GLOBAL_BUILTINS: &[&str] = &[
 	"__curPos",
 ];
 
+/// The builtins CppNix exposes by name in every scope, besides `true`,
+/// `false`, `null`, `builtins` and the `__name` form of each builtin. Static
+/// analyses use it to resolve names as the compiler does.
+pub fn global_builtin_names() -> &'static [&'static str] {
+	GLOBAL_BUILTINS
+}
+
 pub struct Compiler<'source, 'observer> {
 	contexts: Vec<LambdaCtx>,
 	warnings: Vec<EvalWarning>,

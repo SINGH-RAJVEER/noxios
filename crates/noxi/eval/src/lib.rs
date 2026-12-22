@@ -57,7 +57,9 @@ use crate::value::Lambda;
 use crate::vm::run_lambda;
 
 // Re-export the public interface used by other crates.
-pub use crate::compiler::{CompilationOutput, GlobalsMap, compile, prepare_globals};
+pub use crate::compiler::{
+	CompilationOutput, GlobalsMap, compile, global_builtin_names, prepare_globals,
+};
 pub use crate::doc_comment::strip_indentation;
 pub use crate::errors::{AddContext, CatchableErrorKind, Error, ErrorKind, EvalResult, Trace};
 pub use crate::io::{DeferredIfdError, DummyIO, EvalIO, FileType};
