@@ -11,4 +11,4 @@ noxi-flakeref = "0.0.1"
 
 The current workspace fixes selected round trips for forge references, transport queries, explicit source types, and relative paths, and adds Mercurial parsing. Constructing the `Mercurial` variant now requires its repository `url`. Full CppNix formatting equivalence remains open; see [verification](../../docs/verification.md#rust-core-completion-work).
 
-Derived from Snix under GPL-3.0-only. See [LICENSE](LICENSE) and [PROVENANCE.md](PROVENANCE.md).
+GPL-3.0-or-later. See [LICENSE](LICENSE) and [PROVENANCE.md](PROVENANCE.md).

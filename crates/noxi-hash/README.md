@@ -11,4 +11,4 @@ Use `noxi_hash::nixbase32` for encoding and decoding, and `noxi_hash::nixhash` f
 
 This is a format library, not a hash command or store implementation. BLAKE3 is available without enforcing CppNix's `blake3-hashes` experimental setting. Imported Serde representations do not substitute for the reference JSON formats in `nix_compat::cppnix_json`. No full reference-release compatibility qualification is claimed.
 
-Derived from Snix under GPL-3.0-only. See [LICENSE](LICENSE) and [PROVENANCE.md](PROVENANCE.md) for origins and local changes.
+GPL-3.0-or-later. See [LICENSE](LICENSE) and [PROVENANCE.md](PROVENANCE.md).

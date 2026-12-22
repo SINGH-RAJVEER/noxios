@@ -13,4 +13,4 @@ Use isolated temporary stores. The sandbox requires working Linux user/mount/PID
 
 Repository tests compare selected builds, outputs, metadata, failure diagnostics, structured attributes, and logs against the pinned reference. Those checks do not establish full Nixpkgs builds, NixOS rebuilds, sandbox security, or CppNix compatibility.
 
-GPL-3.0-only. See [LICENSE](LICENSE), [COPYING](COPYING), and [PROVENANCE.md](PROVENANCE.md) for package and reference-source notices.
+GPL-3.0-or-later. See [LICENSE](LICENSE) and [PROVENANCE.md](PROVENANCE.md).

@@ -7,7 +7,7 @@ The crates in this directory are copied from Snix, a Rust reimplementation of Ni
 | Upstream | https://git.snix.dev/snix/snix |
 | Revision | `22ca63bdb71c221001526304eca934385fb47c26` (2026-09-24) |
 | Copied on | 2026-09-25 |
-| Upstream licence | GPL-3.0, text in [LICENSE](LICENSE). Snix's protocol buffer definitions are MIT, but none are vendored here. |
+| Upstream licence | GPL-3.0. Distributed here under GPL-3.0-or-later, text in the root [LICENSE](../../LICENSE). Snix's protocol buffer definitions are MIT, but none are vendored here. |
 
 ## What was copied and why
 
@@ -18,9 +18,9 @@ The crates in this directory are copied from Snix, a Rust reimplementation of Ni
 | `nix-compat-derive-tests/` | `nix-compat-derive-tests` | Tests for those macros |
 | `eval/` | `noxi-eval` (upstream `snix-eval`) | Nix language parser, compiler and bytecode VM, with the pure builtins |
 | `eval/builtin-macros/` | `noxi-eval-builtin-macros` (upstream `snix-eval-builtin-macros`) | Proc macros for defining builtins |
-| `serde/` | `noxi-serde` (upstream `snix-serde`) | Deserialises Nix values into Rust types, for reading configuration |
+| `serde/` | `noxi-serde` (upstream `snix-serde`) | Deserialised Nix values into Rust types. Removed from the workspace on 2026-12-22; no crate used it. |
 
-`crates/noxi-glue/` now adapts derivation/context handling from Snix's `snix/glue/src/builtins/derivation.rs` and known-path tracking from `snix/build-glue/src/known_paths.rs` at the same revision. It also copies Snix's Nix-derived `derivation.nix` wrapper and CppNix 2.35.2's `src/libexpr/fetchurl.nix`. These Nix expressions retain LGPL-2.1-or-later; their origins and bundled `COPYING` are recorded in that package's provenance. Evaluator fixtures under `eval/src/tests/nix_tests/` cite Nix 2.3.16 and retain LGPL terms, with a package-local `COPYING`. Snix contributors and earlier upstream authors retain authorship; renamed packages and directories do not change that.
+`crates/noxi-glue/` now adapts derivation/context handling from Snix's `snix/glue/src/builtins/derivation.rs` and known-path tracking from `snix/build-glue/src/known_paths.rs` at the same revision. It also copies Snix's Nix-derived `derivation.nix` wrapper and CppNix 2.35.2's `src/libexpr/fetchurl.nix`. Their origins are recorded in that package's provenance. Evaluator fixtures under `eval/src/tests/nix_tests/` cite Nix 2.3.16. Snix contributors and earlier upstream authors retain authorship; renamed packages and directories do not change that.
 
 The runtime publication set uses initial `0.1.0` releases for hash, flake references, renamed compatibility crates, Serde, glue, and commands; evaluator `0.2.0` and CLI `0.1.1` are preview updates. The already-public builtin macro package remains unchanged at `0.0.1`. Package READMEs and provenance do not establish packaging or compatibility test results.
 
@@ -38,11 +38,11 @@ The runtime publication set uses initial `0.1.0` releases for hash, flake refere
 
 ## Local modifications
 
-- 2026-10-01: Prepared package-local preview READMEs, provenance, and missing license copies for runtime publication. Compatibility package names become `noxi-compat` and `noxi-compat-derive`, preserving Rust library names `nix_compat` and `nix_compat_derive`. GPL notices preserve the Snix source license; package-local LGPL notices cover the imported evaluator fixtures and bundled glue expressions.
+- 2026-10-01: Prepared package-local preview READMEs, provenance, and missing license copies for runtime publication. Compatibility package names become `noxi-compat` and `noxi-compat-derive`, preserving Rust library names `nix_compat` and `nix_compat_derive`.
 - 2026-09-30: Evaluator integer operators and arithmetic builtins use checked addition, subtraction, multiplication, and division. Negation uses checked subtraction from zero, matching CppNix 2.35.2. Overflow yields `IntegerOverflow` rather than a debug panic or release wrapping, and builtin division now rejects integer and float zero before inspecting the numerator. Focused tests cover both profiles; reference diagnostic rendering remains incomplete.
-- 2026-09-30: Added `cppnix_serve` value codecs and handshake functions following CppNix 2.35.2 commit `2c73b59da29606068c0c98db015dd3a66955525d`, especially `src/libstore/serve-protocol.cc` and its characterization tests. The reference source's license is recorded in `tests/nix/COPYING`. These 2.x codecs are separate from the imported worker-protocol types and preserve the reference's version-dependent, lossy fields; fixture coverage does not qualify serve commands or daemon pairings.
-- 2026-09-30: Moved `nixbase32` and `nixhash` into the project-owned `noxi-hash` crate. `nix-compat` depends on it and reexports the existing module paths and `format_sha256!` macro. The extracted source remains derived from the recorded Snix revision and retains its GPL-3.0-only license.
-- 2026-09-30: Moved `flakeref` into the project-owned `noxi-flakeref` crate. `nix-compat` reexports the existing module path through its `flakeref` feature. The extracted source remains derived from the recorded Snix revision and retains its GPL-3.0-only license.
+- 2026-09-30: Added `cppnix_serve` value codecs and handshake functions following CppNix 2.35.2 commit `2c73b59da29606068c0c98db015dd3a66955525d`, especially `src/libstore/serve-protocol.cc` and its characterization tests. These 2.x codecs are separate from the imported worker-protocol types and preserve the reference's version-dependent, lossy fields; fixture coverage does not qualify serve commands or daemon pairings.
+- 2026-09-30: Moved `nixbase32` and `nixhash` into the project-owned `noxi-hash` crate. `nix-compat` depends on it and reexports the existing module paths and `format_sha256!` macro. The extracted source remains derived from the recorded Snix revision.
+- 2026-09-30: Moved `flakeref` into the project-owned `noxi-flakeref` crate. `nix-compat` reexports the existing module path through its `flakeref` feature. The extracted source remains derived from the recorded Snix revision.
 - Reformatted with the root `rustfmt.toml` (hard tabs, width 4), and changed TOML indentation to tabs.
 - Removed Snix's depot build files (each crate's `default.nix`). They depend on Snix's monorepo tooling.
 - The workspace root `Cargo.toml` copies Snix's `[workspace.dependencies]` and `[workspace.package]`, and leaves out its `[patch.crates-io]` overrides of hyper and tonic, which none of these crates use.

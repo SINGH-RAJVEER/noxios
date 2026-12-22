@@ -4,7 +4,7 @@
 
 The `nixbase32` and `nixhash` modules, including their tests and `format_sha256!` macro, were extracted on 2026-09-30 from the imported `nix-compat` crate. Their source is [Snix](https://git.snix.dev/snix/snix), revision `22ca63bdb71c221001526304eca934385fb47c26` dated 2026-09-24, under `snix/nix-compat/src/`. The initial import was on 2026-09-25.
 
-The source remains the work of its Snix contributors and earlier contributors recorded in upstream history. Extraction and package ownership do not transfer authorship. GPL-3.0-only applies; [LICENSE](LICENSE) reproduces `snix/LICENSE` at that revision. No Snix MIT-licensed protocol buffer definitions are included.
+The source remains the work of its Snix contributors and earlier contributors recorded in upstream history. Extraction and package ownership do not transfer authorship. The code is distributed under GPL-3.0-or-later; [LICENSE](LICENSE) holds the text. No Snix MIT-licensed protocol buffer definitions are included.
 
 Local source and release history are maintained at https://github.com/SINGH-RAJVEER/nix-rs under `crates/noxi-hash/`. The initial package release is `0.1.0`.
 

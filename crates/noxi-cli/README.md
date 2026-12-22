@@ -11,4 +11,4 @@ cargo install noxi --version 0.0.5 --root "$HOME/.local/noxi-preview"
 
 Run `noxi flake init` to create a standalone `devenv.nix` project, `noxi env lock` to pin the inputs, and `noxi develop` to enter the shell. Standard flakes work with ordinary references such as `noxi build .#package`. Install the preview alongside system Nix while reference compatibility is being qualified.
 
-The CLI is licensed GPL-3.0-only, in [LICENSE](LICENSE), like the evaluator and the other crates it links. Binary distribution must meet the GPL terms and preserve dependency notices. See [PROVENANCE.md](PROVENANCE.md).
+GPL-3.0-or-later, in [LICENSE](LICENSE). See [PROVENANCE.md](PROVENANCE.md).

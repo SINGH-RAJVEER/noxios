@@ -7,4 +7,4 @@ The `ssh` transport (`src/ssh.rs`), the serve protocol client and server (`src/l
 
 No CppNix or Snix source file is copied into this crate. Whether any routine is close enough to its C++ counterpart to count as a translation has not been reviewed line by line; [docs/licensing.md](../../docs/licensing.md#open-items) tracks that question together with the same one for `noxi-build`.
 
-[LICENSE](LICENSE) supplies GPLv3 for this crate. The notices of the linked store, build and compatibility crates remain applicable to distributed binaries.
+The crate is GPL-3.0-or-later; [LICENSE](LICENSE) holds the text.

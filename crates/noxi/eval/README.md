@@ -11,7 +11,7 @@ Use `noxi_eval::Evaluation::builder_pure()` for pure evaluation. The optional `i
 
 `Evaluation::evaluate_in_dir` resolves relative paths in fileless expressions against an explicit directory. `EvaluationBuilder::get_nix_path` inspects the configured search path without replacing it. These additions support the updated read-only glue and command crates.
 
-The imported source retains GPL-3.0-only. Its source revision, borrowed scopes, and fixture licenses are recorded in the bundled [PROVENANCE.md](PROVENANCE.md). See [LICENSE](LICENSE) for GPLv3 and [COPYING](COPYING) for the LGPL language fixtures.
+GPL-3.0-or-later. See [LICENSE](LICENSE) and [PROVENANCE.md](PROVENANCE.md).
 
 The crate retains two language fixture groups under `src/tests/`: `nix_tests/` cites the C++ Nix 2.3.16 language suite, and `noxi_tests/` contains imported evaluator-specific cases and local additions. Each has a `notyetpassing/` directory for unsupported behavior. The separate CppNix 2.35.2 reference snapshot lives under `tests/nix/` at the repository root, outside this package.
 

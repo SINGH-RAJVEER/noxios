@@ -1,9 +1,15 @@
 # noxi-compat-derive provenance
 
-The derive macros, attribute parsing, and code generation were imported on 2026-09-25 from `snix/nix-compat-derive/` in [Snix](https://git.snix.dev/snix/snix), revision `22ca63bdb71c221001526304eca934385fb47c26` dated 2026-09-24.
+## Source
 
-Authorship remains with the Snix and earlier upstream contributors recorded in source history. The upstream manifest supplied no author list. [LICENSE](LICENSE) reproduces the upstream `snix/LICENSE`; GPL-3.0-only is preserved. No MIT-licensed Snix protocol buffer definitions are included.
+The derive macros, attribute parsing and code generation come from `snix/nix-compat-derive/` in [Snix](https://git.snix.dev/snix/snix), revision `22ca63bdb71c221001526304eca934385fb47c26` (2026-09-24), imported on 2026-09-25. The import history for all Snix-derived crates is in [../PROVENANCE.md](../PROVENANCE.md).
 
-Local source and release history are at https://github.com/SINGH-RAJVEER/nix-rs under `crates/noxi/nix-compat-derive/`. Initial release `0.1.0` renames the package to `noxi-compat-derive`, preserves Rust library name `nix_compat_derive`, and retains the generated `nix_compat` paths. Other local changes include formatting and dependency wiring. Compiler diagnostic tests also exist in the separate, unpublished `nix-compat-derive-tests` package.
+Snix and earlier upstream contributors keep their authorship, recorded in upstream history.
 
-CppNix 2.35.2, revision `2c73b59da29606068c0c98db015dd3a66955525d` at https://github.com/NixOS/nix, is the protocol reference used by the consuming compatibility library, not the origin of these Rust macros. This preview makes no daemon-pairing or full protocol qualification claim. Nightly/Polonius repository settings and compiler-specific snapshots do not establish a stable-toolchain packaging result.
+## License
+
+The package is distributed under GPL-3.0-or-later; [LICENSE](LICENSE) holds the text. Snix's code is GPL-3.0 upstream.
+
+## Local changes
+
+Local history is at https://github.com/SINGH-RAJVEER/nix-rs under `crates/noxi/nix-compat-derive/`. The package is named `noxi-compat-derive`, keeps the Rust library name `nix_compat_derive`, and still generates `nix_compat` paths. Other changes are formatting and dependency wiring. Compiler diagnostic tests live in the unpublished `nix-compat-derive-tests` package.

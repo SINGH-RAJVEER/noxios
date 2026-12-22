@@ -17,4 +17,4 @@ Release `0.0.1` adds `store_path::downstream_placeholder` for unknown content-ad
 
 Repository builds use a pinned nightly and local `.cargo/config.toml` with `-Zpolonius=next`. Those are repository-local settings; they do not demonstrate stable support for the packaged crate. Stable compilation of its feature combinations has not been verified here.
 
-The imported source retains GPL-3.0-only. See [LICENSE](LICENSE) and [PROVENANCE.md](PROVENANCE.md).
+GPL-3.0-or-later. See [LICENSE](LICENSE) and [PROVENANCE.md](PROVENANCE.md).

@@ -5,6 +5,7 @@ Changes to each crate in this workspace, grouped by crate and version, newest fi
 Changes that have not reached a version yet go under an `Unreleased` heading for that crate.
 
 ## Repository - Unreleased
+- Every crate, including the noxios Settings workspace, is licensed GPL-3.0-or-later and carries the GPLv3 text in its `LICENSE`. The LGPL `COPYING` files, `NOTICE`, `THIRD_PARTY.md` and the cargo-about configuration are gone; copied CppNix, Nix and devenv files are distributed under GPL-3.0-or-later, and provenance stays in each crate's `PROVENANCE.md`. Published versions keep their existing license metadata (2026-12-22).
 - Removed `noxi-serde`, the serde bridge imported from `snix-serde`. No crate in the workspace used it. Published versions up to 0.0.4 stay on crates.io and receive no further releases (2026-12-22).
 - The package builds libarchive without OpenSSL and libxml2, which noxi never uses. Each launch maps two fewer large libraries, making `noxi --version` and small evaluations about 0.8 ms (1.35 to 1.40 times) faster. AES-encrypted zip and xar archives can no longer be unpacked (2026-12-15).
 - `NIX_GET_COMPLETIONS` completes flags with their descriptions, `--option` setting names, path and flake reference flag values, and flake and `--file` attribute paths as CppNix 2.35.2 does; `completions.sh` passes (2026-12-02).

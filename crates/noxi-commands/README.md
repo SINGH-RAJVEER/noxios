@@ -21,7 +21,7 @@ Read-only glue computes derivation and imported-path names without writing them 
 
 The current workspace, beyond the published preview described above, supports single-derivation instantiation with an explicit `--store 'local?root=ROOT'`. ROOT must already exist and must be an absolute diverted directory. `--eval` remains read-only; `--eval --read-write-mode` opts into registering sources, text, and derivations. Read-only selections retain diverted filesystem reads. It also accepts `--xml --no-location`, `-I`/`--include`, and `--show-trace`/`--no-show-trace` (traces are not yet rendered in CppNix's format), and it does not print the evaluator's own lint warnings. It reads `nix.conf`, the user configuration files and `NIX_CONFIG` as CppNix does, accepts settings flags such as `--option` and `--extra-experimental-features`, and enables the configured experimental features; most other settings are accepted but not yet acted on. This does not realize outputs, create permanent roots, collect derivations recursively, or enable a live-system replacement. See [verification](../../docs/verification.md#rust-core-completion-work).
 
-GPL-3.0-only. See [LICENSE](LICENSE) and [PROVENANCE.md](PROVENANCE.md).
+GPL-3.0-or-later. See [LICENSE](LICENSE) and [PROVENANCE.md](PROVENANCE.md).
 
 ## Unreleased build and store commands
 

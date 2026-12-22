@@ -17,4 +17,4 @@ Implemented operations: path-info, referrer, deriver, derivation-output and hash
 
 Not yet implemented: garbage collection, store optimisation, builds, the daemon, the `ca-derivations` schema, and `read-only` store mode beyond opening the database immutably. A store directory other than `/nix/store` is not supported. Compatibility tests against the reference live in `crates/compat-tests/tests/reference_store.rs` and `reference_substitute.rs`.
 
-GPL-3.0-only. See [LICENSE](LICENSE) and [PROVENANCE.md](PROVENANCE.md).
+GPL-3.0-or-later. See [LICENSE](LICENSE) and [PROVENANCE.md](PROVENANCE.md).
