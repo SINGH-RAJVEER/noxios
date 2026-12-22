@@ -17,6 +17,7 @@ Code copied or adapted from other projects is distributed as part of noxi under 
 | Nix 2.3.16 | `8c5b39875edb3b88f5825cc76d1cae91b3afd130` | LGPL-2.1-or-later | Most language test cases in `crates/noxi/eval/src/tests/nix_tests`, through Snix |
 | devenv, https://github.com/cachix/devenv | `50b339bab7c7cfefd7786c2ee9f31b2afd6d486c` | Apache-2.0 | The module bootstrap in `crates/noxi-commands/src/nix/devenv.nix` |
 | NixBox | nightly `nightly-20261213T200302Z.168` | GPL-3.0-or-later (from 0.5.4) | The noxios Settings workspace in `settings/` |
+| nix-init and nurl, https://github.com/nix-community | see `crates/noxi-cli/PROVENANCE.md` | MPL-2.0 | The approach of `noxi package init` in `crates/noxi-cli/src/package/init.rs`, which is MPL-2.0 (`crates/noxi-cli/LICENSE.mpl`) |
 
 LGPL-2.1 section 3 lets the CppNix and Nix files be distributed under the GPL, and Apache-2.0 code can be included in a GPLv3 work. `get-env.sh` has no added notice, because `nix develop` adds its exact text to the store.
 

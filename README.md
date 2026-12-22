@@ -37,6 +37,7 @@ From a checkout, `nix run . -- eval --expr '1 + 2'` builds and runs the same com
 | [Performance architecture](docs/performance.md) | Optimization hypotheses, CppNix prior art, compatibility constraints, and implementation order |
 | [Benchmarks against CppNix](docs/performance-benchmarks.md) | Paired measurement protocol and 153 catalog scenarios across 18 families |
 | [Verification and release](docs/verification.md) | Test oracles, differential tests, and release gates |
+| [Starting a package](docs/package-init.md) | `noxi package init` for a source tree or URL |
 | [Licensing](docs/licensing.md) | GPL-3.0-or-later, copied code and where it comes from, dependency license checks |
 | [Development environment](docs/development.md) | Pinned Rust shell and local check commands |
 | [Flake and crate distribution](docs/distribution.md) | Installable preview, replacement milestones, and NixOS and Home Manager gates |

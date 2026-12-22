@@ -7,6 +7,8 @@
 //! The first search of a locked revision and platform evaluates every package
 //! once and keeps the result; later searches of it read that catalog.
 
+mod init;
+
 use std::io::{IsTerminal as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
@@ -39,6 +41,7 @@ struct Search {
 
 pub fn main(args: Vec<String>) -> ExitCode {
 	match args.split_first() {
+		Some((command, rest)) if command == "init" => init::main(rest),
 		Some((command, rest)) if command == "search" => match parse(rest) {
 			Ok(search) if search.help => {
 				println!("{USAGE}");
@@ -57,6 +60,7 @@ pub fn main(args: Vec<String>) -> ExitCode {
 		},
 		Some((flag, _)) if flag == "--help" || flag == "-h" => {
 			println!("{USAGE}");
+			println!("{}", init::USAGE);
 			ExitCode::SUCCESS
 		}
 		_ => {

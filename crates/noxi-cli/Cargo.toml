@@ -19,6 +19,7 @@ noxi-flakeref = { path = "../noxi-flakeref", version = "0.0.3" }
 noxi-system = { path = "../noxi-system", version = "0.0.5" }
 regex.workspace = true
 serde_json.workspace = true
+toml = "1.1"
 
 [dev-dependencies]
 libc.workspace = true
