@@ -1702,6 +1702,10 @@ impl Compiler<'_, '_> {
 		}
 
 		if !is_suspended_thunk && !self.scope()[outer_slot].needs_finaliser {
+			// Dead code emitted no instruction to rewrite.
+			if self.dead_scope > 0 {
+				return;
+			}
 			if !self.scope()[outer_slot].must_thunk {
 				// The closure has upvalues, but is not recursive. Therefore no
 				// thunk is required, which saves us the overhead of
