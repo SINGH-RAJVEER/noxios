@@ -1,0 +1,14 @@
+[package]
+name = "noxi-analysis"
+version = "0.0.1"
+rust-version.workspace = true
+edition = "2024"
+description = "Static analysis, rewrites and a language server for Nix code in noxi"
+license = "GPL-3.0-only"
+repository = "https://github.com/SINGH-RAJVEER/nix-rs"
+
+[dependencies]
+nix-compat = { package = "noxi-compat", path = "../noxi/nix-compat", version = "0.0.5" }
+noxi-eval = { path = "../noxi/eval", version = "0.0.5", default-features = false, features = ["impure"] }
+rnix.workspace = true
+serde_json.workspace = true

@@ -32,6 +32,9 @@ fn main() -> ExitCode {
 		}
 		Some("explain") => return explain(native.collect()),
 		Some("package") => return package::main(native.collect()),
+		Some(command @ ("lint" | "names" | "fix" | "lsp")) => {
+			return noxi_analysis::main(command, native.collect());
+		}
 		_ => {}
 	}
 	if env::args().skip(1).eq(["--version"]) {

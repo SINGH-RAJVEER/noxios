@@ -12,6 +12,7 @@ name = "noxi"
 path = "src/main.rs"
 
 [dependencies]
+noxi-analysis = { path = "../noxi-analysis", version = "0.0.1" }
 noxi-commands = { path = "../noxi-commands", version = "0.0.5" }
 noxi-events = { path = "../noxi-events", version = "0.0.1" }
 noxi-flakeref = { path = "../noxi-flakeref", version = "0.0.3" }

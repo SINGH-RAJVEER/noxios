@@ -13,6 +13,7 @@ members = [
 	"crates/noxi-build",
 	"crates/noxi-daemon",
 	"crates/noxi-commands",
+	"crates/noxi-analysis",
 	"crates/noxi-system",
 	"crates/noxi/nix-compat-derive",
 	"crates/noxi/nix-compat-derive-tests",

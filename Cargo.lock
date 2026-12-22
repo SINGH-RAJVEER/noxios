@@ -1614,6 +1614,7 @@ name = "noxi"
 version = "0.0.5"
 dependencies = [
  "libc",
+ "noxi-analysis",
  "noxi-commands",
  "noxi-events",
  "noxi-flakeref",
@@ -1621,6 +1622,16 @@ dependencies = [
  "noxi-test-support",
  "serde_json",
  "tempfile",
+]
+
+[[package]]
+name = "noxi-analysis"
+version = "0.0.1"
+dependencies = [
+ "noxi-compat",
+ "noxi-eval",
+ "rnix",
+ "serde_json",
 ]
 
 [[package]]
