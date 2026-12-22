@@ -9,7 +9,7 @@ use serde_json::{Value as Json, json};
 
 use crate::db::File;
 use crate::diag::{Diagnostic, Edit, Severity, snippet};
-use crate::scope::{DefId, Resolution, ScopeId, Scopes};
+use crate::scope::{DefId, Resolution, ScopeId, Scopes, is_feature_builtin};
 
 fn position(file: &File<'_>, offset: usize) -> String {
 	let (line, column) = file.line_col(offset);
@@ -318,6 +318,12 @@ pub fn rewrite(
 	let mut names = BTreeSet::new();
 	let mut uses = Vec::new();
 	for reference in scopes.refs.iter().filter(|r| inside(r)) {
+		if reference.resolution == Resolution::Global && is_feature_builtin(reference.name) {
+			return Err(format!(
+				"`{}` is a builtin only with its experimental feature and comes from the `with` without it, so no rewrite keeps its meaning",
+				reference.name
+			));
+		}
 		let Resolution::With(candidates) = &reference.resolution else {
 			continue;
 		};

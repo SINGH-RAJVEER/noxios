@@ -4,8 +4,9 @@
 //! - A lexical binding (`let`, `rec { }`, a function argument or formal)
 //!   always wins over `with`, however the two are nested.
 //! - The builtins that are in scope without `builtins.` (`true`, `map`,
-//!   `import`, `__name`, ...) are lexical bindings of the outermost scope,
-//!   so they also win over every `with`.
+//!   `import`, and `__` followed by any other builtin's name) are lexical
+//!   bindings of the outermost scope, so they also win over every `with`.
+//!   Any other `__name` is an ordinary name.
 //! - Among `with` scopes the innermost one whose set has the attribute
 //!   supplies it. Which sets have which attributes is only known when the
 //!   program runs, so a name that only a `with` can supply resolves to the
@@ -18,6 +19,8 @@ use std::collections::HashMap;
 use noxi_eval::syntax::Tree;
 use noxi_eval::syntax::ast::{self, AstNode, HasEntry, InterpolPart};
 use rnix::TextRange;
+
+use crate::merge::Merges;
 
 pub type ScopeId = usize;
 pub type DefId = usize;
@@ -103,13 +106,85 @@ pub struct Scopes<'a> {
 	pub scopes: Vec<Scope<'a>>,
 	pub defs: Vec<Def<'a>>,
 	pub refs: Vec<Ref<'a>>,
+	merges: Merges<'a>,
 }
 
-/// Whether `name` is a builtin available in every scope.
+/// The builtins the `noxi` evaluator gets from outside `noxi-eval`: the
+/// store, fetcher and flake builtins of `noxi-glue`, `import`, and the
+/// values the commands set.
+const STORE_BUILTINS: &[&str] = &[
+	"addDrvOutputDependencies",
+	"currentSystem",
+	"derivation",
+	"derivationStrict",
+	"fetchClosure",
+	"fetchGit",
+	"fetchMercurial",
+	"fetchTarball",
+	"fetchTree",
+	"fetchurl",
+	"filterSource",
+	"flakeRefToString",
+	"getFlake",
+	"import",
+	"nixPath",
+	"outputOf",
+	"parseFlakeRef",
+	"path",
+	"placeholder",
+	"scopedImport",
+	"storeDir",
+	"storePath",
+	"toFile",
+];
+
+/// Every name the evaluator binds in the outermost scope: `true`, `false`,
+/// `null`, `builtins`, the builtins CppNix exposes unprefixed, and `__name`
+/// for every other builtin. The ones of
+/// [`is_feature_builtin`] are counted as present.
+fn globals() -> &'static std::collections::HashSet<String> {
+	static GLOBALS: std::sync::OnceLock<std::collections::HashSet<String>> =
+		std::sync::OnceLock::new();
+	GLOBALS.get_or_init(|| {
+		let unprefixed = noxi_eval::global_builtin_names();
+		let mut names: Vec<String> = noxi_eval::builtins::pure_builtins()
+			.into_iter()
+			.chain(noxi_eval::builtins::impure_builtins())
+			.chain(noxi_eval::builtins::placeholders())
+			.map(|(name, _)| name)
+			.chain(STORE_BUILTINS.iter().copied())
+			.filter(|name| !matches!(*name, "builtins" | "true" | "false" | "null"))
+			.map(|name| {
+				if unprefixed.contains(&name) {
+					name.to_owned()
+				} else {
+					format!("__{name}")
+				}
+			})
+			.collect();
+		names.extend(unprefixed.iter().map(|name| (*name).to_owned()));
+		names.extend(["true", "false", "null", "builtins"].map(str::to_owned));
+		names.into_iter().collect()
+	})
+}
+
+/// Whether `name` is in the outermost scope only with an experimental feature.
+pub fn is_feature_builtin(name: &str) -> bool {
+	matches!(
+		name,
+		"fetchTree"
+			| "__fetchClosure"
+			| "__flakeRefToString"
+			| "__getFlake"
+			| "__outputOf"
+			| "__parseFlakeRef"
+	)
+}
+
+/// Whether `name` is bound in the outermost scope, so it is in scope
+/// everywhere and takes precedence over every `with`.
 pub fn is_global(name: &str) -> bool {
-	matches!(name, "true" | "false" | "null" | "builtins")
-		|| name.starts_with("__")
-		|| noxi_eval::global_builtin_names().contains(&name)
+	globals().contains(name)
 }
 
 /// The statically known name of an attribute, as the compiler reads it:
@@ -152,6 +227,7 @@ impl<'a> Scopes<'a> {
 			}],
 			defs: Vec::new(),
 			refs: Vec::new(),
+			merges: Merges::default(),
 		};
 		scopes.expr(tree.expr(), 0);
 		scopes
@@ -355,9 +431,13 @@ impl<'a> Scopes<'a> {
 	/// Walk the entries of a set or `let`: values in `values`, the
 	/// attributes of `inherit x;` in `inherits`.
 	fn entries(&mut self, node: &impl HasEntry<'a>, values: ScopeId, inherits: ScopeId) {
+		self.merges.add(node);
 		for entry in node.entries() {
 			match entry {
 				ast::Entry::AttrpathValue(binding) => {
+					if self.merges.is_absorbed(&binding) {
+						continue;
+					}
 					self.attrpath(binding.attrpath(), values);
 					if let Some(value) = binding.value() {
 						self.expr(value, values);
@@ -452,10 +532,36 @@ impl<'a> Scopes<'a> {
 				self.entries(&legacy, inner, scope);
 			}
 			ast::Expr::AttrSet(set) => {
-				if set.rec_token().is_some() {
+				if self.merges.is_recursive(&set) {
 					let inner = self.open(ScopeKind::Rec, set.any(), scope);
 					self.bind_entries(&set, inner, DefKind::Rec);
+					let members = self.merges.members(&set);
+					for member in &members {
+						if let Some(name) = static_attr(&member.name) {
+							let inherited = member.node.cast::<ast::Inherit>().is_some();
+							self.define(
+								inner,
+								name,
+								DefKind::Rec,
+								member.range(),
+								member.node,
+								inherited,
+							);
+						}
+					}
 					self.entries(&set, inner, scope);
+					for member in members {
+						let Some(binding) = member.node.cast::<ast::AttrpathValue>() else {
+							continue;
+						};
+						let path = binding.attrpath().into_iter().flat_map(|p| p.attrs());
+						for attr in path.skip(member.consumed) {
+							self.attr(attr, inner);
+						}
+						if let Some(value) = binding.value() {
+							self.expr(value, inner);
+						}
+					}
 				} else {
 					self.entries(&set, scope, scope);
 				}
@@ -508,4 +614,32 @@ impl<'a> Scopes<'a> {
 			}
 		}
 	}
+}
+
+/// The arguments of the whole call `f a b c` that `apply` is part of, in
+/// order, and the name of the function: `c` in `a.b.c x`.
+pub fn call<'a>(apply: ast::Apply<'a>) -> (Option<&'a str>, Vec<ast::Expr<'a>>) {
+	let mut top = apply;
+	while let Some(parent) = top.parent().and_then(|p| p.cast::<ast::Apply>()) {
+		if parent.lambda().map(|l| l.id()) != Some(top.id()) {
+			break;
+		}
+		top = parent;
+	}
+	let mut arguments = Vec::new();
+	let mut function = Some(ast::Expr::Apply(top));
+	while let Some(ast::Expr::Apply(inner)) = function {
+		arguments.extend(inner.argument());
+		function = inner.lambda();
+	}
+	arguments.reverse();
+	let name = match function.map(crate::eval::strip_parens) {
+		Some(ast::Expr::Ident(ident)) => Some(ident.text()),
+		Some(ast::Expr::Select(select)) => select
+			.attrpath()
+			.and_then(|p| p.attrs().last())
+			.map(|a| a.text()),
+		_ => None,
+	};
+	(name, arguments)
 }

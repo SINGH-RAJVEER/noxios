@@ -1,14 +1,15 @@
 //! The files an analysis reads: the file asked about and the files it
 //! imports, each parsed once with the evaluator's own parser.
 //!
-//! Imported files are read from disk once per process and kept for its
-//! lifetime, so their trees can be shared by every request of a language
-//! server. The file asked about may be an unsaved editor buffer, which lives
-//! only as long as the request.
+//! Imported files are parsed once and shared by every request of a language
+//! server until they change on disk; the old version is freed when the last
+//! analysis that uses it ends. The file asked about may be an unsaved editor
+//! buffer, which lives only as long as the request.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::ptr::NonNull;
 use std::rc::Rc;
 
 use noxi_eval::syntax::{self, Tree};
@@ -127,32 +128,90 @@ impl File<'_> {
 	}
 }
 
-struct Cached {
-	src: &'static str,
-	tree: Option<&'static Tree<'static>>,
+/// A file read from disk: its text and the tree that borrows it.
+struct Source {
+	/// Borrows `text`, so it is dropped before the text is freed.
+	tree: Option<Tree<'static>>,
+	/// Allocated by `Box::into_raw`, freed when the source is dropped.
+	text: NonNull<str>,
 	lines: Rc<LineIndex>,
-	modified: Option<std::time::SystemTime>,
 }
+
+impl Source {
+	fn new(text: String) -> Self {
+		let text = NonNull::from(Box::leak(text.into_boxed_str()));
+		// SAFETY: `text` was just allocated, is never written to and is freed
+		// only by `drop`, after the tree that borrows it. The `'static`
+		// lifetime does not leave this type: `tree` and `text` below hand out
+		// references that live no longer than the source.
+		let src: &'static str = unsafe { text.as_ref() };
+		Self {
+			tree: parse(src),
+			text,
+			lines: Rc::new(LineIndex::new(src)),
+		}
+	}
+
+	fn text(&self) -> &str {
+		// SAFETY: the text is freed only when `self` is dropped.
+		unsafe { self.text.as_ref() }
+	}
+
+	fn tree(&self) -> Option<&Tree<'_>> {
+		self.tree.as_ref()
+	}
+}
+
+impl Drop for Source {
+	fn drop(&mut self) {
+		self.tree = None;
+		// SAFETY: `text` came from `Box::leak` and nothing borrows it any more:
+		// the tree is gone and references from `text()` borrow `self`.
+		drop(unsafe { Box::from_raw(self.text.as_ptr()) });
+	}
+}
+
+/// What tells a changed file from the one that was read.
+type Stamp = (Option<std::time::SystemTime>, u64);
 
 thread_local! {
-	/// Files read from disk, parsed once for the life of the process.
-	static DISK: RefCell<HashMap<PathBuf, Cached>> = RefCell::default();
+	/// Files read from disk by earlier analyses. An entry is replaced when
+	/// its file changed and dropped when the file is gone; an analysis that
+	/// still uses the old text keeps it alive through its [`Store`].
+	static DISK: RefCell<HashMap<PathBuf, (Stamp, Rc<Source>)>> = RefCell::default();
 }
 
-/// Parse `src`, which must live for the rest of the process.
-pub fn parse_static(src: &'static str) -> Option<&'static Tree<'static>> {
-	syntax::parse(src).map(|tree| &*Box::leak(Box::new(tree)))
+/// The files read from disk that one analysis refers to, kept until it ends.
+#[derive(Default)]
+pub struct Store {
+	sources: RefCell<Vec<Rc<Source>>>,
 }
 
-/// Whether the source has syntax errors, without the evaluator's check that
-/// both parsers agree, which panics on a disagreement.
+impl Store {
+	/// Keep `source` as long as the store.
+	fn keep(&self, source: Rc<Source>) -> &Source {
+		let pointer = Rc::as_ptr(&source);
+		self.sources.borrow_mut().push(source);
+		// SAFETY: the store holds a reference to the source and never gives it
+		// up, so the source outlives the borrow of `self`. An `Rc`'s value
+		// does not move when the vector grows, and nothing mutates it.
+		unsafe { &*pointer }
+	}
+}
+
+/// Whether the source has no syntax errors.
 pub fn parses(src: &str) -> bool {
-	rnix::Root::parse(src).errors().is_empty()
+	parse(src).is_some()
 }
 
-/// Parse `src` with the compact parser if rnix accepts it.
+/// Parse `src` with the evaluator's parser; `None` if it has syntax errors.
 pub fn parse(src: &str) -> Option<Tree<'_>> {
-	if !parses(src) {
+	// In debug builds that parser asserts that it agrees with rnix. Asking
+	// rnix first keeps a source with errors from reaching the assertion. It
+	// is left out of optimized builds, where it would only repeat the work,
+	// in time that grows with the square of the nesting depth.
+	#[cfg(debug_assertions)]
+	if !rnix::Root::parse(src).errors().is_empty() {
 		return None;
 	}
 	std::panic::catch_unwind(|| syntax::parse(src))
@@ -160,48 +219,36 @@ pub fn parse(src: &str) -> Option<Tree<'_>> {
 		.flatten()
 }
 
-fn read_cached(path: &Path) -> Option<File<'static>> {
-	let modified = std::fs::metadata(path).ok()?.modified().ok();
+/// The current text of a file and its tree, parsed again only when the file
+/// changed.
+fn read_cached(path: &Path) -> Option<Rc<Source>> {
+	let stamp = std::fs::metadata(path)
+		.ok()
+		.map(|m| (m.modified().ok(), m.len()));
+	let Some(stamp) = stamp else {
+		DISK.with(|disk| disk.borrow_mut().remove(path));
+		return None;
+	};
 	let found = DISK.with(|disk| {
-		let disk = disk.borrow();
-		let cached = disk.get(path)?;
-		(cached.modified == modified).then(|| File {
-			path: Some(path.to_owned()),
-			src: cached.src,
-			tree: cached.tree,
-			lines: cached.lines.clone(),
-		})
+		let mut disk = disk.borrow_mut();
+		match disk.get(path) {
+			Some((read, source)) if *read == stamp => Some(source.clone()),
+			Some(_) => {
+				disk.remove(path);
+				None
+			}
+			None => None,
+		}
 	});
 	if found.is_some() {
 		return found;
 	}
-	let text = std::fs::read_to_string(path).ok()?;
-	let src: &'static str = Box::leak(text.into_boxed_str());
-	let tree = if parses(src) {
-		std::panic::catch_unwind(|| parse_static(src))
-			.ok()
-			.flatten()
-	} else {
-		None
-	};
-	let lines = Rc::new(LineIndex::new(src));
+	let source = Rc::new(Source::new(std::fs::read_to_string(path).ok()?));
 	DISK.with(|disk| {
-		disk.borrow_mut().insert(
-			path.to_owned(),
-			Cached {
-				src,
-				tree,
-				lines: lines.clone(),
-				modified,
-			},
-		)
+		disk.borrow_mut()
+			.insert(path.to_owned(), (stamp, source.clone()));
 	});
-	Some(File {
-		path: Some(path.to_owned()),
-		src,
-		tree,
-		lines,
-	})
+	Some(source)
 }
 
 /// The file `import` reads for `path`: `default.nix` of a directory.
@@ -215,20 +262,16 @@ pub fn import_target(path: &Path) -> PathBuf {
 
 /// The files of one analysis.
 pub struct Db<'a> {
+	store: &'a Store,
 	files: RefCell<Vec<File<'a>>>,
 	by_path: RefCell<HashMap<PathBuf, FileId>>,
 	by_tree: RefCell<HashMap<usize, FileId>>,
 }
 
-impl Default for Db<'_> {
-	fn default() -> Self {
-		Self::new()
-	}
-}
-
 impl<'a> Db<'a> {
-	pub fn new() -> Self {
+	pub fn new(store: &'a Store) -> Self {
 		Self {
+			store,
 			files: RefCell::default(),
 			by_path: RefCell::default(),
 			by_tree: RefCell::default(),
@@ -266,8 +309,13 @@ impl<'a> Db<'a> {
 		if let Some(&id) = self.by_path.borrow().get(&path) {
 			return Some(id);
 		}
-		let file = read_cached(&path)?;
-		Some(self.push(file))
+		let source = self.store.keep(read_cached(&path)?);
+		Some(self.push(File {
+			path: Some(path),
+			src: source.text(),
+			tree: source.tree(),
+			lines: source.lines.clone(),
+		}))
 	}
 
 	pub fn file(&self, id: FileId) -> File<'a> {

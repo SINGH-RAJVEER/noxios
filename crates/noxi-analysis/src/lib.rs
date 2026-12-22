@@ -11,12 +11,15 @@ pub mod diag;
 pub mod eval;
 pub mod flake;
 pub mod ide;
+pub mod interrupt;
 pub mod lsp;
+pub mod merge;
 pub mod names;
 pub mod scope;
 pub mod shell;
 pub mod walk;
 
+use std::collections::HashSet;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -78,8 +81,6 @@ pub fn diagnostics(db: &Db<'_>, file: db::FileId) -> Vec<Diagnostic> {
 			out.extend(names::lint(&scopes, &f));
 		}
 	}
-	// One diagnostic per range: the shell explanation of an interpolation
-	// replaces the generic one.
 	out.sort_by_key(|d| {
 		(
 			d.range.start,
@@ -88,27 +89,45 @@ pub fn diagnostics(db: &Db<'_>, file: db::FileId) -> Vec<Diagnostic> {
 			d.code != "shell-expansion",
 		)
 	});
-	out.dedup_by(|b, a| {
-		a.range == b.range
-			&& (a.code == "shell-expansion" || a.code == b.code && a.message == b.message)
-	});
+	out.dedup_by(|b, a| a.range == b.range && a.code == b.code && a.message == b.message);
+	// Other findings about the same text are consequences of the misread
+	// expansion. They decide whether it fails or only misses the point.
 	let shell: Vec<_> = out
 		.iter()
 		.filter(|d| d.code == "shell-expansion")
 		.map(|d| d.range.clone())
 		.collect();
+	let mut failing = Vec::new();
 	out.retain(|d| {
-		d.code == "shell-expansion"
-			|| d.code == "parse-error"
-			|| !shell
-				.iter()
-				.any(|r| r.start <= d.range.start && d.range.end <= r.end)
+		if d.code == "shell-expansion" || d.code == "parse-error" {
+			return true;
+		}
+		let expansion = shell
+			.iter()
+			.find(|r| r.start <= d.range.start && d.range.end <= r.end);
+		if let Some(expansion) = expansion
+			&& d.severity == Severity::Error
+		{
+			failing.push(expansion.clone());
+		}
+		expansion.is_none()
 	});
+	for diagnostic in &mut out {
+		if diagnostic.code == "shell-expansion" && failing.contains(&diagnostic.range) {
+			diagnostic.severity = Severity::Error;
+		}
+	}
 	out
 }
 
-fn nix_files(path: &Path, out: &mut Vec<PathBuf>) {
+/// The Nix files under `path`. `visited` holds the real paths of the
+/// directories read so far, so links that lead back to one end there.
+fn nix_files(path: &Path, visited: &mut HashSet<PathBuf>, out: &mut Vec<PathBuf>) {
 	if path.is_dir() {
+		let real = path.canonicalize().unwrap_or_else(|_| path.to_owned());
+		if !visited.insert(real) {
+			return;
+		}
 		let Ok(entries) = std::fs::read_dir(path) else {
 			return;
 		};
@@ -119,7 +138,7 @@ fn nix_files(path: &Path, out: &mut Vec<PathBuf>) {
 				.file_name()
 				.is_some_and(|n| n.to_string_lossy().starts_with('.'));
 			if !hidden {
-				nix_files(&entry, out);
+				nix_files(&entry, visited, out);
 			}
 		}
 	} else if path.extension().is_some_and(|e| e == "nix") {
@@ -129,9 +148,10 @@ fn nix_files(path: &Path, out: &mut Vec<PathBuf>) {
 
 const LINT_USAGE: &str = "usage: noxi lint [--json] [--only CODE[,CODE...]] PATH...
 
-Check Nix files without evaluating them. Errors are shape errors that are
-certain whenever the code is evaluated; warnings are ambiguous `with` use and
-shell syntax that Nix will read as an interpolation.";
+Check Nix files without evaluating them. Errors are names, shapes and shell
+expansions that fail whenever the code is evaluated. Warnings are the same
+faults where a condition may keep the code from being evaluated, ambiguous
+`with` use, and strings that Nix and the shell read differently.";
 
 fn lint(args: Vec<String>) -> ExitCode {
 	let mut json = false;
@@ -164,6 +184,7 @@ fn lint(args: Vec<String>) -> ExitCode {
 		return ExitCode::from(2);
 	}
 	let mut files = Vec::new();
+	let mut visited = HashSet::new();
 	for path in &paths {
 		if !path.exists() {
 			eprintln!(
@@ -172,7 +193,7 @@ fn lint(args: Vec<String>) -> ExitCode {
 			);
 			return ExitCode::from(2);
 		}
-		nix_files(path, &mut files);
+		nix_files(path, &mut visited, &mut files);
 	}
 	with_stack(move || {
 		let (mut errors, mut warnings, mut unparsed) = (0, 0, 0);
@@ -180,7 +201,8 @@ fn lint(args: Vec<String>) -> ExitCode {
 		let stdout = std::io::stdout();
 		let mut stdout = stdout.lock();
 		for path in &files {
-			let db = Db::new();
+			let store = db::Store::default();
+			let db = Db::new(&store);
 			let Some(file) = db.load(path) else {
 				eprintln!("noxi lint: cannot read '{}'", path.display());
 				continue;
@@ -287,7 +309,8 @@ fn names_command(args: Vec<String>) -> ExitCode {
 		return ExitCode::from(2);
 	};
 	with_stack(move || {
-		let db = Db::new();
+		let store = db::Store::default();
+		let db = Db::new(&store);
 		let Some(file) = db.load(&path) else {
 			eprintln!("noxi names: cannot read '{}'", path.display());
 			return ExitCode::from(2);
@@ -310,7 +333,7 @@ fn names_command(args: Vec<String>) -> ExitCode {
 				if json {
 					println!("{value}");
 				} else {
-					print!("{text}");
+					print!("{}", diag::printable(&text));
 				}
 				ExitCode::SUCCESS
 			}
@@ -378,7 +401,8 @@ fn fix(args: Vec<String>) -> ExitCode {
 			eprintln!("noxi fix: cannot read '{}'", path.display());
 			return ExitCode::from(2);
 		};
-		let db = Db::new();
+		let store = db::Store::default();
+		let db = Db::new(&store);
 		let Some(tree) = db::parse(&original) else {
 			let file = db.add(Some(path.clone()), &original, None);
 			eprintln!("noxi fix: '{}' has syntax errors", path.display());
@@ -419,12 +443,15 @@ fn fix(args: Vec<String>) -> ExitCode {
 			};
 			match names::rewrite(&scopes, with, style) {
 				Ok((new, notes)) => {
-					eprintln!("rewrote `with` at {at}: {}", notes.join("; "));
+					eprintln!(
+						"rewrote `with` at {at}: {}",
+						diag::printable(&notes.join("; "))
+					);
 					edits.extend(new);
 				}
 				Err(reason) => {
 					refused += 1;
-					eprintln!("kept `with` at {at}: {reason}");
+					eprintln!("kept `with` at {at}: {}", diag::printable(&reason));
 				}
 			}
 		}

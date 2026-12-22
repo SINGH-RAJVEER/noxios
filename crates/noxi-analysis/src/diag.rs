@@ -117,7 +117,7 @@ impl Diagnostic {
 				);
 			}
 		}
-		out
+		printable(&out)
 	}
 
 	pub fn to_json(&self, file: &File<'_>) -> Json {
@@ -149,6 +149,21 @@ impl Diagnostic {
 			})),
 		})
 	}
+}
+
+/// `text` for a terminal: control characters that could move the cursor or
+/// change how text looks, and the characters that reorder it, are replaced by
+/// one visible character each, so columns stay the same.
+pub fn printable(text: &str) -> String {
+	text.chars()
+		.map(|c| match c {
+			'\n' | '\t' => c,
+			'\0'..='\x1f' => char::from_u32(0x2400 + c as u32).unwrap_or('\u{fffd}'),
+			'\x7f' => '\u{2421}',
+			'\u{80}'..='\u{9f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' => '\u{fffd}',
+			_ => c,
+		})
+		.collect()
 }
 
 /// Apply non-overlapping edits to `src`.

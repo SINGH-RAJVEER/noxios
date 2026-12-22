@@ -5,7 +5,8 @@
 use noxi_eval::syntax::ast::{self, AstNode, HasEntry};
 
 use crate::eval::{EnvId, Eval};
-use crate::scope::interpolations;
+use crate::merge::Member;
+use crate::scope::{interpolations, static_attr};
 
 /// Visit `node` (an expression or an `inherit`) and, if `visit` returns
 /// true, everything below it.
@@ -13,7 +14,7 @@ pub fn walk<'a, 'd, F>(eval: &mut Eval<'a, 'd>, expr: ast::Expr<'a>, env: EnvId,
 where
 	F: FnMut(&mut Eval<'a, 'd>, ast::AnyNode<'a>, EnvId) -> bool,
 {
-	if !visit(eval, expr.any(), env) {
+	if crate::interrupt::requested() || !visit(eval, expr.any(), env) {
 		return;
 	}
 	match expr {
@@ -42,7 +43,10 @@ where
 			entries(eval, &legacy, inner, visit);
 		}
 		ast::Expr::AttrSet(set) => {
-			if set.rec_token().is_some() {
+			let members = eval.merges.members(&set);
+			if !members.is_empty() {
+				merged(eval, &set, &members, env, visit);
+			} else if eval.merges.is_recursive(&set) {
 				let (inner, _) = eval.rec_env(&set, env);
 				entries(eval, &set, inner, visit);
 			} else {
@@ -103,9 +107,13 @@ fn entries<'a, 'd, F>(eval: &mut Eval<'a, 'd>, node: &impl HasEntry<'a>, env: En
 where
 	F: FnMut(&mut Eval<'a, 'd>, ast::AnyNode<'a>, EnvId) -> bool,
 {
+	eval.merges.add(node);
 	for entry in node.entries() {
 		match entry {
 			ast::Entry::AttrpathValue(binding) => {
+				if eval.merges.is_absorbed(&binding) {
+					continue;
+				}
 				if let Some(path) = binding.attrpath() {
 					attrs(eval, path.attrs(), env, visit);
 				}
@@ -122,6 +130,45 @@ where
 				}
 				attrs(eval, inherit.attrs(), env, visit);
 			}
+		}
+	}
+}
+
+/// Visit a `rec` literal and the definitions merged into it. Their values
+/// depend on each other across the file, so the names they share are unknown.
+fn merged<'a, 'd, F>(
+	eval: &mut Eval<'a, 'd>,
+	set: &ast::AttrSet<'a>,
+	members: &[Member<'a>],
+	env: EnvId,
+	visit: &mut F,
+) where
+	F: FnMut(&mut Eval<'a, 'd>, ast::AnyNode<'a>, EnvId) -> bool,
+{
+	let own = set.entries().flat_map(|entry| -> Vec<ast::Attr<'a>> {
+		match entry {
+			ast::Entry::AttrpathValue(binding) => binding
+				.attrpath()
+				.and_then(|p| p.attrs().next())
+				.into_iter()
+				.collect(),
+			ast::Entry::Inherit(inherit) => inherit.attrs().collect(),
+		}
+	});
+	let names: Vec<String> = own
+		.chain(members.iter().map(|member| member.name))
+		.filter_map(|attr| static_attr(&attr))
+		.collect();
+	let inner = eval.unknown_env(names, env);
+	entries(eval, set, inner, visit);
+	for member in members {
+		let Some(binding) = member.node.cast::<ast::AttrpathValue>() else {
+			continue;
+		};
+		let path = binding.attrpath().into_iter().flat_map(|p| p.attrs());
+		attrs(eval, path.skip(member.consumed), inner, visit);
+		if let Some(value) = binding.value() {
+			walk(eval, value, inner, visit);
 		}
 	}
 }

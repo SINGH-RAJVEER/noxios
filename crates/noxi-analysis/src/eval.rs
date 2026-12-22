@@ -45,7 +45,8 @@ pub struct Loc {
 pub enum Value<'a> {
 	Unknown,
 	Null,
-	Bool,
+	/// A Boolean, with its value when every evaluation gives the same one.
+	Bool(Option<bool>),
 	Int,
 	Float,
 	/// A string, with its text when it is a literal.
@@ -65,7 +66,7 @@ impl Value<'_> {
 		Some(match self {
 			Value::Unknown => return None,
 			Value::Null => "null",
-			Value::Bool => "a Boolean",
+			Value::Bool(_) => "a Boolean",
 			Value::Int => "an integer",
 			Value::Float => "a float",
 			Value::Str(_) => "a string",
@@ -119,7 +120,13 @@ enum Code<'a> {
 	/// `inherit name;`: the name looked up in an environment.
 	Lookup(String, EnvId),
 	/// Attribute paths that share a first attribute, merged into one set.
-	Merge(Vec<Item<'a>>),
+	/// `complete` is false when a definition could not be expanded; `rec`
+	/// is the recursive scope to fill with the set's attributes.
+	Merge {
+		items: Vec<Item<'a>>,
+		complete: bool,
+		rec: Option<EnvId>,
+	},
 	/// The value of a flake input, read when first needed.
 	Input(Rc<Path>, bool),
 	/// A function applied to an argument.
@@ -176,6 +183,8 @@ pub struct Eval<'a, 'd> {
 	deepest: u32,
 	/// Inputs of the flake whose `flake.nix` is analysed, in lenient mode.
 	pub inputs: Option<Vec<Input>>,
+	/// Definitions merged into `rec` literals, filled in by the walk.
+	pub merges: crate::merge::Merges<'a>,
 }
 
 impl<'a, 'd> Eval<'a, 'd> {
@@ -192,6 +201,7 @@ impl<'a, 'd> Eval<'a, 'd> {
 			depth: 0,
 			deepest: 0,
 			inputs: None,
+			merges: Default::default(),
 		}
 	}
 
@@ -263,7 +273,7 @@ impl<'a, 'd> Eval<'a, 'd> {
 			State::Forcing => return Value::Unknown,
 			State::Pending(_) => {}
 		}
-		if self.fuel == 0 || self.depth >= MAX_DEPTH {
+		if self.fuel == 0 || self.depth >= MAX_DEPTH || crate::interrupt::requested() {
 			return Value::Unknown;
 		}
 		let State::Pending(code) = std::mem::replace(&mut self.thunks[id as usize], State::Forcing)
@@ -304,8 +314,26 @@ impl<'a, 'd> Eval<'a, 'd> {
 					_ => Value::Unknown,
 				}
 			}
-			Code::Merge(items) => {
+			Code::Merge {
+				items,
+				complete,
+				rec,
+			} => {
 				let set = self.build(items);
+				if !complete {
+					self.sets[set as usize].complete = false;
+				}
+				if let Some(inner) = rec {
+					let names = self.sets[set as usize]
+						.fields
+						.iter()
+						.map(|(name, field)| (name.clone(), field.thunk))
+						.collect();
+					let EnvData::Names { parent, .. } = self.envs[inner as usize] else {
+						unreachable!("a recursive scope is a scope of names");
+					};
+					self.envs[inner as usize] = EnvData::Names { names, parent };
+				}
 				Value::Set(set)
 			}
 			Code::Input(path, flake) => self.input(&path, flake),
@@ -338,7 +366,8 @@ impl<'a, 'd> Eval<'a, 'd> {
 		}
 		if is_global(name) {
 			return match name {
-				"true" | "false" => Value::Bool,
+				"true" => Value::Bool(Some(true)),
+				"false" => Value::Bool(Some(false)),
 				"null" => Value::Null,
 				"builtins" => Value::Unknown,
 				_ => match noxi_eval::global_builtin_names()
@@ -530,8 +559,28 @@ impl<'a, 'd> Eval<'a, 'd> {
 				] => self.expr_thunk(*value, *env),
 				_ => {
 					// Several definitions: expand literal sets into their
-					// entries and merge.
+					// entries and merge them, as the parser does. When the
+					// first definition is a `rec` set, every merged entry
+					// joins its recursive scope.
+					let rec = match group.first() {
+						Some(Item::Path {
+							skip: usize::MAX,
+							value,
+							env,
+							..
+						}) => match strip_parens(*value) {
+							ast::Expr::AttrSet(set) if set.rec_token().is_some() => {
+								Some(self.env(EnvData::Names {
+									names: HashMap::new(),
+									parent: *env,
+								}))
+							}
+							_ => None,
+						},
+						_ => None,
+					};
 					let mut merged = Vec::new();
+					let mut complete = true;
 					for item in group {
 						match item {
 							Item::Path {
@@ -540,20 +589,46 @@ impl<'a, 'd> Eval<'a, 'd> {
 								env,
 								..
 							} => match strip_parens(value) {
-								ast::Expr::AttrSet(set) if set.rec_token().is_none() => {
-									merged.extend(Self::items_of(&set, env, env));
+								ast::Expr::AttrSet(set) => {
+									merged.extend(Self::items_of(&set, rec.unwrap_or(env), env));
 								}
-								_ => {}
+								_ => complete = false,
 							},
+							Item::Path {
+								path,
+								skip,
+								value,
+								env,
+								dynamic,
+							} => merged.push(Item::Path {
+								path,
+								skip,
+								value,
+								env: rec.unwrap_or(env),
+								dynamic: dynamic && rec.is_none(),
+							}),
 							other => merged.push(other),
 						}
 					}
-					self.thunk(Code::Merge(merged))
+					self.thunk(Code::Merge {
+						items: merged,
+						complete,
+						rec,
+					})
 				}
 			};
 			data.fields.entry(name).or_insert(Field { thunk, loc });
 		}
 		self.new_set(data)
+	}
+
+	/// An environment that binds `names` to unknown values.
+	pub fn unknown_env(&mut self, names: Vec<String>, env: EnvId) -> EnvId {
+		let unknown = self.value_thunk(Value::Unknown);
+		self.env(EnvData::Names {
+			names: names.into_iter().map(|name| (name, unknown)).collect(),
+			parent: env,
+		})
 	}
 
 	/// The environment of a `let` body.
@@ -771,7 +846,7 @@ impl<'a, 'd> Eval<'a, 'd> {
 	}
 
 	pub fn eval(&mut self, expr: ast::Expr<'a>, env: EnvId) -> Value<'a> {
-		if self.fuel == 0 || self.depth >= MAX_DEPTH {
+		if self.fuel == 0 || self.depth >= MAX_DEPTH || crate::interrupt::requested() {
 			return Value::Unknown;
 		}
 		self.fuel -= 1;
@@ -862,6 +937,17 @@ impl<'a, 'd> Eval<'a, 'd> {
 				None => Value::Unknown,
 			},
 			ast::Expr::IfElse(if_else) => {
+				match if_else.condition().map(|c| self.truth(c, env)) {
+					Some(Some(true)) => {
+						return if_else.body().map_or(Value::Unknown, |e| self.eval(e, env));
+					}
+					Some(Some(false)) => {
+						return if_else
+							.else_body()
+							.map_or(Value::Unknown, |e| self.eval(e, env));
+					}
+					_ => {}
+				}
 				let then = if_else.body().map_or(Value::Unknown, |e| self.eval(e, env));
 				let other = if_else
 					.else_body()
@@ -897,9 +983,11 @@ impl<'a, 'd> Eval<'a, 'd> {
 				}
 				value
 			}
-			ast::Expr::HasAttr(_) => Value::Bool,
+			ast::Expr::HasAttr(has) => Value::Bool(self.has_attr(has, env)),
 			ast::Expr::UnaryOp(op) => match op.operator() {
-				Some(UnaryOpKind::Invert) => Value::Bool,
+				Some(UnaryOpKind::Invert) => {
+					Value::Bool(op.expr().and_then(|e| self.truth(e, env)).map(|b| !b))
+				}
 				Some(UnaryOpKind::Negate) => match op.expr().map(|e| self.eval(e, env)) {
 					Some(Value::Int) => Value::Int,
 					Some(Value::Float) => Value::Float,
@@ -912,15 +1000,31 @@ impl<'a, 'd> Eval<'a, 'd> {
 					return Value::Unknown;
 				};
 				match kind {
-					BinOpKind::Equal
-					| BinOpKind::NotEqual
-					| BinOpKind::Less
+					BinOpKind::Equal | BinOpKind::NotEqual => {
+						let left = self.eval(lhs, env);
+						let right = self.eval(rhs, env);
+						let equal = Self::equal(&left, &right);
+						Value::Bool(match kind {
+							BinOpKind::Equal => equal,
+							_ => equal.map(|b| !b),
+						})
+					}
+					BinOpKind::Less
 					| BinOpKind::LessOrEq
 					| BinOpKind::More
-					| BinOpKind::MoreOrEq
-					| BinOpKind::And
-					| BinOpKind::Or
-					| BinOpKind::Implication => Value::Bool,
+					| BinOpKind::MoreOrEq => Value::Bool(None),
+					BinOpKind::And | BinOpKind::Or | BinOpKind::Implication => {
+						let (decisive, result) = short_circuit(kind);
+						match self.truth(lhs, env) {
+							Some(left) if left == decisive => Value::Bool(Some(result)),
+							Some(_) => Value::Bool(self.truth(rhs, env)),
+							// `unknown && false` is false whenever it has a value.
+							None => match self.truth(rhs, env) {
+								Some(right) if right == result => Value::Bool(Some(result)),
+								_ => Value::Bool(None),
+							},
+						}
+					}
 					BinOpKind::Concat => Value::List,
 					BinOpKind::Update => {
 						let left = self.eval(lhs, env);
@@ -964,6 +1068,54 @@ impl<'a, 'd> Eval<'a, 'd> {
 				self.apply(function, arg)
 			}
 			ast::Expr::CurPos(_) => Value::Unknown,
+		}
+	}
+
+	/// The value of a condition, when every evaluation gives the same one.
+	pub fn truth(&mut self, expr: ast::Expr<'a>, env: EnvId) -> Option<bool> {
+		match self.eval(expr, env) {
+			Value::Bool(value) => value,
+			_ => None,
+		}
+	}
+
+	/// The value of `e ? a.b`, when it is certain. `?` is false on a value
+	/// that is not a set.
+	fn has_attr(&mut self, has: ast::HasAttr<'a>, env: EnvId) -> Option<bool> {
+		let mut value = self.eval(has.expr()?, env);
+		for attr in has.attrpath()?.attrs() {
+			let name = static_attr(&attr)?;
+			let thunk = match &value {
+				Value::Set(set) => {
+					let set = self.set(*set);
+					match set.fields.get(&name) {
+						Some(field) => field.thunk,
+						None if set.complete => return Some(false),
+						None => return None,
+					}
+				}
+				Value::Unknown => return None,
+				_ => return Some(false),
+			};
+			value = self.force(thunk);
+		}
+		Some(true)
+	}
+
+	/// `left == right`, when it is certain: values of different kinds are
+	/// unequal (an integer and a float may be equal), and literal strings
+	/// and Booleans compare by value.
+	fn equal(left: &Value<'a>, right: &Value<'a>) -> Option<bool> {
+		match (left, right) {
+			(Value::Unknown, _) | (_, Value::Unknown) => None,
+			(Value::Null, Value::Null) => Some(true),
+			(Value::Bool(Some(a)), Value::Bool(Some(b))) => Some(a == b),
+			(Value::Str(Some(a)), Value::Str(Some(b))) => Some(a == b),
+			(a, b) if a.is_number() && b.is_number() => None,
+			(a, b) => match (a.describe(), b.describe()) {
+				(Some(x), Some(y)) if x != y => Some(false),
+				_ => None,
+			},
 		}
 	}
 
@@ -1014,6 +1166,8 @@ impl<'a, 'd> Eval<'a, 'd> {
 				Value::Set(s)
 			}
 			(Value::Path(_), Value::Path(_)) => Value::Path(None),
+			(Value::Bool(x), Value::Bool(y)) => Value::Bool(if x == y { x } else { None }),
+			(Value::Str(x), Value::Str(y)) => Value::Str(if x == y { x } else { None }),
 			(a, b) => match (a.describe(), b.describe()) {
 				(Some(x), Some(y)) if x == y && !matches!(a, Value::Set(_) | Value::Lambda(..)) => {
 					match a {
@@ -1024,6 +1178,16 @@ impl<'a, 'd> Eval<'a, 'd> {
 				_ => Value::Unknown,
 			},
 		}
+	}
+}
+
+/// For `&&`, `||` and `->`: the value of the left operand that decides the
+/// result without evaluating the right one, and that result.
+pub fn short_circuit(kind: BinOpKind) -> (bool, bool) {
+	match kind {
+		BinOpKind::And => (false, false),
+		BinOpKind::Or => (true, true),
+		_ => (false, true),
 	}
 }
 

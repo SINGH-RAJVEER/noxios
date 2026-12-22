@@ -417,6 +417,357 @@ fn lint_explains_shell_syntax_that_breaks_parsing() {
 	);
 }
 
+/// Write each expression to a file of its own, evaluate it with
+/// `noxi eval`, and return the diagnostics of `noxi lint` for it.
+fn evaluated_and_linted(expressions: &[&str]) -> Vec<(String, Vec<Value>)> {
+	let names: Vec<String> = (0..expressions.len())
+		.map(|i| format!("e{i}.nix"))
+		.collect();
+	let files: Vec<(&str, &str)> = names
+		.iter()
+		.map(String::as_str)
+		.zip(expressions.iter().copied())
+		.collect();
+	let root = project(&files);
+	let arguments: Vec<&str> = names.iter().map(String::as_str).collect();
+	let (_, report) = lint_json(root.path(), &arguments);
+	files
+		.iter()
+		.map(|(name, expression)| {
+			evaluate(root.path(), name);
+			let found = report["diagnostics"]
+				.as_array()
+				.unwrap()
+				.iter()
+				.filter(|d| d["file"] == *name)
+				.cloned()
+				.collect();
+			((*expression).to_owned(), found)
+		})
+		.collect()
+}
+
+#[test]
+fn lint_merges_definitions_as_the_parser_does() {
+	let valid = [
+		"{ a = rec { b = 1; c = b; }; a.d = 2; }.a.b",
+		"{ a.d = 2; a = rec { b = 1; }; }.a.b",
+		"{ a = rec { b = d; }; a.d = 2; }.a.b",
+		"{ x.a = rec { b = d; }; x.a.d = 2; }.x.a.b",
+		"{ a = { b = rec { c = d; }; }; a.b.d = 3; }.a.b.c",
+		"let b = 5; in { a = rec { b = 1; }; a.d = b; }.a.d",
+		"let a = rec { b = d; }; a.d = 2; in a.b",
+		"let d = 1; in { a = rec { b = d.x; }; a.d = { x = 3; }; }.a.b",
+		"let b = { x = 1; }; in { a.d = 2; a = rec { b = 3; c = b.x; }; }.a.c",
+	];
+	for (expression, found) in evaluated_and_linted(&valid) {
+		assert!(found.is_empty(), "{expression}: {found:#?}");
+	}
+	// The `rec` of a later definition has no effect, and a name that no
+	// merged definition has is still missing.
+	let root = project(&[
+		("later.nix", "{ a.d = 2; a = rec { b = 1; c = b; }; }.a.c"),
+		("typo.nix", "{ a = rec { b = 1; }; a.d = 2; }.a.e"),
+	]);
+	let (_, report) = lint_json(root.path(), &["later.nix", "typo.nix"]);
+	let found: Vec<_> = codes(&report).into_iter().map(|(_, code)| code).collect();
+	assert_eq!(
+		found,
+		["undefined-variable", "missing-attribute"],
+		"{report:#}"
+	);
+	for file in ["later.nix", "typo.nix"] {
+		assert!(!run(root.path(), &["eval", "--file", file]).status.success());
+	}
+}
+
+/// Code whose faulty part a condition keeps from being evaluated.
+const GUARDED: &[&str] = &[
+	"let s = { a = 1; }; in if s ? b then s.b else 0",
+	"let x = null; in x != null && x.enable",
+	"let x = null; in x == null || x.enable",
+	"let x = false; in x -> (1 + \"a\" == 2)",
+	"let proxy = null; in if proxy != null then \"export http_proxy=${proxy}\" else \"\"",
+	"let optionalString = c: s: if c then s else \"\"; cfg = { port = null; }; in optionalString (cfg.port != null) \"--port ${cfg.port}\"",
+	"let lib = { optionalAttrs = c: s: if c then s else { }; }; cfg = { }; in lib.optionalAttrs (cfg ? port) { inherit (cfg) port; }",
+	// The condition or the guarded code has a name.
+	"let optionalString = c: s: if c then s else \"\"; cfg = { port = null; }; hasPort = cfg.port != null; in optionalString hasPort \"${cfg.port}\"",
+	"let cfg = { port = null; }; flag = \"--port ${cfg.port}\"; in if cfg.port != null then flag else \"\"",
+	"let cfg = { port = null; }; inherit (cfg) port; in if cfg.port != null then \"${port}\" else \"\"",
+	"let cfg = { port = null; }; in with cfg; if cfg.port != null then \"${port}\" else \"\"",
+	// The analysis cannot decide the condition, or it is another function.
+	"let x = null; in if builtins.isAttrs x then x.a else 0",
+	"let x = null; in if builtins.length [ ] == 1 && x != null then x.a else 0",
+	"let when = c: v: if c then v else 0; x = null; in when (x != null) x.a",
+	"let port = null; optionalString = c: s: if c then s else \"\"; in optionalString false \"--port ${port}\"",
+	// A binding without uses.
+	"let s = { a = 1; }; inherit (s) a b; in a",
+];
+
+#[test]
+fn lint_reports_no_errors_on_guarded_code() {
+	let mut silent = 0;
+	for (expression, found) in evaluated_and_linted(GUARDED) {
+		assert!(
+			found.iter().all(|d| d["severity"] == "warning"),
+			"{expression}: {found:#?}"
+		);
+		silent += usize::from(found.is_empty());
+	}
+	// A test of the same value that is certain leaves nothing to report.
+	assert!(silent >= 9, "only {silent} are silent");
+}
+
+#[test]
+fn lint_keeps_errors_that_guards_do_not_cover() {
+	let failing = [
+		// The guard holds, tests something else, or guards the other branch.
+		(
+			"let s = { a = 1; }; in if s ? a then s.b else 0",
+			"missing-attribute",
+		),
+		(
+			"let s = { a = 1; }; in if s ? b then 0 else s.b",
+			"missing-attribute",
+		),
+		("let x = null; in x == null && x.enable", "select-non-set"),
+		(
+			"let s = { a = 1; }; t = { }; in if t ? b then 0 else s.b",
+			"missing-attribute",
+		),
+		// One use of the binding is not guarded.
+		(
+			"let cfg = { port = null; }; flag = \"${cfg.port}\"; in [ (if cfg.port != null then flag else \"\") flag ]",
+			"invalid-interpolation",
+		),
+		// Undefined names fail wherever they are.
+		("if false then nope else 1", "undefined-variable"),
+	];
+	for (expression, code) in failing {
+		let root = project(&[("e.nix", expression)]);
+		let (status, report) = lint_json(root.path(), &["e.nix"]);
+		assert_eq!(status, Some(1), "{expression}: {report:#}");
+		assert_eq!(codes(&report), [(1, code.to_owned())], "{expression}");
+		let output = run(root.path(), &["eval", "--json", "--file", "e.nix"]);
+		assert!(!output.status.success(), "{expression}");
+	}
+	// Faults in branches that nothing decides are what the check is for.
+	for source in [
+		"{ enable }: let s = { a = 1; }; in if enable then s.b else 0",
+		// Comparing the value with something unknown does not guard it.
+		"{ n }: let size = 8; in if n == size then 0 else \"${size}\"",
+	] {
+		let root = project(&[("f.nix", source)]);
+		let (status, report) = lint_json(root.path(), &["f.nix"]);
+		assert_eq!(status, Some(1), "{source}: {report:#}");
+	}
+}
+
+#[test]
+fn global_names_are_the_ones_the_evaluator_has() {
+	let root = project(&[]);
+	let features = |command: &mut Command| {
+		let config = command
+			.get_envs()
+			.find(|(name, _)| *name == "NIX_CONFIG")
+			.and_then(|(_, value)| value)
+			.unwrap()
+			.to_string_lossy()
+			.into_owned();
+		command.env(
+			"NIX_CONFIG",
+			format!(
+				"{config}extra-experimental-features = nix-command flakes fetch-tree fetch-closure dynamic-derivations\n"
+			),
+		);
+	};
+	let eval = |file: &str| -> Value {
+		let mut command = noxi(root.path());
+		features(&mut command);
+		let output = command
+			.args(["eval", "--impure", "--json", "--file", file])
+			.output()
+			.unwrap();
+		assert!(output.status.success(), "{}", stderr(&output));
+		serde_json::from_slice(&output.stdout).unwrap()
+	};
+	std::fs::write(
+		root.path().join("builtins.nix"),
+		"builtins.attrNames builtins",
+	)
+	.unwrap();
+	let mut names: Vec<String> = eval("builtins.nix")
+		.as_array()
+		.unwrap()
+		.iter()
+		.map(|name| name.as_str().unwrap().to_owned())
+		.collect();
+	assert!(names.len() > 100, "{names:?}");
+	names.extend(["curPos", "foo", "splicedPackages"].map(str::to_owned));
+	let forms: Vec<String> = names
+		.iter()
+		.flat_map(|name| [name.clone(), format!("__{name}")])
+		// `__curPos` is syntax, not a name.
+		.filter(|name| name != "__curPos")
+		.collect();
+	// The evaluator: which names does a `with` not supply?
+	let mut source = String::from("let w = {\n");
+	for name in &forms {
+		source.push_str(&format!("\"{name}\" = \"WITH\";\n"));
+	}
+	source.push_str("}; global = x: !(builtins.isString x && x == \"WITH\"); in with w; [\n");
+	for name in &forms {
+		source.push_str(&format!("(global {name})\n"));
+	}
+	source.push(']');
+	std::fs::write(root.path().join("with.nix"), source).unwrap();
+	let evaluated = eval("with.nix");
+	// The analysis: which names are undefined without a `with`?
+	std::fs::write(
+		root.path().join("list.nix"),
+		format!("[\n{}\n]\n", forms.join("\n")),
+	)
+	.unwrap();
+	let (_, report) = lint_json(root.path(), &["list.nix"]);
+	let undefined: Vec<u64> = codes(&report).into_iter().map(|(line, _)| line).collect();
+	for (i, name) in forms.iter().enumerate() {
+		let global = evaluated[i].as_bool().unwrap();
+		assert_eq!(
+			global,
+			!undefined.contains(&(i as u64 + 2)),
+			"`{name}` is global in the evaluator: {global}"
+		);
+	}
+}
+
+#[test]
+fn double_underscore_names_come_from_with() {
+	let source = "with { __foo = 1; __map = 3; a = 2; }; [ a __foo __map ]";
+	let root = project(&[
+		("d.nix", source),
+		("fetch.nix", "with { a = 1; }; [ a (__getFlake or 1) ]"),
+	]);
+	let text = stdout(&run(root.path(), &["names", "d.nix:1:44"]));
+	assert!(
+		text.contains("supplies `__foo` if its set has that attribute"),
+		"{text}"
+	);
+	let before = evaluate(root.path(), "d.nix");
+	assert_eq!(before.trim(), "[2,1,3]");
+	let output = run(root.path(), &["fix", "--with", "--write", "d.nix"]);
+	assert!(output.status.success(), "{}", stderr(&output));
+	let rewritten = std::fs::read_to_string(root.path().join("d.nix")).unwrap();
+	assert!(rewritten.contains("__foo __map a; in"), "{rewritten}");
+	assert_eq!(evaluate(root.path(), "d.nix"), before);
+	// Whether `__getFlake` is a builtin depends on a setting.
+	let root = project(&[("f.nix", "with { a = 1; }; [ a __getFlake ]")]);
+	let output = run(root.path(), &["fix", "--with", "f.nix"]);
+	assert_eq!(output.status.code(), Some(1), "{}", stdout(&output));
+	assert!(stderr(&output).contains("experimental feature"));
+}
+
+#[test]
+fn lint_explains_default_values_of_names_with_underscores() {
+	let root = project(&[
+		("a.nix", "{ buildPhase = ''echo ${MY_VAR:-bar} ${x:-y}''; }"),
+		(
+			"b.nix",
+			"{ HOME_DIR ? \"/h\" }: ''echo ${HOME_DIR:-/tmp} ${XDG_CONFIG_HOME:-$HOME/.config}''\n",
+		),
+	]);
+	let (code, report) = lint_json(root.path(), &["a.nix"]);
+	assert_eq!(code, Some(1), "{report:#}");
+	let found = report["diagnostics"].as_array().unwrap();
+	assert_eq!(found.len(), 2, "{report:#}");
+	assert_eq!(found[0]["code"], "shell-expansion");
+	assert_eq!(found[0]["severity"], "error");
+	assert!(
+		found[0]["message"]
+			.as_str()
+			.unwrap()
+			.contains("a shell default-value expansion, but Nix reads it as a function"),
+		"{report:#}"
+	);
+	assert_eq!(found[0]["fix"]["edits"][0]["text"], "''");
+	// This one evaluates, to the text without `${` and `}`.
+	assert_eq!(found[1]["severity"], "warning");
+	assert!(
+		found[1]["message"]
+			.as_str()
+			.unwrap()
+			.contains("contains the plain text `x:-y`"),
+		"{report:#}"
+	);
+	std::fs::write(root.path().join("uri.nix"), "\"${x:-y}\"").unwrap();
+	assert_eq!(evaluate(root.path(), "uri.nix").trim(), "\"x:-y\"");
+	// Only the second expansion keeps the file from being parsed.
+	let (_, report) = lint_json(root.path(), &["b.nix"]);
+	let messages: Vec<&str> = report["diagnostics"]
+		.as_array()
+		.unwrap()
+		.iter()
+		.filter(|d| d["code"] == "shell-expansion")
+		.map(|d| d["message"].as_str().unwrap())
+		.collect();
+	assert_eq!(messages.len(), 2, "{report:#}");
+	assert!(!messages[0].contains("does not parse"), "{messages:?}");
+	assert!(messages[0].contains("${HOME_DIR:-/tmp}"), "{messages:?}");
+	assert!(messages[1].contains("does not parse"), "{messages:?}");
+}
+
+#[test]
+fn escaped_interpolations_are_reported_only_where_the_shell_lacks_the_name() {
+	let quiet = r#"{ runCommand, writeText, mkDerivation, env }:
+let name = "n"; out = "o"; dev = "d"; dir = "x"; file = "f"; lines = "l"; opt = "p"; flag = "q"; in
+{
+	a = runCommand name { } ''mkdir -p ''${out}; echo ''${name}'';
+	b = runCommand "x" { inherit dir; } ''echo ''${dir}'';
+	c = runCommand "x" env ''echo ''${dir}'';
+	d = mkDerivation { outputs = [ "out" "dev" ]; installPhase = ''mkdir ''${dev}''; };
+	e = runCommand "x" { } ''
+		printf -v dir '%s' 1; mapfile -t file < x; readarray lines < y
+		while getopts "a:" opt; do echo ''${opt}; done
+		echo ''${dir} ''${file} ''${lines}
+	'';
+	f = writeText "template.js" "const s = `\${name} \${flag}`";
+	g = mkDerivation (env // { buildPhase = ''echo ''${flag}''; });
+}
+"#;
+	let loud = r#"{ runCommand, writeShellScript, mkDerivation }:
+let flag = "f"; out = "o"; in
+{
+	a = runCommand "x" { } ''echo ''${flag}'';
+	b = mkDerivation { buildPhase = ''echo ''${flag}''; };
+	c = writeShellScript "x" ''echo ''${out}'';
+}
+"#;
+	let root = project(&[("quiet.nix", quiet), ("loud.nix", loud)]);
+	let (_, report) = lint_json(root.path(), &["quiet.nix"]);
+	assert_eq!(codes(&report), [], "{report:#}");
+	let (_, report) = lint_json(root.path(), &["loud.nix"]);
+	let expected: Vec<_> = [4, 5, 6]
+		.map(|line| (line, "escaped-interpolation".to_owned()))
+		.into();
+	assert_eq!(codes(&report), expected, "{report:#}");
+}
+
+#[cfg(unix)]
+#[test]
+fn lint_reads_each_directory_once_and_prints_safe_text() {
+	let root = project(&[
+		("d/a.nix", "{ a = 1; }"),
+		("e.nix", "\"\u{1b}[2J\u{202e}\" + 1 + 2 + nope\u{20}\n"),
+	]);
+	std::os::unix::fs::symlink(".", root.path().join("d/loop")).unwrap();
+	std::os::unix::fs::symlink("../d", root.path().join("d/again")).unwrap();
+	let (_, report) = lint_json(root.path(), &["d"]);
+	assert_eq!(report["files"], 1, "{report:#}");
+	let text = stdout(&run(root.path(), &["lint", "e.nix"]));
+	assert!(text.contains("undefined variable `nope`"), "{text}");
+	assert!(!text.contains(['\u{1b}', '\u{202e}']), "{text:?}");
+	assert!(text.contains("\u{241b}[2J"), "{text:?}");
+}
+
 /// Lint a directory of real Nixpkgs code and return the errors.
 fn nixpkgs_errors(nixpkgs: &Path, dir: &str) -> Vec<Value> {
 	let root = project(&[]);
@@ -430,9 +781,8 @@ fn nixpkgs_errors(nixpkgs: &Path, dir: &str) -> Vec<Value> {
 
 const ERROR_CODES: &str = "undefined-variable,not-a-function,select-non-set,missing-attribute,missing-argument,unexpected-argument,invalid-operand,invalid-interpolation,invalid-argument,shell-expansion,escaped-interpolation,parse-error";
 
-/// Errors in the pinned Nixpkgs that are real, each confirmed with
-/// `noxi eval --impure`: they fail whenever the code is evaluated, which
-/// laziness has so far avoided.
+/// The errors in the pinned Nixpkgs. All are real: the code fails whenever it
+/// is evaluated, which laziness has so far avoided.
 const TRUE_POSITIVES: &[(&str, u64, &str)] = &[
 	// `"${ipv6Pieces}"` with `ipv6Pieces = 8`, in a `throw` message.
 	("lib/network/internal.nix", 109, "invalid-interpolation"),
@@ -440,17 +790,53 @@ const TRUE_POSITIVES: &[(&str, u64, &str)] = &[
 	("lib/tests/misc.nix", 4701, "missing-attribute"),
 	// `systems.examples.iphone32` was removed ("Did you mean iphone64?").
 	("pkgs/top-level/release-cross.nix", 205, "missing-attribute"),
+	// Files outside the two directories, from a sweep of all of Nixpkgs.
+	("pkgs/stdenv/nix/default.nix", 28, "missing-argument"),
+	("pkgs/stdenv/nix/default.nix", 28, "missing-argument"),
+	("pkgs/stdenv/nix/default.nix", 28, "missing-argument"),
+	("pkgs/stdenv/nix/default.nix", 35, "unexpected-argument"),
+	("pkgs/stdenv/nix/default.nix", 41, "unexpected-argument"),
+	(
+		"pkgs/tools/security/pass/default.nix",
+		55,
+		"missing-attribute",
+	),
+	(
+		"pkgs/tools/typesetting/tex/nix/default.nix",
+		195,
+		"missing-argument",
+	),
+	(
+		"nixos/lib/eval-cacheable-options.nix",
+		47,
+		"missing-attribute",
+	),
+	(
+		"nixos/modules/services/misc/errbot.nix",
+		100,
+		"select-non-set",
+	),
+	(
+		"nixos/tests/initrd-network-openvpn/default.nix",
+		4,
+		"unexpected-argument",
+	),
+	(
+		"nixos/tests/kernel-generic/default.nix",
+		4,
+		"unexpected-argument",
+	),
+	(
+		"nixos/tests/networking/networkd-and-scripted.nix",
+		4,
+		"unexpected-argument",
+	),
+	(
+		"nixos/tests/networking/networkmanager.nix",
+		4,
+		"unexpected-argument",
+	),
 ];
-
-fn intended(nixpkgs: &Path, diagnostic: &Value) -> bool {
-	let file = diagnostic["file"].as_str().unwrap();
-	let relative = file
-		.strip_prefix(&format!("{}/", nixpkgs.display()))
-		.unwrap_or(file);
-	TRUE_POSITIVES.iter().any(|(f, line, code)| {
-		*f == relative && diagnostic["line"] == *line && diagnostic["code"] == *code
-	})
-}
 
 #[test]
 fn nixpkgs_lib_and_top_level_have_no_false_positives() {
@@ -458,23 +844,33 @@ fn nixpkgs_lib_and_top_level_have_no_false_positives() {
 		eprintln!("NOXI_NIXPKGS is not set; skipping the Nixpkgs sweep");
 		return;
 	};
-	let errors: Vec<Value> = ["lib", "pkgs/top-level"]
+	let mut paths = vec!["lib", "pkgs/top-level"];
+	paths.extend(TRUE_POSITIVES[3..].iter().map(|(file, ..)| *file));
+	paths.dedup();
+	let mut found: Vec<(String, u64, String)> = paths
 		.into_iter()
-		.flat_map(|dir| nixpkgs_errors(&nixpkgs, dir))
+		.flat_map(|path| nixpkgs_errors(&nixpkgs, path))
+		.filter(|d| d["severity"] == "error")
+		.map(|d| {
+			let file = Path::new(d["file"].as_str().unwrap());
+			(
+				file.strip_prefix(&nixpkgs)
+					.unwrap()
+					.to_str()
+					.unwrap()
+					.to_owned(),
+				d["line"].as_u64().unwrap(),
+				d["code"].as_str().unwrap().to_owned(),
+			)
+		})
 		.collect();
-	let (known, unexpected): (Vec<_>, Vec<_>) =
-		errors.into_iter().partition(|d| intended(&nixpkgs, d));
-	assert!(
-		unexpected.is_empty(),
-		"false positives: {:#}",
-		Value::Array(unexpected)
-	);
-	assert_eq!(
-		known.len(),
-		TRUE_POSITIVES.len(),
-		"{:#}",
-		Value::Array(known)
-	);
+	found.sort();
+	let mut expected: Vec<_> = TRUE_POSITIVES
+		.iter()
+		.map(|(file, line, code)| ((*file).to_owned(), *line, (*code).to_owned()))
+		.collect();
+	expected.sort();
+	assert_eq!(found, expected);
 }
 
 struct Server {
@@ -725,6 +1121,218 @@ fn lsp_resolves_flake_inputs_from_the_lock_without_fetching() {
 	// The input that is not in the store resolves to nothing, not a guess.
 	let completion = server.request("textDocument/completion", at(&uri, 4, 14));
 	assert_eq!(completion["result"]["items"], json!([]), "{completion:#}");
+	server.shutdown();
+}
+
+#[test]
+fn lsp_hovers_after_text_that_is_not_ascii() {
+	let source = "let\n  s = \"ääääääää\"; z = 1;\n  # doc for q\n  q = 2; /** doc for ü */ r = 3;\nin [ z q r ]\n";
+	let root = project(&[("u.nix", source)]);
+	let mut server = Server::start(root.path());
+	server.request("initialize", json!({"capabilities": {}}));
+	let uri = server.open(&root.path().join("u.nix"));
+	let mut hover = |character| {
+		let response = server.request("textDocument/hover", at(&uri, 4, character));
+		response["result"]["contents"]["value"]
+			.as_str()
+			.unwrap_or_else(|| panic!("{response:#}"))
+			.to_owned()
+	};
+	let z = hover(5);
+	assert!(z.contains("u.nix:2:19") && !z.contains("doc for"), "{z}");
+	assert!(hover(7).contains("doc for q"));
+	assert!(hover(9).contains("doc for ü"));
+	server.shutdown();
+}
+
+/// A document that takes a debug build a noticeable time to check.
+fn slow_document(version: usize) -> String {
+	let depth = 1500;
+	format!(
+		"let v{version} = 1; in [ v{version} {}{} ]\n",
+		"[".repeat(depth),
+		"]".repeat(depth)
+	)
+}
+
+fn change(uri: &str, version: usize, text: &str) -> Value {
+	json!({
+		"jsonrpc": "2.0",
+		"method": "textDocument/didChange",
+		"params": {
+			"textDocument": {"uri": uri, "version": version},
+			"contentChanges": [{"text": text}],
+		},
+	})
+}
+
+#[test]
+fn lsp_checks_only_the_last_of_a_burst_of_changes() {
+	let root = project(&[("s.nix", &slow_document(1))]);
+	let mut server = Server::start(root.path());
+	server.request("initialize", json!({"capabilities": {}}));
+	let uri = server.open(&root.path().join("s.nix"));
+	let last = 40;
+	for version in 2..last {
+		server.send(change(&uri, version, &slow_document(version)));
+	}
+	server.send(change(&uri, last, "undefinedName\n"));
+	let mut published = 0;
+	loop {
+		let message = server.receive();
+		assert_eq!(message["method"], "textDocument/publishDiagnostics");
+		published += 1;
+		assert!(published < 10, "every change is checked");
+		if message["params"]["version"] == last {
+			assert_eq!(
+				message["params"]["diagnostics"][0]["code"],
+				"undefined-variable"
+			);
+			break;
+		}
+	}
+	server.shutdown();
+}
+
+#[test]
+fn lsp_cancels_requests() {
+	let root = project(&[("s.nix", &slow_document(1))]);
+	let mut server = Server::start(root.path());
+	server.request("initialize", json!({"capabilities": {}}));
+	let uri = server.open(&root.path().join("s.nix"));
+	// The first request keeps the server busy while the others wait.
+	for id in 101..=110 {
+		server.send(json!({
+			"jsonrpc": "2.0",
+			"id": id,
+			"method": "textDocument/hover",
+			"params": at(&uri, 0, 18),
+		}));
+	}
+	for id in 102..=109 {
+		server.send(json!({"jsonrpc": "2.0", "method": "$/cancelRequest", "params": {"id": id}}));
+	}
+	let mut cancelled = Vec::new();
+	let mut answered = Vec::new();
+	while cancelled.len() + answered.len() < 10 {
+		let message = server.receive();
+		let Some(id) = message["id"].as_u64() else {
+			continue;
+		};
+		if message["error"]["code"] == -32800 {
+			cancelled.push(id);
+		} else {
+			assert!(message["result"].is_object(), "{message:#}");
+			answered.push(id);
+		}
+	}
+	// Each request gets one answer, and the ones not cancelled a real one.
+	assert!(
+		answered.contains(&101) && answered.contains(&110),
+		"{answered:?}"
+	);
+	assert!(
+		cancelled.len() >= 6,
+		"cancelled {cancelled:?}, answered {answered:?}"
+	);
+	server.shutdown();
+}
+
+#[test]
+fn lsp_reads_input_while_its_output_is_blocked() {
+	let root = project(&[("c.nix", "let a = 1; in a\n")]);
+	let mut server = Server::start(root.path());
+	server.request("initialize", json!({"capabilities": {}}));
+	let uri = server.open(&root.path().join("c.nix"));
+	// More answers and more requests than two pipes hold.
+	let filler = "x".repeat(200_000);
+	let changed = change(&uri, 2, &format!("let a = 1; in a # {filler}\n"));
+	let mut requests = Vec::new();
+	for id in 1000..1300 {
+		requests.push(json!({
+			"jsonrpc": "2.0",
+			"id": id,
+			"method": "textDocument/completion",
+			"params": at(&uri, 0, 14),
+		}));
+	}
+	requests.extend(std::iter::repeat_n(changed, 5));
+	let (sent, all_sent) = std::sync::mpsc::channel();
+	let Server {
+		mut child,
+		mut input,
+		mut output,
+		..
+	} = server;
+	let writer = std::thread::spawn(move || {
+		for request in requests {
+			let body = request.to_string();
+			if write!(input, "Content-Length: {}\r\n\r\n{body}", body.len()).is_err() {
+				return None;
+			}
+		}
+		sent.send(()).ok()?;
+		Some(input)
+	});
+	let finished = all_sent.recv_timeout(std::time::Duration::from_secs(30));
+	if finished.is_err() {
+		child.kill().unwrap();
+		child.wait().unwrap();
+		panic!("the server stopped reading while nobody read its output");
+	}
+	// The answers are all there once the client reads them.
+	drop(writer.join().unwrap());
+	let mut text = String::new();
+	output.read_to_string(&mut text).unwrap();
+	assert_eq!(text.matches("\"isIncomplete\"").count(), 300);
+	child.wait().unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn lsp_frees_the_old_text_of_changed_imports() {
+	let big = |version: usize| {
+		let mut text = format!("{{ version = {version};\n");
+		for i in 0..6000 {
+			text.push_str(&format!("a{i} = {{ value = {i}; name = \"n{i}\"; }};\n"));
+		}
+		text.push('}');
+		text
+	};
+	let root = project(&[
+		("main.nix", "let b = import ./big.nix; in b.a5\n"),
+		("big.nix", &big(0)),
+	]);
+	let mut server = Server::start(root.path());
+	server.request("initialize", json!({"capabilities": {}}));
+	let uri = server.open(&root.path().join("main.nix"));
+	let resident = |server: &Server| -> u64 {
+		std::fs::read_to_string(format!("/proc/{}/status", server.child.id()))
+			.unwrap()
+			.lines()
+			.find_map(|line| line.strip_prefix("VmRSS:"))
+			.and_then(|rest| rest.split_whitespace().next())
+			.unwrap()
+			.parse()
+			.unwrap()
+	};
+	let mut settled = 0;
+	for version in 1..=30 {
+		std::fs::write(root.path().join("big.nix"), big(version * 1000)).unwrap();
+		let definition = server.request("textDocument/definition", at(&uri, 0, 32));
+		assert_eq!(
+			definition["result"][0]["range"]["start"]["line"], 6,
+			"{definition:#}"
+		);
+		if version == 5 {
+			settled = resident(&server);
+		}
+	}
+	let grown = resident(&server).saturating_sub(settled);
+	assert!(
+		grown < 20_000,
+		"{grown} KiB more after 25 more versions of an import"
+	);
 	server.shutdown();
 }
 

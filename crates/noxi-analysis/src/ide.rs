@@ -200,17 +200,8 @@ impl<'a, 'd> Analysis<'a, 'd> {
 			"```nix\n{text}\n```\nDefined at {}:{line}:{column}",
 			file.display()
 		);
-		// Doc comments sit before the binding, which starts at its line's
-		// first non-space character when the name begins the binding.
-		let line_start = start - (column - 1);
-		let indent =
-			file.src[line_start..start].len() - file.src[line_start..start].trim_start().len();
-		let binding_start = if file.src[line_start..start].trim().is_empty() {
-			line_start + indent
-		} else {
-			start
-		};
-		if let Some(doc) = doc_comment(file.src, binding_start) {
+		// Doc comments sit right before the name that is bound.
+		if let Some(doc) = doc_comment(file.src, start) {
 			out.push_str("\n\n");
 			out.push_str(&doc);
 		}
