@@ -300,7 +300,7 @@ mod tests {
 		})
 		.note("builder exited with status 2 after 1m 42s")
 		.note("required by `nginx-1.27.3` -> `nixos-system-host-25.11`")
-		.help("see the full log with `noxi logs openssl-3.4.1`");
+		.help("see the full log with `noxi log openssl-3.4.1`");
 		expect_test::expect![[r#"
     error[B0001]: build of `openssl-3.4.1` failed in buildPhase
         --> /nix/var/log/noxi/ops/1/builds/openssl-3.4.1.log:4411:1
@@ -313,7 +313,7 @@ mod tests {
          |
          = note: builder exited with status 2 after 1m 42s
          = note: required by `nginx-1.27.3` -> `nixos-system-host-25.11`
-         = help: see the full log with `noxi logs openssl-3.4.1`
+         = help: see the full log with `noxi log openssl-3.4.1`
 "#]]
 		.assert_eq(&plain(&diagnostic));
 	}

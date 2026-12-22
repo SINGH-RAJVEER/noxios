@@ -149,15 +149,17 @@ error[B0001]: build of `openssl-3.4.1` failed in buildPhase
      |
      = note: builder exited with status 2 after 1m 42s
      = note: required by `nginx-1.27.3` -> `nixos-system-host-25.11`
-     = help: see the full log with `noxi logs openssl-3.4.1`
+     = help: see the full log with `noxi log /nix/store/...-openssl-3.4.1.drv`
 ```
 
-The renderer produces both shapes today. `noxi system` reports its failures with it. Mapping evaluator errors and build failures from the engine into these shapes is still open. An activation failure must state whether the boot default moved and which services changed before the failure. Never replace that information with an opaque traceback or a thousand lines of dependency output.
+The renderer produces both shapes today. `noxi system` reports its failures with it: a failed build with its step, log excerpt and dependents, a failed fetch or substitution with its source, and a failed activation with its step and units. The evaluator still prints its own trace above the diagnostic. An activation failure must state whether the boot default moved and which services changed before the failure. Never replace that information with an opaque traceback or a thousand lines of dependency output.
 
 ## Acceptance tests
 
 Test the renderer and underlying events separately. Fixture cases must include a Nix syntax error, invalid option, conflicting definitions, unavailable flake input, hash mismatch, untrusted cache signature, sandbox denial, failed derivation, remote build failure, daemon authorization failure, failed service activation, stale preview, cancellation, and recovery after interrupted output. For each case, assert the error code, phase, source or artifact, cause, next action when justified, actual system state, and full-log reference.
 
 Run the same operation in TTY, redirected, `NO_COLOR`, narrow terminal, debug, and JSON modes. Assert that stdout remains usable by scripts, JSON parses as its declared version, sensitive values never appear, and large builder logs do not flood normal output. Compare compatibility-command output separately to the reference release; improvements in the OS-native renderer cannot excuse a compatibility regression.
+
+`noxi system ... --events` implements the JSON mode for the rebuild phases; [Native system commands](system-commands.md#events) lists its event kinds.
 
 Fleet cases add interleaved child events, reconnect with duplicate delivery, filtered large-fleet output, unreachable targets, stopped batches, lost quorum, blocked drain, denied promotion, exhausted capacity, and stale-coordinator rejection. Assert truthful per-target state and service diagnostics without fabricated aggregate progress or secret-bearing enrollment data.

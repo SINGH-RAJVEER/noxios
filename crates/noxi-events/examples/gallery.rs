@@ -105,7 +105,7 @@ fn main() {
 	})
 	.note("builder exited with status 2 after 1m 42s")
 	.note("required by `nginx-1.27.3` -> `nixos-system-host-25.11`")
-	.help("see the full log with `noxi logs openssl-3.4.1`");
+	.help("see the full log with `noxi log openssl-3.4.1`");
 	let _ = err.write_all(diagnostic.render(&styling).as_bytes());
 	let _ = timed(
 		err,

@@ -99,8 +99,37 @@ pub enum Kind {
 		/// Where the activity's full output is kept.
 		log: Option<String>,
 	},
+	/// What an activation does to a set of units, such as `restart`.
+	Units {
+		activity: ActivityId,
+		action: String,
+		units: Vec<String>,
+	},
+	/// The work an evaluated system needs, before any of it starts.
+	Plan {
+		builds: usize,
+		/// Sources that derivations download.
+		fetches: usize,
+		/// Paths to copy from binary caches.
+		downloads: usize,
+		download_size: u64,
+		unpacked_size: u64,
+		text: String,
+		/// Why the builds are needed, one line of text each.
+		details: Vec<String>,
+		/// The same in full; see `docs/system-commands.md`.
+		explanation: serde_json::Value,
+	},
 	/// A free-standing message.
 	Message { text: String },
+	/// A failure, as the terminal shows it: the event's code, the cause,
+	/// the phase it stopped in, and what to do next.
+	Diagnostic {
+		title: String,
+		phase: Option<String>,
+		notes: Vec<String>,
+		help: Vec<String>,
+	},
 }
 
 /// One event of one operation.
@@ -128,8 +157,13 @@ impl Event {
 			| Kind::ActivityStep { activity, .. }
 			| Kind::Progress { activity, .. }
 			| Kind::Output { activity, .. }
+			| Kind::Units { activity, .. }
 			| Kind::ActivityFinished { activity, .. } => Some(*activity),
-			Kind::PhaseStarted { .. } | Kind::PhaseFinished { .. } | Kind::Message { .. } => None,
+			Kind::PhaseStarted { .. }
+			| Kind::PhaseFinished { .. }
+			| Kind::Plan { .. }
+			| Kind::Message { .. }
+			| Kind::Diagnostic { .. } => None,
 		}
 	}
 
@@ -138,6 +172,10 @@ impl Event {
 			Kind::PhaseStarted { text, .. }
 			| Kind::PhaseFinished { text, .. }
 			| Kind::Message { text } => redactor.apply(text),
+			Kind::Plan { text, details, .. } => {
+				redactor.apply(text);
+				details.iter_mut().for_each(|line| redactor.apply(line));
+			}
 			Kind::Output { line, .. } => redactor.apply(line),
 			Kind::ActivityStep { step, .. } => redactor.apply(step),
 			Kind::ActivityStarted { name, artifact, .. } => {
@@ -146,7 +184,14 @@ impl Event {
 					redactor.apply(artifact);
 				}
 			}
-			Kind::Progress { .. } | Kind::ActivityFinished { .. } => {}
+			Kind::Diagnostic {
+				title, notes, help, ..
+			} => {
+				redactor.apply(title);
+				notes.iter_mut().for_each(|note| redactor.apply(note));
+				help.iter_mut().for_each(|help| redactor.apply(help));
+			}
+			Kind::Progress { .. } | Kind::ActivityFinished { .. } | Kind::Units { .. } => {}
 		}
 	}
 }

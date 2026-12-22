@@ -17,7 +17,13 @@ pub struct Code {
 
 pub const RESOLVE_SOURCE: &str = "R0001";
 pub const UPDATE_INPUTS: &str = "R0002";
+pub const SOURCE_CHANGED: &str = "R0003";
+pub const PUBLISH: &str = "R0004";
+pub const CANDIDATE: &str = "R0005";
 pub const EVALUATION: &str = "E0001";
+pub const DERIVATION_MISMATCH: &str = "E0002";
+pub const FETCH_SOURCE: &str = "F0001";
+pub const SUBSTITUTION: &str = "S0001";
 pub const BUILD: &str = "B0001";
 pub const BUILD_RESULT: &str = "B0002";
 pub const ACTIVATION_REFUSED: &str = "A0001";
@@ -25,6 +31,10 @@ pub const PREPARE_ACTIVATION: &str = "A0002";
 pub const ACTIVATION_FAILED: &str = "A0003";
 pub const VERIFY: &str = "A0004";
 pub const ROLLBACK_TARGET: &str = "A0005";
+pub const BOOTLOADER: &str = "A0006";
+pub const ACTIVATION_SCRIPT: &str = "A0007";
+pub const SERVICE_ACTIVATION: &str = "A0008";
+pub const REBOOT_REQUIRED: &str = "A0009";
 
 pub const CODES: &[Code] = &[
 	Code {
@@ -43,9 +53,39 @@ pub const CODES: &[Code] = &[
 		explanation: "Evaluating the Nix expression for the system failed before any build started: a syntax error, an undefined variable or option, a type error, an assertion, or infinite recursion.\n\nThe diagnostic points at the source location when one is known. Nothing was built or activated.\n\n`noxi why FLAKE#nixosConfigurations.HOST.config.system.build.toplevel` evaluates the system again and shows the expression in your files behind the failure, where the values it used were written, and how it was reached.",
 	},
 	Code {
+		id: SOURCE_CHANGED,
+		summary: "the configuration was edited after the candidate was staged",
+		explanation: "A candidate records the content digest of every source file when it is staged. Before publishing, noxi reads the files again, and at least one of them no longer has the recorded content, or appeared or disappeared.\n\nNothing was written and nothing was activated. Your edit is kept as it is. Run `noxi system candidate refresh` to carry the edited files over, or stage a new candidate, then build it again.",
+	},
+	Code {
+		id: PUBLISH,
+		summary: "the candidate could not be published",
+		explanation: "Writing the candidate's files over the configuration failed part way, or a file could not be replaced. The replacement is journaled: noxi restores the files it had already written, except those someone else has edited since.\n\nThe diagnostic lists any file it could not restore. Nothing was activated.",
+	},
+	Code {
+		id: CANDIDATE,
+		summary: "the candidate cannot be used",
+		explanation: "The named candidate does not exist, its record cannot be read, or it is not in the state the command needs: only a candidate that was built successfully, and not edited since, can be published.\n\n`noxi system candidate list` shows the candidates and their states.",
+	},
+	Code {
+		id: DERIVATION_MISMATCH,
+		summary: "the configuration evaluates to another system than the one that was built",
+		explanation: "The configuration was evaluated a second time, after it was published or with --expect-derivation, and it produced a different system derivation. The usual cause is an expression that depends on where the source is, such as `toString ./.`, or on something outside it, such as an unlocked input, the current time or an environment variable.\n\nThe system that was built is therefore not the one the saved source describes, so noxi does not activate it. After a publish it also restores the files it had replaced.",
+	},
+	Code {
+		id: FETCH_SOURCE,
+		summary: "a source could not be fetched",
+		explanation: "A flake input, or a source that a derivation downloads, could not be fetched: the host is unreachable, the file is gone, or its content does not have the locked hash.\n\nThe diagnostic names the URL or the derivation. Nothing was activated. Check network access, or update the input or the source hash if upstream replaced the file.",
+	},
+	Code {
+		id: SUBSTITUTION,
+		summary: "a path could not be substituted from a binary cache",
+		explanation: "A binary cache has a path the system needs, but it could not be copied: the download failed, or its content does not match the hash in the cache's metadata.\n\nNothing was activated. Paths that were already copied stay in the store. Retry, or set `fallback = true` to build such paths locally instead.",
+	},
+	Code {
 		id: BUILD,
 		summary: "a derivation failed to build",
-		explanation: "A builder exited unsuccessfully. The diagnostic names the derivation, the step it failed in, and an excerpt of its output; the full log is kept and `noxi logs` shows it.\n\nNothing was activated. Builds that had already finished stay in the store and are reused by the next attempt.",
+		explanation: "A builder exited unsuccessfully. The diagnostic names the derivation, the step it failed in, and an excerpt of its output; the full log is kept and `noxi log DERIVATION` shows it.\n\nNothing was activated. Builds that had already finished stay in the store and are reused by the next attempt.",
 	},
 	Code {
 		id: BUILD_RESULT,
@@ -76,6 +116,26 @@ pub const CODES: &[Code] = &[
 		id: ROLLBACK_TARGET,
 		summary: "there is no generation to roll back to",
 		explanation: "Rollback selects the newest generation older than the current one, or the one given with --to. That generation does not exist.\n\nList the profile's generations, and pass an existing one with --to.",
+	},
+	Code {
+		id: BOOTLOADER,
+		summary: "the boot loader could not be installed",
+		explanation: "The activation program's boot loader step failed, before it stopped or started any unit. The profile already names the new generation, but the boot menu may still start the previous one.\n\nCheck the output above, free space on /boot, and the boot.loader options. `noxi system rollback` returns the profile to the previous generation.",
+	},
+	Code {
+		id: ACTIVATION_SCRIPT,
+		summary: "the activation script failed",
+		explanation: "The new system's activation script, which updates /etc, users and other state, exited unsuccessfully. The activation program carried on with the units, so the system may be partly on the new generation.\n\nThe output above names the snippet that failed. `noxi system rollback` returns to the previous generation.",
+	},
+	Code {
+		id: SERVICE_ACTIVATION,
+		summary: "the system was switched, but some units failed",
+		explanation: "Every activation step ran, but one or more units could not be started, restarted or reloaded, or failed shortly afterwards. The rest of the new system is in effect.\n\nThe diagnostic names the units. Inspect them with `systemctl status UNIT` and `journalctl -u UNIT -b`. `noxi system rollback` returns to the previous generation.",
+	},
+	Code {
+		id: REBOOT_REQUIRED,
+		summary: "the new system only takes effect after a reboot",
+		explanation: "The new system's init is incompatible with the running one, so the activation program refused to switch units in place. After `switch`, the boot loader already starts the new generation.\n\nReboot to use it, or run `noxi system rollback` to keep the previous generation.",
 	},
 ];
 
