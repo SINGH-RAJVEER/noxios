@@ -15,6 +15,8 @@ pub(crate) mod github;
 pub mod http;
 pub use tarball::{download_file, unpack as unpack_tarball};
 mod lfs;
+mod observe;
+pub use observe::{FetchObserver, set_fetch_observer, without_credentials};
 pub(crate) mod lookup;
 pub(crate) mod mercurial;
 pub(crate) mod path;
@@ -198,16 +200,27 @@ impl EvaluatorStore {
 		}
 		let client = config.http.clone().unwrap_or_else(|| Rc::new(http::Native));
 		drop(config);
-		let response = client.request(request);
-		noxi_store::trace::event(|| {
-			serde_json::json!({
-				"event": "request",
-				"url": request.url,
-				"status": response.as_ref().ok().map(|response| response.status),
-				"error": response.as_ref().err().map(|error| error.to_string()),
-			})
-		});
-		response
+		observe::observed(
+			&request.url,
+			|response: &http::Response| {
+				if response.status >= 400 {
+					return Err(format!("HTTP error {}", response.status));
+				}
+				Ok(u64::try_from(response.body.len()).ok())
+			},
+			|| {
+				let response = client.request(request);
+				noxi_store::trace::event(|| {
+					serde_json::json!({
+						"event": "request",
+						"url": request.url,
+						"status": response.as_ref().ok().map(|response| response.status),
+						"error": response.as_ref().err().map(|error| error.to_string()),
+					})
+				});
+				response
+			},
+		)
 	}
 
 	/// The flag, user, system and global registries, read once.

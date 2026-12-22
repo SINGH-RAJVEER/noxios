@@ -211,7 +211,9 @@ fn remote_repo(
 		args.push("--depth=1");
 	}
 	args.extend(["--", url, fetch_ref]);
-	if let Err(error) = run(&repo, &args) {
+	let transfer =
+		|args: &[&str]| super::observe::observed(url, |_: &Vec<u8>| Ok(None), || run(&repo, args));
+	if let Err(error) = transfer(&args) {
 		if !valid || revision.is_some() {
 			return Err(error);
 		}
@@ -220,7 +222,7 @@ fn remote_repo(
 		));
 	}
 	if boolean(input, "allRefs")? && !shallow {
-		run(&repo, &["fetch", "--quiet", "--", url, &refspec])?;
+		transfer(&["fetch", "--quiet", "--", url, &refspec])?;
 	}
 	if revision.is_none()
 		&& let Ok(file) = fs::OpenOptions::new().write(true).open(ref_file)
