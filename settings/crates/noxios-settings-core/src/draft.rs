@@ -1,0 +1,668 @@
+//! Editing and building the configuration in a staged copy.
+//!
+//! `noxi system candidate` keeps the copy: it builds it, compares the result
+//! with the running system, and replaces the original only when that did not
+//! change meanwhile and evaluates to what was built. While a
+//! [`Draft`] is in [`Config::draft`], every operation edits the copy, so a
+//! configuration that does not build never reaches the user's files.
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use anyhow::{Context, Result, bail, ensure};
+use noxios_settings_config::{Config, Draft, RunOptions, Target};
+use noxios_settings_engine::build::{BuildEvent, engine_program, rebuild, system_host};
+use noxios_settings_engine::nix_log::NixLog;
+use noxios_settings_engine::noxi_log::{NoxiLog, errors};
+use noxios_settings_engine::preflight::ConfigKind;
+use serde_json::Value;
+use tokio::sync::{mpsc, oneshot};
+
+use crate::rebuild::{self, Escalation, RebuildCommand};
+use crate::{Activation, PersistedState, profile};
+
+/// Shown once when edits start to go to a staged copy.
+pub const STAGED_NOTE: &str =
+	"Editing a copy of the configuration; it is saved once the copy builds.";
+
+/// Shown when a build fails and the copy is kept.
+pub const KEPT_NOTE: &str = "Your configuration was not changed. The edited copy is kept, and the next rebuild uses it; Undo drops it.";
+
+/// Where edits go.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Staging {
+	Draft(Draft),
+	/// The configuration cannot be edited in a copy, for this reason.
+	Direct(String),
+}
+
+fn candidate_args(args: &[&str]) -> Vec<String> {
+	["system", "candidate"]
+		.iter()
+		.chain(args)
+		.map(ToString::to_string)
+		.collect()
+}
+
+/// A `noxi` that cannot keep a staged copy: missing, or older than
+/// `noxi system candidate`.
+#[derive(Debug)]
+struct Unsupported(String);
+
+impl std::fmt::Display for Unsupported {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		f.write_str(&self.0)
+	}
+}
+
+impl std::error::Error for Unsupported {}
+
+/// Runs a `noxi system candidate` command that takes no time.
+fn candidate(args: &[&str]) -> Result<Value> {
+	let program = engine_program("noxi");
+	let output = match Command::new(&program)
+		.args(candidate_args(args))
+		.arg("--json")
+		.output()
+	{
+		Ok(output) => output,
+		Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+			return Err(Unsupported(format!("{program} is not installed")).into());
+		}
+		Err(error) => return Err(error).with_context(|| format!("running {program}")),
+	};
+	// A usage error: this noxi does not know the command.
+	if output.status.code() == Some(2) && !output.stdout.starts_with(b"{") {
+		return Err(Unsupported(format!(
+			"{program} cannot stage a copy of the configuration"
+		))
+		.into());
+	}
+	let report: Value = serde_json::from_slice(&output.stdout).with_context(|| {
+		format!(
+			"`noxi system candidate {}`: {}",
+			args.join(" "),
+			String::from_utf8_lossy(&output.stderr).trim()
+		)
+	})?;
+	if output.status.success() {
+		return Ok(report);
+	}
+	bail!("{}", failure(&report["outcome"]))
+}
+
+/// A failed outcome in words, with the files and the advice it has.
+fn failure(outcome: &Value) -> String {
+	let mut text = outcome["message"]
+		.as_str()
+		.unwrap_or("the operation did not complete")
+		.to_string();
+	let files: Vec<&str> = outcome["files"]
+		.as_array()
+		.into_iter()
+		.flatten()
+		.filter_map(Value::as_str)
+		.collect();
+	if !files.is_empty() {
+		text.push_str(&format!(": {}", files.join(", ")));
+	}
+	text
+}
+
+/// Whether the configuration is a flake. Otherwise it is one that
+/// `<nixpkgs/nixos>` reads through `<nixos-config>`.
+#[must_use]
+pub fn is_flake(config: &Config) -> bool {
+	config.flake_file().exists()
+}
+
+/// Copies the configuration that `config` selects.
+pub fn stage(config: &Config) -> Result<Staging> {
+	ensure!(
+		config.draft.is_none(),
+		"the configuration is already staged"
+	);
+	let live = std::path::absolute(config.live_root())?;
+	let report = if is_flake(config) {
+		let host = config.nixos_host.clone().unwrap_or_else(system_host);
+		candidate(&["new", "--flake", &format!("path:{}#{host}", live.display())])
+	} else {
+		let main = config.main_file_for(Target::NixosSystem);
+		candidate(&[
+			"new",
+			"--file",
+			rebuild::CHANNEL_FILE,
+			"--nixos-config",
+			&main.display().to_string(),
+		])
+	};
+	let report = match report {
+		Ok(report) => report,
+		Err(error) => match error.downcast::<Unsupported>() {
+			Ok(Unsupported(reason)) => {
+				return Ok(Staging::Direct(format!(
+					"{reason}, so the configuration is edited in place."
+				)));
+			}
+			Err(error) => return Err(error),
+		},
+	};
+	let field = |name: &str| report["candidate"][name].as_str().map(PathBuf::from);
+	let id = report["candidate"]["id"]
+		.as_str()
+		.context("noxi named no candidate")?
+		.to_string();
+	// The directory the main file or the flake really is in.
+	let staged = field("entry")
+		.or_else(|| field("nixos_config").and_then(|file| file.parent().map(Path::to_path_buf)));
+	let draft = Draft {
+		id,
+		live,
+		staged: staged.context("noxi named no staged copy")?,
+	};
+	let source = field("source").context("noxi named no staged copy")?;
+	match uncovered(config, &draft, &source) {
+		None => Ok(Staging::Draft(draft)),
+		Some(reason) => {
+			discard(&draft)?;
+			Ok(Staging::Direct(reason))
+		}
+	}
+}
+
+/// Why edits to the copy would not stay in it, or would miss a file.
+fn uncovered(config: &Config, draft: &Draft, source: &Path) -> Option<String> {
+	let copy = source.canonicalize().ok()?;
+	let staged = Config {
+		draft: Some(draft.clone()),
+		..config.clone()
+	};
+	let mut files = vec![(config.flake_file(), staged.flake_file())];
+	for scope in [Target::HomeManager, Target::NixosSystem] {
+		files.push((config.main_file_for(scope), staged.main_file_for(scope)));
+	}
+	files.into_iter().find_map(|(live, staged)| {
+		let inside = staged
+			.canonicalize()
+			.map_or(true, |staged| staged.starts_with(&copy));
+		(!inside || std::fs::read(&live).ok() != std::fs::read(&staged).ok()).then(|| {
+			format!(
+				"{} is outside the configuration directory, so it is edited in place.",
+				live.display()
+			)
+		})
+	})
+}
+
+/// Gives up the copy and what was edited in it.
+pub fn discard(draft: &Draft) -> Result<()> {
+	forget_journal(draft);
+	candidate(&["discard", &draft.id]).map(drop)
+}
+
+/// Whether the copy still exists.
+#[must_use]
+pub fn exists(draft: &Draft) -> bool {
+	draft.staged.is_dir()
+}
+
+/// The configuration with a staged copy: the one a failed rebuild left, or
+/// a new one. A VM build saves nothing, so it needs none. Also returns what
+/// to tell the user.
+pub fn ensure(mut config: Config) -> Result<(Config, Option<String>)> {
+	if config.draft.is_some() || rebuild::builds_vm() {
+		return Ok((config, None));
+	}
+	if let Some(draft) = PersistedState::load()
+		.filter(|saved| saved.context.as_ref() == Some(&config.identity()))
+		.and_then(|saved| saved.draft)
+		.filter(exists)
+	{
+		config.draft = Some(draft);
+		return Ok((
+			config,
+			Some("Continuing with the edited copy that did not build last time.".into()),
+		));
+	}
+	Ok(match stage(&config)? {
+		Staging::Draft(draft) => {
+			config.draft = Some(draft);
+			(config, Some(STAGED_NOTE.into()))
+		}
+		Staging::Direct(reason) => (config, Some(reason)),
+	})
+}
+
+fn forget_journal(draft: &Draft) {
+	let _ = crate::vcs::take_journal(&draft.staged);
+}
+
+/// Moves the operations recorded against the copy to the configuration it
+/// replaced, for the next commit message.
+pub fn adopt_journal(config: &Config, draft: &Draft) -> Result<()> {
+	let entries = crate::vcs::take_journal(&draft.staged)?;
+	crate::vcs::append_journal(config, entries, |path| {
+		// The journal has resolved paths.
+		draft
+			.staged
+			.canonicalize()
+			.ok()
+			.and_then(|staged| path.strip_prefix(staged).map(Path::to_path_buf).ok())
+			.map_or_else(
+				|| draft.live_path(path),
+				|relative| draft.live.join(relative),
+			)
+	})
+}
+
+/// How one command of a run ended.
+enum Ended {
+	Done(Value),
+	/// The report of a command that failed, or why there is none.
+	Failed(Value, String),
+	Cancelled,
+}
+
+/// Runs commands and reports what they do.
+struct Runner<'a> {
+	tx: &'a mpsc::Sender<BuildEvent>,
+	cancel: &'a mut oneshot::Receiver<()>,
+	log: NoxiLog,
+}
+
+impl Runner<'_> {
+	async fn line(&self, text: impl Into<String>) {
+		let _ = self.tx.send(BuildEvent::Line(text.into())).await;
+	}
+
+	/// Runs `command`, forwarding its events. `stoppable` is false for what
+	/// must not be interrupted once it began.
+	async fn run(&mut self, command: RebuildCommand, stoppable: bool) -> Ended {
+		if self.cancelled() {
+			return Ended::Cancelled;
+		}
+		self.line(format!("$ {}", command.display())).await;
+		let (step_tx, mut step_rx) = mpsc::channel(64);
+		let (stop_tx, stop_rx) = oneshot::channel();
+		let mut stop_tx = Some(stop_tx);
+		let task = tokio::spawn(async move {
+			let args = command.arg_refs();
+			if let Err(error) = rebuild(
+				&command.program,
+				&args,
+				&command.envs,
+				step_tx.clone(),
+				stop_rx,
+			)
+			.await
+			{
+				let _ = step_tx
+					.send(BuildEvent::Finished(Err(format!("{error:#}"))))
+					.await;
+			}
+		});
+		let mut report = Value::Null;
+		let ended = loop {
+			tokio::select! {
+				_ = &mut *self.cancel, if stoppable && stop_tx.is_some() => {
+					if let Some(stop) = stop_tx.take() {
+						let _ = stop.send(());
+					}
+				}
+				event = step_rx.recv() => match event {
+					Some(BuildEvent::Line(line)) => {
+						if let Some(events) = self.log.read(&line) {
+							for event in events {
+								let _ = self.tx.send(event).await;
+							}
+						} else if let Some(value) = read_report(&line) {
+							report = value;
+						} else {
+							self.line(line).await;
+						}
+					}
+					Some(BuildEvent::Finished(Ok(()))) if stop_tx.is_some() => {
+						break Ended::Done(report);
+					}
+					Some(BuildEvent::Finished(Ok(())) | BuildEvent::Cancelled) => {
+						break Ended::Cancelled;
+					}
+					Some(BuildEvent::Finished(Err(error))) => break Ended::Failed(report, error),
+					Some(event) => {
+						let _ = self.tx.send(event).await;
+					}
+					None => {
+						break Ended::Failed(report, "the command ended without a verdict".into());
+					}
+				}
+			}
+		};
+		let _ = task.await;
+		ended
+	}
+
+	fn cancelled(&mut self) -> bool {
+		self.cancel.try_recv() != Err(oneshot::error::TryRecvError::Empty)
+	}
+
+	async fn candidate(&mut self, args: &[&str], stoppable: bool) -> Ended {
+		self.candidate_with(args, Vec::new(), stoppable).await
+	}
+
+	async fn candidate_with(
+		&mut self,
+		args: &[&str],
+		envs: Vec<(String, String)>,
+		stoppable: bool,
+	) -> Ended {
+		let mut args = candidate_args(args);
+		args.push("--json".into());
+		self.run(
+			RebuildCommand {
+				program: engine_program("noxi"),
+				args,
+				envs,
+				via_nixos_fallback: false,
+			},
+			stoppable,
+		)
+		.await
+	}
+}
+
+/// The JSON report of a noxi command, which is the only thing it prints to
+/// standard output.
+fn read_report(line: &str) -> Option<Value> {
+	line.starts_with('{').then_some(())?;
+	let value: Value = serde_json::from_str(line).ok()?;
+	(value.get("outcome").is_some()).then_some(value)
+}
+
+/// One thing to build and then activate.
+struct Step {
+	/// The flake output to build; `None` for the system.
+	attribute: Option<String>,
+	/// What activates it, given what was built.
+	activate: RebuildCommand,
+}
+
+/// Turns a command that switches the copy into one that activates what was
+/// built from it, in the configuration it replaced.
+fn step(command: RebuildCommand, draft: &Draft, activation: Activation) -> Result<Step> {
+	let attribute = if activation == Activation::Packages {
+		command
+			.args
+			.last()
+			.and_then(|installable| installable.split_once('#'))
+			.map(|(_, attribute)| attribute.to_string())
+	} else {
+		rebuild::config_ref(&command)
+			.filter(|target| target.kind == ConfigKind::Home)
+			.map(|target| target.toplevel_attr())
+	};
+	let mut activate = command;
+	let staged = format!("path:{}#", draft.staged.display());
+	for arg in &mut activate.args {
+		*arg = match (arg.strip_prefix(&staged), &attribute) {
+			(Some(output), Some(_)) => format!("{}#{output}", draft.live.display()),
+			_ => draft.live_text(arg),
+		};
+	}
+	Ok(Step {
+		attribute,
+		activate,
+	})
+}
+
+/// Adds what was built to the command that activates it.
+fn with_closure(mut step: Step, activation: Activation, closure: &str) -> RebuildCommand {
+	match (&step.attribute, activation) {
+		(None, _) => {
+			// The noxi that built and verified the copy activates it: the
+			// running system's may predate `--store-path`.
+			let own = engine_program("noxi");
+			if step.activate.program == "sudo"
+				&& Path::new(&own).is_absolute()
+				&& let Some(program) = step.activate.args.first_mut()
+				&& program.ends_with("/noxi")
+			{
+				*program = own;
+			}
+			step.activate
+				.args
+				.extend(["--store-path".into(), closure.into(), "--events".into()]);
+		}
+		(Some(_), Activation::Packages) => {
+			if let Some(installable) = step.activate.args.last_mut() {
+				*installable = closure.into();
+			}
+		}
+		// `home-manager switch` builds what is already built.
+		(Some(_), _) => {}
+	}
+	step.activate
+}
+
+/// Builds the staged copy in `config`, saves it, and activates the result.
+/// Sends one closing event, like
+/// [`run_activation_for`](crate::rebuild::run_activation_for), and
+/// [`BuildEvent::Saved`] when the copy has replaced the configuration.
+pub(crate) async fn run(
+	config: &Config,
+	draft: &Draft,
+	scope: Target,
+	activation: Activation,
+	escalation: &Escalation,
+	tx: &mpsc::Sender<BuildEvent>,
+	cancel: &mut oneshot::Receiver<()>,
+) {
+	let mut runner = Runner {
+		tx,
+		cancel,
+		log: NoxiLog::default(),
+	};
+	let verdict = match perform(config, draft, scope, activation, escalation, &mut runner).await {
+		Ok(true) => BuildEvent::Finished(Ok(())),
+		Ok(false) => BuildEvent::Cancelled,
+		Err(error) => BuildEvent::Finished(Err(format!("{error:#}"))),
+	};
+	let _ = tx.send(verdict).await;
+}
+
+/// Runs every step of [`run`]. False when it was cancelled.
+async fn perform(
+	config: &Config,
+	draft: &Draft,
+	scope: Target,
+	activation: Activation,
+	escalation: &Escalation,
+	runner: &mut Runner<'_>,
+) -> Result<bool> {
+	// Edits made to the original since it was copied come along.
+	match runner.candidate(&["refresh", &draft.id], true).await {
+		Ended::Done(_) => {}
+		Ended::Cancelled => return Ok(false),
+		Ended::Failed(report, error) if report.is_null() => bail!(error),
+		Ended::Failed(report, _) => bail!(failure(&report["outcome"])),
+	}
+	let commands = tokio::select! {
+		commands = commands(config, scope, activation) => commands?,
+		_ = &mut *runner.cancel => return Ok(false),
+	};
+	let lock = draft.staged.join("flake.lock");
+	let before = std::fs::read(&lock).ok();
+	if activation == Activation::Update {
+		let update =
+			profile::update_command(&PathBuf::from(format!("path:{}", draft.staged.display())));
+		match runner.run(update, true).await {
+			Ended::Done(_) => {}
+			Ended::Cancelled => return Ok(false),
+			Ended::Failed(_, error) => bail!(error),
+		}
+	}
+
+	let mut steps = Vec::new();
+	let mut added = Vec::new();
+	for command in commands {
+		if command.via_nixos_fallback {
+			runner.line(rebuild::HOME_FALLBACK_NOTE).await;
+		}
+		// The build decides about falling back; what activates it does not.
+		let options = RunOptions {
+			fallback: false,
+			..config.run.clone()
+		};
+		let command = rebuild::adjusted(command, &options);
+		let target = rebuild::config_ref(&command);
+		let step = step(command.clone(), draft, activation)?;
+		let mut args = vec!["build", draft.id.as_str(), "--events"];
+		if let Some(attribute) = &step.attribute {
+			args.extend(["--attr", attribute]);
+		}
+		let mut envs = Vec::new();
+		if config.run.fallback {
+			let settings = std::env::var("NIX_CONFIG").unwrap_or_default();
+			envs.push(("NIX_CONFIG".into(), format!("{settings}\nfallback = true")));
+		}
+		let report = match runner.candidate_with(&args, envs, true).await {
+			Ended::Done(report) => report,
+			ended => {
+				if activation == Activation::Update {
+					if matches!(ended, Ended::Failed(..)) {
+						rebuild::report_broken_after_update(config, &command, runner.tx).await;
+					}
+					// The update is what failed; other edits may still build.
+					match &before {
+						Some(before) => std::fs::write(&lock, before)?,
+						None => {
+							let _ = std::fs::remove_file(&lock);
+						}
+					}
+					runner.line(rebuild::UPDATE_RESTORED_NOTE).await;
+				}
+				let Ended::Failed(report, error) = ended else {
+					return Ok(false);
+				};
+				if report.is_null() {
+					bail!(error);
+				}
+				for text in errors(&report["report"]) {
+					let _ = runner
+						.tx
+						.send(BuildEvent::Nix(NixLog::Message { level: 0, text }))
+						.await;
+				}
+				bail!(failure(&report["outcome"]));
+			}
+		};
+		if activation != Activation::Packages
+			&& config.run.backup_extension.is_none()
+			&& let Some(target) = &target
+			&& !rebuild::warn_clobbered(target, runner.tx, runner.cancel).await
+		{
+			return Ok(false);
+		}
+		let candidate = &report["candidate"];
+		let closure = candidate["builds"]
+			.as_array()
+			.into_iter()
+			.flatten()
+			.find(|build| build["attribute"].as_str() == step.attribute.as_deref())
+			.and_then(|build| build["closure"].as_str())
+			.context("noxi named no build result")?
+			.to_string();
+		let root = candidate["root"].as_str().map(PathBuf::from);
+		added = candidate["changes"]
+			.as_array()
+			.into_iter()
+			.flatten()
+			.filter(|change| change["kind"] == "added")
+			.filter_map(|change| Some(root.as_ref()?.join(change["path"].as_str()?)))
+			.collect();
+		let summary: Vec<String> = report["summary"]
+			.as_array()
+			.into_iter()
+			.flatten()
+			.filter_map(Value::as_str)
+			.map(|line| draft.live_text(line))
+			.collect();
+		let _ = runner.tx.send(BuildEvent::Preview(summary)).await;
+		steps.push((step, closure));
+	}
+	if config.run.preview {
+		return Ok(true);
+	}
+	if runner.cancelled() {
+		return Ok(false);
+	}
+
+	match runner
+		.candidate(&["publish", &draft.id, "--events"], false)
+		.await
+	{
+		Ended::Done(_) => {}
+		Ended::Cancelled => return Ok(false),
+		Ended::Failed(report, error) if report.is_null() => bail!(error),
+		Ended::Failed(report, _) => bail!(failure(&report["outcome"])),
+	}
+	for path in &added {
+		crate::engine::git_track(path, &mut crate::SilentReporter);
+	}
+	let _ = runner.tx.send(BuildEvent::Saved).await;
+	for event in runner.log.end_builds() {
+		let _ = runner.tx.send(event).await;
+	}
+
+	// The copy's result links keep what was built until it is activated.
+	let mut result = Ok(true);
+	for (step, closure) in steps {
+		let command = with_closure(step, activation, &closure).escalated(escalation);
+		match runner.run(command, true).await {
+			Ended::Done(_) => {}
+			Ended::Cancelled => result = Ok(false),
+			Ended::Failed(report, error) if report.is_null() => result = Err(error),
+			Ended::Failed(report, _) => result = Err(failure(&report["outcome"])),
+		}
+		if !matches!(result, Ok(true)) {
+			break;
+		}
+	}
+	if let Err(error) = candidate(&["discard", &draft.id]) {
+		runner
+			.line(format!(
+				"Warning: the staged copy was not removed: {error:#}"
+			))
+			.await;
+	}
+	result.map_err(anyhow::Error::msg)
+}
+
+/// What activates `scope`, worded for the copy.
+async fn commands(
+	config: &Config,
+	scope: Target,
+	activation: Activation,
+) -> Result<Vec<RebuildCommand>> {
+	let commands = match activation {
+		Activation::Packages => {
+			rebuild::profile_parent(scope)?;
+			vec![profile::command_for(config, scope).await?]
+		}
+		Activation::Configuration => vec![rebuild::resolve_for(config, scope).await?],
+		// The first one updates the lock file, which is done apart.
+		Activation::Update => rebuild::update_commands_for(config).await?.split_off(1),
+	};
+	Ok(commands.into_iter().map(as_path).collect())
+}
+
+/// Names the flake by its path, so that files in the copy are seen that Git
+/// does not know yet.
+pub(crate) fn as_path(mut command: RebuildCommand) -> RebuildCommand {
+	if let Some(at) = command.args.iter().position(|arg| arg == "--flake")
+		&& let Some(flake) = command.args.get_mut(at + 1)
+		&& flake.starts_with('/')
+	{
+		flake.insert_str(0, "path:");
+	}
+	command
+}

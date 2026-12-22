@@ -71,13 +71,32 @@ Each candidate is checked against the files of the exact output at your revision
 
 ## Applying changes
 
-Apply currently saves the managed declarations before requesting a build. Before switching a flake configuration, Settings dry-runs its build, so an evaluation error stops the switch before anything is built or activated. It also warns when the store has less than 2 GiB free or when no binary cache has a managed package. A full flake update checks the new lock first and restores the previous lock if the configuration would no longer evaluate. Turn the dry run and the update check off with `noxi settings config set preflight-eval false`.
+Apply builds a change in a staged copy and saves it only when that succeeds: see [staged changes](#staged-changes). Before switching a flake configuration, Settings dry-runs its build, so an evaluation error stops the switch before anything is built or activated. It also warns when the store has less than 2 GiB free or when no binary cache has a managed package. A flake update changes the lock file in the staged copy, so a lock with which the configuration does not build is never saved. Turn the dry run and the update check off with `noxi settings config set preflight-eval false`.
 
-A failed or cancelled build can still leave saved changes pending. When Settings recognizes the failure, it offers recovery actions. These can allow a refused package, replace a removed one, or rebuild without a package. They can also pin a package to the last nixpkgs revision that built it, give one package priority in a file collision, retry, collect garbage, undo the failed batch, or bisect a batch to find the package that breaks it. Use **Recovery options** in the desktop status bar, the numbered actions on the TUI Building tab, or `noxi settings resume --recovery`. Pins and priorities are written to a generated `noxios-settings-system-overrides.nix` or `noxios-settings-home-overrides.nix` module. The candidate-build workflow below remains planned.
+A failed or cancelled build leaves the edited copy pending. When Settings recognizes the failure, it offers recovery actions. These can allow a refused package, replace a removed one, or rebuild without a package. They can also pin a package to the last nixpkgs revision that built it, give one package priority in a file collision, retry, collect garbage, undo the failed batch, or bisect a batch to find the package that breaks it. Use **Recovery options** in the desktop status bar, the numbered actions on the TUI Building tab, or `noxi settings resume --recovery`. Pins and priorities are written to a generated `noxios-settings-system-overrides.nix` or `noxios-settings-home-overrides.nix` module.
 
 Managed packages, flake outputs, and package options stay in the configuration files where they already live. Edits to a conventional module group related options into nested sets. Generated Nix code follows the indent style, width, and blank-line limit chosen in Settings (`nix-indent` and `nix-indent-width` in `noxi settings config`). Startup migrates older generated modules only after the old and new configurations evaluate to the same packages, options, and build derivations.
 
 Quick install is experimental and off by default. Enable it under Settings > Experimental or with `noxi settings config set quick-install true`. When enabled, a nixpkgs or flake package change is written to the configuration and applied to your own profile with `nix profile` instead of a rebuild. **Sync system**, `s` on the TUI Building tab, or `noxi settings sync` rebuilds the waiting targets later and removes the temporary profile entries.
+
+## Staged changes
+
+A change to a system or Home Manager configuration is made in a staged copy, a [candidate](system-commands.md#candidates) of `noxi system candidate`. The CLI, TUI and GUI use the same operation:
+
+1. The configuration is copied, and the edits, lock updates and overrides are made in the copy.
+2. The copy is evaluated and built. Its comparison with the running system is shown as the step **Changes**: inputs, expected work, packages, services and disk space.
+3. The files are saved, if nobody edited them since. The saved configuration is evaluated again and has to give the derivation that was built.
+4. The build is activated with `noxi system switch --store-path`, so nothing is built a second time, or with `home-manager switch`. The `noxi` that built and verified it activates it, from `NOXIOS_SETTINGS_ENGINE_DIR`, so a running system with an older `noxi` can still apply the change.
+
+When a step before the save fails or is cancelled, the configuration is as it was. The edited copy is kept, also after a restart, so that a recovery action or a corrected change continues from it. **Undo** in the recovery options, or `noxi settings resume --discard`, drops the copy. When only the activation fails, the change is saved and Settings says that the system does not run it yet.
+
+A file edited by someone else during the build is never overwritten. The next attempt takes over edits to other files. For a file that changed on both sides, Settings names it and stops.
+
+`noxi settings install PACKAGE --preview`, and `--preview` on the other commands that change packages, builds the change, prints the comparison and drops the copy. Nothing is saved or activated.
+
+This works for flakes, with Git, jj or neither, including files Git does not track, and for a `configuration.nix` with channels. Some changes are written directly, and Settings says so: with `--no-rebuild`, with quick install, when `noxi` is not available, and to a main file outside the configuration directory. Bisecting a failed batch needs a flake.
+
+`NOXIOS_SETTINGS_SUDO` names the program run in place of `sudo`.
 
 ## Planned semantic package operations
 
@@ -102,7 +121,7 @@ The durable desired state is expressed in configuration source written in Nix. S
 
 For handwritten or computed definitions in either language, Settings can inspect effective options and source locations through the evaluator. It may offer a source edit when it cannot make a safe structured edit. It must not silently use `mkForce`, rewrite arbitrary expressions, or infer persistent intent from a `systemctl` change. The [configuration workflow](configuration-workflow.md) specifies staging, source revision checks, saved-source verification, and partial failure handling.
 
-The current write-before-rebuild behavior must be replaced or explicitly mapped to the separate **Save draft** operation. **Apply** stages and builds first so a failed evaluation or build leaves the committed configuration unchanged. If activation fails after persistence, keep the new desired state visible as pending and report the actual running state.
+**Apply** stages and builds first, so a failed evaluation or build leaves the configuration unchanged. Writing before a build remains as `--no-rebuild`. If activation fails after persistence, keep the new desired state visible as pending and report the actual running state.
 
 ## Fleet operations
 

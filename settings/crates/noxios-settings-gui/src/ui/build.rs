@@ -110,6 +110,7 @@ fn overview(progress: &BuildProgress, cx: &App) -> impl IntoElement {
 				(Some(StepState::Running), _) => "Building",
 				_ => "Downloading",
 			},
+			Some(StepKind::Review) => "Saving configuration",
 			Some(StepKind::Activate) => "Activating",
 		};
 		(doing.to_string(), theme.foreground)

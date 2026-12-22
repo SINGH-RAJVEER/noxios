@@ -14,7 +14,7 @@ use std::fs;
 use std::path::PathBuf;
 
 use anyhow::{Context, Result};
-use noxios_settings_config::{Config, ConfigurationIdentity, Target};
+use noxios_settings_config::{Config, ConfigurationIdentity, Draft, Target};
 use serde::{Deserialize, Serialize};
 
 use crate::op::Op;
@@ -63,6 +63,10 @@ pub struct PersistedState {
 	/// back into the manifest.
 	#[serde(default)]
 	pub bisect: Option<crate::failure::Bisect>,
+	/// The staged copy that the last rebuild was building. It holds edits
+	/// that the configuration does not have.
+	#[serde(default)]
+	pub draft: Option<Draft>,
 	/// Packages that failed, and on which nixpkgs.
 	#[serde(default)]
 	pub history: Vec<crate::failure::FailureRecord>,
@@ -77,6 +81,7 @@ impl PersistedState {
 			&& self.in_progress.is_none()
 			&& self.held_back.is_empty()
 			&& self.bisect.is_none()
+			&& self.draft.is_none()
 		{
 			return Ok(());
 		}
@@ -98,7 +103,7 @@ impl PersistedState {
 	/// a package search.
 	pub fn ensure_idle(&self, action: &str) -> Result<()> {
 		anyhow::ensure!(
-			self.pending_queue.is_empty() && self.in_progress.is_none(),
+			self.pending_queue.is_empty() && self.in_progress.is_none() && self.draft.is_none(),
 			"finish or discard saved work before {action}"
 		);
 		ensure_no_recovery(&self.held_back, self.bisect.as_ref(), action)
@@ -114,6 +119,7 @@ impl PersistedState {
 			&& self.last_failure.is_none()
 			&& self.held_back.is_empty()
 			&& self.bisect.is_none()
+			&& self.draft.is_none()
 			&& self.last_good.is_none()
 			&& self.history.is_empty()
 	}

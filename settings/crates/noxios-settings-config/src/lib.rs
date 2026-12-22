@@ -1,3 +1,4 @@
+mod draft;
 mod settings;
 mod telemetry;
 
@@ -8,6 +9,7 @@ use anyhow::{Context, Result};
 use directories::BaseDirs;
 use serde::{Deserialize, Serialize};
 
+pub use draft::Draft;
 pub use telemetry::{
 	TELEMETRY_CONSENT_VERSION, TelemetryCategory, TelemetrySettings, TelemetryStatus,
 };
@@ -239,6 +241,10 @@ pub struct Config {
 	/// never saved.
 	#[serde(skip)]
 	pub run: RunOptions,
+	/// The staged copy that is edited and built in place of the
+	/// configuration. Kept with the saved work, never with the settings.
+	#[serde(skip)]
+	pub draft: Option<Draft>,
 	/// Desktop keyboard overrides. Missing actions use their defaults; empty lists disable them.
 	#[serde(default)]
 	pub gui_shortcuts: BTreeMap<String, Vec<String>>,
@@ -322,6 +328,7 @@ impl Default for Config {
 			config_migration: false,
 			preflight_eval: default_preflight_eval(),
 			run: RunOptions::default(),
+			draft: None,
 			gui_shortcuts: BTreeMap::new(),
 			telemetry: TelemetrySettings::default(),
 			nix_format: NixFormat::default(),
@@ -341,7 +348,7 @@ impl Default for Config {
 
 impl Config {
 	pub fn identity(&self) -> ConfigurationIdentity {
-		let root = self.config_root();
+		let root = self.live_root();
 		ConfigurationIdentity {
 			dendritic_detection: self.dendritic_detection,
 			root: root.canonicalize().unwrap_or_else(|_| {
@@ -357,8 +364,17 @@ impl Config {
 		}
 	}
 
-	/// Root of the configuration managed by noxios-settings, independent of the target.
+	/// Root of the configuration that is read and edited, independent of the
+	/// target: the staged copy while there is one.
 	pub fn config_root(&self) -> PathBuf {
+		self.draft
+			.as_ref()
+			.map_or_else(|| self.live_root(), |draft| draft.staged.clone())
+	}
+
+	/// Root of the user's configuration, whether or not it is being edited in
+	/// a staged copy.
+	pub fn live_root(&self) -> PathBuf {
 		config_dir_from_env()
 			.or_else(|| self.config_dir.clone())
 			.unwrap_or_else(default_config_dir)
@@ -505,15 +521,14 @@ impl Config {
 
 	/// Returns the user's main config file for an arbitrary target.
 	pub fn main_file_for(&self, target: Target) -> PathBuf {
-		match target {
-			Target::HomeManager => self
-				.home_manager_main_file
-				.clone()
-				.unwrap_or_else(|| self.config_root().join("home.nix")),
-			Target::NixosSystem => self
-				.nixos_main_file
-				.clone()
-				.unwrap_or_else(|| self.config_root().join("configuration.nix")),
+		let (chosen, name) = match target {
+			Target::HomeManager => (&self.home_manager_main_file, "home.nix"),
+			Target::NixosSystem => (&self.nixos_main_file, "configuration.nix"),
+		};
+		match (chosen, &self.draft) {
+			(None, _) => self.config_root().join(name),
+			(Some(path), None) => path.clone(),
+			(Some(path), Some(draft)) => draft.staged_path(path).unwrap_or_else(|| path.clone()),
 		}
 	}
 
@@ -729,6 +744,9 @@ pub struct RunOptions {
 	pub backup_extension: Option<String>,
 	/// Delete old generations and unreferenced store paths first.
 	pub collect_garbage: bool,
+	/// Build the configuration and report what it would change, without
+	/// saving or activating it.
+	pub preview: bool,
 }
 
 /// How far a check-only rebuild goes.

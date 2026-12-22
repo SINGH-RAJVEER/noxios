@@ -4726,9 +4726,13 @@ name = "noxios-settings-cli"
 version = "0.1.0"
 dependencies = [
  "noxios-settings-cmd",
+ "noxios-settings-config",
+ "noxios-settings-core",
+ "noxios-settings-engine",
  "rusqlite",
  "serde_json",
  "tempfile",
+ "tokio",
 ]
 
 [[package]]

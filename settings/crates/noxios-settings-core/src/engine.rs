@@ -826,6 +826,13 @@ pub(crate) fn git_track(path: &Path, reporter: &mut dyn Reporter) {
 	let Some(parent) = path.parent() else {
 		return;
 	};
+	// The staged copy of a repository can share its index.
+	if path
+		.ancestors()
+		.any(|dir| dir.ends_with("source") && dir.with_file_name("candidate.json").is_file())
+	{
+		return;
+	}
 	let inside = Command::new("git")
 		.arg("-C")
 		.arg(parent)

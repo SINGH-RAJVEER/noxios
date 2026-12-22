@@ -234,6 +234,9 @@ pub fn is_package_op(op: &Op) -> bool {
 pub fn applies(engine: &Engine, scope: Target, ops: &[Op]) -> bool {
 	engine.config.quick_install
 		&& !crate::rebuild::builds_vm()
+		// Edits that did not build yet are in a copy, not where a quick
+		// install writes.
+		&& engine.config.draft.is_none()
 		&& engine.manifest_for(scope).mode == PackageMode::Configuration
 		&& !ops.is_empty()
 		&& ops.iter().all(is_package_op)

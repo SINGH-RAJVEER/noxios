@@ -11,6 +11,7 @@ pub mod applications;
 pub mod config_migration;
 pub mod configurations;
 mod dendritic_ops;
+pub mod draft;
 pub mod engine;
 pub mod failure;
 pub mod file_index;

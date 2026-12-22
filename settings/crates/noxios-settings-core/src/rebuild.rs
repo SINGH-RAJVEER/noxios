@@ -34,6 +34,9 @@ pub const ASKPASS_LIBRARY_PATH_ENV: &str = "NOXIOS_SETTINGS_LD_LIBRARY_PATH";
 /// When set, build a VM runner at this output link instead of switching NixOS.
 pub const VM_BUILD_ENV: &str = "NOXIOS_SETTINGS_VM_BUILD";
 
+/// The file that evaluates a configuration that is not a flake.
+pub const CHANNEL_FILE: &str = "<nixpkgs/nixos>";
+
 /// How a rebuild reports its output.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum LogFormat {
@@ -230,7 +233,13 @@ pub fn nixos(config_dir: &Path) -> RebuildCommand {
 	if let Some(output) = std::env::var_os(VM_BUILD_ENV) {
 		return vm_build(config_dir, Path::new(&output));
 	}
-	let (program, args) = system_switch_cmd(config_dir, &system_host());
+	let (program, mut args) = system_switch_cmd(config_dir, &system_host());
+	if config_dir.is_dir()
+		&& !config_dir.join("flake.nix").exists()
+		&& let Some(at) = args.iter().position(|arg| arg == "--flake")
+	{
+		args.splice(at..at + 2, ["--file".into(), CHANNEL_FILE.into()]);
+	}
 	RebuildCommand {
 		program,
 		args,
@@ -302,6 +311,28 @@ pub async fn run_activation_for(
 		}
 	}
 	let config_dir = config.config_root();
+	if let Some(draft) = config
+		.draft
+		.as_ref()
+		.filter(|_| !builds_vm() && config.run.check.is_none())
+	{
+		if config.run.collect_garbage
+			&& !run_commands(vec![garbage_collection()], &tx, &mut cancel).await
+		{
+			return;
+		}
+		warn_low_disk(&tx).await;
+		return crate::draft::run(
+			&config,
+			draft,
+			scope,
+			activation,
+			&escalation,
+			&tx,
+			&mut cancel,
+		)
+		.await;
+	}
 	// The VM build carries the profile inside its own system instead.
 	let activation = if builds_vm() && activation == Activation::Packages {
 		Activation::Configuration
@@ -340,7 +371,7 @@ pub async fn run_activation_for(
 			let command = tokio::select! {
 				command = resolve_for(&config, scope) => match command {
 					Ok(command) => match &config.run.check {
-						Some(level) => match check_only(&command, *level) {
+						Some(level) => match check_only(&crate::draft::as_path(command), *level) {
 							Some(check) => adjusted(check.with_log(log), &config.run),
 							None => { let _ = tx.send(BuildEvent::Finished(Err("this rebuild applies no flake configuration to check".into()))).await; return; }
 						},
@@ -501,7 +532,7 @@ pub fn update_commands(config_dir: &Path, standalone_home: bool) -> Vec<RebuildC
 
 /// `nix build --profile` does not create the directory a user profile lives
 /// in; the system's already exists and belongs to root.
-fn profile_parent(scope: Target) -> anyhow::Result<()> {
+pub(crate) fn profile_parent(scope: Target) -> anyhow::Result<()> {
 	if scope == Target::HomeManager {
 		let path = profile::profile_path(scope)?;
 		if let Some(parent) = path.parent() {
@@ -704,6 +735,7 @@ async fn run_check(
 					break Check::Cancelled;
 				}
 				Some(BuildEvent::Finished(Err(error))) => break Check::Failed(error),
+				Some(BuildEvent::Preview(_) | BuildEvent::Saved) => {}
 				None => break Check::Failed("the configuration check ended without a verdict".into()),
 			}
 		}
@@ -714,28 +746,37 @@ async fn run_check(
 		if let Some(note) = local_build_note(&dry, managed) {
 			let _ = tx.send(BuildEvent::Line(note)).await;
 		}
-		if run.backup_extension.is_none() {
-			let homes = tokio::select! {
-				_ = &mut *cancel => {
-					return Check::Cancelled;
-				}
-				result = tokio::time::timeout(
-					std::time::Duration::from_secs(10), preflight::home_file_targets(&config)
-				) => result.ok().and_then(Result::ok).unwrap_or_default(),
-			};
-			for (home, targets) in homes {
-				for path in preflight::clobbered(&home, &targets) {
-					let _ = tx
-						.send(BuildEvent::Line(format!(
-							"Warning: Home Manager may need to back up {}",
-							path.display()
-						)))
-						.await;
-				}
-			}
+		if run.backup_extension.is_none() && !warn_clobbered(&config, tx, cancel).await {
+			return Check::Cancelled;
 		}
 	}
 	outcome
+}
+
+/// Warns about files that Home Manager would have to move aside. False when
+/// it was cancelled.
+pub(crate) async fn warn_clobbered(
+	config: &ConfigRef,
+	tx: &mpsc::Sender<BuildEvent>,
+	cancel: &mut oneshot::Receiver<()>,
+) -> bool {
+	let homes = tokio::select! {
+		_ = &mut *cancel => return false,
+		result = tokio::time::timeout(
+			std::time::Duration::from_secs(10), preflight::home_file_targets(config)
+		) => result.ok().and_then(Result::ok).unwrap_or_default(),
+	};
+	for (home, targets) in homes {
+		for path in preflight::clobbered(&home, &targets) {
+			let _ = tx
+				.send(BuildEvent::Line(format!(
+					"Warning: Home Manager may need to back up {}",
+					path.display()
+				)))
+				.await;
+		}
+	}
+	true
 }
 
 /// Names the managed packages a rebuild compiles on this machine, which is
@@ -799,7 +840,7 @@ async fn warn_low_disk(tx: &mpsc::Sender<BuildEvent>) {
 /// After an update's lock failed its check, lists every managed package of
 /// the switch's target that the new nixpkgs refuses or dropped, not only
 /// the first one evaluation stopped at.
-async fn report_broken_after_update(
+pub(crate) async fn report_broken_after_update(
 	config: &Config,
 	switch: &RebuildCommand,
 	tx: &mpsc::Sender<BuildEvent>,
@@ -892,7 +933,7 @@ async fn run_commands(
 					}
 				}
 				event = step_rx.recv() => match event {
-					Some(event @ (BuildEvent::Line(_) | BuildEvent::Nix(_))) => { let _ = tx.send(event).await; }
+					Some(event @ (BuildEvent::Line(_) | BuildEvent::Nix(_) | BuildEvent::Preview(_) | BuildEvent::Saved)) => { let _ = tx.send(event).await; }
 					Some(BuildEvent::Finished(Ok(()))) if stop_tx.is_some() => break true,
 					Some(BuildEvent::Finished(Ok(())) | BuildEvent::Cancelled) => {
 						let _ = tx.send(BuildEvent::Cancelled).await;

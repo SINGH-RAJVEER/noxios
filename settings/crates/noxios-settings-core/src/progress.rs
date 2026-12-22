@@ -29,15 +29,18 @@ pub enum StepKind {
 	Evaluate,
 	Download,
 	Build,
+	/// What the built configuration changes on this system.
+	Review,
 	Activate,
 }
 
 impl StepKind {
-	pub const ALL: [Self; 5] = [
+	pub const ALL: [Self; 6] = [
 		Self::Prepare,
 		Self::Evaluate,
 		Self::Download,
 		Self::Build,
+		Self::Review,
 		Self::Activate,
 	];
 
@@ -48,6 +51,7 @@ impl StepKind {
 			Self::Evaluate => "Evaluate configuration",
 			Self::Download => "Download",
 			Self::Build => "Build",
+			Self::Review => "Changes",
 			Self::Activate => "Activate",
 		}
 	}
@@ -425,6 +429,7 @@ impl BuildProgress {
 			StepKind::Evaluate,
 			StepKind::Download,
 			StepKind::Build,
+			StepKind::Review,
 		] {
 			self.end(kind, StepState::Succeeded);
 		}
@@ -453,6 +458,25 @@ impl BuildProgress {
 			self.begin_activation();
 		}
 		self.push_current(line.to_string());
+	}
+
+	/// Folds in what the built configuration changes.
+	pub fn on_preview(&mut self, lines: &[String]) {
+		if !self.is_running() {
+			return;
+		}
+		for kind in [
+			StepKind::Prepare,
+			StepKind::Evaluate,
+			StepKind::Download,
+			StepKind::Build,
+		] {
+			self.end(kind, StepState::Succeeded);
+		}
+		self.begin(StepKind::Review);
+		for line in lines {
+			self.push(StepKind::Review, line.clone());
+		}
 	}
 
 	/// Folds in one line of nix's structured log.
@@ -773,12 +797,13 @@ mod tests {
 			"activation output belongs to activation"
 		);
 		progress.finish(Outcome::Succeeded);
-		assert!(
-			progress
-				.steps
-				.iter()
-				.all(|step| step.state == StepState::Succeeded)
-		);
+		// Only a build of a staged copy reports what it changes.
+		assert!(progress.steps.iter().all(|step| step.state
+			== if step.kind == StepKind::Review {
+				StepState::Skipped
+			} else {
+				StepState::Succeeded
+			}));
 	}
 
 	#[test]

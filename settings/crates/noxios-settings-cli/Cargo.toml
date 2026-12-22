@@ -15,6 +15,10 @@ path = "src/main.rs"
 noxios-settings-cmd = { path = "../noxios-settings-cmd" }
 
 [dev-dependencies]
+noxios-settings-config = { path = "../noxios-settings-config" }
+noxios-settings-core = { path = "../noxios-settings-core" }
+noxios-settings-engine = { path = "../noxios-settings-engine" }
 rusqlite = { version = "0.40.2", features = ["bundled"] }
 serde_json = { workspace = true }
 tempfile = { workspace = true }
+tokio = { workspace = true }

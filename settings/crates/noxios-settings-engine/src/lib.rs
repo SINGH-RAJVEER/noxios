@@ -9,6 +9,7 @@ pub mod inline;
 pub mod manifest;
 pub mod nix_cli;
 pub mod nix_log;
+pub mod noxi_log;
 pub mod options;
 pub mod overrides;
 pub mod package_status;

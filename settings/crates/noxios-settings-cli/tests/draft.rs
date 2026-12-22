@@ -1,0 +1,486 @@
+//! Changing a configuration with the real `noxi` behind Settings: a change
+//! is built in a staged copy, reported, and saved only once it is built.
+//! The systems are small, and `sudo` and the activation are stand-ins, so
+//! nothing outside a temporary directory is touched.
+//!
+//! `NOXI_TEST_ENGINE_DIR` names the directory with `noxi` and `nix`; the
+//! default is the debug build of this checkout.
+
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use noxios_settings_config::Target;
+use noxios_settings_core::failure::Remedy;
+use noxios_settings_core::progress::{StepKind, StepState};
+use noxios_settings_core::{BuildEnded, Engine, Enqueued, Op, Session};
+
+const LIBRARY: &str = include_str!("../../../../crates/noxi-cli/tests/machine/lib.nix");
+
+/// The packages of a system: a module in miniature. Without `hello`, a
+/// package that does not build is needed.
+const SYSTEM: &str = "module: let lib = import ./lib.nix; pkgs = { hello = lib.package \"hello-1.0\" { }; jq = lib.package \"jq-1.8\" { }; }; names = (import module { inherit pkgs; }).environment.systemPackages; in lib.system { packages = names ++ (if builtins.elem pkgs.hello names then [ ] else [ (lib.broken \"crash-2.0\") ]); }\n";
+
+const CONFIGURATION: &str =
+	"{ pkgs, ... }:\n{\n\tenvironment.systemPackages = with pkgs; [\n\t\thello\n\t\tjq\n\t];\n}\n";
+
+struct Machine {
+	dir: tempfile::TempDir,
+	engine: PathBuf,
+}
+
+struct Run {
+	code: Option<i32>,
+	text: String,
+}
+
+fn checkout() -> PathBuf {
+	Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..")
+}
+
+fn from_env(name: &str, default: &str) -> PathBuf {
+	let path = std::env::var_os(name).map_or_else(|| checkout().join(default), PathBuf::from);
+	fs::canonicalize(&path)
+		.unwrap_or_else(|error| panic!("{}: {error}; set {name}", path.display()))
+}
+
+impl Machine {
+	/// A machine with the library and `configuration.nix`.
+	fn new() -> Self {
+		let machine = Machine {
+			dir: tempfile::tempdir().unwrap(),
+			engine: from_env("NOXI_TEST_ENGINE_DIR", "target/debug"),
+		};
+		for dir in ["home", "conf", "profiles", "tmp", "bin"] {
+			fs::create_dir_all(machine.path(dir)).unwrap();
+		}
+		let busybox = from_env("NOXI_TEST_BUSYBOX", "target/test-busybox");
+		machine.write(
+			"etc/nixos/lib.nix",
+			&LIBRARY
+				.replace("@busybox@", busybox.to_str().unwrap())
+				.replace("@system@", &format!("{}-linux", std::env::consts::ARCH)),
+		);
+		machine.write("etc/nixos/system.nix", SYSTEM);
+		machine.write("etc/nixos/configuration.nix", CONFIGURATION);
+		let copied = machine
+			.isolated(machine.engine.join("noxi"))
+			.env("NIX_CONFIG", "extra-experimental-features = nix-command")
+			.args(["copy", "--no-check-sigs", "--to"])
+			.arg(machine.store())
+			.arg(&busybox)
+			.output()
+			.unwrap();
+		assert!(
+			copied.status.success(),
+			"{}",
+			String::from_utf8_lossy(&copied.stderr)
+		);
+		// Runs noxi as root would, with an activation that is only noted down.
+		machine.program(
+			"sudo",
+			&format!(
+				"echo \"$*\" >> '{}'\nshift\nexec '{}' \"$@\"",
+				machine.path("sudo.log").display(),
+				machine.engine.join("noxi").display()
+			),
+		);
+		// Moves the running system as `switch-to-configuration` does.
+		machine.program(
+			"activate",
+			&format!(
+				"echo \"$1\" >> '{log}'\ncd '{root}'\ncase \"$1\" in switch|test) ln -sfn \"$(readlink \"profiles/$(readlink profiles/system)\")\" current-system ;; esac",
+				log = machine.path("activation.log").display(),
+				root = machine.dir.path().display(),
+			),
+		);
+		machine
+	}
+
+	/// The same as a flake in a Git repository.
+	fn flake() -> Self {
+		let machine = Self::new();
+		machine.write(
+			"etc/nixos/flake.nix",
+			"{ outputs = { self }: { nixosConfigurations.host.config.system.build.toplevel = import ./system.nix ./configuration.nix; }; }\n",
+		);
+		machine.git(&["init", "--quiet"]);
+		machine.git(&["add", "--all"]);
+		machine.git(&["commit", "--quiet", "--message", "first"]);
+		machine
+	}
+
+	fn path(&self, name: &str) -> PathBuf {
+		self.dir.path().join(name)
+	}
+
+	fn store(&self) -> String {
+		format!("local?root={}", self.path("store").display())
+	}
+
+	fn write(&self, name: &str, text: &str) {
+		let path = self.path(name);
+		fs::create_dir_all(path.parent().unwrap()).unwrap();
+		fs::write(path, text).unwrap();
+	}
+
+	fn read(&self, name: &str) -> String {
+		fs::read_to_string(self.path(name)).unwrap_or_default()
+	}
+
+	fn program(&self, name: &str, body: &str) {
+		let path = self.path("bin").join(name);
+		fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+		fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+	}
+
+	fn git(&self, args: &[&str]) -> String {
+		let output = self
+			.isolated("git")
+			.current_dir(self.path("etc/nixos"))
+			.args(["-c", "user.name=Test", "-c", "user.email=test@localhost"])
+			.args(args)
+			.output()
+			.unwrap();
+		assert!(output.status.success(), "{args:?}: {output:?}");
+		String::from_utf8(output.stdout).unwrap()
+	}
+
+	/// A program that reads and writes only this machine.
+	fn isolated(&self, program: impl AsRef<std::ffi::OsStr>) -> Command {
+		let mut command = Command::new(program);
+		command
+			.current_dir(self.path("tmp"))
+			.env_clear()
+			.env("PATH", std::env::var_os("PATH").unwrap_or_default())
+			.env("HOME", self.path("home"))
+			.env("USER", "test")
+			.env("TMPDIR", self.path("tmp"))
+			.env("XDG_CACHE_HOME", self.path("cache"))
+			.env("XDG_CONFIG_HOME", self.path("config"))
+			.env("XDG_STATE_HOME", self.path("state"))
+			.env("GIT_CONFIG_GLOBAL", "/dev/null")
+			.env("GIT_CONFIG_NOSYSTEM", "1")
+			.env("NIX_CONF_DIR", self.path("conf"))
+			.env("NIX_USER_CONF_FILES", "")
+			.env(
+				"NIX_PATH",
+				format!(
+					"nixpkgs={}:nixos-config={}",
+					self.path("nixpkgs").display(),
+					self.path("etc/nixos/configuration.nix").display()
+				),
+			)
+			.env(
+				"NIX_CONFIG",
+				format!(
+					"store = {}\nextra-experimental-features = nix-command flakes\nsubstituters =\nflake-registry =\nwarn-dirty = false\nbuild-users-group =\nsandbox = true\nsandbox-fallback = false\nsandbox-paths =\n",
+					self.store()
+				),
+			)
+			.env("NOXI_SYSTEM_PROFILE", self.path("profiles/system"))
+			.env("NOXI_CURRENT_SYSTEM", self.path("current-system"))
+			.env("NOXI_SNAPSHOT_DIR", self.path("snapshots"))
+			.env("NOXI_ACTIVATION_PROGRAM", self.path("bin/activate"))
+			.env("NOXIOS_SETTINGS_CONFIG_DIR", self.path("etc/nixos"))
+			.env("NOXIOS_SETTINGS_ENGINE_DIR", &self.engine)
+			.env("NOXIOS_SETTINGS_HOST", "host")
+			.env("NOXIOS_SETTINGS_SUDO", self.path("bin/sudo"));
+		command
+	}
+
+	fn settings(&self, args: &[&str]) -> Run {
+		let output = self
+			.isolated(env!("CARGO_BIN_EXE_noxios-settings"))
+			.args(args)
+			.output()
+			.unwrap();
+		Run {
+			code: output.status.code(),
+			text: format!(
+				"{}{}",
+				String::from_utf8_lossy(&output.stdout),
+				String::from_utf8_lossy(&output.stderr)
+			),
+		}
+	}
+
+	/// The candidates that are left.
+	fn candidates(&self) -> usize {
+		fs::read_dir(self.path("state/noxi/candidates"))
+			.into_iter()
+			.flatten()
+			.filter(|entry| {
+				entry
+					.as_ref()
+					.unwrap()
+					.path()
+					.join("candidate.json")
+					.exists()
+			})
+			.count()
+	}
+}
+
+impl Run {
+	#[track_caller]
+	fn code(self, code: i32) -> Self {
+		assert_eq!(self.code, Some(code), "{}", self.text);
+		self
+	}
+
+	#[track_caller]
+	fn says(self, text: &str) -> Self {
+		assert!(
+			self.text.contains(text),
+			"missing {text:?} in\n{}",
+			self.text
+		);
+		self
+	}
+}
+
+#[test]
+fn a_change_is_saved_only_once_it_is_built() {
+	let machine = Machine::flake();
+
+	// Without hello the system does not build: nothing changes, the edited
+	// copy stays for another attempt, and it can be dropped.
+	machine
+		.settings(&["-t", "nixos", "remove", "hello", "--yes"])
+		.code(3)
+		.says("crash-2.0")
+		.says("The change was not applied: ")
+		.says("Your configuration was not changed.");
+	assert_eq!(machine.read("etc/nixos/configuration.nix"), CONFIGURATION);
+	assert_eq!(machine.git(&["status", "--porcelain"]), "");
+	assert_eq!(machine.read("activation.log"), "");
+	assert_eq!(machine.candidates(), 1);
+	machine
+		.settings(&["-t", "nixos", "apply", "--yes"])
+		.code(3)
+		.says("Continuing with the edited copy")
+		.says("crash-2.0");
+	machine
+		.settings(&["-t", "nixos", "resume", "--discard"])
+		.code(0)
+		.says("Dropped the edited copy");
+	assert_eq!(machine.candidates(), 0);
+
+	// A preview reports and changes nothing.
+	machine
+		.settings(&["-t", "nixos", "remove", "jq", "--preview"])
+		.code(0)
+		.says("What this changes:")
+		.says("Work: ")
+		.says("nothing was saved or activated");
+	assert_eq!(machine.read("etc/nixos/configuration.nix"), CONFIGURATION);
+	assert_eq!(machine.candidates(), 0);
+
+	let run = machine
+		.settings(&["-t", "nixos", "remove", "jq", "--yes"])
+		.code(0)
+		.says("What this changes:")
+		.says("Saved ")
+		.says("Done.");
+	let saved = machine.read("etc/nixos/configuration.nix");
+	assert!(!saved.contains("jq") && saved.contains("hello"), "{saved}");
+	assert_eq!(
+		machine.git(&["status", "--porcelain"]),
+		" M configuration.nix\n"
+	);
+	assert_eq!(machine.read("activation.log"), "switch\n", "{}", run.text);
+	// What was built is activated, by the noxi that verified it.
+	let sudo = machine.read("sudo.log");
+	assert!(
+		sudo.starts_with(&format!(
+			"{} system switch --flake path:",
+			machine.engine.join("noxi").display()
+		)) && sudo.contains("--store-path /nix/store/"),
+		"{sudo}"
+	);
+	assert_eq!(machine.candidates(), 0);
+	assert_eq!(
+		fs::read_link(machine.path("profiles/system")).unwrap(),
+		Path::new("system-1-link")
+	);
+}
+
+#[test]
+fn a_configuration_that_is_not_a_flake_is_changed_the_same_way() {
+	let machine = Machine::new();
+	let system = machine.path("etc/nixos/system.nix");
+	machine.write(
+		"nixpkgs/nixos/default.nix",
+		&format!(
+			"{{ config.system.build.toplevel = import {} <nixos-config>; }}",
+			system.display()
+		),
+	);
+	machine
+		.settings(&["-t", "nixos", "remove", "hello", "--yes"])
+		.code(3)
+		.says("Your configuration was not changed.");
+	assert_eq!(machine.read("etc/nixos/configuration.nix"), CONFIGURATION);
+	machine
+		.settings(&["-t", "nixos", "resume", "--discard"])
+		.code(0);
+	machine
+		.settings(&["-t", "nixos", "remove", "jq", "--yes"])
+		.code(0);
+	assert!(!machine.read("etc/nixos/configuration.nix").contains("jq"));
+	assert_eq!(machine.read("activation.log"), "switch\n");
+}
+
+#[test]
+fn an_update_that_breaks_the_system_leaves_the_lock_file() {
+	let machine = Machine::new();
+	machine.write("dep/flake.nix", "{ outputs = _: { broken = false; }; }\n");
+	machine.write(
+		"etc/nixos/flake.nix",
+		&format!(
+			"{{ inputs.dep.url = \"path:{}\"; outputs = {{ self, dep }}: {{ nixosConfigurations.host.config.system.build.toplevel = if dep.broken then throw \"dep is broken\" else import ./system.nix ./configuration.nix; }}; }}\n",
+			machine.path("dep").display()
+		),
+	);
+	machine.settings(&["-t", "nixos", "apply", "--yes"]).code(0);
+	let lock = machine.read("etc/nixos/flake.lock");
+	assert!(lock.contains("dep"), "{lock}");
+	machine.write("dep/flake.nix", "{ outputs = _: { broken = true; }; }\n");
+	machine
+		.settings(&["update", "--yes"])
+		.code(3)
+		.says("dep is broken")
+		.says("Nothing was switched.");
+	assert_eq!(machine.read("etc/nixos/flake.lock"), lock);
+	machine.settings(&["resume", "--discard"]).code(0);
+	machine.write(
+		"dep/flake.nix",
+		"{ outputs = _: { broken = false; new = 1; }; }\n",
+	);
+	machine.settings(&["update", "--yes"]).code(0);
+	assert_ne!(machine.read("etc/nixos/flake.lock"), lock);
+	assert_eq!(machine.read("activation.log"), "switch\nswitch\n");
+}
+
+/// Runs a test again in a process of its own, with the machine's
+/// environment.
+fn inside(machine: &Machine, name: &str) {
+	const CHILD: &str = "NOXIOS_SETTINGS_DRAFT_TEST";
+	let output = machine
+		.isolated(std::env::current_exe().unwrap())
+		.args(["--exact", name, "--nocapture"])
+		.env(CHILD, machine.dir.path())
+		.output()
+		.unwrap();
+	let text = format!(
+		"{}{}",
+		String::from_utf8_lossy(&output.stdout),
+		String::from_utf8_lossy(&output.stderr)
+	);
+	assert!(
+		output.status.success() && text.contains("1 passed"),
+		"{text}"
+	);
+}
+
+/// Waits until the running rebuild ends.
+async fn finish(
+	session: &mut Session,
+	events: &mut tokio::sync::mpsc::UnboundedReceiver<noxios_settings_engine::BuildEvent>,
+) -> BuildEnded {
+	loop {
+		let event = events.recv().await.expect("a verdict");
+		if let Some(ended) = session.on_build_event(event) {
+			return ended;
+		}
+	}
+}
+
+/// What the TUI and the GUI drive.
+#[test]
+fn a_session_keeps_failed_edits_in_the_copy_until_they_are_undone() {
+	let Some(root) = std::env::var_os("NOXIOS_SETTINGS_DRAFT_TEST").map(PathBuf::from) else {
+		let machine = Machine::flake();
+		inside(
+			&machine,
+			"a_session_keeps_failed_edits_in_the_copy_until_they_are_undone",
+		);
+		return;
+	};
+	let live = root.join("etc/nixos/configuration.nix");
+	let read = || fs::read_to_string(&live).unwrap();
+	let remove = |name: &str| Op::Uninstall {
+		name: name.into(),
+		scope: Target::NixosSystem,
+	};
+	tokio::runtime::Builder::new_current_thread()
+		.enable_all()
+		.build()
+		.unwrap()
+		.block_on(async {
+			let (mut session, mut events) = Session::new(Engine::load().unwrap());
+			assert!(matches!(
+				session.enqueue(remove("hello")),
+				Enqueued::Started(_)
+			));
+			let ended = finish(&mut session, &mut events).await;
+			assert!(matches!(ended, BuildEnded::Failed { .. }), "{ended:?}");
+			assert_eq!(read(), CONFIGURATION);
+			assert_eq!(session.progress.failed_step(), Some(StepKind::Build));
+			let failure = session.last_failure.clone().unwrap().failure;
+			assert_eq!(failure.kind.culprit(), Some("crash-2.0"));
+
+			// The copy survives a restart, and undoing drops it.
+			let (mut session, mut events) = Session::new(Engine::load().unwrap());
+			session.restore();
+			assert!(!session.engine.is_tracked("hello", Target::NixosSystem));
+			let undo = Remedy::Undo {
+				scope: Target::NixosSystem,
+			};
+			assert!(session.remedies().contains(&undo));
+			session.apply_remedy(undo).unwrap();
+			assert!(session.engine.config.draft.is_none());
+			assert!(session.engine.is_tracked("hello", Target::NixosSystem));
+
+			// Someone else edits the same file before the build ends: neither
+			// edit is lost, and nothing is overwritten.
+			assert!(matches!(
+				session.enqueue(remove("jq")),
+				Enqueued::Started(_)
+			));
+			let edited = format!("# edited\n{CONFIGURATION}");
+			fs::write(&live, &edited).unwrap();
+			let ended = finish(&mut session, &mut events).await;
+			let BuildEnded::Failed { error, .. } = ended else {
+				panic!("{ended:?}");
+			};
+			assert!(error.contains("configuration.nix"), "{error}");
+			assert_eq!(read(), edited);
+			session
+				.apply_remedy(Remedy::Undo {
+					scope: Target::NixosSystem,
+				})
+				.unwrap();
+			assert_eq!(read(), edited);
+
+			assert!(matches!(
+				session.enqueue(remove("jq")),
+				Enqueued::Started(_)
+			));
+			let ended = finish(&mut session, &mut events).await;
+			assert!(
+				matches!(ended, BuildEnded::Succeeded { .. }),
+				"{ended:?}: {:#?}",
+				session.log
+			);
+			assert!(read().starts_with("# edited\n") && !read().contains("jq"));
+			assert!(session.engine.config.draft.is_none());
+			let review = session.progress.step(StepKind::Review).unwrap();
+			assert_eq!(review.state, StepState::Succeeded);
+			assert!(review.lines.iter().any(|line| line.starts_with("Work: ")));
+			let activate = session.progress.step(StepKind::Activate).unwrap();
+			assert_eq!(activate.state, StepState::Succeeded);
+		});
+}

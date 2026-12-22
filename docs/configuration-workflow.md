@@ -27,6 +27,8 @@ The interface has distinct operations:
 - **Discard draft** removes only application-owned pending edits after checking that no one else changed them.
 - **Rollback** selects a prior system generation and, if requested, restores its recorded configuration revision. Rolling back only the running generation must not silently rewrite the source files.
 
+Settings and `noxi system candidate` implement staging, building, the digest check, the journaled save and the evaluation of the saved source: see [candidates](system-commands.md#candidates) and [how Settings uses them](settings.md#staged-changes). Editing NixOS options as typed changes, a file diff in the preview, and restoring source with a generation are not part of that.
+
 An apply operation follows this sequence:
 
 1. Read and record the source tree, lock file, application-owned module, running generation, and boot default. Acquire an operation lock for the target machine.

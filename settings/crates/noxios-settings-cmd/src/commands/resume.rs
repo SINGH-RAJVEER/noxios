@@ -54,7 +54,13 @@ pub async fn run(args: &ResumeArgs, global: &GlobalArgs) -> Result<ExitCode> {
 	if args.discard {
 		// Packages a package search or a held-back rebuild left out go back
 		// first; forgetting the record would leave them out for good.
-		if saved.bisect.is_some() || !saved.held_back.is_empty() {
+		// Packages left out of an edited copy go with the copy.
+		if let Some(draft) = &saved.draft {
+			if noxios_settings_core::draft::exists(draft) {
+				noxios_settings_core::draft::discard(draft)?;
+			}
+			eprintln!("Dropped the edited copy; the configuration is as it was.");
+		} else if saved.bisect.is_some() || !saved.held_back.is_empty() {
 			let mut engine = global.engine()?;
 			saved.ensure_context(&engine.config).map_err(|error| {
 				error.context(
@@ -94,8 +100,9 @@ pub async fn run(args: &ResumeArgs, global: &GlobalArgs) -> Result<ExitCode> {
 		eprintln!("The previous run reported: {error}");
 	}
 
-	// An interrupted rebuild had its files written before it started, so the
-	// configuration is already correct and only the rebuild has to run again.
+	// An interrupted rebuild had its edits written before it started, to the
+	// configuration or to its staged copy, so only the rebuild has to run
+	// again.
 	// The queue is still worth reporting afterwards, so a skipped rebuild
 	// falls through rather than returning.
 	if let Some(in_progress) = &saved.in_progress {
@@ -105,7 +112,7 @@ pub async fn run(args: &ResumeArgs, global: &GlobalArgs) -> Result<ExitCode> {
 			in_progress.label
 		);
 		if args.apply.dry_run || args.apply.no_rebuild {
-			eprintln!("  the configuration is already written; skipping the rebuild.");
+			eprintln!("  the changes are already written; skipping the rebuild.");
 		} else {
 			let engine = global.engine()?;
 			let code = run_activation(
@@ -242,6 +249,12 @@ async fn recover(
 			noxios_settings_engine::build::BuildEvent::Nix(log) => {
 				for line in log.plain_lines() {
 					eprintln!("{line}");
+				}
+			}
+			noxios_settings_engine::build::BuildEvent::Preview(lines) => {
+				eprintln!("What this changes:");
+				for line in lines {
+					eprintln!("  {line}");
 				}
 			}
 			_ => {}

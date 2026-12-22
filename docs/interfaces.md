@@ -24,6 +24,8 @@ The UI must expose all operations offered by its shared operation module and all
 
 Before a privileged change, display the exact file diff, selected inputs, build target, expected generation, and requested activation mode. Stage and build the candidate, then recheck the source revision before saving owned files and activating. Reevaluate the saved source and reject activation if it differs from the built candidate. Show evaluation failures, build failures, source conflicts, and activation failures as distinct outcomes. Retain a way to inspect the full Nix diagnostic and build log.
 
+The Settings CLI, TUI and GUI do this through one operation, [staged changes](settings.md#staged-changes). They report the changes to inputs, packages, services and disk space between the build and the activation. They do not yet show the file diff before the build.
+
 The TUI and GUI should provide generation comparison and rollback controls, but neither may imply that rolling back the system also restores mutable user data. Accessibility, keyboard navigation, and text alternatives are required interface acceptance criteria before a graphical release.
 
 ## Scoped application operations

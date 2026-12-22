@@ -16,6 +16,12 @@ pub enum BuildEvent {
 	Line(String),
 	/// A line of nix's structured log; see [`crate::nix_log`].
 	Nix(NixLog),
+	/// What the built configuration changes on this system, as text. Nothing
+	/// is saved or activated yet.
+	Preview(Vec<String>),
+	/// The configuration was built from its staged copy, and the copy has
+	/// replaced it.
+	Saved,
 	Finished(Result<(), String>),
 	Cancelled,
 }
@@ -29,6 +35,10 @@ pub fn engine_program(name: &str) -> String {
 			|bin| bin.join(name).display().to_string(),
 		)
 }
+
+/// Names a program to run in place of `sudo`, with the same arguments, such
+/// as one that asks for the password its own way.
+pub const SUDO_ENV: &str = "NOXIOS_SETTINGS_SUDO";
 
 pub fn system_host() -> String {
 	std::env::var("NOXIOS_SETTINGS_HOST").unwrap_or_else(|_| NIXOS_HOST.into())
@@ -89,8 +99,9 @@ pub fn home_manager_switch_cmd(config_dir: &Path) -> (String, Vec<String>) {
 pub async fn flake_has_home_configuration(config_dir: &Path) -> bool {
 	let user = home_configuration_name();
 	let nix = engine_program("nix");
+	// As a path, so that files Git does not know yet are seen.
 	let expr = format!(
-		"let f = builtins.getFlake \"{}\"; in f ? homeConfigurations && f.homeConfigurations ? \"{}\"",
+		"let f = builtins.getFlake \"path:{}\"; in f ? homeConfigurations && f.homeConfigurations ? \"{}\"",
 		config_dir.display(),
 		user,
 	);
@@ -137,7 +148,10 @@ pub async fn rebuild(
 	mut cancel: oneshot::Receiver<()>,
 ) -> Result<()> {
 	let resolved = if command_name == "sudo" {
-		find_in_nix_profiles(command_name).unwrap_or_else(|| PathBuf::from(command_name))
+		std::env::var_os(SUDO_ENV)
+			.map(PathBuf::from)
+			.or_else(|| find_in_nix_profiles(command_name))
+			.unwrap_or_else(|| PathBuf::from(command_name))
 	} else {
 		PathBuf::from(command_name)
 	};

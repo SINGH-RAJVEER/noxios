@@ -14,13 +14,14 @@ use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-use noxios_settings_config::Target;
+use noxios_settings_config::{Draft, Target};
 use noxios_settings_engine::build::BuildEvent;
 use noxios_settings_engine::nix_log::NixLog;
 use noxios_settings_engine::scan::ScanTarget;
 use tokio::runtime::Handle;
 use tokio::sync::{mpsc, oneshot};
 
+use crate::draft::{self, Staging};
 use crate::engine::Engine;
 use crate::failure::{self, FailedRebuild, HeldBack, Remedy};
 use crate::op::Op;
@@ -152,6 +153,8 @@ pub struct Session {
 	escalation: Escalation,
 	runtime: Option<Handle>,
 	persistent: bool,
+	/// Edit and build in a staged copy of the configuration.
+	staging: bool,
 	recovery_blocked: bool,
 }
 
@@ -234,6 +237,7 @@ impl Session {
 			escalation: Escalation::default(),
 			runtime: Handle::try_current().ok(),
 			persistent: true,
+			staging: true,
 			recovery_blocked: false,
 		};
 		(session, build_rx)
@@ -261,11 +265,79 @@ impl Session {
 	}
 
 	/// Keeps the session from reading or writing `state.json`, so tests
-	/// never touch the real file.
+	/// never touch the real file. Edits then go straight to the
+	/// configuration: a staged copy could not be found again.
 	#[must_use]
 	pub const fn without_persistence(mut self) -> Self {
 		self.persistent = false;
+		self.staging = false;
 		self
+	}
+
+	/// Moves edits to a staged copy of the configuration, unless they go to
+	/// one already. The copy replaces the configuration once it is built.
+	pub(crate) fn begin_draft(&mut self) -> Result<(), String> {
+		if !self.staging || self.engine.config.draft.is_some() || rebuild::builds_vm() {
+			return Ok(());
+		}
+		let failed = |error| format!("Could not copy the configuration to edit it: {error:#}");
+		match draft::stage(&self.engine.config).map_err(failed)? {
+			Staging::Draft(draft) => {
+				self.use_draft(Some(draft)).map_err(failed)?;
+				self.log.push(draft::STAGED_NOTE.into());
+			}
+			Staging::Direct(reason) => self.log.push(reason),
+		}
+		Ok(())
+	}
+
+	/// Reads the configuration again, from `draft` if there is one.
+	fn use_draft(&mut self, draft: Option<Draft>) -> anyhow::Result<()> {
+		let config = noxios_settings_config::Config {
+			draft,
+			..self.engine.config.clone()
+		};
+		self.engine = Engine::with_config(config)?;
+		Ok(())
+	}
+
+	/// Goes back to the user's configuration after the copy replaced it. What
+	/// the batch wrote is then in the original files.
+	fn leave_draft(&mut self) {
+		let Some(draft) = self.engine.config.draft.take() else {
+			return;
+		};
+		let journal = crate::vcs::journal_len(&self.engine.config);
+		if let Err(error) = draft::adopt_journal(&self.engine.config, &draft) {
+			self.push_log(format!(
+				"Warning: the changes are saved, but the VCS journal was not: {error:#}"
+			));
+		}
+		if let Err(error) = self.use_draft(None) {
+			self.push_log(format!("Could not read the saved configuration: {error:#}"));
+		}
+		if let Some(batch) = &mut self.batch {
+			batch.leave(&draft);
+			batch.journal = journal;
+			batch.written_journal = crate::vcs::journal_len(&self.engine.config);
+		}
+		self.persist();
+	}
+
+	/// Drops the staged copy and every edit in it. The user's configuration
+	/// was never changed, so nothing else has to be undone.
+	pub(crate) fn drop_draft(&mut self) -> anyhow::Result<()> {
+		if let Some(draft) = self.engine.config.draft.take() {
+			if let Err(error) = draft::discard(&draft) {
+				self.push_log(format!(
+					"Warning: the staged copy was not removed: {error:#}"
+				));
+			}
+			self.use_draft(None)?;
+			// Left out only in the copy.
+			self.held_back.clear();
+		}
+		Ok(())
 	}
 
 	/// True while a rebuild is running.
@@ -409,6 +481,7 @@ impl Session {
 				if self.is_building() {
 					return Err("Wait for the running rebuild to end first.".into());
 				}
+				self.begin_draft()?;
 				// Without the context the held-back record could not be
 				// saved, and the package would vanish from the manifest.
 				if !self.context_available() {
@@ -530,6 +603,18 @@ impl Session {
 			};
 
 			let batch = self.take_scope(scope);
+			if !quick::applies(&self.engine, scope, &batch)
+				&& let Err(error) = self.begin_draft()
+			{
+				// Nothing was written, so the work keeps waiting.
+				for op in batch.into_iter().rev() {
+					self.queue.push_front(op);
+				}
+				self.log.push(error.clone());
+				self.last_error = Some(error);
+				self.persist();
+				return None;
+			}
 			if quick::applies(&self.engine, scope, &batch) {
 				match self.start_quick(scope, batch) {
 					Some(label) => return Some(label),
@@ -550,7 +635,13 @@ impl Session {
 				let required = self.engine.activation_for(std::slice::from_ref(&op));
 				let mut reporter = LogReporter::new();
 				let result = self.engine.apply(&op, &mut reporter);
-				self.log.extend(reporter.into_lines());
+				let draft = self.engine.config.draft.clone();
+				self.log
+					.extend(reporter.into_lines().into_iter().map(|line| {
+						draft
+							.as_ref()
+							.map_or_else(|| line.clone(), |draft| draft.live_text(&line))
+					}));
 				match result {
 					Ok(()) => {
 						applied = applied.saturating_add(1);
@@ -750,7 +841,19 @@ impl Session {
 			self.context_available(),
 			"the configuration changed since it was opened; reopen it before migrating"
 		);
-		crate::config_migration::apply(&self.engine.config, plan)?;
+		self.begin_draft().map_err(anyhow::Error::msg)?;
+		let mut plan = plan.clone();
+		if let Some(draft) = &self.engine.config.draft {
+			for change in &mut plan.changes {
+				change.path = draft.staged_path(&change.path).ok_or_else(|| {
+					anyhow::anyhow!("{} is not in the edited copy", change.path.display())
+				})?;
+			}
+		}
+		if let Err(error) = crate::config_migration::apply(&self.engine.config, &plan) {
+			self.drop_draft()?;
+			return Err(error);
+		}
 		self.engine.reload()?;
 		let label = format!("Migrate configuration [{}]", scope.tag());
 		self.start_rebuild(scope, label.clone());
@@ -783,6 +886,13 @@ impl Session {
 		if !self.context_available() {
 			self.last_error =
 				Some("Activation refused because the configuration identity changed.".into());
+			return;
+		}
+		// A check saves nothing, so it can read whatever is there.
+		if self.next_run.check.is_none()
+			&& let Err(error) = self.begin_draft()
+		{
+			self.last_error = Some(error);
 			return;
 		}
 		let (cancel_tx, cancel_rx) = oneshot::channel();
@@ -900,6 +1010,18 @@ impl Session {
 				}
 				None
 			}
+			BuildEvent::Preview(lines) => {
+				self.progress.on_preview(&lines);
+				self.push_log("What this changes:".into());
+				for line in lines {
+					self.push_log(format!("  {line}"));
+				}
+				None
+			}
+			BuildEvent::Saved => {
+				self.leave_draft();
+				None
+			}
 			BuildEvent::Finished(result) => {
 				if self.checking {
 					return Some(self.finish_check(result));
@@ -955,6 +1077,9 @@ impl Session {
 					}
 					Err(error) => {
 						self.last_error = Some(format!("{label}: {error}"));
+						if self.engine.config.draft.is_some() {
+							self.push_log(draft::KEPT_NOTE.into());
+						}
 						// An update writes no batch, so one left by an earlier
 						// failure is not what broke it.
 						let batch = match (&self.batch, failed) {
@@ -1096,6 +1221,12 @@ impl Session {
 		}
 		if saved.context.as_ref() == Some(&identity) {
 			self.last_failure = saved.last_failure;
+			if let Some(draft) = saved.draft.filter(draft::exists)
+				&& let Err(error) = self.use_draft(Some(draft))
+			{
+				self.log
+					.push(format!("Could not read the edited copy: {error:#}"));
+			}
 			self.held_back = saved.held_back;
 			self.last_good = saved.last_good;
 			self.history = saved.history;
@@ -1209,6 +1340,7 @@ impl Session {
 			held_back: self.held_back.clone(),
 			last_good: self.last_good.clone(),
 			bisect: self.bisect.clone(),
+			draft: self.engine.config.draft.clone(),
 			history: self.history.clone(),
 			// Quick-install state is written on its own by whichever front-end
 			// changes it; keep what is on disk.
@@ -1228,7 +1360,7 @@ impl Session {
 	/// The directory the rebuild evaluates, for display.
 	#[must_use]
 	pub fn config_dir(&self) -> PathBuf {
-		self.engine.config.home_manager_dir()
+		self.engine.config.live_root()
 	}
 
 	/// Marks a rebuild as running without spawning one, so front-end tests

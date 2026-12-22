@@ -1,8 +1,8 @@
 //! Shared execution path for every command that changes the user's config.
 //!
-//! Writing happens before the rebuild, deliberately: if the rebuild is
-//! interrupted the files already reflect the intent, so recovering is just
-//! `noxios-settings apply`.
+//! Edits go to a staged copy of the configuration. The copy is built, and
+//! replaces the user's files only when that succeeds; it is kept when it does
+//! not, so recovering is just `noxios-settings apply`.
 
 use std::io::{IsTerminal, Write};
 use std::process::ExitCode;
@@ -10,6 +10,7 @@ use std::process::ExitCode;
 use anyhow::{Result, bail};
 use clap::Args;
 use noxios_settings_config::Target;
+use noxios_settings_core::draft;
 use noxios_settings_core::quick::{self, QuickOutcome, QuickState};
 use noxios_settings_core::rebuild::LogFormat;
 use noxios_settings_core::telemetry::{self, Telemetry};
@@ -44,6 +45,11 @@ pub struct ApplyOpts {
 	/// Do not ask before changing the configuration.
 	#[arg(long, short = 'y')]
 	pub yes: bool,
+
+	/// Build the change in a copy and show what it would do. Nothing is
+	/// saved or activated.
+	#[arg(long, conflicts_with_all = ["dry_run", "no_rebuild"])]
+	pub preview: bool,
 }
 
 /// What a command decided to do, ready to be confirmed and executed.
@@ -88,6 +94,7 @@ pub async fn execute_with(
 	let quick_install = activation.is_none()
 		&& !opts.rebuild
 		&& !opts.no_rebuild
+		&& !opts.preview
 		&& quick::applies(engine, plan.scope, &plan.ops);
 	let activation = activation.unwrap_or_else(|| engine.activation_for(&plan.ops));
 	let action = match activation {
@@ -107,7 +114,7 @@ pub async fn execute_with(
 		return Ok(ExitCode::SUCCESS);
 	}
 
-	if !confirm_action(opts, plan.scope, &action)? {
+	if !opts.preview && !confirm_action(opts, plan.scope, &action)? {
 		eprintln!("Cancelled.");
 		return Ok(ExitCode::SUCCESS);
 	}
@@ -116,15 +123,14 @@ pub async fn execute_with(
 	if let Some(saved) = PersistedState::load() {
 		saved.ensure_context(&engine.config)?;
 	}
-	for op in &plan.ops {
-		engine.apply(op, &mut reporter)?;
-	}
-	if plan.ops.is_empty() {
-		// `noxios-settings apply` rewrites the managed file even with nothing queued,
-		// so a hand-edited or deleted file is restored before the rebuild.
-		engine.reload()?;
-		let managed = engine.write_manifest(plan.scope)?;
-		reporter.info(format!("Wrote {}.", managed.path().display()));
+	// Edits go to a copy, which replaces the configuration once it is built.
+	// Without a rebuild there is nothing to wait for.
+	let new = !quick_install && !opts.no_rebuild && stage(engine, &mut reporter)?;
+	if let Err(error) = write(engine, &plan, &mut reporter) {
+		if new && let Some(draft) = &engine.config.draft {
+			draft::discard(draft)?;
+		}
+		return Err(error);
 	}
 
 	if quick_install {
@@ -146,7 +152,144 @@ pub async fn execute_with(
 		[only] => only.clone(),
 		rest => format!("{} change(s)", rest.len()),
 	};
+	if opts.preview {
+		return preview(engine, plan.scope, activation, !new).await;
+	}
 	run_activation(engine, plan.scope, &label, activation, telemetry).await
+}
+
+/// Points `engine` at a staged copy of the configuration. True when the copy
+/// was just made, false when one was left by a failed rebuild or when the
+/// configuration has to be edited in place.
+fn stage(engine: &mut Engine, reporter: &mut dyn Reporter) -> Result<bool> {
+	let (config, note) = draft::ensure(engine.config.clone())?;
+	let new = note.as_deref() == Some(draft::STAGED_NOTE);
+	if let Some(note) = note {
+		reporter.info(note);
+	}
+	if config.draft.is_some() {
+		*engine = Engine::with_config(config)?;
+	}
+	Ok(new)
+}
+
+/// Writes what `plan` changes.
+fn write(engine: &mut Engine, plan: &Plan, reporter: &mut dyn Reporter) -> Result<()> {
+	for op in &plan.ops {
+		engine.apply(op, reporter)?;
+	}
+	if plan.ops.is_empty() {
+		// `noxios-settings apply` rewrites the managed file even with nothing queued,
+		// so a hand-edited or deleted file is restored before the rebuild.
+		engine.reload()?;
+		let managed = engine.write_manifest(plan.scope)?;
+		reporter.info(format!("Wrote {}.", managed.path().display()));
+	}
+	Ok(())
+}
+
+/// Builds the copy and reports what it would change. A copy that was only
+/// made for this is removed again.
+async fn preview(
+	engine: &Engine,
+	scope: Target,
+	activation: Activation,
+	keep: bool,
+) -> Result<ExitCode> {
+	let Some(draft) = &engine.config.draft else {
+		bail!("this configuration cannot be built in a copy, so there is no preview");
+	};
+	let mut config = engine.config.clone();
+	config.run.preview = true;
+	let mut errors = Vec::new();
+	let outcome = watch(config, scope, activation, &mut errors, || Ok(())).await;
+	if !keep {
+		draft::discard(draft)?;
+	}
+	Ok(match outcome? {
+		Outcome::Succeeded => {
+			eprintln!("Preview only: nothing was saved or activated.");
+			ExitCode::SUCCESS
+		}
+		Outcome::Cancelled => ExitCode::from(EXIT_FAILURE),
+		Outcome::Failed(error) => {
+			eprintln!("The configuration does not build: {error}");
+			ExitCode::from(EXIT_REBUILD_FAILED)
+		}
+	})
+}
+
+/// Runs a rebuild, printing what it does, and calls `saved` once the copy
+/// has replaced the configuration.
+async fn watch(
+	config: noxios_settings_config::Config,
+	scope: Target,
+	activation: Activation,
+	errors: &mut Vec<String>,
+	mut saved: impl FnMut() -> Result<()>,
+) -> Result<Outcome> {
+	let (build_tx, mut build_rx) = mpsc::channel::<BuildEvent>(64);
+	let (cancel_tx, cancel_rx) = oneshot::channel();
+	let task = tokio::spawn(rebuild::run_activation_for(
+		config,
+		scope,
+		activation,
+		Escalation::Terminal,
+		LogFormat::Plain,
+		build_tx,
+		cancel_rx,
+	));
+	let mut cancel = Some(cancel_tx);
+	let mut result = Ok(());
+	let outcome = loop {
+		tokio::select! {
+			event = build_rx.recv() => {
+				match event {
+					Some(BuildEvent::Line(line)) => {
+						let clean = noxios_settings_engine::nix_log::strip_ansi(&line);
+						if clean.trim_start().starts_with("error:") {
+							if errors.len() == 64 { errors.remove(0); }
+							errors.push(clean);
+						} else if let Some(error) = errors.last_mut()
+							&& error.len() < 16_384
+						{
+							error.push('\n');
+							error.push_str(&clean);
+						}
+						eprintln!("{line}");
+					}
+					Some(BuildEvent::Nix(log)) => {
+						if let noxios_settings_engine::nix_log::NixLog::Message { level: 0, text } = &log {
+							if errors.len() == 64 { errors.remove(0); }
+							errors.push(text.clone());
+						}
+						for line in log.plain_lines() {
+							eprintln!("{line}");
+						}
+					}
+					Some(BuildEvent::Preview(lines)) => {
+						eprintln!("What this changes:");
+						for line in lines {
+							eprintln!("  {line}");
+						}
+					}
+					Some(BuildEvent::Saved) => result = saved(),
+					Some(BuildEvent::Finished(Ok(()))) => break Outcome::Succeeded,
+					Some(BuildEvent::Finished(Err(error))) => break Outcome::Failed(error),
+					Some(BuildEvent::Cancelled) => break Outcome::Cancelled,
+					None => break Outcome::Failed("activation ended without a verdict".into()),
+				}
+			}
+			_ = tokio::signal::ctrl_c(), if cancel.is_some() => {
+				eprintln!("Cancelling; waiting for nix to stop.");
+				if let Some(tx) = cancel.take() {
+					let _ = tx.send(());
+				}
+			}
+		}
+	};
+	let _ = task.await;
+	result.map(|()| outcome)
 }
 
 /// Changes the user's profile to match `ops`, already written, and records
@@ -245,12 +388,13 @@ pub(crate) fn confirm_for(yes: bool, what: &str, prompt: &str) -> Result<bool> {
 	Ok(matches!(answer.trim(), "y" | "Y" | "yes" | "Yes"))
 }
 
-/// Runs the rebuild, recording it as in progress first.
+/// Builds the configuration in its staged copy, saves the copy, and
+/// activates the result, recording the run as in progress first.
 ///
-/// The configuration is already written by the time this is called, so a
-/// process that dies here leaves files that are correct and a system that has
-/// not been switched. Recording it is what lets `noxios-settings resume` — or the TUI —
-/// pick that up instead of leaving it to be noticed by accident.
+/// A process that dies here leaves the copy, or files that are saved and a
+/// system that has not been switched. Recording it is what lets
+/// `noxios-settings resume`, or the TUI, pick that up instead of leaving it to
+/// be noticed by accident.
 pub(crate) async fn run_activation(
 	engine: &Engine,
 	scope: Target,
@@ -258,83 +402,47 @@ pub(crate) async fn run_activation(
 	activation: Activation,
 	telemetry: &Telemetry,
 ) -> Result<ExitCode> {
-	let attempt = telemetry.begin_activation(scope, activation);
-	let syncs = quick::syncs(scope, activation);
-	let cleanup = QuickState::load().cleanup_for(&syncs);
 	if let Some(saved) = PersistedState::load() {
 		saved.ensure_context(&engine.config)?;
 	}
-	mark_in_progress(&engine.config, scope, label, activation);
-	let (build_tx, mut build_rx) = mpsc::channel::<BuildEvent>(64);
-	let (cancel_tx, cancel_rx) = oneshot::channel();
-	let task = tokio::spawn(rebuild::run_activation_for(
-		engine.config.clone(),
-		scope,
-		activation,
-		Escalation::Terminal,
-		LogFormat::Plain,
-		build_tx,
-		cancel_rx,
-	));
-
-	let mut cancel = Some(cancel_tx);
-	let mut outcome = Outcome::Succeeded;
-	let mut terminal_outcome = None;
+	let (config, note) = draft::ensure(engine.config.clone())?;
+	if let Some(note) = note {
+		eprintln!("  {note}");
+	}
+	let attempt = telemetry.begin_activation(scope, activation);
+	let syncs = quick::syncs(scope, activation);
+	let cleanup = QuickState::load().cleanup_for(&syncs);
+	mark_in_progress(&config, scope, label, activation);
 	let mut errors = Vec::<String>::new();
-	loop {
-		tokio::select! {
-			event = build_rx.recv() => {
-				match event {
-					Some(BuildEvent::Line(line)) => {
-						let clean = noxios_settings_engine::nix_log::strip_ansi(&line);
-						if clean.trim_start().starts_with("error:") {
-							if errors.len() == 64 { errors.remove(0); }
-							errors.push(clean);
-						} else if let Some(error) = errors.last_mut()
-							&& error.len() < 16_384
-						{
-							error.push('\n');
-							error.push_str(&clean);
-						}
-						eprintln!("{line}");
-					}
-					Some(BuildEvent::Nix(log)) => {
-						for line in log.plain_lines() {
-							eprintln!("{line}");
-						}
-					}
-					Some(BuildEvent::Finished(Ok(()))) => {
-						terminal_outcome = Some(telemetry::Outcome::Succeeded);
-						break;
-					}
-					Some(BuildEvent::Finished(Err(error))) => {
-						terminal_outcome = Some(telemetry::Outcome::Failed);
-						outcome = Outcome::Failed(error);
-						break;
-					}
-					Some(BuildEvent::Cancelled) => {
-						terminal_outcome = Some(telemetry::Outcome::Cancelled);
-						outcome = Outcome::Cancelled;
-						break;
-					}
-					None => {
-						outcome = Outcome::Failed("activation ended without a verdict".into());
-						break;
-					}
-				}
-			}
-			_ = tokio::signal::ctrl_c(), if cancel.is_some() => {
-				eprintln!("Cancelling; waiting for nix to stop.");
-				if let Some(tx) = cancel.take() {
-					let _ = tx.send(());
-				}
-			}
+	let mut kept = config.draft.clone();
+	let staged = config.clone();
+	let outcome = watch(config, scope, activation, &mut errors, || {
+		if let Some(draft) = kept.take() {
+			eprintln!("Saved the configuration in {}.", draft.live.display());
+			draft::adopt_journal(&staged, &draft)?;
+			let mut state = PersistedState::load().unwrap_or_default();
+			state.draft = None;
+			state.save()?;
 		}
+		Ok(())
+	})
+	.await?;
+	if let Some(attempt) = attempt {
+		attempt.finish(match &outcome {
+			Outcome::Succeeded => telemetry::Outcome::Succeeded,
+			Outcome::Cancelled => telemetry::Outcome::Cancelled,
+			Outcome::Failed(_) => telemetry::Outcome::Failed,
+		});
 	}
-	let _ = task.await;
-	if let (Some(attempt), Some(outcome)) = (attempt, terminal_outcome) {
-		attempt.finish(outcome);
-	}
+	// Whether the edits are in the configuration or still in the copy.
+	let state_note = if kept.is_some() {
+		format!(
+			"Your configuration was not changed. The edited copy is kept; `{} resume --discard` drops it.",
+			crate::program()
+		)
+	} else {
+		"Your configuration is saved.".to_string()
+	};
 	let retry = format!(
 		"{} --target {} {}",
 		selection_flags(&engine.config),
@@ -359,7 +467,7 @@ pub(crate) async fn run_activation(
 		Outcome::Cancelled => {
 			finish_in_progress(None);
 			eprintln!(
-				"Cancelled. Your manifests are already written — run `{} {retry}` to finish.",
+				"Cancelled. {state_note} Run `{}{retry}` to finish.",
 				crate::program()
 			);
 		}
@@ -380,9 +488,15 @@ pub(crate) async fn run_activation(
 					crate::program()
 				);
 			}
-			eprintln!("Activation failed: {error}");
+			// Edits still in the copy were never saved, so nothing was
+			// activated: the copy failed to build or to be saved.
+			if kept.is_some() {
+				eprintln!("The change was not applied: {error}");
+			} else {
+				eprintln!("Activation failed: {error}");
+			}
 			eprintln!(
-				"Your manifests are written; fix the error and run `{} {retry}`.",
+				"{state_note} Fix the error and run `{}{retry}`.",
 				crate::program()
 			);
 		}
@@ -430,6 +544,7 @@ fn mark_in_progress(
 ) {
 	let mut state = PersistedState::load().unwrap_or_default();
 	state.context = Some(config.identity());
+	state.draft.clone_from(&config.draft);
 	state.in_progress = Some(InProgress {
 		scope,
 		label: label.to_string(),

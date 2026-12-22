@@ -1002,6 +1002,40 @@ pub(crate) fn journal_len(config: &Config) -> usize {
 		.map_or(0, |journal| journal.entries.len())
 }
 
+/// Reads and removes the journal of `root`.
+pub(crate) fn take_journal(root: &Path) -> Result<Vec<JournalEntry>> {
+	let vcs = Vcs::for_root(root)?;
+	let _lock = vcs.lock()?;
+	if !vcs.journal_path.exists() {
+		return Ok(Vec::new());
+	}
+	let entries = vcs.read_journal()?.entries;
+	fs::remove_file(&vcs.journal_path)?;
+	Ok(entries)
+}
+
+/// Adds `entries` to the journal of the user's configuration, with their
+/// files renamed by `path`.
+pub(crate) fn append_journal(
+	config: &Config,
+	mut entries: Vec<JournalEntry>,
+	path: impl Fn(&Path) -> PathBuf,
+) -> Result<()> {
+	if entries.is_empty() {
+		return Ok(());
+	}
+	for entry in &mut entries {
+		for file in &mut entry.changed_files {
+			*file = resolved_path(&path(file))?;
+		}
+	}
+	let vcs = Vcs::for_root(config.live_root())?;
+	let _lock = vcs.lock()?;
+	let mut journal = vcs.read_journal()?;
+	journal.entries.append(&mut entries);
+	vcs.write_journal(&journal)
+}
+
 /// Drops the journal entries recorded after `len`, after their files were
 /// put back, so the next commit message does not describe undone work.
 pub(crate) fn truncate_journal(config: &Config, len: usize) -> Result<()> {

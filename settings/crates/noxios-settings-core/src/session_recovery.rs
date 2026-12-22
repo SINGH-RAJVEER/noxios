@@ -33,6 +33,16 @@ pub(super) struct BatchRecord {
 }
 
 impl BatchRecord {
+	/// Renames the files of `draft` to the ones it replaced.
+	pub fn leave(&mut self, draft: &noxios_settings_config::Draft) {
+		for files in [&mut self.files, &mut self.written] {
+			*files = std::mem::take(files)
+				.into_iter()
+				.map(|(path, bytes)| (draft.live_path(&path), bytes))
+				.collect();
+		}
+	}
+
 	fn can_undo(&self, config: &noxios_settings_config::Config) -> bool {
 		!self.files.is_empty()
 			&& crate::vcs::journal_len(config) == self.written_journal
@@ -49,10 +59,11 @@ impl Session {
 	pub(super) fn remedy_context(&self, scope: Target) -> RemedyContext {
 		let current = read_locked_nixpkgs(&self.engine.config.config_root());
 		RemedyContext {
-			can_undo: self
-				.batch
-				.as_ref()
-				.is_some_and(|batch| batch.scope == scope && batch.can_undo(&self.engine.config)),
+			// Dropping the staged copy undoes whatever is in it.
+			can_undo: self.engine.config.draft.is_some()
+				|| self.batch.as_ref().is_some_and(|batch| {
+					batch.scope == scope && batch.can_undo(&self.engine.config)
+				}),
 			last_good: self
 				.last_good
 				.clone()
@@ -202,6 +213,7 @@ impl Session {
 		locked: noxios_settings_engine::preflight::LockedNixpkgs,
 	) -> Result<Enqueued, String> {
 		self.ready_to_rebuild()?;
+		self.begin_draft()?;
 		let rev = locked.rev.get(..7).unwrap_or(&locked.rev).to_string();
 		let name = package.clone();
 		self.edit_overrides(scope, move |overrides, manifest| {
@@ -221,6 +233,7 @@ impl Session {
 		package: String,
 	) -> Result<Enqueued, String> {
 		self.ready_to_rebuild()?;
+		self.begin_draft()?;
 		let name = package.clone();
 		self.edit_overrides(scope, move |overrides, _| {
 			overrides.priorities.insert(name);
@@ -237,6 +250,11 @@ impl Session {
 	pub(super) fn undo(&mut self, scope: Target) -> Result<Enqueued, String> {
 		if self.is_building() {
 			return Err("Wait for the running rebuild to end first.".into());
+		}
+		if self.engine.config.draft.is_some() {
+			self.drop_draft()
+				.map_err(|error| format!("Reading the configuration failed: {error:#}"))?;
+			return Ok(self.undone(scope));
 		}
 		let Some(batch) = self
 			.batch
@@ -275,6 +293,11 @@ impl Session {
 			Ok(engine) => self.engine = engine,
 			Err(error) => return Err(format!("Files restored, but reloading failed: {error:#}")),
 		}
+		Ok(self.undone(scope))
+	}
+
+	/// Forgets the failure whose changes are gone, and goes on with the queue.
+	fn undone(&mut self, scope: Target) -> Enqueued {
 		self.batch = None;
 		self.last_failure = None;
 		self.last_error = None;
@@ -285,7 +308,7 @@ impl Session {
 			scope.label()
 		));
 		self.persist();
-		Ok(next.map_or(Enqueued::NotWritten, Enqueued::Started))
+		next.map_or(Enqueued::NotWritten, Enqueued::Started)
 	}
 
 	/// Starts searching `packages` for the one that breaks `scope`'s
@@ -296,6 +319,7 @@ impl Session {
 		packages: Vec<String>,
 	) -> Result<Enqueued, String> {
 		self.ready_to_rebuild()?;
+		self.begin_draft()?;
 		let build = self.last_failure.as_ref().is_none_or(|failed| {
 			matches!(
 				failed.failure.kind,
