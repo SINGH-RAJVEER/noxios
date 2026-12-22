@@ -10,6 +10,8 @@ use bstr::ByteSlice;
 use nix_compat::nixcpp::settings::Settings;
 use serde_json::{Value, json};
 
+pub(super) mod supervisor;
+
 use super::{Parsed, flakes};
 use crate::{
 	cli::Failure,

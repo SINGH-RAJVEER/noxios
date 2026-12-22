@@ -8,6 +8,10 @@ Changes that have not reached a version yet go under an `Unreleased` heading for
 
 - Interpolating a path into a path literal no longer copies it into the store, and `unsafeGetAttrPos`, `__curPos` and source positions count columns in bytes, both as CppNix does (2026-12-23).
 
+## noxi-commands - Unreleased
+
+- `noxi env up` and `noxi env task` run the processes and tasks of a devenv project in the foreground, with dependency order, readiness probes, restarts and ordered shutdown (2026-12-23).
+
 ## Repository - Unreleased
 - Every crate, including the noxios Settings workspace, is licensed GPL-3.0-or-later and carries the GPLv3 text in its `LICENSE`. The LGPL `COPYING` files, `NOTICE`, `THIRD_PARTY.md` and the cargo-about configuration are gone; copied CppNix, Nix and devenv files are distributed under GPL-3.0-or-later, and provenance stays in each crate's `PROVENANCE.md`. Published versions keep their existing license metadata (2026-12-22).
 - Removed `noxi-serde`, the serde bridge imported from `snix-serde`. No crate in the workspace used it. Published versions up to 0.0.4 stay on crates.io and receive no further releases (2026-12-22).

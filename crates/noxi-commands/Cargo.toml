@@ -67,6 +67,7 @@ regex.workspace = true
 rnix.workspace = true
 rowan.workspace = true # pinned by rnix
 url.workspace = true
+data-encoding.workspace = true
 libc.workspace = true
 rustc-hash.workspace = true
 smol_str.workspace = true

@@ -28,7 +28,29 @@ noxi develop --command hello
 - Discovery walks up to the closest project directory. `devenv.nix` wins when both project files are in that directory. An explicit reference such as `noxi develop .#default` selects a standard flake and uses its `flake.lock`.
 - The loader supports `devenv.local.nix`, ordinary Nix module imports, YAML module imports, input URLs, follows, source-only inputs, nested overrides, and overlays. YAML imports select Nix modules only. The default sources are the upstream devenv modules and `cachix/devenv-nixpkgs/rolling`, pinned by `devenv.lock`.
 
-The shell integration covers packages, environment variables, scripts, and `enterShell`. The devenv CLI's profile selection, startup tasks, process supervision, and CLI-managed integrations are outside this implementation. Module evaluation reads the live checkout and can access the environment in the same way as impure Nix evaluation. The lock freezes dependency resolution. [Upstream devenv bootstrap](https://github.com/cachix/devenv/blob/50b339bab7c7cfefd7786c2ee9f31b2afd6d486c/devenv-nix-backend/bootstrap/bootstrapLib.nix)
+The shell integration covers packages, environment variables, scripts, and `enterShell`, and [tasks and processes](#tasks-and-processes) can be run in the foreground. The devenv CLI's profile selection, detached process supervision, and CLI-managed integrations are outside this implementation. Module evaluation reads the live checkout and can access the environment in the same way as impure Nix evaluation. The lock freezes dependency resolution. [Upstream devenv bootstrap](https://github.com/cachix/devenv/blob/50b339bab7c7cfefd7786c2ee9f31b2afd6d486c/devenv-nix-backend/bootstrap/bootstrapLib.nix)
+
+## Tasks and processes
+
+`noxi env up [PROCESS...]` runs the `processes` of a standalone project, and `noxi env task NAME...` runs its `tasks`. Both enter the development shell and run the task graph that devenv's Nix modules generate, so the options are declared as for devenv:
+
+```nix
+{ pkgs, ... }:
+{
+	tasks."db:init".exec = "mkdir -p \"$DEVENV_STATE/db\"";
+	processes.server = {
+		exec = "${pkgs.python3}/bin/python3 -m http.server 8000";
+		after = [ "db:init" ];
+		ready.http.get.port = 8000;
+	};
+}
+```
+
+`env up` starts every process with `start.enable`, or the named ones, together with everything they depend on and the `devenv:enterShell` tasks. Output lines are prefixed with the task name. The session stays in the foreground until every process has exited, a task or process fails for good, or it is interrupted. Interrupting stops dependents before their dependencies, sends each process group its shutdown signal, and kills it after the grace period; a second interrupt skips the wait. The exit status is 0 on success, 1 on a failure, and 130 when interrupted.
+
+Supported options: `exec`, `env`, `cwd`, `after`, `before`, `wantedBy` and the `@started`, `@ready`, `@succeeded` and `@completed` suffixes; a task's `status`, `input` and `exports`; a process's `start.enable`, `ready.exec`, `ready.http.get` (plain HTTP), the probe timings and thresholds, `restart`, and `shutdown`. A process without a probe counts as ready once it has started.
+
+`ready.notify`, socket activation (`listen`), Linux capabilities and HTTPS probes are refused before anything starts. File watching, the watchdog and `execIfModified` are ignored with a warning, so an affected task runs every time. There is no detached mode, `down`, `status`, log files, port allocation, or protection against starting the same project twice. This is noxi's own runner, not devenv's runtime.
 
 ## Further design
 

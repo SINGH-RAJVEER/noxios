@@ -1661,6 +1661,7 @@ version = "0.0.5"
 dependencies = [
  "bstr",
  "bytes",
+ "data-encoding",
  "libc",
  "lzma-rust2",
  "mimalloc",

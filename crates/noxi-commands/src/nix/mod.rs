@@ -637,7 +637,7 @@ pub fn main(mut settings: Settings, mut args: Vec<String>) -> Result<ExitCode, F
 		match args.as_slice() {
 			_ if args.is_empty() || args == ["--help"] || args == ["-h"] => {
 				println!(
-					"Usage: noxi <command>\n\nProject commands: flake, develop, print-dev-env, env\nPackage commands: build, eval, run, shell, search, package, profile, store, why\nInspection commands: store why-alive, store reclaim, build-replay, build-diff, fod check, offline check, build-load, builders\nFlake commands: inputs ambient, inputs compare, inputs duplicates, inputs releases, outputs show, outputs check\nCode commands: lint, names, fix --with, lsp\nSystem commands: system, install, snapshot, settings, explain"
+					"Usage: noxi <command>\n\nProject commands: flake, develop, print-dev-env, env (up, task)\nPackage commands: build, eval, run, shell, search, package, profile, store, why\nInspection commands: store why-alive, store reclaim, build-replay, build-diff, fod check, offline check, build-load, builders\nFlake commands: inputs ambient, inputs compare, inputs duplicates, inputs releases, outputs show, outputs check\nCode commands: lint, names, fix --with, lsp\nSystem commands: system, install, snapshot, settings, explain"
 				);
 				return Ok(ExitCode::SUCCESS);
 			}
@@ -662,6 +662,27 @@ pub fn main(mut settings: Settings, mut args: Vec<String>) -> Result<ExitCode, F
 				{
 					args.splice(..2, ["develop".into()]);
 				}
+				"up" | "task" => {
+					if devenv::discover(&std::env::current_dir()?).is_none() {
+						return Err(Failure::Error("could not find devenv.nix".into()));
+					}
+					// The graph runs inside the development shell, which names it.
+					let executable = std::env::current_exe()?;
+					let executable = executable
+						.to_str()
+						.ok_or_else(|| Failure::Error("noxi's path is not UTF-8".into()))?;
+					let inner = [
+						"develop",
+						"--command",
+						executable,
+						"env",
+						"__supervise",
+						action.as_str(),
+					]
+					.map(str::to_owned);
+					args.splice(..2, inner);
+				}
+				"__supervise" => return devenv::supervisor::run(rest),
 				_ => {}
 			},
 			[group, action, rest @ ..]
