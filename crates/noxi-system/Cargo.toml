@@ -9,6 +9,7 @@ repository = "https://github.com/SINGH-RAJVEER/nix-rs"
 
 [dependencies]
 nix-compat = { package = "noxi-compat", path = "../noxi/nix-compat", version = "0.0.5" }
+noxi-build = { path = "../noxi-build", version = "0.0.4" }
 noxi-commands = { path = "../noxi-commands", version = "0.0.5" }
 noxi-eval = { path = "../noxi/eval", version = "0.0.5", default-features = false, features = ["impure"] }
 noxi-flake = { path = "../noxi-flake", version = "0.0.4" }
@@ -16,6 +17,7 @@ noxi-flakeref = { path = "../noxi-flakeref", version = "0.0.3" }
 noxi-glue = { path = "../noxi-glue", version = "0.0.4" }
 noxi-events = { path = "../noxi-events", version = "0.0.1" }
 noxi-store = { path = "../noxi-store", version = "0.0.5" }
+bstr.workspace = true
 serde_json.workspace = true
 libc.workspace = true
 serde = { workspace = true, features = ["derive"] }

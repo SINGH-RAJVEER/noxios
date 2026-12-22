@@ -27,6 +27,7 @@ mod search;
 mod shebang;
 mod store_extra;
 mod table;
+pub mod target;
 mod transfer;
 mod upgrade;
 mod why;

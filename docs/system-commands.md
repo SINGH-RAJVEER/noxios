@@ -5,8 +5,9 @@
 The implementation is `crates/noxi-system/src/rebuild.rs`, and the `noxi` binary dispatches to it.
 
 ```
-noxi system build|test|boot|switch|dry-activate [--flake PATH[#HOST] | --file PATH [--attr ATTR]] [--update [INPUT...]] [--profile-name NAME | --profile PATH] [--install-bootloader] [--no-snapshot] [--json] [--out-link PATH]
-noxi system rollback [--to GENERATION] [--profile-name NAME | --profile PATH] [--no-snapshot] [--json]
+noxi system build|test|boot|switch|dry-activate [--flake PATH[#HOST] | --file PATH [--attr ATTR]] [--update [INPUT...]] [--profile-name NAME | --profile PATH] [--install-bootloader] [--no-snapshot] [--json] [--events] [--print-build-logs] [--out-link PATH] [--store-path PATH | --expect-derivation DRV]
+noxi system preview [--flake PATH[#HOST] | --file PATH [--attr ATTR]] [--no-build] [--baseline-lock PATH] [--trace-inputs] [--json] [--events] [--print-build-logs] [--store-path PATH | --expect-derivation DRV]
+noxi system rollback [--to GENERATION] [--profile-name NAME | --profile PATH] [--no-snapshot] [--json] [--events]
 ```
 
 ## Mapping to nixos-rebuild
@@ -23,7 +24,7 @@ The behavior follows `nixos-rebuild-ng` 26.11. Its `services.py`, `nix.py` and `
 | `switch`, `boot` | `nix-env -p PROFILE --set TOPLEVEL`, then `TOPLEVEL/bin/switch-to-configuration ACTION` | The same steps, in-process, under the profile lock |
 | `test`, `dry-activate` | `switch-to-configuration ACTION` only | The same |
 | Bootloader | `NIXOS_INSTALL_BOOTLOADER` is `1` with `--install-bootloader`, else `0` | The same |
-| Activation output | Sent to standard error | The same |
+| Activation output | Sent to standard error | The same, read line by line on the way so that the step and the units are known |
 | Rollback | `nixos-rebuild switch --rollback` runs `nix-env --rollback`, then `switch-to-configuration switch` | `noxi system rollback`, plus `--to N` |
 
 These are the exact differences:
@@ -33,7 +34,7 @@ These are the exact differences:
 - noxi does not elevate privileges. An unprivileged `test`, `boot`, `switch`, or `rollback` is refused before it reads the profile (see below). nixos-rebuild offers `--sudo` for this.
 - noxi does not use the classic fallbacks `system.nix` in the current directory, `<nixos-system>`, or `/etc/nixos/system.nix`. Without `--flake` or `--file`, the only fallback is `<nixpkgs/nixos>`. `--attr` requires `--file`.
 - `rollback` is a separate subcommand, and it always activates with `switch`. nixos-rebuild also has `test --rollback` and `boot --rollback`.
-- Unsupported nixos-rebuild options: `--upgrade`, `--upgrade-all`, `--target-host`, `--build-host`, `--specialisation`, `--store-path`, `build-vm`, `build-image`, `repl`, `edit`, `list-generations`, and pass-through Nix flags.
+- Unsupported nixos-rebuild options: `--upgrade`, `--upgrade-all`, `--target-host`, `--build-host`, `--specialisation`, `build-vm`, `build-image`, `repl`, `edit`, `list-generations`, and pass-through Nix flags.
 - A switch whose closure is already the newest generation reuses that generation instead of creating a new one, as `nix-env --set` does.
 
 ## Flags
@@ -49,6 +50,10 @@ These are the exact differences:
 | `--install-bootloader` | Run the activation program with `NIXOS_INSTALL_BOOTLOADER=1`. |
 | `--no-snapshot` | Write no journal record, and say so. |
 | `--json` | Print one JSON object on standard output instead of the text report. |
+| `--events` | Write one JSON object per line to standard error instead of status lines. See [Events](#events). |
+| `--print-build-logs`, `-L` | Show the builds' own output, each line prefixed with its build. |
+| `--store-path PATH` | Use this system, which is already built and in the store, instead of evaluating and building one. |
+| `--expect-derivation DRV` | Fail in the evaluate phase with `E0002` unless the configuration evaluates to this derivation. |
 | `--out-link PATH` | `build` only. The result link; `./result` by default. |
 | `--to GENERATION` | `rollback` only. The generation to select; by default, the newest one older than the current. |
 
@@ -61,7 +66,17 @@ Status lines go to standard error in the cargo style: a verb right-aligned to 12
      Updated /etc/nixos/flake.lock: 1 input changed, 0 unchanged
              changed  nixpkgs  ...
   Evaluating nixosConfigurations."host".config.system.build.toplevel of /etc/nixos
+   Evaluated nixos-system-host-25.11 in 2.81s
+     Planned 4 derivations to build, 12 paths to download (3.1 MiB, 11.8 MiB unpacked)
+             unit-web.service: its text changed
+               always built locally (allowSubstitutes is off)
+               leads to 2 more builds: system-units, nixos-system-host-25.11
+    Building unit-web.service
+   Completed unit-web.service in 40ms [1/4]
+ Substituted 12 paths from cache.nixos.org (3.1 MiB in 1.20s)
        Built /nix/store/...-nixos-system-host-25.11
+    Compared 1 package added, 0 removed, 2 changed, 1 rebuilt; disk +1.2 MiB
+             restart: web.service
    Preparing switch: profile /nix/var/nix/profiles/system at generation 118 -> generation 119, running /nix/store/...
   Activating running /nix/store/.../bin/switch-to-configuration switch
     Verified running system changed, boot default changed
@@ -73,7 +88,13 @@ Status lines go to standard error in the cargo style: a verb right-aligned to 12
 | `Resolved` | The action, the source kind, the reference and attribute, the lock path with its sha256 (or "not present yet"), and the source revision |
 | `Updated` | Only with `--update`. The lock path and the change counts, followed by the change report aligned under it |
 | `Evaluating` | The attribute and source being evaluated |
+| `Evaluated` | The system's derivation and how long evaluation took |
+| `Planned` | The expected builds, source fetches and downloads, then [why each build is needed](#why-a-build-is-expected), at most eight causes |
+| `Building`, `Completed`, `Failed` | Each build, with the step it failed in |
+| `Fetching` | A source that a derivation or the evaluator downloads |
+| `Substituted` | How much came from which caches |
 | `Built` | The realized toplevel path |
+| `Compared` | What the built system changes, compared with the running one. See [Preview](#preview). |
 | `Preparing` | The profile, its current generation, the proposed generation (for `switch` and `boot`) and the running system |
 | `Skipped` | `build` only, in place of preparing and activating: no activation occurred |
 | `Activating` | The activation program and action that are running |
@@ -82,7 +103,7 @@ Status lines go to standard error in the cargo style: a verb right-aligned to 12
 
 On a terminal the verbs are bold green, and red for `Failed` and `Stopped`. Color follows [the palette in docs/logging.md](logging.md#terminal-palette), and is off when standard error is not a terminal, when `NO_COLOR` is set, or when `TERM` is `dumb`. `CLICOLOR_FORCE` turns it on. `COLUMNS` overrides the detected width.
 
-The compatibility implementation's own output, such as "this derivation will be built", and the activation program's output appear between these lines. There are no percentages and no spinners. Notes such as `note: --no-snapshot ...` and warnings such as `warning: cannot write the snapshot journal ...` are separate lines.
+The activation program's output appears between these lines. On a terminal, one live line at the bottom shows the running builds and their steps; it is not written when standard error is redirected. There are no percentages. Notes such as `note: --no-snapshot ...` and warnings such as `warning: cannot write the snapshot journal ...` are separate lines.
 
 The final report goes to standard output. It lists:
 
@@ -128,6 +149,19 @@ error[A0003]: "/nix/store/.../bin/switch-to-configuration switch" exit status: 4
 
 The title is the cause. The first note names the phase. The second note is the state sentence, written after the profile and running-system links are read again. If `switch-to-configuration` exits non-zero after `switch` or `boot` moved the profile, it says that the profile now points at the new generation, and whether the running-system link changed. Activation may have applied some of its changes, and the title says so. The help names `noxi system rollback`.
 
+A failed build names the derivation, the step it was in, the end of its log, and what needs it:
+
+```text
+error[B0001]: build of `crash-2.0` failed in buildPhase after 20ms
+ |
+ = note: compiling crash-2.0
+ = note: crash-2.0.c:3: error: expected ';'
+ = note: required by `system-path` -> `nixos-system-test-1.0`
+ = help: see the full log with `noxi log /nix/store/...-crash-2.0.drv`
+```
+
+The JSON report repeats these facts in `outcome`: `code`, `step`, `units`, `required_by`, `log`, `detail` (the evaluator's report, with `--events`) and `failures`, one object per failed activity with its log tail.
+
 `noxi explain CODE` prints what a code means and what to do about it. The `--json` outcome message and the snapshot record keep the cause and the state sentence joined by `; `.
 
 | Code | Phase | Typical cause |
@@ -135,13 +169,145 @@ The title is the cause. The first note names the phase. The second note is the s
 | `R0001` | `resolve` | A missing flake directory or `flake.nix`, a missing file, or `--update` with a non-local flake |
 | `A0005` | `resolve` | For rollback, a missing or already current generation, or a profile with only one generation |
 | `R0002` | `update` | The lock operation failed |
-| `E0001` | `evaluate` | The `--file` expression failed to evaluate, or did not produce exactly one derivation |
-| `B0001` | `build` | Realization failed. In flake mode, evaluation and build run as one `nix build` call, so an evaluation error there is also reported as `build`. |
+| `E0001` | `evaluate` | The configuration failed to evaluate, or did not produce exactly one derivation. Flakes and files are both evaluated before anything is built, so this is never reported as a build failure. |
+| `R0003` | `resolve` | The configuration changed since the candidate was copied |
+| `R0004` | `resolve` | The files of a candidate could not be saved; the old ones are back unless the message names them |
+| `R0005` | `resolve` | The candidate does not exist, is not built, or cannot be used |
+| `E0002` | `evaluate` | The configuration evaluates to another derivation than `--expect-derivation` |
+| `F0001` | `evaluate`, `build` | A flake input, or a source a derivation downloads, could not be fetched |
+| `S0001` | `build` | A path a cache offers could not be copied |
+| `B0001` | `build` | A derivation failed to build |
 | `B0002` | `build` | The temporary directory or the out-link could not be created |
 | `A0001` | `prepare activation` | The root check refused the run |
 | `A0002` | `prepare activation` | The snapshot journal is unwritable (for `test`, `boot`, `switch`, `rollback`), the activation program is missing, or the profile could not be switched |
-| `A0003` | `activate` | The activation program exited non-zero or could not be started |
+| `A0003` | `activate` | The activation program exited non-zero in another way, or could not be started |
+| `A0006` | `activate` | The boot loader step failed, before any unit changed |
+| `A0007` | `activate` | The activation script failed |
+| `A0008` | `activate` | Units failed to stop, start, restart or reload |
+| `A0009` | `activate` | The new init needs a reboot; no unit changed |
 | `A0004` | `verify` | A verification check failed, or a mutating run's snapshot record could not be finished |
+
+The steps inside `activate` come from the lines `switch-to-configuration` prints, such as `stopping the following units:`, and from its exit status: 2 when the activation script failed, 4 when units failed, 100 when a reboot is needed. A system with a changed `switch-to-configuration` that prints other lines is still activated, and its failure is then reported as `A0003` without a step.
+
+## Preview
+
+`noxi system preview` reports what a configuration would change before anything is applied. It evaluates and builds the system, compares it with the running one, and prints one report. It registers no generation, runs no activation program, writes no lock file and no snapshot record, and needs no root. `--no-build` stops at the plan: it says which builds and downloads are needed and why, and lists packages, services and disk space as not known, because only a built system shows them.
+
+```text
+Running: /nix/store/...-nixos-system-host-25.11
+Candidate: /nix/store/...-nixos-system-host-25.11
+Derivation: /nix/store/...-nixos-system-host-25.11.drv
+Inputs, since snapshot 0007:
+  changed  nixpkgs  rev 3f9a1c2 -> 81bd0e4, last modified 2026-01-04 -> 2026-02-01
+Work: 5 derivations to build
+  base-1.1: base 1.0 -> 1.1
+    not in https://cache.nixos.org
+    changed by flake input nixpkgs
+    leads to 3 more builds: tool-1.0, system-path, nixos-system-host-25.11
+  unit-web.service: its text changed
+    always built locally (allowSubstitutes is off)
+    changed by the configuration
+    defined by systemd.services.web in web.nix
+Packages:
+  + hello 2.0, +226.2 KiB
+  - gone 3.1, -1.4 KiB
+  ~ base 1.0 -> 1.1, +12.0 KiB
+Services:
+  stop    old.service  not in the new configuration
+  restart web.service  Service.ExecStart changed
+  start   new.service  new, wanted by multi-user.target
+  keep    db.service   Service.ExecStart changed, but restartIfChanged is off
+Disk: +236.8 KiB (512.0 KiB added, of which 512.0 KiB are new in the store; 275.2 KiB are released once no generation needs them and garbage is collected)
+```
+
+`build`, `test`, `boot`, `switch` and `dry-activate` print the same plan before they build and the same comparison before they activate, in short form, and `--json` has both in full as `plan` and `changes`. What only `preview` does is attribute a change to an input or an option, since that takes further evaluations.
+
+### Why a build is expected
+
+Each build has two explanations.
+
+Why it is not substituted: every cache in `substituters` is asked on its own, so a cache that does not have the path is told apart from one that cannot be reached and from one whose signature no trusted key made. The other reasons are `allowSubstitutes = false` (unless `always-allow-substitutes` is set), `substitute = false`, an empty `substituters`, and an output path that is only known after the build. A path that a cache offers without a trusted signature is refused when it is copied, so the plan counts its derivation as a build. `preferLocalBuild` is reported as `prefer_local`; it does not keep a path from being substituted.
+
+Why it is needed: the derivation is compared with the one in the graph of the running system, down to the nearest input that differs. The cause is a changed attribute of the derivation itself, a changed source file, a changed, added or removed input, a package that is new, or a result that is no longer in the store. A build that differs only because another build does is grouped under that one. This needs the running system's derivation, which the store keeps while `keep-derivations` is on. Without it, the report says so and groups the builds by why they are not substituted.
+
+`preview` also says where a cause comes from:
+
+- The lock file of the running system is the copy in its latest snapshot record, or the one given with `--baseline-lock`. If inputs changed since, the configuration is evaluated once more with that lock file. A build that no longer differs then was changed by an input, and any other by the configuration. With several changed inputs the report names all of them, and `--trace-inputs` evaluates once per input to tell which. A build that both changed is attributed to the input.
+- For the derivations NixOS generates from an option, namely units, unit scripts, `/etc` files, `system-path`, `nix.conf` and the user database, the report names the option and the files that define it.
+
+Limits: substituters that a flake sets in its own `nixConfig` are not asked, and with a remote or daemon store the client's `trusted-public-keys` decide what counts as signed.
+
+### Service effects
+
+Service effects come from comparing the unit files of the two systems by the rules of NixOS's own `switch-to-configuration`, ported from `switch-to-configuration-ng` in nixpkgs revision 26.11pre: which keys are ignored, which only reload a unit, templates and drop-ins, `restartIfChanged`, `reloadIfChanged`, `stopIfChanged`, `stopOnRemoval`, `X-Reload-Triggers`, socket activation, mounts and swap devices in `fstab`, and the units that active targets start. `systemctl show` says which units are active, or the program in `NOXI_SYSTEMCTL`.
+
+Some effects cannot be known before activation and are listed as unknown, never guessed:
+
+- When the active units cannot be read, or the running-system link is not `/run/current-system`, the effects are those on a machine where every unit of the running system is active, and the report says so.
+- Units with `PartOf=`, `Requires=` or `BindsTo=` on a unit that stops: systemd stops them too, and whether they run again depends on what else wants them.
+- User units: every logged-in user has their own service manager.
+- An activation script that asks for restarts itself.
+
+Activation also always restarts `sysinit-reactivation.target`, which is not listed.
+
+Packages are grouped by name as in `nix store diff-closures`, and sizes are those of unpacked store paths. Space that only the running system uses is freed when its generations are deleted and garbage is collected, not by the switch.
+
+`noxi_system::units::compare` is the comparison as a library function. It takes two system toplevels, the active units and the location of the store, and returns every effect with its reason and the unknown ones.
+
+## Candidates
+
+`noxi system candidate` changes a configuration without risking the one that works. It copies the configuration to a staging directory, where it is edited and built. The original is replaced only after the copy is built, if nobody changed the original meanwhile, and if the saved configuration evaluates to the derivation that was built.
+
+```console
+$ noxi system candidate new --flake /etc/nixos#host
+candidate: 19b43f0a2c8-1f4a
+of: /etc/nixos
+state: not built
+edit: /home/user/.local/state/noxi/candidates/19b43f0a2c8-1f4a/source
+$ $EDITOR /home/user/.local/state/noxi/candidates/19b43f0a2c8-1f4a/source/configuration.nix
+$ noxi system candidate build 19b43f0a2c8-1f4a
+$ noxi system candidate publish 19b43f0a2c8-1f4a
+```
+
+| Command | What it does |
+|---|---|
+| `new [--flake PATH[#HOST] \| --file PATH [--attr ATTR] [--nixos-config PATH]]` | Copies the configuration and records the SHA-256 digest of every file |
+| `build CANDIDATE [--attr ATTR]` | Evaluates and builds the copy, with the report of [`noxi system preview`](#preview), and keeps the result. `--attr` builds another output of the flake, such as `homeConfigurations.user.activationPackage`, next to the system |
+| `publish CANDIDATE` | Replaces the original files, evaluates them again, and prints the command that activates the result |
+| `refresh CANDIDATE [--keep-staged]` | Takes over the files that changed in the original. A file that changed on both sides is a conflict and stays as it is; `--keep-staged` settles conflicts in favour of the copy |
+| `show CANDIDATE`, `list` | Shows candidates with their changes and conflicts |
+| `discard CANDIDATE` | Removes the copy |
+
+Every command takes `--json`. `build` and `publish` take `--events`, with the [events](#events) of the other commands. Candidates are kept in `$XDG_STATE_HOME/noxi/candidates`, or the directory in `NOXI_CANDIDATE_DIR`. None of these commands activates anything or needs root, except where the original can only be written by root.
+
+What is copied: for a flake in a Git repository the files Git knows, with a repository of its own at the same commit and with the same index, so that the revision, the dirty state and untracked files mean the same as in the original. For a `path:` flake, a jj repository without Git, and a configuration file, everything in the directory, except that `.git` and `.jj` of a `path:` flake are copied again before each build because they are part of its hash. A main file that is a link is edited where it leads to, unless that is in the store.
+
+`publish` refuses, without changing a file, when a file differs from what was copied (`R0003`, naming the files) or the copy was edited after it was built (`R0005`). The files are then replaced one by one under a lock, each by a rename that keeps its mode and owner. A journal has the old content, and an interrupted publish is undone by the next command that opens the candidate. If the saved configuration evaluates to another derivation than the one built, the old files are put back (`E0002`). A file that someone else edited in that moment is left alone and named.
+
+The JSON has `candidate`, `report` (the [JSON report](#json-output) of the build), `summary` (the lines of the comparison) and `outcome`. `candidate` has `id`, `source` (the copy), `entry` and `nixos_config` (its main files), `changes` and `conflicts` as `path` and `kind`, `built`, `derivation`, `closure`, `builds` (one per `--attr`), and `published`.
+
+Limits:
+
+- Publishing several files is a journaled sequence, not one atomic step: a program that reads the configuration in that moment can see some of the new files with some of the old ones.
+- Directory links that lead out of the configuration are kept as links and are not staged. Submodules are not copied, so a flake with `?submodules=1` does not work as a candidate.
+- For a configuration file, the evaluator's trace names files in the copy.
+- A `path:` flake whose system depends on its whole source is refused with `E0002` when its Git or jj state changes between the build and the publish.
+
+## Events
+
+`--events` replaces the text on standard error by one JSON object per line, in the schema of [docs/logging.md](logging.md#structured-event-contract). Standard output still has the report. Every object has `schema_version`, `operation_id`, `seq`, `severity` and `kind`, and a `code` when something failed.
+
+| Kind | Fields |
+|---|---|
+| `phase-started`, `phase-finished` | `phase`, `text` |
+| `plan` | `builds`, `fetches`, `downloads`, `download_size`, `unpacked_size`, `text`, `details` (lines of text), `explanation` (as in the JSON report) |
+| `activity-started` | `activity`, `activity_kind` (`fetch`, `substitute`, `build`, `activation`), `name`, `artifact` |
+| `activity-step` | `activity`, `step`: a builder's phase, or `bootloader`, `stop-units`, `activation-script`, `start-units` and so on |
+| `output` | `activity`, `line` |
+| `activity-finished` | `activity`, `outcome`, `log` |
+| `units` | `activity`, `action`, such as `stop`, `restart`, `skip`, `failed`, or `would-restart` in a dry activation, and `units` |
+| `message` | `text` |
+| `diagnostic` | `title`, `phase`, `notes`, `help`: the failure, as the terminal shows it |
 
 ## JSON output
 
@@ -153,7 +319,11 @@ The title is the cause. The first note names the phase. The second note is the s
 	"source": { "kind": "flake", "path": "/etc/nixos", "attribute": "nixosConfigurations.\"host\".config.system.build.toplevel", "revision": "...", "dirty": false },
 	"lock": { "path": "/etc/nixos/flake.lock", "exists": true, "sha256": "..." },
 	"update": null,
+	"derivation": "/nix/store/...-nixos-system-host.drv",
 	"closure": "/nix/store/...-nixos-system-host",
+	"plan": { "builds": 4, "fetches": 0, "downloads": 12, "download_size": 3250585, "unpacked_size": 12373196, "text": "...", "explanation": { } },
+	"changes": { "packages": [], "rebuilt": [], "services": { }, "disk": { } },
+	"preview": null,
 	"out_link": null,
 	"profile": "/nix/var/nix/profiles/system",
 	"current_system": "/run/current-system",
@@ -169,6 +339,7 @@ The title is the cause. The first note names the phase. The second note is the s
 Field notes:
 
 - `lock` is null for `--file` and for non-local flake references.
+- `plan` is null when nothing was evaluated. `changes` is null without a running system or a built one. `preview` holds the lock comparison of `noxi system preview`, whose `action` is `preview`.
 - `update` is the [`noxi flake update --json` report](flakes.md#report), or null.
 - `status` is `success`, `failed`, or `not-applied`. As in the snapshot journal, a success records `verify` as its phase.
 - For a refused or unresolved run, the state pairs are null.
@@ -199,6 +370,8 @@ The environment overrides are:
 | `NOXI_CURRENT_SYSTEM` | The running-system link, `/run/current-system` by default |
 | `NOXI_ACTIVATION_PROGRAM` | The program run instead of `TOPLEVEL/bin/switch-to-configuration` (for rollback, instead of `GENERATION/bin/switch-to-configuration`) |
 | `NOXI_SNAPSHOT_DIR` | The snapshot journal directory |
+| `NOXI_SYSTEMCTL` | The program asked for the active units instead of `systemctl` |
+| `NOXI_CANDIDATE_DIR` | The directory [candidates](#candidates) are kept in |
 
 The store, substituters, and other Nix settings come from the usual configuration and `NIX_CONFIG`, as for the compatibility commands. Flake builds also enable `nix-command flakes`.
 
@@ -238,7 +411,7 @@ A journal that cannot be opened or written is handled by action:
 | `rebuild(RebuildOptions, out, err)` | Runs one rebuild. |
 | `rollback(RollbackRequest, out, err)` | Runs one rollback. |
 | `RebuildOptions` | Carries the injectable pieces: the `builder`, `activation_program`, `profile`, `current_system`, `journal`, `euid`, and `hostname`. |
-| `Builder` | The build trait. `build(&BuildRequest)` returns the toplevel path or a `BuildError` naming the evaluate or build phase. `register_generation` creates the profile generation. |
+| `Builder` | The build trait. `build(&BuildRequest)` returns the toplevel path or a `BuildError` naming the evaluate or build phase. `realise` does the same while reporting to a console, `check_closure` accepts a system given with `--store-path`, and `changes` compares two systems. `register_generation` creates the profile generation. |
 | `CompatBuilder` | The default `Builder`. It runs the compatibility implementation on a 64 MiB stack thread, one build at a time per process. Its `register_generation` uses `noxi_store::profiles::create_generation`, which also makes the generation a garbage-collector root, when the closure is a store path. |
 | `link_generation` | Creates a plain generation link, numbered the same way, for any other path. It is also the default `register_generation`. |
 
@@ -262,6 +435,10 @@ The tests cover:
 - usage errors
 
 `crates/noxi-system/tests/rebuild_e2e.rs` builds for real through `CompatBuilder`, in a diverted `local?root=` store with no substituters. The toplevel is a `builtin:buildenv` derivation linking a directory that contains `bin/switch-to-configuration`. One test uses `--file` with `--attr`. The other uses `--flake PATH#host` with `--update` of a `path:` input, and checks that the snapshot kept the lock written by the update. The `builtin:buildenv` builder is used because a `/bin/sh` builder cannot run in a diverted store without the shell's closure in that store.
+
+`crates/noxi-cli/tests/system.rs` runs the real `noxi` executable for a pretend machine: a diverted store, sandboxed builds by a static busybox, local caches, and a stand-in for `systemctl`. It covers a flake that does not evaluate, a failed build, an unreachable source, a failed service, a preview with a changed input and changed units, and caches that lack a path, cannot be reached, or offer it unsigned. Its candidates cover Git, `path:` and jj flakes and a channel configuration, with a build that fails, a source edited in between, and a saved configuration that evaluates to something else.
+
+The unit rules have a table of cases in `crates/noxi-system/src/units.rs`. They were not compared with a run of the real `switch-to-configuration`.
 
 ## Replacements for the nixos-* tools
 
@@ -378,6 +555,5 @@ The following are not verified, or not implemented:
 - There is no Home Manager integration, and no specialisations.
 - Activation does not run under `systemd-run`.
 - The `nixos-version` sanity check is not performed.
-- In flake mode, an evaluation failure is reported as phase `build`.
-- The output is not yet produced from the structured event stream of [docs/logging.md](logging.md#structured-event-contract). Status lines and diagnostics use its renderer, but there is no in-place terminal status area, no per-build lanes, and build failures are still described by the compatibility implementation's own output above the diagnostic.
-- Stale-preview rejection and serialization against competing activations, beyond the profile lock held while the generation is created, are not implemented.
+- The evaluator prints its own trace above the diagnostic, which repeats only the phase and the configuration.
+- Serialization against competing activations, beyond the profile lock held while the generation is created, are not implemented.

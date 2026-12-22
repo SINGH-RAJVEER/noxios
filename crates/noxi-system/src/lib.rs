@@ -6,13 +6,22 @@
 //! Each module exposes `main(args)` for the `noxi` binary, where `args` are
 //! the arguments after the subcommand name.
 
+pub mod activation;
+pub mod candidate;
+pub mod changes;
+pub mod engine;
 pub mod enter;
+pub mod explain;
 pub mod flake;
 pub mod init;
 pub mod install;
 pub mod option;
+pub mod origin;
+pub mod preview;
+pub mod progress;
 pub mod rebuild;
 pub mod snapshot;
+pub mod units;
 pub mod version;
 
 use std::io::Write;

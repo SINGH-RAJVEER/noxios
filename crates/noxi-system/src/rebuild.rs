@@ -14,30 +14,35 @@
 //! and journal locations. [`parse`] takes the environment as a function, so
 //! tests build [`RebuildOptions`] without touching the process environment.
 
-use std::collections::BTreeSet;
 use std::fs;
-use std::io::{self, Write};
-use std::os::fd::AsFd;
+use std::io::{self, IsTerminal, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitCode, Stdio};
+use std::process::ExitCode;
+use std::rc::Rc;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use nix_compat::nixcpp::settings::Settings;
 use nix_compat::store_path::StorePath;
 use noxi_commands::cli::Failure;
-use noxi_events::codes;
-use noxi_events::status::timed;
-use noxi_events::{Diagnostic, Styling, Tone, status};
-use noxi_store::{DerivedPath, profiles};
+use noxi_events::{ActivityKind, Diagnostic, Styling, Tone, codes, format_duration};
+use noxi_store::profiles;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
+use crate::activation;
+use crate::changes::Changes;
+use crate::engine::{self, RealiseOptions, Realised};
 use crate::flake;
+use crate::origin::Trace;
+use crate::preview::{self, Preview, PreviewOptions};
+use crate::progress::{Console, FailedActivity, Format};
 use crate::snapshot::{
 	self, Action, CURRENT_SYSTEM, DEFAULT_PROFILE, Observed, Outcome, Pending, Phase, Request,
 	SnapshotStore, SourceKind, Status,
 };
+use crate::units::ActiveUnits;
 
-pub const USAGE: &str = "usage: noxi system {build|test|boot|switch|dry-activate} [--flake PATH[#HOST] | --file PATH [--attr ATTR]] [--update [INPUT...]] [--profile-name NAME | --profile PATH] [--install-bootloader] [--no-snapshot] [--json] [--out-link PATH]\n       noxi system rollback [--to GENERATION] [--profile-name NAME | --profile PATH] [--no-snapshot] [--json]";
+pub const USAGE: &str = "usage: noxi system {build|test|boot|switch|dry-activate} [--flake PATH[#HOST] | --file PATH [--attr ATTR]] [--update [INPUT...]] [--profile-name NAME | --profile PATH] [--install-bootloader] [--no-snapshot] [--json] [--events] [--print-build-logs] [--out-link PATH] [--store-path PATH | --expect-derivation DRV]\n       noxi system preview [--flake PATH[#HOST] | --file PATH [--attr ATTR]] [--no-build] [--baseline-lock PATH] [--trace-inputs] [--json] [--events] [--print-build-logs] [--store-path PATH | --expect-derivation DRV]\n       noxi system candidate new|build|publish|refresh|show|list|discard ...\n       noxi system rollback [--to GENERATION] [--profile-name NAME | --profile PATH] [--no-snapshot] [--json] [--events]";
 
 /// Environment variable naming an explicit system profile path.
 pub const PROFILE_ENV: &str = "NOXI_SYSTEM_PROFILE";
@@ -119,6 +124,14 @@ pub struct BuildError {
 	/// [`Phase::Evaluate`] or [`Phase::Build`].
 	pub phase: Phase,
 	pub message: String,
+	/// The diagnostic code, when the phase alone does not determine it.
+	pub code: Option<&'static str>,
+	/// The evaluator's own report, when it was captured.
+	pub detail: Option<String>,
+	/// Where the failed build's log is kept.
+	pub log: Option<String>,
+	/// What needs the failed derivation, up to the system itself.
+	pub required_by: Vec<String>,
 }
 
 impl BuildError {
@@ -126,7 +139,16 @@ impl BuildError {
 		BuildError {
 			phase,
 			message: message.into(),
+			code: None,
+			detail: None,
+			log: None,
+			required_by: Vec::new(),
 		}
+	}
+
+	pub fn with_code(mut self, code: &'static str) -> Self {
+		self.code = Some(code);
+		self
 	}
 }
 
@@ -135,12 +157,40 @@ pub trait Builder {
 	/// Realize the toplevel and return its path.
 	fn build(&self, request: &BuildRequest) -> Result<PathBuf, BuildError>;
 
+	/// Evaluate and realize the toplevel, reporting progress on `console`.
+	/// The default is [`Builder::build`], which reports nothing.
+	fn realise(
+		&self,
+		request: &BuildRequest,
+		_options: &RealiseOptions,
+		_console: &mut Console<'_>,
+	) -> Result<Realised, BuildError> {
+		self.build(request).map(Realised::built)
+	}
+
+	/// Why `closure`, which this builder did not build, cannot be used.
+	fn check_closure(&self, _closure: &Path) -> Result<(), String> {
+		Ok(())
+	}
+
 	/// Create (or reuse) the profile generation pointing at `closure` and
 	/// return its link. The caller holds the profile lock and switches the
 	/// profile link afterwards. The default creates a plain symbolic link,
 	/// numbered as [`profiles::create_generation`] numbers it.
 	fn register_generation(&self, profile: &Path, closure: &Path) -> Result<PathBuf, String> {
 		link_generation(profile, closure)
+	}
+
+	/// Compare the running system with a built one. `None` when this
+	/// builder has no store to read them from.
+	fn changes(
+		&self,
+		_running: &Path,
+		_candidate: &Path,
+		_active: &ActiveUnits,
+		_started: i64,
+	) -> Option<Result<Changes, String>> {
+		None
 	}
 }
 
@@ -177,9 +227,55 @@ pub struct RebuildOptions {
 	/// reference has no fragment.
 	pub hostname: Option<String>,
 	pub builder: Box<dyn Builder>,
-	/// How standard error is rendered; plain unless [`main`] detects a
-	/// terminal.
+	/// `--store-path PATH`: use this built system instead of building one.
+	pub store_path: Option<PathBuf>,
+	/// `--expect-derivation DRV`.
+	pub expect_derivation: Option<String>,
+	/// `noxi system preview`: report instead of leaving a result. The action
+	/// is then [`Action::Build`]. With `out_link` the result is kept too, and
+	/// the lock file may be written, as for a candidate.
+	pub preview: Option<PreviewOptions>,
+	/// Build this attribute of the source instead of the system.
+	pub attribute: Option<String>,
+	/// `-I` entries for a `--file` source.
+	pub include: Vec<String>,
+	pub display: Display,
+}
+
+/// How a run is shown on standard error.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Display {
+	/// Plain unless [`main`] detects a terminal.
 	pub styling: Styling,
+	/// `--events`: one JSON object per line instead of text.
+	pub format: Format,
+	/// Keep a live status line; set by [`main`] on a terminal.
+	pub live: bool,
+	/// `--print-build-logs`: show the builds' own output.
+	pub build_logs: bool,
+	/// Standard error is this process's own, so what the engine writes to
+	/// it directly has to become events too. Set by [`main`].
+	pub owns_stderr: bool,
+}
+
+impl Display {
+	pub(crate) fn console<'a>(&self, err: &'a mut dyn Write) -> Console<'a> {
+		Console::new(err, self.styling, self.format)
+			.live(self.live)
+			.build_logs(self.build_logs)
+	}
+
+	pub(crate) fn captures_stderr(&self) -> bool {
+		self.owns_stderr && self.format == Format::Json
+	}
+
+	/// The display of a command that runs on this process's terminal.
+	pub(crate) fn detect(mut self) -> Self {
+		self.styling = Styling::for_stderr();
+		self.live = io::stderr().is_terminal() && self.styling.color;
+		self.owns_stderr = true;
+		self
+	}
 }
 
 /// Options for `noxi system rollback`.
@@ -195,7 +291,7 @@ pub struct RollbackRequest {
 	pub journal: Journal,
 	pub json: bool,
 	pub euid: u32,
-	pub styling: Styling,
+	pub display: Display,
 }
 
 /// A parsed command line.
@@ -219,6 +315,8 @@ pub fn parse(
 ) -> Result<Invocation, String> {
 	let env = |name: &str| env(name).filter(|value| !value.is_empty());
 	let mut args = args.into_iter().peekable();
+	let mut previewing = false;
+	let mut preview = PreviewOptions::default();
 	let action = match args.next().as_deref() {
 		Some("build") => Action::Build,
 		Some("test") => Action::Test,
@@ -226,6 +324,10 @@ pub fn parse(
 		Some("switch") => Action::Switch,
 		Some("dry-activate") => Action::DryActivate,
 		Some("rollback") => Action::Rollback,
+		Some("preview") => {
+			previewing = true;
+			Action::Build
+		}
 		Some("--help" | "-h" | "help") => return Ok(Invocation::Help),
 		Some(other) => return Err(format!("unknown system action '{other}'")),
 		None => return Err("missing system action".to_owned()),
@@ -242,6 +344,9 @@ pub fn parse(
 	let mut json = false;
 	let mut out_link = None;
 	let mut to = None;
+	let mut display = Display::default();
+	let mut store_path = None;
+	let mut expect_derivation = None;
 	let value = |flag: &str, args: &mut dyn Iterator<Item = String>| {
 		args.next()
 			.ok_or_else(|| format!("flag '{flag}' requires an argument"))
@@ -250,7 +355,20 @@ pub fn parse(
 		match arg.as_str() {
 			"--help" | "-h" => return Ok(Invocation::Help),
 			"--json" => json = true,
-			"--no-snapshot" => no_snapshot = true,
+			"--events" => display.format = Format::Json,
+			"--print-build-logs" | "-L" if !rollback => display.build_logs = true,
+			"--store-path" if !rollback => {
+				store_path = Some(PathBuf::from(value(&arg, &mut args)?));
+			}
+			"--expect-derivation" if !rollback => {
+				expect_derivation = Some(value(&arg, &mut args)?);
+			}
+			"--no-build" if previewing => preview.no_build = true,
+			"--trace-inputs" if previewing => preview.trace_inputs = true,
+			"--baseline-lock" if previewing => {
+				preview.baseline_lock = Some(PathBuf::from(value(&arg, &mut args)?));
+			}
+			"--no-snapshot" if !previewing => no_snapshot = true,
 			"--profile-name" | "-p" => profile_name = Some(value(&arg, &mut args)?),
 			"--profile" => profile = Some(PathBuf::from(value(&arg, &mut args)?)),
 			"--to" if rollback => {
@@ -264,11 +382,11 @@ pub fn parse(
 			"--flake" if !rollback => flake = Some(value(&arg, &mut args)?),
 			"--file" | "-f" if !rollback => file = Some(value(&arg, &mut args)?),
 			"--attr" | "-A" if !rollback => attribute = Some(value(&arg, &mut args)?),
-			"--install-bootloader" if !rollback => install_bootloader = true,
-			"--out-link" | "-o" if action == Action::Build => {
+			"--install-bootloader" if !rollback && !previewing => install_bootloader = true,
+			"--out-link" | "-o" if action == Action::Build && !previewing => {
 				out_link = Some(PathBuf::from(value(&arg, &mut args)?))
 			}
-			"--update" if !rollback => {
+			"--update" if !rollback && !previewing => {
 				let mut inputs = Vec::new();
 				while let Some(next) = args.next_if(|next| !next.starts_with('-')) {
 					inputs.push(next);
@@ -318,7 +436,7 @@ pub fn parse(
 			journal,
 			json,
 			euid: effective_uid(),
-			styling: Styling::PLAIN,
+			display,
 		}));
 	}
 	let source = match (flake, file, attribute) {
@@ -339,7 +457,19 @@ pub fn parse(
 	if update.is_some() && matches!(source, SourceChoice::File { .. }) {
 		return Err("'--update' re-locks flake inputs and needs a flake source".to_owned());
 	}
+	if store_path.is_some() && (update.is_some() || expect_derivation.is_some()) {
+		return Err(
+			"'--store-path' uses a system that is already built; it excludes '--update' and '--expect-derivation'"
+				.to_owned(),
+		);
+	}
+	if store_path.is_some() && preview.no_build {
+		return Err("'--store-path' names a built system; it excludes '--no-build'".to_owned());
+	}
 	Ok(Invocation::Rebuild(Box::new(RebuildOptions {
+		preview: previewing.then_some(preview),
+		attribute: None,
+		include: Vec::new(),
 		action,
 		source,
 		update,
@@ -354,15 +484,25 @@ pub fn parse(
 		euid: effective_uid(),
 		hostname: snapshot::host_name(),
 		builder: Box::new(CompatBuilder),
-		styling: Styling::PLAIN,
+		store_path,
+		expect_derivation,
+		display,
 	})))
+}
+
+/// The options of `noxi system build --no-snapshot` for `source`.
+pub(crate) fn default_options(source: SourceChoice) -> Result<RebuildOptions, String> {
+	match parse(vec!["preview".to_owned()], &|name| std::env::var(name).ok())? {
+		Invocation::Rebuild(options) => Ok(RebuildOptions { source, ..*options }),
+		_ => Err("the build options could not be read".to_owned()),
+	}
 }
 
 // The in-process compatibility builder.
 
-/// Builds through the compatibility `nix-build` (for `--file`) and
-/// `nix build` (for `--flake`) implementations in this process, and
-/// registers generations as `nix-env --set` does.
+/// Evaluates and builds in this process as `nix-build` (for `--file`) and
+/// `nix build` (for `--flake`) do, and registers generations as
+/// `nix-env --set` does.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct CompatBuilder;
 
@@ -389,133 +529,64 @@ pub(crate) fn load_settings(flakes: bool) -> Result<Settings, String> {
 	Ok(settings)
 }
 
-fn failure_message(failure: Failure) -> String {
+/// The selected store, with its URI.
+fn open_store() -> Result<(Rc<dyn noxi_store::Store>, String), String> {
+	let settings = load_settings(false)?;
+	let uri = noxi_commands::store::store_uri(None, &settings);
+	let opened = noxi_commands::store::open(&uri, &settings)?
+		.ok_or_else(|| format!("the store '{uri}' cannot be read"))?;
+	Ok((opened.store, uri))
+}
+
+pub(crate) fn failure_message(failure: Failure) -> String {
 	match failure {
 		Failure::Usage(message) | Failure::Error(message) | Failure::Exit(_, message) => message,
 	}
 }
 
-/// `nix-build FILE --attr ATTR --out-link LINK`, split into evaluation and
-/// build so that a failure names its phase.
-fn build_file(request: &BuildRequest) -> Result<PathBuf, BuildError> {
-	let evaluate = |message: String| BuildError::new(Phase::Evaluate, message);
-	let build = |message: String| BuildError::new(Phase::Build, message);
-	let settings = load_settings(false).map_err(evaluate)?;
-	let options = noxi_commands::instantiate::parse_args_with(
-		[
-			request.source.clone(),
-			"--attr".to_owned(),
-			request.attribute.clone(),
-		],
-		settings,
-		|_, _| None,
-	)
-	.map_err(evaluate)?;
-	let cwd = std::env::current_dir()
-		.map_err(|e| evaluate(format!("cannot read the current directory: {e}")))?;
-	let evaluated = noxi_commands::instantiate::evaluate(&options, &cwd).map_err(|_| {
-		evaluate(format!(
-			"evaluating '{}' failed; the cause is reported above",
-			request.installable()
-		))
-	})?;
-	let derivations =
-		noxi_commands::instantiate::derivations(&evaluated.results).map_err(evaluate)?;
-	let [(drv, output)] = &derivations[..] else {
-		return Err(evaluate(format!(
-			"'{}' evaluated to {} derivations, not one system toplevel",
-			request.installable(),
-			derivations.len()
-		)));
-	};
-	let store = evaluated
-		.store
-		.ok_or_else(|| build("the selected store cannot build derivations".to_owned()))?;
-	let paths = [DerivedPath::Built {
-		drv: drv.clone(),
-		outputs: BTreeSet::from([output.clone()]),
-	}];
-	let missing = store
-		.query_missing(&paths)
-		.map_err(|e| build(e.to_string()))?;
-	noxi_commands::paths::print_missing(store.as_ref(), &missing)
-		.map_err(|e| build(failure_message(e)))?;
-	store
-		.build_paths(&paths)
-		.map_err(|e| build(e.to_string()))?;
-	let out = store
-		.query_derivation_outputs(drv)
-		.map_err(|e| build(e.to_string()))?
-		.remove(output)
-		.ok_or_else(|| {
-			build(format!(
-				"derivation '{}' does not have an output named '{output}'",
-				drv.to_absolute_path()
-			))
-		})?;
-	store
-		.add_perm_root(&out, &request.link)
-		.map_err(|e| build(e.to_string()))?;
-	Ok(PathBuf::from(out.to_absolute_path()))
-}
-
-/// `nix build FLAKE#ATTR --out-link LINK`. Evaluation and build run as one
-/// call, so a failure in either is reported as a build failure.
-fn build_flake(request: &BuildRequest) -> Result<PathBuf, BuildError> {
-	let build = |message: String| BuildError::new(Phase::Build, message);
-	let settings = load_settings(true).map_err(build)?;
-	let link = request.link.to_str().ok_or_else(|| {
-		build(format!(
-			"out-link '{}' is not valid UTF-8",
-			request.link.display()
-		))
-	})?;
-	let args = vec![
-		"build".to_owned(),
-		request.installable(),
-		"--out-link".to_owned(),
-		link.to_owned(),
-	];
-	match noxi_commands::nix::main(settings, args) {
-		Ok(code) if code == ExitCode::SUCCESS => {}
-		Ok(_) => {
-			return Err(build(format!(
-				"evaluating or building '{}' failed; the cause is reported above",
-				request.installable()
-			)));
-		}
-		Err(failure) => return Err(build(failure_message(failure))),
-	}
-	fs::read_link(&request.link).map_err(|e| {
-		build(format!(
-			"the build did not leave '{}' pointing at a result: {e}",
-			request.link.display()
-		))
-	})
-}
-
 impl Builder for CompatBuilder {
 	fn build(&self, request: &BuildRequest) -> Result<PathBuf, BuildError> {
-		// The shared implementation uses process-wide logging and fetcher
-		// state, so its operations in one process run one at a time.
-		let _guard = flake::LOCK
-			.lock()
-			.unwrap_or_else(|poisoned| poisoned.into_inner());
-		let request = request.clone();
-		std::thread::Builder::new()
-			.stack_size(STACK_SIZE)
-			.spawn(move || match request.kind {
-				SourceKind::Flake => build_flake(&request),
-				SourceKind::File => build_file(&request),
-			})
-			.map_err(|e| {
-				BuildError::new(
-					Phase::Evaluate,
-					format!("cannot start the evaluator thread: {e}"),
-				)
-			})?
-			.join()
-			.map_err(|_| BuildError::new(Phase::Build, "the build implementation panicked"))?
+		let mut sink = io::sink();
+		let mut console = Console::new(&mut sink, Styling::PLAIN, Format::Text);
+		let realised = self.realise(request, &RealiseOptions::default(), &mut console)?;
+		realised
+			.closure
+			.ok_or_else(|| BuildError::new(Phase::Build, "the build has no result"))
+	}
+
+	fn realise(
+		&self,
+		request: &BuildRequest,
+		options: &RealiseOptions,
+		console: &mut Console<'_>,
+	) -> Result<Realised, BuildError> {
+		engine::realise(request, options, console)
+	}
+
+	fn check_closure(&self, closure: &Path) -> Result<(), String> {
+		let path = StorePath::from_absolute_path(closure.as_os_str().as_encoded_bytes())
+			.map_err(|_| format!("'{}' is not a store path", closure.display()))?;
+		let (store, uri) = open_store()?;
+		match store.is_valid_path(&path) {
+			Ok(true) => Ok(()),
+			Ok(false) => Err(format!(
+				"'{}' is not in the store '{uri}'",
+				closure.display()
+			)),
+			Err(e) => Err(e.to_string()),
+		}
+	}
+
+	fn changes(
+		&self,
+		running: &Path,
+		candidate: &Path,
+		active: &ActiveUnits,
+		started: i64,
+	) -> Option<Result<Changes, String>> {
+		Some(open_store().and_then(|(store, _)| {
+			Changes::between(store.as_ref(), running, candidate, active, started)
+		}))
 	}
 
 	/// `nix-env --set`: a generation that is also a garbage-collector root
@@ -614,8 +685,21 @@ fn generation_of(profile: &Path, closure: &Path) -> Option<u64> {
 
 // Reporting.
 
+/// The facts behind a failed build or activation.
+#[derive(Default)]
+struct Failed {
+	activities: Vec<FailedActivity>,
+	/// The evaluator's own report, when it was captured.
+	detail: Option<String>,
+	log: Option<String>,
+	required_by: Vec<String>,
+	/// The activation step that was running, and the units that failed.
+	step: Option<&'static str>,
+	units: Vec<String>,
+}
+
 /// What the run observed; rendered as text or as the `--json` object.
-struct Report {
+pub(crate) struct Report {
 	action: Action,
 	source: Option<Value>,
 	lock: Option<Value>,
@@ -635,19 +719,34 @@ struct Report {
 	notes: Vec<String>,
 	/// The diagnostic code, when the phase alone does not determine it.
 	code: Option<&'static str>,
+	/// The derivation the closure was built from, when it is known.
+	derivation: Option<String>,
+	/// The expected work, as the plan event has it.
+	plan: Option<Value>,
+	/// The run is a preview, whose action is a build.
+	previewing: bool,
+	/// How the built system differs from the running one.
+	changes: Option<Result<Changes, String>>,
+	preview: Option<Preview>,
+	/// What the engine or the activation reported about a failure.
+	failure: Failed,
 	/// How a failure left the profile and running system, also appended
 	/// to the outcome message.
 	impact: Option<String>,
-	styling: Styling,
 	started: std::time::Instant,
 }
 
 impl Report {
-	fn new(action: Action, profile: &Path, current_system: &Path, styling: Styling) -> Self {
+	fn new(action: Action, profile: &Path, current_system: &Path) -> Self {
 		Report {
 			code: None,
+			derivation: None,
+			plan: None,
+			previewing: false,
+			changes: None,
+			preview: None,
+			failure: Failed::default(),
 			impact: None,
-			styling,
 			started: std::time::Instant::now(),
 			action,
 			source: None,
@@ -668,7 +767,58 @@ impl Report {
 		}
 	}
 
-	fn json(&self) -> Value {
+	/// Print the failure, if there is one, and the closing status line.
+	pub(crate) fn show(&self, console: &mut Console<'_>) {
+		let elapsed = self.started.elapsed();
+		let verb = match self.outcome.status {
+			Status::Success => {
+				console.close("Finished", Tone::Progress, self.name(), "in", elapsed);
+				return;
+			}
+			Status::NotApplied => "Stopped",
+			Status::Failed => "Failed",
+		};
+		console.diagnostic(
+			&failure_diagnostic(self),
+			self.outcome.phase.map(Phase::as_str),
+		);
+		console.close(verb, Tone::Failure, self.name(), "after", elapsed);
+	}
+
+	pub(crate) fn status(&self) -> Status {
+		self.outcome.status
+	}
+
+	pub(crate) fn derivation(&self) -> Option<&str> {
+		self.derivation.as_deref()
+	}
+
+	pub(crate) fn closure(&self) -> Option<&Path> {
+		self.closure.as_deref()
+	}
+
+	/// The diagnostic code of a run that did not succeed.
+	fn code(&self) -> Option<&'static str> {
+		if self.outcome.status == Status::Success {
+			return None;
+		}
+		self.code.or_else(|| {
+			self.outcome
+				.phase
+				.map(|phase| phase_code(self.action, phase))
+		})
+	}
+
+	/// The failed activity a diagnostic is about: the first one that is not
+	/// the activation itself.
+	fn culprit(&self) -> Option<&FailedActivity> {
+		self.failure
+			.activities
+			.iter()
+			.find(|activity| activity.kind != ActivityKind::Activation)
+	}
+
+	pub(crate) fn json(&self) -> Value {
 		let path = |path: &Option<PathBuf>| {
 			path.as_ref()
 				.map(|path| path.to_string_lossy().into_owned())
@@ -680,11 +830,15 @@ impl Report {
 			})
 		};
 		json!({
-			"action": self.action.as_str(),
+			"action": self.name(),
 			"source": self.source.clone().unwrap_or(Value::Null),
 			"lock": self.lock.clone().unwrap_or(Value::Null),
 			"update": self.update.clone().unwrap_or(Value::Null),
+			"derivation": self.derivation,
 			"closure": path(&self.closure),
+			"plan": self.plan,
+			"changes": self.changes.as_ref().and_then(|changes| changes.as_ref().ok()).map(Changes::json),
+			"preview": self.preview.as_ref().map(Preview::json),
 			"out_link": path(&self.out_link),
 			"profile": self.profile.to_string_lossy(),
 			"current_system": self.current_system.to_string_lossy(),
@@ -696,9 +850,58 @@ impl Report {
 				"status": self.outcome.status.as_str(),
 				"phase": self.outcome.phase.map(Phase::as_str),
 				"message": self.outcome.message,
+				"code": self.code(),
+				"detail": self.failure.detail,
+				"step": self.failure.step,
+				"units": self.failure.units,
+				"required_by": self.failure.required_by,
+				"log": self.failure.log,
+				"failures": self
+					.failure
+					.activities
+					.iter()
+					.map(FailedActivity::json)
+					.collect::<Vec<_>>(),
 			},
 			"rollback": self.rollback,
 		})
+	}
+
+	/// What a preview has to say, as lines of text.
+	pub(crate) fn preview_lines(&self) -> Vec<String> {
+		self.preview.as_ref().map_or_else(Vec::new, Preview::lines)
+	}
+
+	/// The action as the user asked for it.
+	fn name(&self) -> &'static str {
+		if self.previewing {
+			"preview"
+		} else {
+			self.action.as_str()
+		}
+	}
+
+	fn write_preview(&self, preview: &Preview, out: &mut dyn Write) -> io::Result<()> {
+		let show = |path: Option<&PathBuf>, none: &str| {
+			path.map_or_else(|| none.to_owned(), |path| path.display().to_string())
+		};
+		let running = self
+			.before
+			.as_ref()
+			.and_then(|state| state.running.as_ref());
+		writeln!(out, "Running: {}", show(running, "not known"))?;
+		writeln!(
+			out,
+			"Candidate: {}",
+			show(self.closure.as_ref(), "not built")
+		)?;
+		if let Some(derivation) = &self.derivation {
+			writeln!(out, "Derivation: {derivation}")?;
+		}
+		for line in preview.lines() {
+			writeln!(out, "{line}")?;
+		}
+		Ok(())
 	}
 
 	fn write_text(&self, out: &mut dyn Write) -> io::Result<()> {
@@ -706,7 +909,10 @@ impl Report {
 			path.as_ref()
 				.map_or_else(|| "none".to_owned(), |path| path.display().to_string())
 		};
-		writeln!(out, "action: {}", self.action)?;
+		if let (Some(preview), Status::Success) = (&self.preview, self.outcome.status) {
+			return self.write_preview(preview, out);
+		}
+		writeln!(out, "action: {}", self.name())?;
 		let status = self.outcome.status.as_str();
 		match self.outcome.phase {
 			Some(phase) if self.outcome.status != Status::Success => {
@@ -788,21 +994,6 @@ fn label(phase: Phase) -> &'static str {
 	}
 }
 
-/// One cargo-style status line on standard error.
-fn phase_line(err: &mut dyn Write, styling: &Styling, verb: &str, text: impl AsRef<str>) {
-	let _ = status(err, styling, verb, Tone::Progress, text.as_ref());
-}
-
-/// A one-line `warning:` or `note:` on standard error.
-fn notice(err: &mut dyn Write, styling: &Styling, warning: bool, text: &str) {
-	let (style, label) = if warning {
-		(noxi_events::style::WARNING, "warning")
-	} else {
-		(noxi_events::style::NOTE, "note")
-	};
-	let _ = writeln!(err, "{}: {text}", styling.paint(style, label));
-}
-
 /// The diagnostic code for a failure in `phase` when the run did not
 /// record a more specific one.
 fn phase_code(action: Action, phase: Phase) -> &'static str {
@@ -818,6 +1009,31 @@ fn phase_code(action: Action, phase: Phase) -> &'static str {
 	}
 }
 
+/// What failed, in one line.
+fn failed_activity_message(activity: &FailedActivity) -> String {
+	let what = match activity.kind {
+		ActivityKind::Fetch => "fetching",
+		ActivityKind::Substitute | ActivityKind::Copy => "copying",
+		_ => "build of",
+	};
+	let step = activity
+		.step
+		.as_ref()
+		.map_or_else(String::new, |step| format!(" in {step}"));
+	let host = activity
+		.host
+		.as_ref()
+		.map_or_else(String::new, |host| match activity.kind {
+			ActivityKind::Substitute | ActivityKind::Copy => format!(" from {host}"),
+			_ => format!(" on {host}"),
+		});
+	format!(
+		"{what} `{}`{host} failed{step} after {}",
+		activity.name,
+		format_duration(activity.elapsed)
+	)
+}
+
 /// The failure as one rustc-style diagnostic: the cause as the title, the
 /// phase and the state left behind as notes, and the hint as help.
 fn failure_diagnostic(report: &Report) -> Diagnostic {
@@ -831,13 +1047,42 @@ fn failure_diagnostic(report: &Report) -> Diagnostic {
 		.as_deref()
 		.and_then(|impact| message.strip_suffix(&format!("; {impact}")))
 		.unwrap_or(message);
-	let code = report.code.or_else(|| {
-		report
-			.outcome
-			.phase
-			.map(|phase| phase_code(report.action, phase))
-	});
-	let mut diagnostic = Diagnostic::error(code, title);
+	let mut diagnostic = Diagnostic::error(report.code(), title);
+	if let Some(culprit) = report
+		.culprit()
+		.filter(|_| report.outcome.phase == Some(Phase::Build))
+	{
+		let log = report
+			.failure
+			.log
+			.clone()
+			.unwrap_or_else(|| format!("log of {}", culprit.name));
+		if let Some(excerpt) = culprit.excerpt(log) {
+			diagnostic = diagnostic.with_log(excerpt);
+		}
+		if !report.failure.required_by.is_empty() {
+			let chain: Vec<String> = report
+				.failure
+				.required_by
+				.iter()
+				.map(|name| format!("`{name}`"))
+				.collect();
+			diagnostic = diagnostic.note(format!("required by {}", chain.join(" -> ")));
+		}
+		if let Some(derivation) = culprit
+			.artifact
+			.as_ref()
+			.filter(|artifact| artifact.ends_with(".drv"))
+		{
+			diagnostic = diagnostic.help(format!("see the full log with `noxi log {derivation}`"));
+		}
+	}
+	if !report.failure.units.is_empty() {
+		diagnostic = diagnostic.note(format!(
+			"these units failed: {}",
+			report.failure.units.join(", ")
+		));
+	}
 	if let Some(phase) = report.outcome.phase {
 		diagnostic = diagnostic.note(format!(
 			"`noxi system {}` stopped in the {} phase",
@@ -941,30 +1186,14 @@ fn rollback_hint(
 
 /// Print the diagnostic, if any, the closing status line and the final
 /// report; return the exit status.
-fn conclude(report: &Report, out: &mut dyn Write, err: &mut dyn Write, json: bool) -> ExitCode {
-	let styling = &report.styling;
+fn conclude(
+	report: &Report,
+	out: &mut dyn Write,
+	console: &mut Console<'_>,
+	json: bool,
+) -> ExitCode {
 	let failed = report.outcome.status != Status::Success;
-	let elapsed = report.started.elapsed();
-	let action = report.action.to_string();
-	if failed {
-		let _ = err.write_all(failure_diagnostic(report).render(styling).as_bytes());
-		let verb = if report.outcome.status == Status::NotApplied {
-			"Stopped"
-		} else {
-			"Failed"
-		};
-		let _ = timed(err, styling, verb, Tone::Failure, &action, "after", elapsed);
-	} else {
-		let _ = timed(
-			err,
-			styling,
-			"Finished",
-			Tone::Progress,
-			&action,
-			"in",
-			elapsed,
-		);
-	}
+	report.show(console);
 	let written = if json {
 		writeln!(out, "{}", report.json())
 	} else {
@@ -975,7 +1204,7 @@ fn conclude(report: &Report, out: &mut dyn Write, err: &mut dyn Write, json: boo
 			Some(codes::VERIFY),
 			format!("cannot print the final report: {e}"),
 		);
-		let _ = err.write_all(diagnostic.render(styling).as_bytes());
+		console.diagnostic(&diagnostic, None);
 		return ExitCode::FAILURE;
 	}
 	if failed {
@@ -1007,14 +1236,14 @@ fn impact(before: &State, after: &State) -> String {
 
 // Resolve.
 
-struct Resolved {
-	kind: SourceKind,
+pub(crate) struct Resolved {
+	pub(crate) kind: SourceKind,
 	/// Flake reference without fragment, or file path.
-	source: String,
-	attribute: String,
+	pub(crate) source: String,
+	pub(crate) attribute: String,
 	/// The local flake directory, for `--update`.
-	flake_dir: Option<PathBuf>,
-	lock: Option<PathBuf>,
+	pub(crate) flake_dir: Option<PathBuf>,
+	pub(crate) lock: Option<PathBuf>,
 }
 
 /// The local directory a flake reference names, if it is local.
@@ -1028,7 +1257,7 @@ fn local_flake_dir(reference: &str) -> Option<&str> {
 	(!reference.contains(':')).then_some(reference)
 }
 
-fn resolve(source: &SourceChoice, hostname: Option<&str>) -> Result<Resolved, String> {
+pub(crate) fn resolve(source: &SourceChoice, hostname: Option<&str>) -> Result<Resolved, String> {
 	let source = match source {
 		SourceChoice::Default => {
 			let flake = Path::new(DEFAULT_FLAKE_DIR).join("flake.nix");
@@ -1137,17 +1366,20 @@ fn resolve(source: &SourceChoice, hostname: Option<&str>) -> Result<Resolved, St
 
 /// Run one `noxi system ACTION`.
 pub fn rebuild(options: RebuildOptions, out: &mut dyn Write, err: &mut dyn Write) -> ExitCode {
+	let console = &mut options.display.console(err);
+	let report = perform(&options, console);
+	conclude(&report, out, console, options.json)
+}
+
+/// Run one action and report it, without printing the report.
+pub(crate) fn perform(options: &RebuildOptions, console: &mut Console<'_>) -> Report {
 	let action = options.action;
-	let mut report = Report::new(
-		action,
-		&options.profile,
-		&options.current_system,
-		options.styling,
-	);
+	let mut report = Report::new(action, &options.profile, &options.current_system);
+	report.previewing = options.preview.is_some() && options.out_link.is_none();
 	let default_profile = options.profile == Path::new(DEFAULT_PROFILE);
 	if action == Action::Rollback {
 		report.outcome = Outcome::not_applied(None, "use noxi system rollback");
-		return conclude(&report, out, err, options.json);
+		return report;
 	}
 
 	// The privilege check runs before anything reads the profile.
@@ -1161,19 +1393,33 @@ pub fn rebuild(options: RebuildOptions, out: &mut dyn Write, err: &mut dyn Write
 		report.hint = Some(format!("run 'noxi system {action}' as root"));
 		report.code = Some(codes::ACTIVATION_REFUSED);
 		report.snapshot_note = Some("refused before recording".to_owned());
-		return conclude(&report, out, err, options.json);
+		return report;
 	}
 
 	// Resolve.
-	let resolved = match resolve(&options.source, options.hostname.as_deref()) {
-		Ok(resolved) => resolved,
+	let resolved = match (&options.source, &options.store_path) {
+		// The system stands for its own source.
+		(SourceChoice::Default, Some(path)) => Ok(Resolved {
+			kind: SourceKind::File,
+			source: path.to_string_lossy().into_owned(),
+			attribute: String::new(),
+			flake_dir: None,
+			lock: None,
+		}),
+		(source, _) => resolve(source, options.hostname.as_deref()),
+	};
+	let resolved = match resolved {
+		Ok(resolved) => Resolved {
+			attribute: options.attribute.clone().unwrap_or(resolved.attribute),
+			..resolved
+		},
 		Err(message) => {
 			report.outcome = Outcome::failed(Phase::Resolve, message);
 			report.hint = Some(
 				"check the --flake or --file argument; nothing was built or activated".to_owned(),
 			);
 			report.snapshot_note = Some("failed before recording".to_owned());
-			return conclude(&report, out, err, options.json);
+			return report;
 		}
 	};
 	if options.update.is_some() && resolved.flake_dir.is_none() {
@@ -1187,7 +1433,7 @@ pub fn rebuild(options: RebuildOptions, out: &mut dyn Write, err: &mut dyn Write
 		report.hint =
 			Some("pass --flake with a local directory, or rebuild without --update".to_owned());
 		report.snapshot_note = Some("failed before recording".to_owned());
-		return conclude(&report, out, err, options.json);
+		return report;
 	}
 	let revision = resolved
 		.flake_dir
@@ -1223,12 +1469,12 @@ pub fn rebuild(options: RebuildOptions, out: &mut dyn Write, err: &mut dyn Write
 		(Some(rev), _) => format!("revision {rev}"),
 		(None, _) => "revision unknown".to_owned(),
 	};
-	phase_line(
-		err,
-		&options.styling,
+	console.end(
+		"resolve",
 		"Resolved",
 		format!(
-			"{action} {} {}#{}, {lock_text}, {revision_text}",
+			"{} {} {}#{}, {lock_text}, {revision_text}",
+			report.name(),
 			resolved.kind.as_str(),
 			resolved.source,
 			resolved.attribute
@@ -1239,14 +1485,11 @@ pub fn rebuild(options: RebuildOptions, out: &mut dyn Write, err: &mut dyn Write
 	let mutating = mutates(action);
 	let mut journal_error = None;
 	let journal = match open_journal(&options.journal) {
+		// A preview reads the journal and records nothing.
+		journal if options.preview.is_some() => journal.and_then(Result::ok),
 		None => {
 			report.snapshot_note = Some("--no-snapshot".to_owned());
-			notice(
-				err,
-				&options.styling,
-				false,
-				"--no-snapshot: no snapshot record is written",
-			);
+			console.notice(false, "--no-snapshot: no snapshot record is written");
 			None
 		}
 		Some(Ok(journal)) => Some(journal),
@@ -1256,7 +1499,7 @@ pub fn rebuild(options: RebuildOptions, out: &mut dyn Write, err: &mut dyn Write
 		}
 	};
 	let mut pending: Option<Pending> = None;
-	if let Some(journal) = &journal {
+	if let Some(journal) = journal.as_ref().filter(|_| options.preview.is_none()) {
 		let mut request = Request::new(action, resolved.kind, resolved.source.clone());
 		request.attribute = Some(resolved.attribute.clone());
 		request.lock = resolved.lock.clone();
@@ -1276,9 +1519,7 @@ pub fn rebuild(options: RebuildOptions, out: &mut dyn Write, err: &mut dyn Write
 	if let Some(message) = &journal_error {
 		report.snapshot_note = Some("the journal could not be written".to_owned());
 		if !mutating {
-			notice(
-				err,
-				&options.styling,
+			console.notice(
 				true,
 				&format!(
 					"cannot write the snapshot journal: {message}; continuing without a record"
@@ -1289,11 +1530,12 @@ pub fn rebuild(options: RebuildOptions, out: &mut dyn Write, err: &mut dyn Write
 
 	report.before = Some(observe(&options.profile, &options.current_system));
 	let outcome = run_phases(
-		&options,
+		options,
 		&resolved,
 		&mut report,
+		journal.as_ref(),
 		journal_error.as_deref(),
-		err,
+		console,
 	);
 	report.outcome = outcome;
 	report.after = Some(observe(&options.profile, &options.current_system));
@@ -1329,17 +1571,12 @@ pub fn rebuild(options: RebuildOptions, out: &mut dyn Write, err: &mut dyn Write
 			}
 			Err(e) => {
 				report.snapshot_note = Some("the record could not be finished".to_owned());
-				notice(
-					err,
-					&options.styling,
-					true,
-					&format!("cannot finish the snapshot record: {e}"),
-				);
+				console.notice(true, &format!("cannot finish the snapshot record: {e}"));
 			}
 		}
 	}
 	report.rollback = rollback_hint(&report, journal.as_ref(), default_profile);
-	conclude(&report, out, err, options.json)
+	report
 }
 
 /// Update, evaluate, build, prepare activation, activate and verify,
@@ -1348,8 +1585,9 @@ fn run_phases(
 	options: &RebuildOptions,
 	resolved: &Resolved,
 	report: &mut Report,
+	journal: Option<&SnapshotStore>,
 	journal_error: Option<&str>,
-	err: &mut dyn Write,
+	console: &mut Console<'_>,
 ) -> Outcome {
 	let action = options.action;
 
@@ -1389,7 +1627,7 @@ fn run_phases(
 						summary.push_str(line);
 					}
 				}
-				phase_line(err, &options.styling, "Updated", summary);
+				console.end("update", "Updated", summary);
 			}
 			Err(e) => {
 				report.hint = Some("fix the input reference or rebuild without --update; nothing was built or activated".to_owned());
@@ -1399,13 +1637,8 @@ fn run_phases(
 	}
 
 	// Evaluate and build.
-	phase_line(
-		err,
-		&options.styling,
-		"Evaluating",
-		format!("{} of {}", resolved.attribute, resolved.source),
-	);
-	let temp = if action == Action::Build {
+	let keep = options.out_link.is_some();
+	let temp = if action == Action::Build && (options.preview.is_none() || keep) {
 		None
 	} else {
 		match tempfile::Builder::new().prefix("noxi-system-").tempdir() {
@@ -1420,6 +1653,9 @@ fn run_phases(
 			}
 		}
 	};
+	let started = SystemTime::now()
+		.duration_since(UNIX_EPOCH)
+		.map_or(0, |time| time.as_secs() as i64);
 	let link = match &temp {
 		Some(dir) => dir.path().join("result"),
 		None => {
@@ -1439,23 +1675,132 @@ fn run_phases(
 		attribute: resolved.attribute.clone(),
 		link: link.clone(),
 	};
-	let closure = match options.builder.build(&request) {
-		Ok(closure) => closure,
+	if options.store_path.is_none() {
+		console.begin(
+			"evaluate",
+			"Evaluating",
+			format!("{} of {}", resolved.attribute, resolved.source),
+		);
+	}
+	let running = report
+		.before
+		.as_ref()
+		.and_then(|state| state.running.clone());
+	let read_lock = || {
+		let bytes = fs::read(resolved.lock.as_ref()?).ok()?;
+		serde_json::from_slice::<Value>(&bytes).ok()
+	};
+	let lock = options.preview.as_ref().and_then(|_| read_lock());
+	let baseline = options
+		.preview
+		.as_ref()
+		.map(|preview| preview::baseline(preview, journal, running.as_deref()));
+	let realise = RealiseOptions {
+		explain: Some(options.current_system.clone()),
+		plan_only: options
+			.preview
+			.as_ref()
+			.is_some_and(|preview| preview.no_build),
+		trace: options
+			.preview
+			.as_ref()
+			.zip(baseline.as_ref())
+			.map(|(preview, baseline)| Trace {
+				locks: Preview::locks(baseline, lock.as_ref()),
+				each_input: preview.trace_inputs,
+				owns_stderr: options.display.owns_stderr,
+			}),
+		expect_derivation: options.expect_derivation.clone(),
+		capture_stderr: options.display.captures_stderr(),
+		overrides: engine::Overrides {
+			no_write_lock_file: options.preview.is_some() && !keep,
+			include: options.include.clone(),
+			..Default::default()
+		},
+	};
+	let realised = match &options.store_path {
+		Some(path) => options
+			.builder
+			.check_closure(path)
+			.map(|()| Realised::built(path.clone()))
+			.map_err(|message| {
+				BuildError::new(Phase::Build, message).with_code(codes::BUILD_RESULT)
+			}),
+		None => options.builder.realise(&request, &realise, console),
+	}
+	.and_then(|realised| {
+		if realised.closure.is_none() && !realise.plan_only {
+			return Err(BuildError::new(Phase::Build, "the build has no result"));
+		}
+		Ok(realised)
+	});
+	report.plan = console.plan().cloned();
+	let (closure, plan) = match realised {
+		Ok(realised) => {
+			report.derivation = realised.derivation;
+			(realised.closure, realised.plan)
+		}
 		Err(e) => {
+			report.failure.activities = console.failures().to_vec();
+			report.code = e.code;
+			report.failure.detail = e.detail;
+			report.failure.log = e.log;
+			report.failure.required_by = e.required_by;
 			report.hint = Some(
 				"fix the error reported above and run the command again; nothing was activated"
 					.to_owned(),
 			);
-			return Outcome::failed(e.phase, e.message);
+			let mut message = e.message;
+			if e.phase == Phase::Build
+				&& let Some(culprit) = report.culprit()
+			{
+				message = failed_activity_message(culprit);
+				let code = culprit.code();
+				report.code.get_or_insert(code);
+			}
+			return Outcome::failed(e.phase, message);
 		}
 	};
-	report.closure = Some(closure.clone());
-	phase_line(
-		err,
-		&options.styling,
-		"Built",
-		closure.display().to_string(),
-	);
+	report.closure = closure.clone();
+	if let Some(closure) = &closure {
+		console.end("build", "Built", closure.display().to_string());
+		// Only a system can be compared with the running one.
+		let running = running.as_ref().filter(|_| options.attribute.is_none());
+		report.changes = running.and_then(|running| {
+			let active = ActiveUnits::read(&options.current_system);
+			options.builder.changes(running, closure, &active, started)
+		});
+	}
+	if let Some(baseline) = baseline {
+		let changes = report.changes.clone().unwrap_or_else(|| {
+			Err(if options.attribute.is_some() {
+				"what was built is not a system".to_owned()
+			} else if closure.is_none() {
+				"the system was not built".to_owned()
+			} else {
+				"there is no running system to compare with".to_owned()
+			})
+		});
+		report.preview = Some(Preview {
+			baseline,
+			// The evaluation may have completed it.
+			lock: if keep { read_lock() } else { lock },
+			plan,
+			changes,
+		});
+		return Outcome::success(None);
+	}
+	let Some(closure) = closure else {
+		return Outcome::failed(Phase::Build, "the build has no result");
+	};
+	match &report.changes {
+		Some(Ok(changes)) => console.end("compare", "Compared", changes.summary()),
+		Some(Err(reason)) => console.notice(
+			true,
+			&format!("cannot compare the new system with the running one: {reason}"),
+		),
+		None => {}
+	}
 
 	if action == Action::Build {
 		// An injected builder may not have created the out-link.
@@ -1473,21 +1818,15 @@ fn run_phases(
 			}
 		}
 		report.out_link = Some(link);
-		phase_line(
-			err,
-			&options.styling,
+		console.end(
+			"prepare-activation",
 			"Skipped",
 			"activation; build stops after realization, so no activation occurred",
 		);
 		report
 			.notes
 			.push("build stops after realization; no activation occurred".to_owned());
-		phase_line(
-			err,
-			&options.styling,
-			"Verified",
-			"profile and running system untouched",
-		);
+		console.end("verify", "Verified", "profile and running system untouched");
 		return Outcome::success(Some(format!("built {}", closure.display())));
 	}
 
@@ -1529,9 +1868,8 @@ fn run_phases(
 	let registers = matches!(action, Action::Switch | Action::Boot);
 	if registers {
 		let (number, exists) = proposed_generation(&options.profile, &closure);
-		phase_line(
-			err,
-			&options.styling,
+		console.begin(
+			"prepare-activation",
 			"Preparing",
 			format!(
 				"{action}: profile {} at {current} -> generation {number}{}, running {running}",
@@ -1544,9 +1882,8 @@ fn run_phases(
 			return Outcome::failed(Phase::PrepareActivation, message);
 		}
 	} else {
-		phase_line(
-			err,
-			&options.styling,
+		console.begin(
+			"prepare-activation",
 			"Preparing",
 			format!(
 				"{action}: profile {} stays at {current}, running {running}",
@@ -1556,52 +1893,26 @@ fn run_phases(
 	}
 
 	// Activate.
-	phase_line(
-		err,
-		&options.styling,
+	console.begin(
+		"activate",
 		"Activating",
 		format!("running {} {action}", program.display()),
 	);
-	let mut command = Command::new(&program);
-	command.arg(action.as_str()).env(
-		"NIXOS_INSTALL_BOOTLOADER",
-		if options.install_bootloader { "1" } else { "0" },
-	);
-	// As nixos-rebuild, keep the program's output off standard output.
-	if let Ok(stderr) = io::stderr().as_fd().try_clone_to_owned() {
-		command.stdout(Stdio::from(stderr));
-	}
-	match command.status() {
-		Ok(status) if status.success() => {}
-		Ok(status) => {
-			report.hint = Some(if registers {
-				"inspect the activation output above; `noxi system rollback` returns the profile to the previous generation".to_owned()
-			} else {
-				"inspect the activation output above".to_owned()
-			});
-			return Outcome::failed(
-				Phase::Activate,
-				format!(
-					"\"{} {action}\" {status}; activation may have applied part of its changes",
-					program.display()
-				),
-			);
-		}
-		Err(e) => {
-			report.hint = Some("check that the activation program is executable".to_owned());
-			return Outcome::failed(
-				Phase::Activate,
-				format!("cannot run \"{}\": {e}", program.display()),
-			);
-		}
+	let activation = activation::run(&program, action, options.install_bootloader, console);
+	if !activation.succeeded() {
+		let rollback = if registers {
+			"; `noxi system rollback` returns the profile to the previous generation"
+		} else {
+			""
+		};
+		return activation_failure(report, console, &program, action, &activation, rollback);
 	}
 
 	// Verify.
 	let after = observe(&options.profile, &options.current_system);
 	let changed = |a: bool| if a { "changed" } else { "unchanged" };
-	phase_line(
-		err,
-		&options.styling,
+	console.end(
+		"verify",
 		"Verified",
 		format!(
 			"running system {}, boot default {}",
@@ -1650,6 +1961,51 @@ fn run_phases(
 	Outcome::success(None)
 }
 
+/// Record what a failed activation did in the report.
+fn activation_failure(
+	report: &mut Report,
+	console: &Console<'_>,
+	program: &Path,
+	action: Action,
+	activation: &activation::Activation,
+	rollback: &str,
+) -> Outcome {
+	let status = match &activation.status {
+		Ok(status) => status,
+		Err(e) => {
+			report.hint = Some("check that the activation program is executable".to_owned());
+			return Outcome::failed(
+				Phase::Activate,
+				format!("cannot run \"{}\": {e}", program.display()),
+			);
+		}
+	};
+	let code = activation.code();
+	report.code = Some(code);
+	report.failure.step = activation.observed.step;
+	report.failure.units = activation.observed.failed_units.clone();
+	report.failure.activities = console.failures().to_vec();
+	report.hint = Some(match code {
+		codes::REBOOT_REQUIRED => "reboot to run the new system".to_owned(),
+		codes::SERVICE_ACTIVATION => {
+			let unit = report.failure.units.first().map_or("UNIT", String::as_str);
+			format!("inspect the units with `journalctl -u {unit} -b`{rollback}")
+		}
+		_ => format!("inspect the activation output above{rollback}"),
+	});
+	let extent = match code {
+		codes::BOOTLOADER => "the boot loader was not installed, and no unit was changed",
+		codes::REBOOT_REQUIRED => {
+			"the new system's init is incompatible with the running one, and no unit was changed"
+		}
+		_ => "activation may have applied part of its changes",
+	};
+	Outcome::failed(
+		Phase::Activate,
+		format!("\"{} {action}\" {status}; {extent}", program.display()),
+	)
+}
+
 /// `nix-env -p PROFILE --set CLOSURE` under the profile lock.
 fn set_profile(options: &RebuildOptions, closure: &Path) -> Result<(), String> {
 	let profile = &options.profile;
@@ -1676,7 +2032,8 @@ pub fn rollback(request: RollbackRequest, out: &mut dyn Write, err: &mut dyn Wri
 	let action = Action::Rollback;
 	let profile = request.profile.clone();
 	let default_profile = profile == Path::new(DEFAULT_PROFILE);
-	let mut report = Report::new(action, &profile, &request.current_system, request.styling);
+	let mut report = Report::new(action, &profile, &request.current_system);
+	let console = &mut request.display.console(err);
 	if let Some(message) = refusal(
 		action,
 		request.euid,
@@ -1687,7 +2044,7 @@ pub fn rollback(request: RollbackRequest, out: &mut dyn Write, err: &mut dyn Wri
 		report.hint = Some("run 'noxi system rollback' as root".to_owned());
 		report.code = Some(codes::ACTIVATION_REFUSED);
 		report.snapshot_note = Some("refused before recording".to_owned());
-		return conclude(&report, out, err, request.json);
+		return conclude(&report, out, console, request.json);
 	}
 
 	// Resolve: the target generation.
@@ -1704,7 +2061,7 @@ pub fn rollback(request: RollbackRequest, out: &mut dyn Write, err: &mut dyn Wri
 				format!("cannot read profile \"{}\": {e}", profile.display()),
 				"check the --profile argument",
 			);
-			return conclude(&report, out, err, request.json);
+			return conclude(&report, out, console, request.json);
 		}
 	};
 	let target = match request.to {
@@ -1734,7 +2091,7 @@ pub fn rollback(request: RollbackRequest, out: &mut dyn Write, err: &mut dyn Wri
 			message,
 			"list the generations with `nix-env -p PROFILE --list-generations`; nothing was changed",
 		);
-		return conclude(&report, out, err, request.json);
+		return conclude(&report, out, console, request.json);
 	};
 	if Some(target.number) == current {
 		fail_resolve(
@@ -1745,7 +2102,7 @@ pub fn rollback(request: RollbackRequest, out: &mut dyn Write, err: &mut dyn Wri
 			),
 			"choose another generation with --to",
 		);
-		return conclude(&report, out, err, request.json);
+		return conclude(&report, out, console, request.json);
 	}
 	let number = target.number;
 	let link = target.path.clone();
@@ -1755,7 +2112,7 @@ pub fn rollback(request: RollbackRequest, out: &mut dyn Write, err: &mut dyn Wri
 			format!("cannot read generation link \"{}\"", link.display()),
 			"choose another generation with --to",
 		);
-		return conclude(&report, out, err, request.json);
+		return conclude(&report, out, console, request.json);
 	};
 	report.closure = Some(closure.clone());
 
@@ -1765,12 +2122,7 @@ pub fn rollback(request: RollbackRequest, out: &mut dyn Write, err: &mut dyn Wri
 	let journal = match journal {
 		None => {
 			report.snapshot_note = Some("--no-snapshot".to_owned());
-			notice(
-				err,
-				&request.styling,
-				false,
-				"--no-snapshot: no snapshot record is written",
-			);
+			console.notice(false, "--no-snapshot: no snapshot record is written");
 			None
 		}
 		Some(Ok(journal)) => Some(journal),
@@ -1799,9 +2151,8 @@ pub fn rollback(request: RollbackRequest, out: &mut dyn Write, err: &mut dyn Wri
 			"dirty": record.source.dirty,
 		})
 	});
-	phase_line(
-		err,
-		&request.styling,
+	console.end(
+		"resolve",
 		"Resolved",
 		format!(
 			"rollback profile {} from {} to generation {number} ({}){}",
@@ -1846,7 +2197,7 @@ pub fn rollback(request: RollbackRequest, out: &mut dyn Write, err: &mut dyn Wri
 		&link,
 		journal_error.as_deref(),
 		&mut report,
-		err,
+		console,
 	);
 	report.outcome = outcome;
 	report.after = Some(observe(&profile, &request.current_system));
@@ -1884,7 +2235,7 @@ pub fn rollback(request: RollbackRequest, out: &mut dyn Write, err: &mut dyn Wri
 		}
 	}
 	report.rollback = rollback_hint(&report, journal.as_ref(), default_profile);
-	conclude(&report, out, err, request.json)
+	conclude(&report, out, console, request.json)
 }
 
 fn rollback_phases(
@@ -1894,7 +2245,7 @@ fn rollback_phases(
 	link: &Path,
 	journal_error: Option<&str>,
 	report: &mut Report,
-	err: &mut dyn Write,
+	console: &mut Console<'_>,
 ) -> Outcome {
 	if let Some(message) = journal_error {
 		report.hint = Some(
@@ -1923,9 +2274,8 @@ fn rollback_phases(
 			),
 		);
 	}
-	phase_line(
-		err,
-		&request.styling,
+	console.begin(
+		"prepare-activation",
 		"Preparing",
 		format!(
 			"switching profile {} to generation {number}",
@@ -1940,42 +2290,19 @@ fn rollback_phases(
 			format!("cannot switch the profile to generation {number}: {e}"),
 		);
 	}
-	phase_line(
-		err,
-		&request.styling,
+	console.begin(
+		"activate",
 		"Activating",
 		format!("running {} switch", program.display()),
 	);
-	let mut command = Command::new(&program);
-	command.arg("switch").env("NIXOS_INSTALL_BOOTLOADER", "0");
-	if let Ok(stderr) = io::stderr().as_fd().try_clone_to_owned() {
-		command.stdout(Stdio::from(stderr));
-	}
-	match command.status() {
-		Ok(status) if status.success() => {}
-		Ok(status) => {
-			report.hint = Some("inspect the activation output above".to_owned());
-			return Outcome::failed(
-				Phase::Activate,
-				format!(
-					"\"{} switch\" {status}; activation may have applied part of its changes",
-					program.display()
-				),
-			);
-		}
-		Err(e) => {
-			report.hint = Some("check that the activation program is executable".to_owned());
-			return Outcome::failed(
-				Phase::Activate,
-				format!("cannot run \"{}\": {e}", program.display()),
-			);
-		}
+	let activation = activation::run(&program, Action::Rollback, false, console);
+	if !activation.succeeded() {
+		return activation_failure(report, console, &program, Action::Switch, &activation, "");
 	}
 	let before = report.before.clone().unwrap_or_default();
 	let after = observe(&request.profile, &request.current_system);
-	phase_line(
-		err,
-		&request.styling,
+	console.end(
+		"verify",
 		"Verified",
 		format!(
 			"running system {}, boot default {}",
@@ -2032,7 +2359,7 @@ pub fn execute(invocation: Invocation, out: &mut dyn Write, err: &mut dyn Write)
 /// Run `noxi system ARGS` with the process environment, writing the final
 /// report to `out` and phase lines and diagnostics to `err`.
 pub fn run(args: Vec<String>, out: &mut dyn Write, err: &mut dyn Write) -> ExitCode {
-	let args = match tool(args, out, err) {
+	let args = match tool(args, false, out, err) {
 		Ok(code) => return code,
 		Err(args) => args,
 	};
@@ -2049,6 +2376,7 @@ pub fn run(args: Vec<String>, out: &mut dyn Write, err: &mut dyn Write) -> ExitC
 /// hand `args` back when the subcommand is a rebuild action.
 fn tool(
 	args: Vec<String>,
+	terminal: bool,
 	out: &mut dyn Write,
 	err: &mut dyn Write,
 ) -> Result<ExitCode, Vec<String>> {
@@ -2058,12 +2386,23 @@ fn tool(
 		Some("enter") => Ok(crate::enter::main(rest(), out, err)),
 		Some("option") => Ok(crate::option::main(rest(), out, err)),
 		Some("init") => Ok(crate::init::main(rest(), out, err)),
+		Some("candidate") => Ok(crate::candidate::run_command(rest(), terminal, out, err)),
 		_ => Err(args),
 	}
 }
 
+/// A second descriptor for standard error, which stays the terminal while
+/// the engine's own writes are captured.
+pub(crate) fn own_stderr() -> Box<dyn Write> {
+	use std::os::fd::AsFd;
+	match io::stderr().as_fd().try_clone_to_owned() {
+		Ok(fd) => Box::new(fs::File::from(fd)),
+		Err(_) => Box::new(io::stderr()),
+	}
+}
+
 pub fn main(args: Vec<String>) -> ExitCode {
-	let args = match tool(args, &mut io::stdout(), &mut io::stderr()) {
+	let args = match tool(args, true, &mut io::stdout(), &mut own_stderr()) {
 		Ok(code) => return code,
 		Err(args) => args,
 	};
@@ -2071,13 +2410,12 @@ pub fn main(args: Vec<String>) -> ExitCode {
 		// Unlocked handles: the build thread writes to standard error
 		// while this one waits for it.
 		Ok(mut invocation) => {
-			let styling = Styling::for_stderr();
 			match &mut invocation {
-				Invocation::Rebuild(options) => options.styling = styling,
-				Invocation::Rollback(request) => request.styling = styling,
+				Invocation::Rebuild(options) => options.display = options.display.detect(),
+				Invocation::Rollback(request) => request.display = request.display.detect(),
 				Invocation::Help => {}
 			}
-			execute(invocation, &mut io::stdout(), &mut io::stderr())
+			execute(invocation, &mut io::stdout(), &mut own_stderr())
 		}
 		Err(message) => crate::usage(&format!("error: {message}\n{USAGE}")),
 	}

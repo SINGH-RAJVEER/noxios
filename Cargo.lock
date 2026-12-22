@@ -1945,7 +1945,9 @@ dependencies = [
 name = "noxi-system"
 version = "0.0.5"
 dependencies = [
+ "bstr",
  "libc",
+ "noxi-build",
  "noxi-commands",
  "noxi-compat",
  "noxi-eval",

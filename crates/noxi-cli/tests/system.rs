@@ -1,0 +1,917 @@
+//! `noxi system` as a user runs it: the real executable evaluates and
+//! builds real derivations for a pretend machine, and its reports are read
+//! back from standard output and standard error.
+
+mod machine;
+
+use std::fs;
+
+use machine::Machine;
+
+/// The names of the phases and activities in an event stream, in order.
+fn kinds(events: &[serde_json::Value]) -> Vec<String> {
+	events
+		.iter()
+		.filter_map(|event| match event["kind"].as_str()? {
+			kind @ ("phase-started" | "phase-finished") => {
+				Some(format!("{kind} {}", event["phase"].as_str()?))
+			}
+			"activity-started" => Some(format!(
+				"{} {}",
+				event["activity_kind"].as_str()?,
+				event["name"].as_str()?
+			)),
+			_ => None,
+		})
+		.collect()
+}
+
+#[test]
+fn a_flake_that_does_not_evaluate_fails_in_the_evaluate_phase() {
+	let machine = Machine::new();
+	machine.flake("lib.system { packages = [ undefinedName ]; }");
+	let run = machine
+		.run(&["system", "build", "--flake", &machine.reference(), "--json"])
+		.failure();
+	let report = run.json();
+	assert_eq!(report["outcome"]["phase"], "evaluate");
+	assert_eq!(report["outcome"]["code"], "E0001");
+	assert_eq!(report["derivation"], serde_json::Value::Null);
+	assert!(
+		run.err.contains("undefined variable 'undefinedName'"),
+		"{}",
+		run.err
+	);
+	assert!(run.err.contains("error[E0001]: evaluating "), "{}", run.err);
+
+	// With events, the evaluator's report is part of the stream and of the
+	// final report, and nothing else is written to standard error.
+	let run = machine
+		.run(&[
+			"system",
+			"build",
+			"--flake",
+			&machine.reference(),
+			"--json",
+			"--events",
+		])
+		.failure();
+	let events = run.events();
+	let last = events.last().unwrap();
+	assert_eq!(last["kind"], "diagnostic");
+	assert_eq!(last["code"], "E0001");
+	assert_eq!(last["phase"], "evaluate");
+	let detail = run.json()["outcome"]["detail"].as_str().unwrap().to_owned();
+	assert!(
+		detail.contains("undefined variable 'undefinedName'"),
+		"{detail}"
+	);
+}
+
+#[test]
+fn a_failed_build_names_the_derivation_its_step_and_what_needs_it() {
+	let machine = Machine::new();
+	machine.flake(
+		"lib.system { packages = [ (lib.package \"hello-1.0\" { }) (lib.broken \"crash-2.0\") ]; }",
+	);
+	let run = machine
+		.run(&["system", "build", "--flake", &machine.reference(), "--json"])
+		.failure();
+	let report = run.json();
+	assert_eq!(report["outcome"]["phase"], "build");
+	assert_eq!(report["outcome"]["code"], "B0001");
+	let failure = &report["outcome"]["failures"][0];
+	assert_eq!(failure["name"], "crash-2.0");
+	assert_eq!(failure["step"], "buildPhase");
+	assert_eq!(
+		failure["log_tail"],
+		serde_json::json!(["compiling crash-2.0", "crash-2.0.c:3: error: expected ';'"])
+	);
+	assert_eq!(
+		report["outcome"]["required_by"],
+		serde_json::json!(["system-path", "nixos-system-test-1.0"])
+	);
+	for text in [
+		"   Evaluated nixos-system-test-1.0 in ",
+		"    Building crash-2.0\n",
+		"      Failed crash-2.0 in buildPhase after ",
+		"error[B0001]: build of `crash-2.0` failed in buildPhase after ",
+		"crash-2.0.c:3: error: expected ';'",
+		"required by `system-path` -> `nixos-system-test-1.0`",
+	] {
+		assert!(run.err.contains(text), "missing {text:?} in\n{}", run.err);
+	}
+	// The log the diagnostic points at exists.
+	let log = report["outcome"]["log"].as_str().unwrap();
+	assert!(fs::metadata(log).is_ok(), "{log}");
+
+	// The store's own messages reach the events without terminal colours.
+	let run = machine
+		.run(&[
+			"system",
+			"build",
+			"--flake",
+			&machine.reference(),
+			"--events",
+		])
+		.failure();
+	assert!(
+		run.events().iter().any(|event| event["kind"] == "message"),
+		"{}",
+		run.err
+	);
+	assert!(!run.err.contains('\u{1b}'), "{}", run.err);
+}
+
+#[test]
+fn a_source_that_cannot_be_fetched_is_not_a_build_failure() {
+	let machine = Machine::new();
+	// Nothing listens on port 1.
+	machine.write(
+		"etc/nixos/flake.nix",
+		"{ outputs = { self }: let lib = import ./lib.nix; in { nixosConfigurations.host.config.system.build.toplevel = lib.system { extra.source = builtins.fetchTarball { url = \"http://127.0.0.1:1/source.tar.gz\"; sha256 = \"sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\"; }; }; }; }",
+	);
+	let run = machine
+		.run(&[
+			"system",
+			"build",
+			"--flake",
+			&machine.reference(),
+			"--json",
+			"--events",
+		])
+		.failure();
+	let report = run.json();
+	assert_eq!(report["outcome"]["phase"], "evaluate");
+	assert_eq!(report["outcome"]["code"], "F0001");
+	assert_eq!(
+		report["outcome"]["failures"][0]["artifact"],
+		"http://127.0.0.1:1/source.tar.gz"
+	);
+	assert!(kinds(&run.events()).contains(&"fetch http://127.0.0.1:1/source.tar.gz".to_owned()));
+}
+
+#[test]
+fn events_follow_a_switch_from_evaluation_to_the_failed_service() {
+	let machine = Machine::new();
+	machine.flake("lib.system { }");
+	let running = machine.boot();
+	machine.flake("lib.system { packages = [ (lib.package \"hello-1.0\" { }) ]; }");
+	let candidate = machine
+		.run(&["system", "build", "--flake", &machine.reference(), "--json"])
+		.success()
+		.json()["closure"]
+		.as_str()
+		.unwrap()
+		.to_owned();
+	assert_ne!(running, candidate);
+	let program = machine.activation(
+		&candidate,
+		"echo 'stopping the following units: web.service' >&2\necho 'activating the configuration...' >&2\necho 'starting the following units: web.service' >&2\necho 'warning: the following units failed: web.service' >&2\nexit 4",
+	);
+	let run = machine
+		.finish(
+			machine
+				.command()
+				.env("NOXI_ACTIVATION_PROGRAM", &program)
+				.args(["system", "switch", "--flake", &machine.reference()])
+				.args(["--json", "--events", "--expect-derivation"])
+				.arg("/nix/store/00000000000000000000000000000000-other.drv"),
+		)
+		.failure();
+	let report = run.json();
+	assert_eq!(report["outcome"]["code"], "E0002");
+	assert_eq!(report["generation"]["after"], 1);
+	assert!(!machine.path("activation.log").exists());
+
+	let run = machine
+		.finish(
+			machine
+				.command()
+				.env("NOXI_ACTIVATION_PROGRAM", &program)
+				.args(["system", "switch", "--flake", &machine.reference()])
+				.args(["--json", "--events", "--store-path", &candidate]),
+		)
+		.failure();
+	let events = run.events();
+	let steps: Vec<&str> = events
+		.iter()
+		.filter(|event| event["kind"] == "activity-step")
+		.map(|event| event["step"].as_str().unwrap())
+		.collect();
+	assert_eq!(
+		steps,
+		[
+			"bootloader",
+			"stop-units",
+			"activation-script",
+			"start-units"
+		]
+	);
+	let failed = events
+		.iter()
+		.find(|event| event["kind"] == "units" && event["action"] == "failed")
+		.unwrap();
+	assert_eq!(failed["units"], serde_json::json!(["web.service"]));
+	let report = run.json();
+	assert_eq!(report["outcome"]["phase"], "activate");
+	assert_eq!(report["outcome"]["code"], "A0008");
+	assert_eq!(
+		report["outcome"]["units"],
+		serde_json::json!(["web.service"])
+	);
+	assert_eq!(report["generation"]["after"], 2);
+	assert_eq!(report["running"]["after"], candidate.as_str());
+	assert_eq!(machine.read("activation.log"), "switch\n");
+}
+
+/// The build called `name` in the report of a preview.
+fn build<'a>(report: &'a serde_json::Value, name: &str) -> &'a serde_json::Value {
+	report["plan"]["explanation"]["builds"]
+		.as_array()
+		.unwrap()
+		.iter()
+		.find(|build| build["name"] == name)
+		.unwrap_or_else(|| panic!("no build of {name} in {report:#}"))
+}
+
+/// A configuration with one package from the flake input `pkgs`, one of its
+/// own, and `units`. The stated options are those the module system would
+/// have.
+fn write_configuration(machine: &Machine, units: &str, packages: &str) {
+	machine.write(
+		"etc/nixos/flake.nix",
+		&format!(
+			r#"{{
+	inputs.pkgs = {{ url = "path:{}"; flake = false; }};
+	outputs = {{ self, pkgs }}: let
+		lib = import ./lib.nix;
+		base = lib.package "base-${{import "${{pkgs}}/version.nix"}}" {{ }};
+		tool = lib.package "tool-1.0" {{ inherit base; }};
+		units = {units};
+		packages = [ tool {packages} ];
+	in {{
+		nixosConfigurations.host = {{
+			config.system.build.toplevel = lib.system {{ inherit units packages; }};
+			options.environment.systemPackages.definitionsWithLocations = [
+				{{ file = "${{self}}/packages.nix"; value = packages; }}
+				{{ file = "${{self}}/empty.nix"; value = [ ]; }}
+			];
+			options.systemd.services.definitionsWithLocations = [
+				{{ file = "${{self}}/web.nix"; value.web = {{ }}; }}
+				{{ file = "${{self}}/other.nix"; value.other = {{ }}; }}
+			];
+		}};
+	}};
+}}"#,
+			machine.path("pkgs").display()
+		),
+	);
+}
+
+#[test]
+fn a_preview_joins_inputs_builds_packages_services_and_disk() {
+	let machine = Machine::new();
+	machine.write("pkgs/version.nix", "\"1.0\"");
+	let multi_user = "\"multi-user.target\" = \"[Unit]\\nWants=web.service new.service\"";
+	write_configuration(
+		&machine,
+		&format!(
+			"{{ {multi_user}; \"web.service\" = \"[Service]\\nExecStart=/web 1\"; \"old.service\" = \"[Service]\\nExecStart=/old\"; \"db.service\" = \"[Service]\\nExecStart=/db 1\\nX-RestartIfChanged=false\"; }}"
+		),
+		"(lib.package \"gone-3.1\" { })",
+	);
+	let running = machine.boot();
+	let recorded = machine.list("snapshots");
+	let old_lock = machine.read("etc/nixos/flake.lock");
+
+	// The input moves on, and the configuration changes too.
+	machine.write("pkgs/version.nix", "\"1.1\"");
+	machine
+		.run(&[
+			"flake",
+			"update",
+			"--flake",
+			machine.path("etc/nixos").to_str().unwrap(),
+		])
+		.success();
+	let lock = machine.read("etc/nixos/flake.lock");
+	assert_ne!(old_lock, lock);
+	write_configuration(
+		&machine,
+		&format!(
+			"{{ {multi_user}; \"web.service\" = \"[Service]\\nExecStart=/web 2\"; \"new.service\" = \"[Service]\\nExecStart=/new\"; \"db.service\" = \"[Service]\\nExecStart=/db 2\\nX-RestartIfChanged=false\"; }}"
+		),
+		"(lib.package \"hello-2.0\" { })",
+	);
+	let systemctl = machine.systemctl(&[
+		"multi-user.target",
+		"web.service",
+		"old.service",
+		"db.service",
+	]);
+	let preview = |extra: &[&str]| {
+		machine.finish(
+			machine
+				.command()
+				.env("NOXI_SYSTEMCTL", &systemctl)
+				.args(["system", "preview", "--flake", &machine.reference()])
+				.args(extra),
+		)
+	};
+
+	// Before anything is built: which builds, and why.
+	let run = preview(&["--no-build", "--json", "--events"]).success();
+	let report = run.json();
+	assert_eq!(report["action"], "preview");
+	assert_eq!(report["closure"], serde_json::Value::Null);
+	assert_eq!(
+		report["preview"]["changes_unknown"],
+		"the system was not built"
+	);
+	assert_eq!(report["preview"]["inputs"]["changes"][0]["input"], "pkgs");
+	assert!(
+		run.events()
+			.iter()
+			.all(|event| event["activity_kind"] != "build")
+	);
+	let base = build(&report, "base-1.1");
+	assert_eq!(base["origin"]["inputs"], serde_json::json!(["pkgs"]));
+	assert_eq!(base["substitution"]["reason"], "no-substituter");
+	let tool = build(&report, "tool-1.0");
+	assert_eq!(tool["roots"], serde_json::json!([base["derivation"]]));
+	let web = build(&report, "unit-web.service");
+	assert_eq!(web["origin"]["kind"], "configuration");
+	assert_eq!(web["cause"]["attributes"], serde_json::json!(["text"]));
+	assert_eq!(web["option"]["name"], "systemd.services.web");
+	let files = web["option"]["files"].as_array().unwrap();
+	assert_eq!(files.len(), 1);
+	assert!(
+		files[0].as_str().unwrap().ends_with("/web.nix"),
+		"{files:?}"
+	);
+	let hello = build(&report, "hello-2.0");
+	assert_eq!(hello["cause"]["kind"], "added");
+	assert_eq!(hello["option"]["name"], "environment.systemPackages");
+	assert_eq!(hello["option"]["files"].as_array().unwrap().len(), 1);
+
+	// In full: what the built system changes.
+	let run = preview(&["--json"]).success();
+	let report = run.json();
+	let changes = &report["preview"]["changes"];
+	let kinds: Vec<String> = changes["packages"]
+		.as_array()
+		.unwrap()
+		.iter()
+		.filter(|package| !package["name"].as_str().unwrap().starts_with("unit-"))
+		.map(|package| {
+			format!(
+				"{} {} {} {}",
+				package["name"].as_str().unwrap(),
+				package["kind"].as_str().unwrap(),
+				package["old"],
+				package["new"]
+			)
+		})
+		.collect();
+	assert_eq!(
+		kinds,
+		["gone removed [\"3.1\"] []", "hello added [] [\"2.0\"]",]
+	);
+	let services: Vec<String> = changes["services"]["effects"]
+		.as_array()
+		.unwrap()
+		.iter()
+		.map(|effect| {
+			format!(
+				"{} {}",
+				effect["action"].as_str().unwrap(),
+				effect["unit"].as_str().unwrap()
+			)
+		})
+		.collect();
+	assert_eq!(
+		services,
+		[
+			"stop old.service",
+			"restart web.service",
+			"start new.service",
+			"keep db.service"
+		]
+	);
+	assert_eq!(changes["services"]["active_units_known"], true);
+	assert!(changes["disk"]["new_in_store"].as_u64().unwrap() > 0);
+
+	let text = preview(&[]).success().out;
+	for line in [
+		"Inputs, since snapshot ",
+		"  restart web.service",
+		"Service.ExecStart changed",
+		"  - gone 3.1",
+		"  + hello 2.0",
+		"Disk: ",
+	] {
+		assert!(text.contains(line), "missing {line:?} in\n{text}");
+	}
+
+	// Nothing was applied, recorded or written.
+	assert_eq!(machine.read("etc/nixos/flake.lock"), lock);
+	assert_eq!(machine.list("snapshots"), recorded);
+	assert_eq!(machine.list("profiles"), ["system", "system-1-link"]);
+	assert_eq!(
+		fs::read_link(machine.path("current-system"))
+			.unwrap()
+			.to_str(),
+		Some(running.as_str())
+	);
+
+	// The same facts precede a switch.
+	let program = machine.activation(report["closure"].as_str().unwrap(), "");
+	let run = machine
+		.finish(
+			machine
+				.command()
+				.env("NOXI_SYSTEMCTL", &systemctl)
+				.env("NOXI_ACTIVATION_PROGRAM", &program)
+				.args(["system", "switch", "--flake", &machine.reference()])
+				.arg("--json"),
+		)
+		.success();
+	assert_eq!(run.json()["changes"]["services"], changes["services"]);
+	assert!(run.err.contains("restart: web.service"), "{}", run.err);
+}
+
+#[test]
+fn a_preview_says_what_each_cache_answered() {
+	// A cache that offers one package without a signature.
+	let publisher = Machine::new();
+	let configuration = "lib.system { packages = [ (lib.package \"signed-1.0\" { }) (lib.package \"absent-1.0\" { }) ]; }";
+	publisher.flake("lib.system { packages = [ (lib.package \"signed-1.0\" { }) ]; }");
+	publisher.boot();
+	let store = publisher.physical("/nix/store");
+	let package = fs::read_dir(store)
+		.unwrap()
+		.map(|entry| entry.unwrap().file_name().into_string().unwrap())
+		.find(|name| name.ends_with("-signed-1.0"))
+		.unwrap();
+	let cache = format!("file://{}", publisher.path("cache").display());
+	publisher
+		.finish(
+			publisher
+				.command()
+				.env(
+					"NIX_CONFIG",
+					format!(
+						"store = {}\nextra-experimental-features = nix-command",
+						publisher.store_uri("store")
+					),
+				)
+				.args(["copy", "--to", &cache])
+				.arg(format!("/nix/store/{package}")),
+		)
+		.success();
+
+	let mut machine = Machine::new();
+	machine.flake(configuration);
+	// Nothing listens on port 1.
+	machine.config = format!(
+		"substituters = {cache} http://user:secret@127.0.0.1:1\nfiletransfer-retry-attempts = 1\nrequire-sigs = true"
+	);
+	let run = machine
+		.run(&[
+			"system",
+			"preview",
+			"--no-build",
+			"--json",
+			"--flake",
+			&machine.reference(),
+		])
+		.success();
+	let report = run.json();
+	let answers = |name: &str| -> Vec<String> {
+		build(&report, name)["substitution"]["caches"]
+			.as_array()
+			.unwrap()
+			.iter()
+			.map(|cache| cache["answer"].as_str().unwrap().to_owned())
+			.collect()
+	};
+	assert_eq!(answers("signed-1.0"), ["untrusted", "unreachable"]);
+	assert_eq!(answers("absent-1.0"), ["absent", "unreachable"]);
+	assert_eq!(
+		build(&report, "system-path")["substitution"]["reason"],
+		"not-allowed"
+	);
+	let explanation = &report["plan"]["explanation"];
+	assert_eq!(
+		explanation["refused"][0]["path"],
+		format!("/nix/store/{package}")
+	);
+	assert_eq!(report["plan"]["downloads"], 0);
+	assert!(
+		explanation["baseline_unknown"]
+			.as_str()
+			.unwrap()
+			.contains("does not exist")
+	);
+	assert!(!run.out.contains("secret"), "{}", run.out);
+
+	// The build does what the preview said, and a trusted cache is used.
+	let run = machine
+		.run(&[
+			"system",
+			"preview",
+			"--json",
+			"--flake",
+			&machine.reference(),
+		])
+		.success();
+	assert!(run.err.contains("Building signed-1.0"), "{}", run.err);
+	let mut trusting = Machine::new();
+	trusting.flake(configuration);
+	trusting.config = format!("substituters = {cache}?trusted=1");
+	let run = trusting
+		.run(&[
+			"system",
+			"preview",
+			"--json",
+			"--flake",
+			&trusting.reference(),
+		])
+		.success();
+	assert_eq!(run.json()["plan"]["downloads"], 1);
+	assert!(!run.err.contains("Building signed-1.0"), "{}", run.err);
+}
+
+/// Run `noxi system candidate ARGS --json` and return its report.
+fn candidate(machine: &Machine, args: &[&str]) -> machine::Run {
+	machine.finish(
+		machine
+			.command()
+			.env("NOXI_CANDIDATE_DIR", machine.path("candidates"))
+			.args(["system", "candidate"])
+			.args(args)
+			.arg("--json"),
+	)
+}
+
+fn git(machine: &Machine, args: &[&str]) -> String {
+	let output = std::process::Command::new("git")
+		.current_dir(machine.path("etc/nixos"))
+		.args(["-c", "user.name=Test", "-c", "user.email=test@localhost"])
+		.args(args)
+		.env("GIT_CONFIG_GLOBAL", "/dev/null")
+		.env("GIT_CONFIG_NOSYSTEM", "1")
+		.output()
+		.unwrap();
+	assert!(
+		output.status.success(),
+		"{args:?}: {}",
+		String::from_utf8_lossy(&output.stderr)
+	);
+	String::from_utf8(output.stdout).unwrap()
+}
+
+fn text<'a>(value: &'a serde_json::Value, key: &str) -> &'a str {
+	value[key]
+		.as_str()
+		.unwrap_or_else(|| panic!("no {key} in {value:#}"))
+}
+
+/// A flake in a Git repository that uses what Git says about it: its
+/// commit, and its tracked files.
+fn repository(machine: &Machine) {
+	machine.write(
+		"etc/nixos/flake.nix",
+		"{ outputs = { self }: let lib = import ./lib.nix; in { nixosConfigurations.host.config.system.build.toplevel = lib.system { packages = import ./packages.nix lib; extra.revision = self.rev or self.dirtyRev; extra.changed = toString self.lastModified; extra.source = \"${self}\"; }; }; }",
+	);
+	machine.write(
+		"etc/nixos/packages.nix",
+		"lib: [ (lib.package \"hello-1.0\" { }) ]\n",
+	);
+	machine.write("etc/nixos/.gitignore", "ignored\n");
+	git(machine, &["init", "--quiet"]);
+	git(machine, &["add", "--all"]);
+	git(machine, &["commit", "--quiet", "--message", "first"]);
+	machine.write("etc/nixos/notes.txt", "untracked\n");
+	machine.write("etc/nixos/ignored", "ignored\n");
+}
+
+#[test]
+fn a_candidate_replaces_the_source_only_after_it_is_built() {
+	let machine = Machine::new();
+	repository(&machine);
+	let flake = format!("{}#host", machine.path("etc/nixos").display());
+	let packages = machine.read("etc/nixos/packages.nix");
+	let new = candidate(&machine, &["new", "--flake", &flake])
+		.success()
+		.json();
+	let new = &new["candidate"];
+	let (id, source) = (
+		text(new, "id"),
+		std::path::PathBuf::from(text(new, "source")),
+	);
+	assert_eq!(new["changes"], serde_json::json!([]));
+	assert_eq!(
+		fs::read_to_string(source.join("notes.txt")).unwrap(),
+		"untracked\n"
+	);
+	assert!(!source.join("ignored").exists());
+
+	// A candidate that does not build leaves the source as it was.
+	fs::write(
+		source.join("packages.nix"),
+		"lib: [ (lib.broken \"crash-2.0\") ]\n",
+	)
+	.unwrap();
+	let run = candidate(&machine, &["build", id]).failure();
+	let report = run.json();
+	assert_eq!(report["outcome"]["code"], "B0001");
+	assert_eq!(
+		report["report"]["outcome"]["failures"][0]["name"],
+		"crash-2.0"
+	);
+	assert_eq!(machine.read("etc/nixos/packages.nix"), packages);
+	let run = candidate(&machine, &["publish", id]).failure();
+	assert_eq!(run.json()["outcome"]["code"], "R0005");
+
+	// One that does, with a file Git has never seen, is saved.
+	fs::write(
+		source.join("packages.nix"),
+		"lib: [ (lib.package \"hello-2.0\" { }) ] ++ import ./more/extra.nix lib\n",
+	)
+	.unwrap();
+	fs::create_dir(source.join("more")).unwrap();
+	fs::write(
+		source.join("more/extra.nix"),
+		"lib: [ (lib.package \"jq-1.8\" { }) ]\n",
+	)
+	.unwrap();
+	let built = candidate(&machine, &["build", id]).success().json();
+	assert_eq!(built["candidate"]["built"], true);
+	assert!(
+		built["summary"]
+			.as_array()
+			.unwrap()
+			.iter()
+			.any(|line| { line.as_str().unwrap().starts_with("Work: ") }),
+		"{built:#}"
+	);
+	assert_eq!(machine.read("etc/nixos/packages.nix"), packages);
+	let run = candidate(&machine, &["publish", id]).success();
+	let published = run.json();
+	assert_eq!(published["candidate"]["published"], true);
+	assert!(run.err.contains("Published"), "{}", run.err);
+	assert!(machine.read("etc/nixos/packages.nix").contains("hello-2.0"));
+	assert!(machine.read("etc/nixos/more/extra.nix").contains("jq-1.8"));
+	assert_eq!(machine.read("etc/nixos/notes.txt"), "untracked\n");
+	assert_eq!(
+		git(&machine, &["status", "--porcelain"]),
+		" A more/extra.nix\n M packages.nix\n?? notes.txt\n"
+	);
+
+	// The saved source is what was built, and is activated as such.
+	let closure = text(&published["candidate"], "closure");
+	let program = machine.activation(closure, "");
+	let run = machine
+		.finish(
+			machine
+				.command()
+				.env("NOXI_ACTIVATION_PROGRAM", &program)
+				.args([
+					"system",
+					"switch",
+					"--flake",
+					&flake,
+					"--store-path",
+					closure,
+				])
+				.arg("--json"),
+		)
+		.success();
+	assert_eq!(run.json()["running"]["after"], closure);
+	let rebuilt = machine
+		.run(&["system", "build", "--flake", &flake, "--json"])
+		.success();
+	assert_eq!(
+		rebuilt.json()["derivation"],
+		published["candidate"]["derivation"]
+	);
+
+	candidate(&machine, &["discard", id]).success();
+	assert_eq!(machine.list("candidates"), ["locks"]);
+}
+
+#[test]
+fn an_edit_after_staging_is_never_overwritten() {
+	let machine = Machine::new();
+	repository(&machine);
+	let flake = format!("{}#host", machine.path("etc/nixos").display());
+	let new = candidate(&machine, &["new", "--flake", &flake])
+		.success()
+		.json();
+	let (id, source) = (
+		text(&new["candidate"], "id").to_owned(),
+		std::path::PathBuf::from(text(&new["candidate"], "source")),
+	);
+	fs::write(
+		source.join("packages.nix"),
+		"lib: [ (lib.package \"hello-2.0\" { }) ]\n",
+	)
+	.unwrap();
+	candidate(&machine, &["build", &id]).success();
+
+	// Someone edits another file while the candidate is built.
+	let edited = machine.read("etc/nixos/lib.nix") + "# edited\n";
+	machine.write("etc/nixos/lib.nix", &edited);
+	let run = candidate(&machine, &["publish", &id]).failure();
+	let report = run.json();
+	assert_eq!(report["outcome"]["code"], "R0003");
+	assert_eq!(report["outcome"]["files"], serde_json::json!(["lib.nix"]));
+	assert!(machine.read("etc/nixos/packages.nix").contains("hello-1.0"));
+	assert_eq!(machine.read("etc/nixos/lib.nix"), edited);
+
+	// Refreshing carries the edit over; the candidate has to be built again.
+	let report = candidate(&machine, &["refresh", &id]).success().json();
+	assert_eq!(report["candidate"]["built"], false);
+	assert_eq!(fs::read_to_string(source.join("lib.nix")).unwrap(), edited);
+	let run = candidate(&machine, &["publish", &id]).failure();
+	assert_eq!(run.json()["outcome"]["code"], "R0005");
+	candidate(&machine, &["build", &id]).success();
+
+	// Both sides changed the same file: neither is lost.
+	machine.write("etc/nixos/packages.nix", "lib: [ ]\n");
+	let run = candidate(&machine, &["refresh", &id]).failure();
+	assert_eq!(
+		run.json()["outcome"]["files"],
+		serde_json::json!(["packages.nix"])
+	);
+	assert_eq!(machine.read("etc/nixos/packages.nix"), "lib: [ ]\n");
+	let staged = fs::read_to_string(source.join("packages.nix")).unwrap();
+	assert!(staged.contains("hello-2.0"));
+
+	// Once the staged file is what both should become, it is used.
+	candidate(&machine, &["refresh", &id, "--keep-staged"]).success();
+	candidate(&machine, &["build", &id]).success();
+	candidate(&machine, &["publish", &id]).success();
+	assert_eq!(machine.read("etc/nixos/packages.nix"), staged);
+	assert_eq!(machine.read("etc/nixos/lib.nix"), edited);
+}
+
+/// `<nixpkgs/nixos>` for a pretend Nixpkgs, whose configuration is found
+/// through `<nixos-config>`.
+fn channel(machine: &Machine, toplevel: &str) {
+	machine.write(
+		"nixpkgs/nixos/default.nix",
+		"let configuration = import <nixos-config>; in { config.system.build.toplevel = configuration; }",
+	);
+	machine.write("etc/nixos/configuration.nix", toplevel);
+}
+
+#[test]
+fn a_channel_configuration_that_evaluates_differently_when_saved_is_restored() {
+	let mut machine = Machine::new();
+	machine.config = format!(
+		"nix-path = nixpkgs={} nixos-config={}",
+		machine.path("nixpkgs").display(),
+		machine.path("etc/nixos/configuration.nix").display()
+	);
+	let toplevel =
+		|packages: &str| format!("let lib = import ./lib.nix; in lib.system {{ {packages} }}\n");
+	channel(&machine, &toplevel(""));
+	// A main file that is a link is edited where it really is, and what it
+	// imports is found there. A module that is a link out of that directory
+	// is written through.
+	let real = machine.path("dotfiles/configuration.nix");
+	fs::create_dir(machine.path("dotfiles")).unwrap();
+	for name in ["configuration.nix", "lib.nix"] {
+		fs::rename(
+			machine.path("etc/nixos").join(name),
+			machine.path("dotfiles").join(name),
+		)
+		.unwrap();
+	}
+	std::os::unix::fs::symlink(&real, machine.path("etc/nixos/configuration.nix")).unwrap();
+	let module = machine.path("shared/packages.nix");
+	machine.write("shared/packages.nix", "lib: [ ]\n");
+	std::os::unix::fs::symlink(&module, machine.path("dotfiles/packages.nix")).unwrap();
+
+	let new = candidate(&machine, &["new", "--file", "<nixpkgs/nixos>"])
+		.success()
+		.json();
+	let id = text(&new["candidate"], "id").to_owned();
+	let config = std::path::PathBuf::from(text(&new["candidate"], "nixos_config"));
+	let wanted = toplevel("packages = import ./packages.nix lib;");
+	let packages = "lib: [ (lib.package \"hello-2.0\" { }) ]\n";
+	fs::write(&config, &wanted).unwrap();
+	fs::write(config.with_file_name("packages.nix"), packages).unwrap();
+	candidate(&machine, &["build", &id]).success();
+	assert_ne!(fs::read_to_string(&real).unwrap(), wanted);
+	assert_eq!(fs::read_to_string(&module).unwrap(), "lib: [ ]\n");
+	candidate(&machine, &["publish", &id]).success();
+	assert_eq!(fs::read_to_string(&real).unwrap(), wanted);
+	assert_eq!(fs::read_to_string(&module).unwrap(), packages);
+	assert!(machine.path("dotfiles/packages.nix").is_symlink());
+	assert!(machine.path("etc/nixos/configuration.nix").is_symlink());
+
+	// This one depends on where it is, so what was built is not what the
+	// saved configuration describes.
+	let new = candidate(&machine, &["new", "--file", "<nixpkgs/nixos>"])
+		.success()
+		.json();
+	let id = text(&new["candidate"], "id").to_owned();
+	let config = std::path::PathBuf::from(text(&new["candidate"], "nixos_config"));
+	fs::write(&config, toplevel("extra.location = toString ./.;")).unwrap();
+	fs::write(config.with_file_name("new.nix"), "{ }\n").unwrap();
+	candidate(&machine, &["build", &id]).success();
+	let run = candidate(&machine, &["publish", &id]).failure();
+	let report = run.json();
+	assert_eq!(report["outcome"]["code"], "E0002");
+	assert_eq!(report["outcome"]["files"], serde_json::json!([]));
+	assert_eq!(report["candidate"]["published"], false);
+	assert_eq!(fs::read_to_string(&real).unwrap(), wanted);
+	assert_eq!(
+		machine.list("dotfiles"),
+		["configuration.nix", "lib.nix", "packages.nix"]
+	);
+}
+
+/// A `path:` flake contains its version-control directory, and here the
+/// system depends on the whole flake.
+fn whole_flake(machine: &Machine) {
+	machine.write(
+		"etc/nixos/flake.nix",
+		"{ outputs = { self }: let lib = import ./lib.nix; packages = import ./packages.nix lib; in { nixosConfigurations.host.config.system.build.toplevel = lib.system { inherit packages; extra.source = \"${self}\"; }; home = lib.package \"home-1.0\" { inherit packages; }; }; }",
+	);
+	machine.write(
+		"etc/nixos/packages.nix",
+		"lib: [ (lib.package \"hello-1.0\" { }) ]\n",
+	);
+}
+
+fn publishes_a_whole_flake(machine: &Machine) {
+	let flake = format!("path:{}#host", machine.path("etc/nixos").display());
+	let new = candidate(machine, &["new", "--flake", &flake])
+		.success()
+		.json();
+	let (id, source) = (
+		text(&new["candidate"], "id").to_owned(),
+		std::path::PathBuf::from(text(&new["candidate"], "source")),
+	);
+	let packages = "lib: [ (lib.package \"hello-2.0\" { }) ] ++ import ./new.nix\n";
+	fs::write(source.join("packages.nix"), packages).unwrap();
+	fs::write(source.join("new.nix"), "[ ]\n").unwrap();
+	// Another output of the flake is built and confirmed along with it.
+	candidate(machine, &["build", &id]).success();
+	let built = candidate(machine, &["build", &id, "--attr", "home"])
+		.success()
+		.json();
+	let builds = built["candidate"]["builds"].as_array().unwrap();
+	assert_eq!(builds.len(), 2, "{built:#}");
+	assert_eq!(builds[1]["attribute"], "home");
+	assert!(text(&builds[1], "closure").ends_with("home-1.0"));
+	candidate(machine, &["publish", &id]).success();
+	assert_eq!(machine.read("etc/nixos/packages.nix"), packages);
+	assert_eq!(machine.read("etc/nixos/new.nix"), "[ ]\n");
+}
+
+#[test]
+fn a_path_flake_is_published_with_its_git_directory_unchanged() {
+	let machine = Machine::new();
+	whole_flake(&machine);
+	git(&machine, &["init", "--quiet"]);
+	git(&machine, &["add", "--all"]);
+	git(&machine, &["commit", "--quiet", "--message", "first"]);
+	publishes_a_whole_flake(&machine);
+	assert_eq!(
+		git(&machine, &["status", "--porcelain"]),
+		" M packages.nix\n?? new.nix\n"
+	);
+}
+
+#[test]
+fn a_jj_repository_without_git_is_published() {
+	let machine = Machine::new();
+	whole_flake(&machine);
+	let jj = |args: &[&str]| {
+		let output = std::process::Command::new("jj")
+			.current_dir(machine.path("etc/nixos"))
+			.args(args)
+			.env("JJ_CONFIG", "/dev/null")
+			.env("JJ_USER", "Test")
+			.env("JJ_EMAIL", "test@localhost")
+			.output()
+			.unwrap();
+		assert!(
+			output.status.success(),
+			"{args:?}: {}",
+			String::from_utf8_lossy(&output.stderr)
+		);
+		String::from_utf8(output.stdout).unwrap()
+	};
+	jj(&["git", "init", "--no-colocate", "."]);
+	jj(&["commit", "--message", "first"]);
+	assert!(!machine.path("etc/nixos/.git").exists());
+	publishes_a_whole_flake(&machine);
+	assert_eq!(jj(&["diff", "--name-only"]), "new.nix\npackages.nix\n");
+}

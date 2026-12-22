@@ -472,10 +472,9 @@ fn locked_json(input: &Option<LockedInput>) -> Value {
 
 /// The `--json` report:
 /// `{ "flake": PATH, "lock": LOCKPATH, "changes": [...], "unchanged": N }`.
-pub fn report_json(report: &UpdateReport) -> Value {
-	let changes: Vec<Value> = report
-		.diff
-		.changes
+/// The changes of a lock as JSON objects.
+pub fn changes_json(diff: &LockDiff) -> Vec<Value> {
+	diff.changes
 		.iter()
 		.map(|change| {
 			json!({
@@ -485,11 +484,14 @@ pub fn report_json(report: &UpdateReport) -> Value {
 				"new": locked_json(&change.new),
 			})
 		})
-		.collect();
+		.collect()
+}
+
+pub fn report_json(report: &UpdateReport) -> Value {
 	json!({
 		"flake": report.flake.to_string_lossy(),
 		"lock": report.lock_path.to_string_lossy(),
-		"changes": changes,
+		"changes": changes_json(&report.diff),
 		"unchanged": report.diff.unchanged.len(),
 	})
 }
@@ -550,6 +552,32 @@ fn describe_change(old: &LockedInput, new: &LockedInput) -> String {
 	parts.join(", ")
 }
 
+/// The changes of a lock, one aligned line each.
+pub fn change_lines(diff: &LockDiff) -> Vec<String> {
+	let width = diff
+		.changes
+		.iter()
+		.map(|change| change.input.len())
+		.max()
+		.unwrap_or(0);
+	diff.changes
+		.iter()
+		.map(|change| {
+			let detail = match (&change.old, &change.new) {
+				(None, Some(new)) => describe(new),
+				(Some(old), None) => describe(old),
+				(Some(old), Some(new)) => describe_change(old, new),
+				(None, None) => String::new(),
+			};
+			format!(
+				"{:<8} {:<width$}  {detail}",
+				change.kind.as_str(),
+				change.input
+			)
+		})
+		.collect()
+}
+
 /// Write the human-readable report.
 pub fn write_report(report: &UpdateReport, out: &mut dyn Write) -> std::io::Result<()> {
 	if !report.rewritten {
@@ -558,26 +586,8 @@ pub fn write_report(report: &UpdateReport, out: &mut dyn Write) -> std::io::Resu
 	}
 	let state = if report.existed { "updated" } else { "created" };
 	writeln!(out, "{state} {}", report.lock_path.display())?;
-	let width = report
-		.diff
-		.changes
-		.iter()
-		.map(|change| change.input.len())
-		.max()
-		.unwrap_or(0);
-	for change in &report.diff.changes {
-		let detail = match (&change.old, &change.new) {
-			(None, Some(new)) => describe(new),
-			(Some(old), None) => describe(old),
-			(Some(old), Some(new)) => describe_change(old, new),
-			(None, None) => String::new(),
-		};
-		writeln!(
-			out,
-			"{:<8} {:<width$}  {detail}",
-			change.kind.as_str(),
-			change.input
-		)?;
+	for line in change_lines(&report.diff) {
+		writeln!(out, "{line}")?;
 	}
 	if report.diff.changes.is_empty() {
 		writeln!(out, "no input entries changed")?;
