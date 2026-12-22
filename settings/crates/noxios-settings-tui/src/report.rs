@@ -62,8 +62,13 @@ pub(crate) fn open(app: &mut App) {
 		),
 		_ => return,
 	};
+	show(app, menu(package.as_deref(), &typed));
+}
+
+/// Opens the panel on `view`.
+pub(crate) fn show(app: &mut App, view: ReportView) {
 	app.report = Some(Panel {
-		reports: vec![menu(package.as_deref(), &typed)],
+		reports: vec![view],
 		selected: 0,
 		scroll: 0,
 		error: None,
@@ -398,6 +403,39 @@ mod tests {
 		press(&mut app, &tx, KeyCode::Enter, KeyModifiers::NONE);
 		assert!(app.report.is_none());
 		assert_eq!(app.session.queue.len(), 1);
+	}
+
+	#[tokio::test]
+	async fn installing_from_a_channel_offers_the_pin_that_installs_what_was_shown() {
+		let (tx, _rx) = mpsc::channel(4);
+		let mut app = test_app();
+		app.tab = Tab::Search;
+		app.results = vec![hit("ripgrep")];
+		let rev = "43cfbab572cc6333b7431921eb79ae0027d921e3";
+		let source = noxios_settings_engine::source::PackageSource::channel_for_test(
+			"nixos-unstable",
+			rev,
+			"x86_64-linux",
+		);
+		app.package_catalog = Some(std::sync::Arc::new(
+			noxios_settings_engine::search::PackageCatalog::from_hits_for_test(
+				source,
+				app.results.clone(),
+			),
+		));
+		crate::ops::install_selected(&mut app, &tx);
+		assert!(app.session.queue.is_empty());
+		let panel = app
+			.report
+			.as_ref()
+			.expect("an explanation instead of an install");
+		let shown = panel.reports.last().unwrap();
+		assert!(
+			matches!(&shown.actions[0].step, Step::Ask(Question::Pin { attr, revision }) if attr == "ripgrep" && revision == rev),
+			"{:?}",
+			shown.actions
+		);
+		assert!(screen(&app).contains("Not installed"));
 	}
 
 	#[tokio::test]

@@ -228,6 +228,10 @@ impl PackageInfo {
 				})
 				.collect(),
 		);
+		view.section(
+			"Warnings while evaluating it, not about it",
+			status.other_warnings.clone(),
+		);
 		view.section("Notes", self.notes.clone());
 		view.section(
 			"Answered from",

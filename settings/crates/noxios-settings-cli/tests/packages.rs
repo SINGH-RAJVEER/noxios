@@ -22,8 +22,29 @@ fn search_answers_from_the_lock_and_never_from_a_channel() {
 	assert_eq!(finder["system"], fixture.system());
 	assert_eq!(finder["source"]["kind"], "locked");
 
-	// The cached catalog belongs to the old lock, so it must not answer.
+	// Installing from a channel would build the lock's version, not the
+	// channel's, so it is refused with the reason.
 	fixture.package_set("newer", "2.0");
+	let channel = format!("path:{}", fixture.path("newer").display());
+	let home = std::fs::read_to_string(fixture.path("config/home.nix")).unwrap();
+	let said = fixture.fails(&[
+		"--channel",
+		&channel,
+		"--target",
+		"home-manager",
+		"install",
+		"finder",
+		"--yes",
+		"--no-rebuild",
+	]);
+	assert!(said.contains("Not installed"), "{said}");
+	assert!(said.contains("would build that version, not 2.0"), "{said}");
+	assert_eq!(
+		std::fs::read_to_string(fixture.path("config/home.nix")).unwrap(),
+		home
+	);
+
+	// The cached catalog belongs to the old lock, so it must not answer.
 	fixture.lock("newer");
 	let rows = fixture.json(&["search", "--json", "finder"]);
 	assert_eq!(rows[0]["version"], "2.0");
@@ -36,6 +57,35 @@ fn search_answers_from_the_lock_and_never_from_a_channel() {
 		"{}",
 		fixture.commands()
 	);
+}
+
+#[test]
+fn a_configuration_without_a_flake_answers_from_its_nixpkgs_search_path() {
+	let mut fixture = Fixture::new();
+	for file in ["config/flake.nix", "config/flake.lock"] {
+		std::fs::remove_file(fixture.path(file)).unwrap();
+	}
+	let said = fixture.fails(&["search", "finder"]);
+	assert!(said.contains("<nixpkgs> is not set"), "{said}");
+
+	fixture.package_set("channel", "3.0");
+	fixture.write("channel/.git-revision", OLD_REVISION);
+	fixture.set(
+		"NIX_PATH",
+		format!("nixpkgs={}", fixture.path("channel").display()),
+	);
+	let rows = fixture.json(&["search", "--json", "finder"]);
+	assert_eq!(rows[0]["version"], "3.0", "{rows}");
+	assert_eq!(rows[0]["source"]["kind"], "searchPath", "{rows}");
+	let output = fixture.run(&["search", "finder"]);
+	let said = String::from_utf8_lossy(&output.stderr);
+	assert!(
+		said.contains(&format!("nixpkgs {} from <nixpkgs> (", &OLD_REVISION[..12])),
+		"{said}"
+	);
+	// What it shows is what `pkgs.finder` builds there, so it installs.
+	let said = fixture.ok(&["--target", "nixos", "install", "finder", "--dry-run"]);
+	assert!(!said.contains("Not installed"), "{said}");
 }
 
 #[test]
@@ -65,6 +115,17 @@ fn info_reports_what_nixpkgs_records_and_only_checked_alternatives() {
 	assert!(said.contains("finder 1.0"), "{said}");
 	let said = fixture.fails(&["info", "findr"]);
 	assert!(said.contains("not a known replacement"), "{said}");
+	// A dependency's warning is shown as such, and names no replacement.
+	let info = fixture.json(&["info", "--json", "consumer"]);
+	assert_eq!(info["message"], serde_json::Value::Null, "{info}");
+	assert_eq!(info["alternatives"], serde_json::json!([]), "{info}");
+	assert_eq!(info["usable"], true, "{info}");
+	let said = fixture.ok(&["info", "consumer"]);
+	assert!(
+		said.contains("Warnings while evaluating it, not about it\n  'oldviewer'"),
+		"{said}"
+	);
+	assert!(!said.contains("nixpkgs warns"), "{said}");
 	// An alias still works, but says so.
 	let said = String::from_utf8(fixture.run(&["info", "seek"]).stdout).unwrap();
 	assert!(said.contains("alias"), "{said}");
@@ -98,6 +159,8 @@ fn provides_names_the_package_and_output_from_the_index_of_the_locked_source() {
 			("finder", "finder-ng"),
 			("finder", "finder"),
 			("finder", "wrecked"),
+			("finder", "viewer"),
+			("finder", "vanished"),
 		],
 	);
 	fixture.lock("nixpkgs");
@@ -127,6 +190,21 @@ fn provides_names_the_package_and_output_from_the_index_of_the_locked_source() {
 
 	let answer = fixture.json(&["provides", "--json", "finder"]);
 	assert_eq!(answer["matches"][0]["attr"], "finder");
+	// A stale index entry is shown as one, not under the packages that
+	// provide the command.
+	fixture.nix(&[
+		"build",
+		"--no-link",
+		&format!("{set}#viewer"),
+		&format!("{set}#finder"),
+	]);
+	let said = fixture.ok(&["provides", "finder"]);
+	assert!(
+		said.starts_with("Packages that provide finder\n\nfinder 1.0\n"),
+		"{said}"
+	);
+	assert!(said.contains("viewer 1.0: does not provide it\n"), "{said}");
+	assert!(said.contains("vanished: not in this nixpkgs\n"), "{said}");
 	let said = fixture.fails(&["provides", "lokup"]);
 	assert!(said.contains("Similar executables: lookup"), "{said}");
 }
@@ -270,6 +348,48 @@ fn versions_can_be_pinned_after_a_check_and_unpinned_again() {
 	let said = fixture.ok(&["why", "finder"]);
 	assert!(said.contains("pin to nixpkgs 0123456789ab"), "{said}");
 
+	// A pin never rewrites a module that holds edits it would lose.
+	let module = fixture.path("config/noxios-settings-home-overrides.nix");
+	let generated = std::fs::read_to_string(&module).unwrap();
+	let edited = generated.replace(
+		"\t\tpinned0.finder\n",
+		"\t\tpinned0.finder\n\t\tpkgs.viewer # mine\n",
+	);
+	assert_ne!(edited, generated);
+	let broken = generated.replace("{\"priorities\"", "{\"priorities\"!");
+	assert_ne!(broken, generated);
+	for (text, reason) in [
+		(&edited, "edited by hand"),
+		(&broken, "cannot be read back"),
+	] {
+		std::fs::write(&module, text).unwrap();
+		let said = fixture.fails(&pin("viewer", OLD_REVISION));
+		assert!(said.contains(reason), "{said}");
+		assert_eq!(&std::fs::read_to_string(&module).unwrap(), text);
+	}
+	// Nor does removing a package it lists. Another package can still go,
+	// unless the module cannot be read to tell.
+	let remove = |package: &'static str| {
+		[
+			"--target",
+			"home-manager",
+			"remove",
+			package,
+			"--yes",
+			"--no-rebuild",
+		]
+	};
+	let said = fixture.fails(&remove("viewer"));
+	assert!(said.contains("line is not valid"), "{said}");
+	assert!(listed());
+	std::fs::write(&module, &edited).unwrap();
+	let said = fixture.fails(&remove("finder"));
+	assert!(said.contains("edited by hand"), "{said}");
+	fixture.ok(&remove("viewer"));
+	assert!(!listed());
+	assert_eq!(std::fs::read_to_string(&module).unwrap(), edited);
+	std::fs::write(&module, &generated).unwrap();
+
 	let unpin = [
 		"--target",
 		"home-manager",
@@ -284,6 +404,87 @@ fn versions_can_be_pinned_after_a_check_and_unpinned_again() {
 		0
 	);
 	assert!(fixture.fails(&unpin).contains("not pinned"));
+
+	// The fixture flake has no configuration, so nixpkgs' defaults decide,
+	// and the check says why.
+	let checked = |fixture: &Fixture, package: &str| {
+		let output = fixture.run(&[
+			"--target",
+			"nixos",
+			"pin",
+			package,
+			"--revision",
+			OLD_REVISION,
+			"--dry-run",
+		]);
+		let said = format!(
+			"{}{}",
+			String::from_utf8_lossy(&output.stdout),
+			String::from_utf8_lossy(&output.stderr)
+		);
+		(output.status.success(), said)
+	};
+	let (allowed, said) = checked(&fixture, "finder");
+	assert!(allowed, "{said}");
+	assert!(
+		said.contains("could not be evaluated (nixosConfigurations.noxios does not evaluate: "),
+		"{said}"
+	);
+	assert!(
+		said.contains("checked with nixpkgs' default settings"),
+		"{said}"
+	);
+}
+
+#[test]
+fn a_pin_is_checked_with_the_nixpkgs_settings_of_the_configuration() {
+	let mut fixture = Fixture::new();
+	fixture.package_set("old", "0.5");
+	fixture.lock_with_old("nixpkgs", "old");
+	fixture.set("NOXIOS_SETTINGS_HOST", "probe");
+	fixture.write(
+		"config/flake.nix",
+		&format!(
+			"{{ inputs.nixpkgs.url = \"path:{}\"; inputs.nixpkgs-old.url = \"github:NixOS/nixpkgs/{OLD_REVISION}\"; outputs = _: {{ nixosConfigurations.probe.pkgs = import {} {{ system = \"{system}\"; }} // {{ stdenv.hostPlatform.system = \"{system}\"; config = {{ allowUnfree = true; permittedInsecurePackages = [ \"leaky-0.5\" ]; }}; }}; }}; }}\n",
+			fixture.path("nixpkgs").display(),
+			fixture.path("nixpkgs").display(),
+			system = fixture.system(),
+		),
+	);
+	for package in ["closed", "leaky"] {
+		let output = fixture.run(&[
+			"--target",
+			"nixos",
+			"pin",
+			package,
+			"--revision",
+			OLD_REVISION,
+			"--dry-run",
+		]);
+		let said = format!(
+			"{}{}",
+			String::from_utf8_lossy(&output.stdout),
+			String::from_utf8_lossy(&output.stderr)
+		);
+		assert!(output.status.success(), "{package}: {said}");
+		assert!(
+			said.contains("allowed by the nixpkgs settings of nixosConfigurations.probe"),
+			"{package}: {said}"
+		);
+	}
+	let said = fixture.fails(&[
+		"--target",
+		"nixos",
+		"pin",
+		"wrecked",
+		"--revision",
+		OLD_REVISION,
+		"--dry-run",
+	]);
+	assert!(
+		said.contains("refused by the nixpkgs settings of nixosConfigurations.probe"),
+		"{said}"
+	);
 }
 
 #[test]
@@ -331,7 +532,7 @@ fn why_lists_every_provider_and_the_one_that_runs() {
 	fixture.set("NIX_STORE_DIR", store);
 	fixture.set(
 		"PATH",
-		std::env::join_paths(path).unwrap().into_string().unwrap(),
+		std::env::join_paths(&path).unwrap().into_string().unwrap(),
 	);
 
 	let answer = fixture.json(&["why", "--json", "finder"]);
@@ -355,6 +556,25 @@ fn why_lists_every_provider_and_the_one_that_runs() {
 	let said = fixture.ok(&["why", "finder"]);
 	assert!(said.contains("nix profile remove --profile"), "{said}");
 	assert!(said.contains("current shell environment"), "{said}");
+
+	// An empty PATH entry is the current directory, which comes first here.
+	fixture.script("work/finder", "echo here");
+	fixture.current_dir = Some("work".into());
+	fixture.set(
+		"PATH",
+		format!(
+			":{}",
+			std::env::join_paths(&path).unwrap().into_string().unwrap()
+		),
+	);
+	let answer = fixture.json(&["why", "--json", "finder"]);
+	let winner = answer["path"][0]["file"].as_str().unwrap_or_default();
+	assert_eq!(
+		winner,
+		fixture.path("work/finder").display().to_string(),
+		"{answer}"
+	);
+	fixture.current_dir = None;
 
 	// One declared by hand and installed nowhere is still explained.
 	let said = fixture.ok(&["why", "viewer"]);

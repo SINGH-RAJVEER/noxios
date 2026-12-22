@@ -109,6 +109,8 @@ pub struct Match {
 	pub outputs: Vec<ProvidingOutput>,
 	/// Outputs whose files could not be read, so the answer stays open.
 	pub unchecked: Vec<String>,
+	/// Whether the locked nixpkgs has the attribute the index names.
+	pub exists: bool,
 	/// Set when the package is not in the locked nixpkgs or cannot be used.
 	pub concerns: Vec<String>,
 }
@@ -342,12 +344,18 @@ impl FileIndex {
 impl Answer {
 	#[must_use]
 	pub fn view(&self) -> ReportView {
-		let mut view = ReportView::new(if self.matches.is_empty() {
+		let confirmed = self.matches.iter().any(|item| !item.outputs.is_empty());
+		let mut view = ReportView::new(if confirmed {
+			format!("Packages that provide {}", self.executable)
+		} else if self.matches.is_empty() {
 			format!("No indexed package provides {}", self.executable)
 		} else {
-			format!("Packages that provide {}", self.executable)
+			format!("No package is confirmed to provide {}", self.executable)
 		});
-		for item in &self.matches {
+		// Confirmed packages first, then open answers, then the index's errors.
+		let mut items: Vec<&Match> = self.matches.iter().collect();
+		items.sort_by_key(|item| (item.outputs.is_empty(), item.unchecked.is_empty()));
+		for item in items {
 			let mut lines = Vec::new();
 			for output in &item.outputs {
 				let evidence = match &output.evidence {
@@ -367,24 +375,35 @@ impl Answer {
 					output.name, self.executable
 				));
 			}
-			if item.outputs.is_empty() {
-				lines.push(if item.unchecked.is_empty() {
-					format!("no output has bin/{} at this revision", self.executable)
-				} else {
-					format!(
-						"not confirmed: the files of {} are neither here nor in a binary cache",
-						item.unchecked.join(", ")
-					)
-				});
+			let verdict = if !item.outputs.is_empty() {
+				""
+			} else if !item.exists {
+				lines.push(format!(
+					"the index lists it, but this nixpkgs has no attribute {}",
+					item.attr
+				));
+				": not in this nixpkgs"
+			} else if item.unchecked.is_empty() {
+				lines.push(format!(
+					"the index lists it, but no output has bin/{} at this revision",
+					self.executable
+				));
+				": does not provide it"
+			} else {
+				lines.push(format!(
+					"the files of {} are neither here nor in a binary cache",
+					item.unchecked.join(", ")
+				));
+				": not confirmed"
+			};
+			if item.exists {
+				lines.extend(item.concerns.iter().cloned());
 			}
-			lines.extend(item.concerns.iter().cloned());
-			view.section(
-				&match &item.version {
-					Some(version) => format!("{} {version}", item.attr),
-					None => item.attr.clone(),
-				},
-				lines,
-			);
+			let name = match &item.version {
+				Some(version) => format!("{} {version}", item.attr),
+				None => item.attr.clone(),
+			};
+			view.section(&format!("{name}{verdict}"), lines);
 			view.action(
 				format!("Details of {}", item.attr),
 				Step::Ask(Question::Status(item.attr.clone())),
@@ -400,10 +419,16 @@ impl Answer {
 			view.section("Also indexed, not confirmed", vec![line]);
 		}
 		let mut about = vec![format!("packages from {}", self.source)];
+		// A source without a revision is named by its hash, which stays whole.
+		let revision = &self.index.revision;
+		let revision = if revision.len() == 40 && revision.bytes().all(|b| b.is_ascii_hexdigit()) {
+			short(revision)
+		} else {
+			revision
+		};
 		about.push(format!(
-			"index from {} at nixpkgs {}",
-			self.index.release,
-			short(&self.index.revision)
+			"index from {} at nixpkgs {revision}",
+			self.index.release
 		));
 		if !self.exact {
 			about.push(
@@ -445,6 +470,7 @@ async fn confirm(
 		version: status.version.clone(),
 		outputs,
 		unchecked,
+		exists: status.exists,
 		concerns: status.concerns(),
 	})
 }
@@ -500,10 +526,8 @@ impl Listings {
 		let Some(listing) = self.listing(path).await? else {
 			return Ok(None);
 		};
-		let found = listing.1["root"]["entries"]["bin"]["entries"]
-			.get(executable)
-			.is_some();
-		Ok(Some((found, Evidence::BinaryCache { url: listing.0 })))
+		Ok(listed(&listing.1, executable)
+			.map(|found| (found, Evidence::BinaryCache { url: listing.0 })))
 	}
 
 	/// Whether a cache can serve `path` without building it.
@@ -536,6 +560,17 @@ impl Listings {
 			return Ok(Some((cache.clone(), listing)));
 		}
 		Ok(None)
+	}
+}
+
+/// Whether a cache's file listing has `bin/executable`. `None` when `bin` is
+/// a link, whose target the listing does not show.
+fn listed(listing: &serde_json::Value, executable: &str) -> Option<bool> {
+	let bin = &listing["root"]["entries"]["bin"];
+	match bin["type"].as_str() {
+		None => Some(false),
+		Some("directory") => Some(bin["entries"].get(executable).is_some()),
+		Some(_) => None,
 	}
 }
 
@@ -831,6 +866,25 @@ mod tests {
 		);
 		assert!(order("nixos-26.11pre1.e94cb152ed51") > order("nixos-26.05pre999999.0123456789ab"));
 		assert!(order("nixos-25.11.200.0123456789ab") > order("nixos-25.11.99.0123456789ab"));
+	}
+
+	#[test]
+	fn a_linked_bin_in_a_file_listing_is_left_open() {
+		let listing = |bin: serde_json::Value| serde_json::json!({ "root": { "type": "directory", "entries": { "bin": bin } } });
+		let directory = listing(
+			serde_json::json!({ "type": "directory", "entries": { "dig": { "type": "regular" } } }),
+		);
+		assert_eq!(listed(&directory, "dig"), Some(true));
+		assert_eq!(listed(&directory, "host"), Some(false));
+		let link = listing(serde_json::json!({ "type": "symlink", "target": "../libexec" }));
+		assert_eq!(listed(&link, "dig"), None);
+		assert_eq!(
+			listed(
+				&serde_json::json!({ "root": { "type": "directory", "entries": {} } }),
+				"dig"
+			),
+			Some(false)
+		);
 	}
 
 	#[test]

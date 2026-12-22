@@ -69,13 +69,19 @@ pub struct Environment {
 	pub profiles: Vec<Profile>,
 }
 
+/// Where the system profiles are: `/`, or `NOXIOS_SETTINGS_PROFILE_ROOT` for
+/// a mounted system or a fixture.
+pub(crate) fn profile_root() -> PathBuf {
+	std::env::var_os("NOXIOS_SETTINGS_PROFILE_ROOT")
+		.map_or_else(|| PathBuf::from("/"), PathBuf::from)
+}
+
 impl Environment {
 	/// Reads PATH and the standard profile locations of the current user.
 	/// `NOXIOS_SETTINGS_PROFILE_ROOT` puts the system locations under another
 	/// directory, for running against a mounted system or a fixture.
 	pub fn from_process() -> Result<Self> {
-		let root = std::env::var_os("NOXIOS_SETTINGS_PROFILE_ROOT")
-			.map_or_else(|| PathBuf::from("/"), PathBuf::from);
+		let root = profile_root();
 		let home = directories::BaseDirs::new()
 			.context("locating the home directory")?
 			.home_dir()
@@ -159,8 +165,13 @@ impl Environment {
 		let mut seen = BTreeSet::new();
 		profiles
 			.retain(|profile| fs::canonicalize(&profile.path).is_ok_and(|real| seen.insert(real)));
+		// Shells read an empty entry as the current directory and a relative
+		// one from it.
+		let current = std::env::current_dir().unwrap_or_default();
 		Self {
-			path: std::env::split_paths(&path).collect(),
+			path: std::env::split_paths(&path)
+				.map(|dir| current.join(dir))
+				.collect(),
 			store: root.join("nix/store"),
 			wrappers: root.join("run/wrappers/bin"),
 			profiles,

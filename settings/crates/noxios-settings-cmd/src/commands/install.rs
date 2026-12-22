@@ -36,6 +36,12 @@ pub async fn run(args: &InstallArgs, global: &GlobalArgs) -> Result<ExitCode> {
 	eprintln!("Resolving against {}.", catalog.source());
 	for name in &args.packages {
 		let hit = resolve(&catalog, name)?;
+		if !noxios_settings_core::inquiry::installs_as_shown(catalog.source()) {
+			let view =
+				noxios_settings_core::inquiry::install_from_other_source(&hit, catalog.source());
+			eprint!("{}", view.to_text());
+			return Ok(ExitCode::FAILURE);
+		}
 		if engine.is_tracked(&hit.attr, scope) {
 			eprintln!(
 				"{} is already managed for {}.",

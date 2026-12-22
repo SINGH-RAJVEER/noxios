@@ -131,6 +131,10 @@ impl From<TargetArg> for Target {
 #[derive(Subcommand, Debug)]
 pub enum Command {
 	/// Search the nixpkgs your flake.lock pins, or a channel you name.
+	///
+	/// The first search of a nixpkgs revision fetches it into the Nix store
+	/// through the daemon and evaluates its package list. Later searches read
+	/// the cached catalog.
 	Search(commands::search::SearchArgs),
 
 	/// Add packages and rebuild, or update the package profile once set up.

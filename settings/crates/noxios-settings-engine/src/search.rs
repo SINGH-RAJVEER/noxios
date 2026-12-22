@@ -204,9 +204,12 @@ impl PackageCatalog {
 	/// chose stays valid; a locked catalog does until the lock moves.
 	#[must_use]
 	pub fn is_current_for(&self, config_dir: &Path) -> bool {
-		matches!(self.source.origin, Origin::Channel { .. })
-			|| PackageSource::locked(config_dir, &self.source.system)
-				.is_ok_and(|source| source.same_packages(&self.source))
+		// Both were resolved when the catalog was loaded.
+		matches!(
+			self.source.origin,
+			Origin::Channel { .. } | Origin::SearchPath { .. }
+		) || PackageSource::locked(config_dir, &self.source.system)
+			.is_ok_and(|source| source.same_packages(&self.source))
 	}
 
 	fn from_snapshot(snapshot: CatalogSnapshot, source: PackageSource, load: CatalogLoad) -> Self {

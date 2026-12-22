@@ -20,6 +20,8 @@ pub struct Fixture {
 	dir: tempfile::TempDir,
 	system: String,
 	env: BTreeMap<String, String>,
+	/// Where later runs start, relative to the fixture.
+	pub current_dir: Option<String>,
 }
 
 fn tool(variable: &str, built: &str, file: &str) -> PathBuf {
@@ -52,6 +54,7 @@ impl Fixture {
 		let system = format!("{}-linux", std::env::consts::ARCH);
 		let fixture = Self {
 			env: BTreeMap::new(),
+			current_dir: None,
 			dir,
 			system,
 		};
@@ -152,12 +155,15 @@ impl Fixture {
 	}
 
 	fn node(&self, tree: &Path) -> Value {
-		json!({ "locked": {
-			"type": "path",
-			"path": tree,
-			"narHash": self.nar_hash(tree),
-			"lastModified": 1,
-		} })
+		json!({
+			"locked": {
+				"type": "path",
+				"path": tree,
+				"narHash": self.nar_hash(tree),
+				"lastModified": 1,
+			},
+			"original": { "type": "path", "path": tree },
+		})
 	}
 
 	/// Also locks `nixpkgs-old`, a GitHub nixpkgs whose tree is `name`. The
@@ -174,14 +180,17 @@ impl Fixture {
 		);
 		self.write_lock(&json!({
 			"nixpkgs": self.path_node(current),
-			"nixpkgs-old": { "locked": {
-				"type": "github",
-				"owner": "NixOS",
-				"repo": "nixpkgs",
-				"rev": OLD_REVISION,
-				"narHash": self.nar_hash(&tree),
-				"lastModified": 1,
-			} },
+			"nixpkgs-old": {
+				"locked": {
+					"type": "github",
+					"owner": "NixOS",
+					"repo": "nixpkgs",
+					"rev": OLD_REVISION,
+					"narHash": self.nar_hash(&tree),
+					"lastModified": 1,
+				},
+				"original": { "type": "github", "owner": "NixOS", "repo": "nixpkgs", "rev": OLD_REVISION },
+			},
 		}));
 	}
 
@@ -275,6 +284,9 @@ impl Fixture {
 			.env("NOXIOS_SETTINGS_RELEASE_FILES", "http://127.0.0.1:1")
 			.env("NOXIOS_SETTINGS_GITHUB_API", "http://127.0.0.1:1")
 			.envs(&self.env);
+		if let Some(dir) = &self.current_dir {
+			command.current_dir(self.path(dir));
+		}
 		command
 	}
 

@@ -657,7 +657,7 @@ pub(crate) fn handle_app_event(app: &mut App, tx: &mpsc::Sender<AppEvent>, ev: A
 		AppEvent::CatalogReady(catalog) => {
 			// A catalog finished just before the user switched sources.
 			let wanted = match (&app.source_choice, &catalog.source().origin) {
-				(SourceChoice::Locked, Origin::Locked { .. }) => true,
+				(SourceChoice::Locked, Origin::Locked { .. } | Origin::SearchPath { .. }) => true,
 				(SourceChoice::Channel(wanted), Origin::Channel { name }) => wanted == name,
 				_ => false,
 			};

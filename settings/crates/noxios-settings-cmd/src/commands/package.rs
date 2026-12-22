@@ -25,18 +25,32 @@ use crate::render;
 pub enum PackageCommand {
 	/// Show whether a package is usable, who maintains it, and what to use
 	/// instead when it is not.
+	///
+	/// Evaluating the package writes its derivation files to the Nix store
+	/// through the daemon. Nothing is built.
 	Info(InfoArgs),
 
 	/// Find the package and output that provide an executable.
+	///
+	/// With --update, the index of about 42 MB is downloaded into the Nix
+	/// store through the daemon, without a garbage collector root, so a
+	/// collection may remove it again.
 	Provides(ProvidesArgs),
 
 	/// Explain why a package or executable is installed, and which copy runs.
 	Why(WhyArgs),
 
 	/// List versions of a package and the nixpkgs revision that supplies each.
+	///
+	/// Each channel you name is fetched into the Nix store through the daemon
+	/// the first time it is read.
 	Versions(VersionsArgs),
 
 	/// Take a package from another nixpkgs revision, after checking it.
+	///
+	/// The check fetches that nixpkgs revision into the Nix store through the
+	/// daemon and evaluates the package there. Nothing is built until you
+	/// rebuild.
 	Pin(PinArgs),
 
 	/// Take a pinned package from your locked nixpkgs again.

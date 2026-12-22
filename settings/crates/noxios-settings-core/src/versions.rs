@@ -410,13 +410,23 @@ pub async fn check_pin(
 	} else {
 		let concerns = status.concerns();
 		match allowed(engine, scope, attr, &locked, system).await {
-			Ok(Verdict { by, error: None }) => {
+			Ok(Verdict {
+				by,
+				error: None,
+				fallback,
+			}) => {
 				checked.push(format!("allowed by {by}"));
+				if fallback {
+					warnings.push(
+						"checked with nixpkgs' default settings, not with your configuration's overlays and nixpkgs settings".into(),
+					);
+				}
 				warnings.extend(concerns);
 			}
 			Ok(Verdict {
 				by,
 				error: Some(error),
+				..
 			}) => {
 				checked.push(format!("refused by {by}"));
 				blockers.push(error);
@@ -467,6 +477,8 @@ async fn resolve(reference: &str, system: &str) -> Result<LockedNixpkgs> {
 struct Verdict {
 	by: String,
 	error: Option<String>,
+	/// The configuration could not be evaluated, so nixpkgs' defaults decided.
+	fallback: bool,
 }
 
 /// Evaluates the pinned package exactly as the generated module does, with
@@ -479,22 +491,34 @@ async fn allowed(
 	system: &str,
 ) -> Result<Verdict> {
 	let package = select_expr(&format!("({})", locked.import_expr()), attr);
-	if engine.config.flake_file().is_file()
-		&& let Ok(target) = crate::preflight::config_for(&engine.config, scope).await
-		&& readable(&target).await
-	{
-		let expr = format!(
-			"let pkgs = {}; in ({package}).drvPath",
-			package_set(&target)
-		);
-		return Ok(Verdict {
-			by: format!("the nixpkgs settings of {}", target.attr()),
-			error: eval_impure_json(&expr)
-				.await
-				.err()
-				.map(|error| error.to_string()),
-		});
-	}
+	let reason = if engine.config.flake_file().is_file() {
+		match crate::preflight::config_for(&engine.config, scope).await {
+			Ok(target) => match readable(&target).await {
+				Ok(()) => {
+					let expr = format!(
+						"let pkgs = {}; in ({package}).drvPath",
+						package_set(&target)
+					);
+					return Ok(Verdict {
+						by: format!("the nixpkgs settings of {}", target.attr()),
+						error: eval_impure_json(&expr)
+							.await
+							.err()
+							.map(|error| error.to_string()),
+						fallback: false,
+					});
+				}
+				Err(error) => format!("{} does not evaluate: {error}", target.attr()),
+			},
+			Err(error) => format!("{error:#}")
+				.lines()
+				.next()
+				.unwrap_or_default()
+				.to_owned(),
+		}
+	} else {
+		"it has no flake.nix".to_owned()
+	};
 	let source = PackageSource::pinned(locked, system);
 	let expr = format!(
 		"({}).drvPath",
@@ -502,8 +526,11 @@ async fn allowed(
 	);
 	let output = nix_cli::eval_output(&expr).await?;
 	Ok(Verdict {
-		by: "nixpkgs' default settings, because your configuration could not be evaluated".into(),
+		by: format!(
+			"nixpkgs' default settings, because your configuration could not be evaluated ({reason})"
+		),
 		error: (!output.success).then(|| nix_cli::error_line(&output.stderr)),
+		fallback: true,
 	})
 }
 
@@ -515,15 +542,17 @@ fn package_set(target: &ConfigRef) -> String {
 	)
 }
 
-async fn readable(target: &ConfigRef) -> bool {
+async fn readable(target: &ConfigRef) -> Result<(), String> {
 	let mut args = flake_args(&["eval", "--impure", "--json", "--expr"]);
 	args.push(format!(
 		"{}.stdenv.hostPlatform.system",
 		package_set(target)
 	));
-	nix_cli::run(&args, 1024 * 1024)
-		.await
-		.is_ok_and(|output| output.success)
+	match nix_cli::run(&args, 1024 * 1024).await {
+		Ok(output) if output.success => Ok(()),
+		Ok(output) => Err(nix_cli::error_line(&output.stderr)),
+		Err(error) => Err(format!("{error:#}")),
+	}
 }
 
 /// The pins `scope` holds, by attribute.

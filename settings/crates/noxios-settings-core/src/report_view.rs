@@ -79,11 +79,24 @@ pub enum Question {
 	Applications,
 }
 
+/// `text` without control characters, which could move the cursor or change
+/// colours. Reports quote commit messages, descriptions, and nix output.
+#[must_use]
+pub fn printable(text: &str) -> String {
+	text.chars()
+		.map(|c| match c {
+			'\t' | '\n' => ' ',
+			c if c.is_control() => '\u{fffd}',
+			c => c,
+		})
+		.collect()
+}
+
 impl ReportView {
 	#[must_use]
 	pub fn new(title: impl Into<String>) -> Self {
 		Self {
-			title: title.into(),
+			title: printable(&title.into()),
 			..Self::default()
 		}
 	}
@@ -92,15 +105,15 @@ impl ReportView {
 	pub fn section(&mut self, heading: &str, lines: Vec<String>) {
 		if !lines.is_empty() {
 			self.sections.push(Section {
-				heading: heading.into(),
-				lines,
+				heading: printable(heading),
+				lines: lines.iter().map(|line| printable(line)).collect(),
 			});
 		}
 	}
 
 	pub fn action(&mut self, label: impl Into<String>, step: Step) {
 		self.actions.push(Action {
-			label: label.into(),
+			label: printable(&label.into()),
 			step,
 		});
 	}
@@ -117,5 +130,25 @@ impl ReportView {
 			}
 		}
 		out
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn quoted_text_cannot_reach_the_terminal_as_control_characters() {
+		let mut view = ReportView::new("ripgrep\u{1b}[2J");
+		view.section(
+			"Candidates",
+			vec!["16.0.0: \u{1b}[31mRED\u{1b}[0m \u{9b}31m\u{7}".into()],
+		);
+		let text = view.to_text();
+		assert!(
+			!text.chars().any(|c| c.is_control() && c != '\n'),
+			"{text:?}"
+		);
+		assert!(text.contains("\u{fffd}[31mRED"), "{text}");
 	}
 }

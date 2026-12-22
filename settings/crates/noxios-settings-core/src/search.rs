@@ -43,6 +43,13 @@ pub async fn resolve_source(
 		None => host_system()?,
 	};
 	match choice {
+		// A configuration without a flake is built with `<nixpkgs>`.
+		SourceChoice::Locked
+			if !config_dir.join("flake.lock").exists()
+				&& !config_dir.join("flake.nix").exists() =>
+		{
+			PackageSource::search_path(&system).await
+		}
 		SourceChoice::Locked => PackageSource::locked(config_dir, &system),
 		SourceChoice::Channel(name) => PackageSource::channel(name, &system).await,
 	}
@@ -76,6 +83,8 @@ mod tests {
 	#[tokio::test]
 	async fn a_missing_lock_is_an_error_and_never_a_channel() {
 		let dir = tempfile::tempdir().unwrap();
+		// A flake without a lock; one without a flake uses `<nixpkgs>`.
+		std::fs::write(dir.path().join("flake.nix"), "{ outputs = _: { }; }").unwrap();
 		let error = load_catalog(dir.path(), &SourceChoice::Locked, Some("x86_64-linux"))
 			.await
 			.unwrap_err();

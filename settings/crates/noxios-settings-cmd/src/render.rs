@@ -66,7 +66,7 @@ pub fn fields(rows: &[(&str, String)]) -> String {
 /// Shortens `text` to `max` characters, marking anything dropped.
 #[must_use]
 pub fn truncate(text: &str, max: usize) -> String {
-	let flat = text.replace('\n', " ");
+	let flat = noxios_settings_core::report_view::printable(text);
 	if flat.chars().count() <= max {
 		return flat;
 	}

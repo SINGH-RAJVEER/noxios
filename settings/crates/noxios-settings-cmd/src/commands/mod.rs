@@ -102,7 +102,7 @@ pub async fn package_source(engine: &Engine, global: &GlobalArgs) -> Result<Pack
 	.await
 	.map_err(|error| match choice {
 		SourceChoice::Locked => error.context(
-			"no locked nixpkgs to answer from; lock your configuration, or name a channel with --channel",
+			"no locked nixpkgs to answer from; lock your configuration (a configuration without flake.nix uses <nixpkgs>), or name a channel with --channel",
 		),
 		SourceChoice::Channel(_) => error,
 	})

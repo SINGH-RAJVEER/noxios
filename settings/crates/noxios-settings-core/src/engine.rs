@@ -591,13 +591,20 @@ impl Engine {
 				let file = noxios_settings_engine::overrides::OverridesFile::new(
 					self.config.overrides_file_for(scope),
 				);
-				let mut overrides = file.load()?;
-				let pinned = overrides.pins.remove(name).is_some();
-				let prioritized = overrides.priorities.remove(name);
-				if pinned || prioritized {
-					file.write(
+				let home = scope == Target::HomeManager;
+				// Only a package the module lists needs it rewritten, so a
+				// module edited by hand blocks removing that package alone. An
+				// unreadable module could list any package.
+				let listed = file.load()?;
+				if listed.pins.contains_key(name) || listed.priorities.contains(name) {
+					let (mut overrides, previous) =
+						file.load_for_edit(home, &self.config.nix_format)?;
+					overrides.pins.remove(name);
+					overrides.priorities.remove(name);
+					file.write_over(
+						previous.as_deref(),
 						&overrides,
-						scope == Target::HomeManager,
+						home,
 						&self.config.nix_format,
 					)?;
 				}
@@ -705,12 +712,14 @@ impl Engine {
 		let file = noxios_settings_engine::overrides::OverridesFile::new(
 			self.config.overrides_file_for(scope),
 		);
-		let mut overrides = file.load()?;
+		let home = scope == Target::HomeManager;
+		let (mut overrides, previous) = file.load_for_edit(home, &self.config.nix_format)?;
 		let mut manifest = self.manifest_for(scope).clone();
 		edit(&mut overrides, &mut manifest)?;
-		file.write(
+		file.write_over(
+			previous.as_deref(),
 			&overrides,
-			scope == Target::HomeManager,
+			home,
 			&self.config.nix_format,
 		)?;
 		*self.manifest_for_mut(scope) = manifest;

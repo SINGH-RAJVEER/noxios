@@ -61,9 +61,15 @@ fn an_application_is_added_updated_removed_and_rolled_back_without_the_system() 
 	assert!(built["generation"].is_null());
 	assert!(!fixture.path(DECLARATION).exists());
 
+	// The system state comes from the profile root, as everything else does.
+	fixture.link("system-7-link", "root/nix/var/nix/profiles/system");
 	let applied = fixture.json(&["apps", "add", "finder", "--yes", "--json"]);
 	assert_eq!(applied["generation"], 1);
 	assert_eq!(applied["systemUnchanged"], true);
+	assert_eq!(
+		applied["system"]["bootDefault"], "system-7-link",
+		"{applied}"
+	);
 	assert_eq!(output_of(&fixture, "finder"), "finder 1.0");
 
 	fixture.ok(&["apps", "add", "viewer", "--yes"]);
@@ -171,6 +177,11 @@ fn a_change_that_died_before_switching_is_undone() {
 	fixture.write("crash-nix-env", "");
 	let output = fixture.run(&["apps", "add", "viewer", "--yes"]);
 	assert_eq!(output.status.code(), None, "killed by the fixture");
+	let candidate = fixture.path("home/.local/state/noxios-settings/applications-candidate");
+	assert!(
+		candidate.symlink_metadata().is_ok(),
+		"the dead change left its root"
+	);
 	assert_ne!(
 		fs::read_to_string(fixture.path(DECLARATION)).unwrap(),
 		declaration
@@ -182,6 +193,10 @@ fn a_change_that_died_before_switching_is_undone() {
 		"{status}"
 	);
 	assert_eq!(status["inSync"], true);
+	assert!(
+		candidate.symlink_metadata().is_err(),
+		"the next command removed it"
+	);
 	assert_eq!(
 		fs::read_to_string(fixture.path(DECLARATION)).unwrap(),
 		declaration

@@ -112,6 +112,11 @@ let
 			pname = "leaky";
 			meta.knownVulnerabilities = [ "CVE-2000-0001: fixture" ];
 		};
+		# Depends on a package by a name nixpkgs warns about.
+		consumer = tool {
+			pname = "consumer";
+			extra.dependency = builtins.warn "'oldviewer' has been renamed to 'viewer'" packages.viewer;
+		};
 		elsewhere = tool {
 			pname = "elsewhere";
 			meta.platforms = [ "riscv64-linux" ];

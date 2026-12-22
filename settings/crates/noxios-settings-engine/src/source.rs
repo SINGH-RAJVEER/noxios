@@ -1,9 +1,10 @@
 //! Which nixpkgs a package question is answered from.
 //!
 //! Search, executable lookup, package status, and version choice all start
-//! here, so one flake lock gives one answer. A source is either the nixpkgs
-//! the user's `flake.lock` pins or a channel the user named; nothing in this
-//! module turns the first into the second.
+//! here, so one flake lock gives one answer. A source is the nixpkgs the
+//! user's `flake.lock` pins, the `<nixpkgs>` a configuration without a flake
+//! is built with, or a channel the user named; nothing in this module turns
+//! the first two into the third.
 
 use std::fmt;
 use std::path::Path;
@@ -24,6 +25,9 @@ pub enum Origin {
 	/// A channel or flake reference the user asked for by name, resolved to
 	/// the revision it had at that moment.
 	Channel { name: String },
+	/// `<nixpkgs>` from `NIX_PATH`, which a configuration without a flake is
+	/// built with, at the store path it named.
+	SearchPath { path: String },
 }
 
 /// One immutable nixpkgs, and the platform its packages are evaluated for.
@@ -56,6 +60,7 @@ impl fmt::Display for PackageSource {
 				write!(formatter, ", not the one in your lock")?;
 			}
 			Origin::Channel { name } => write!(formatter, " from channel {name}, not your lock")?,
+			Origin::SearchPath { path } => write!(formatter, " from <nixpkgs> ({path})")?,
 		}
 		write!(formatter, ", for {}", self.system)
 	}
@@ -90,6 +95,46 @@ impl PackageSource {
 			locked,
 			system,
 		)
+	}
+
+	/// The nixpkgs `<nixpkgs>` names now, which `nixos-rebuild` builds a
+	/// configuration without a flake with. Channels record their revision in
+	/// `.git-revision`.
+	pub async fn search_path(system: &str) -> Result<Self> {
+		let mut args = flake_args(&["eval", "--impure", "--raw", "--expr"]);
+		args.push("toString <nixpkgs>".into());
+		let output = nix_cli::run(&args, MAX_OUTPUT_BYTES).await?;
+		anyhow::ensure!(
+			output.success,
+			"<nixpkgs> is not set: {}",
+			nix_cli::error_line(&output.stderr)
+		);
+		let named = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+		let path = std::fs::canonicalize(&named)
+			.with_context(|| format!("<nixpkgs> names {named}, which cannot be read"))?;
+		let path = path
+			.to_str()
+			.context("<nixpkgs> is not a UTF-8 path")?
+			.to_owned();
+		let output = nix_cli::run(&flake_args(&["hash", "path", &path]), MAX_OUTPUT_BYTES).await?;
+		anyhow::ensure!(
+			output.success,
+			"hashing {path} failed: {}",
+			nix_cli::error_line(&output.stderr)
+		);
+		let hash = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+		let mut source = Self::from_locked_attrs(
+			Origin::SearchPath { path: path.clone() },
+			&serde_json::json!({ "type": "path", "path": path, "narHash": hash }),
+			system,
+		)?;
+		source.revision = std::fs::read_to_string(Path::new(&path).join(".git-revision"))
+			.ok()
+			.map(|revision| revision.trim().to_owned())
+			.filter(|revision| {
+				revision.len() == 40 && revision.bytes().all(|b| b.is_ascii_hexdigit())
+			});
+		Ok(source)
 	}
 
 	/// Resolves a channel or flake reference the user named to the revision it
@@ -312,6 +357,18 @@ impl PackageSource {
 			system,
 		)
 		.expect("a path source")
+	}
+
+	/// A channel the user named, resolved to GitHub nixpkgs at `rev`.
+	#[cfg(any(test, feature = "test-util"))]
+	#[must_use]
+	pub fn channel_for_test(name: &str, rev: &str, system: &str) -> Self {
+		Self::from_locked_attrs(
+			Origin::Channel { name: name.into() },
+			&serde_json::json!({ "type": "github", "owner": "NixOS", "repo": "nixpkgs", "rev": rev, "narHash": "sha256-x=" }),
+			system,
+		)
+		.expect("a channel source")
 	}
 }
 

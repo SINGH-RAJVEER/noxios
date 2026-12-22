@@ -22,6 +22,9 @@ pub enum Action {
 	List,
 
 	/// Add applications, building only their environment.
+	///
+	/// The build adds the applications and their environment to the Nix store
+	/// through the daemon, and a garbage collector root keeps them.
 	Add {
 		/// Packages, by attribute.
 		#[arg(required = true, num_args = 1.., value_name = "PACKAGE")]

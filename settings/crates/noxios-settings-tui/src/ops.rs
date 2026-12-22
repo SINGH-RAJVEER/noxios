@@ -94,6 +94,14 @@ pub(crate) fn install_selected(app: &mut App, tx: &mpsc::Sender<AppEvent>) {
 		app.status = "No selection.".into();
 		return;
 	};
+	// `pkgs.NAME` would build the lock's version, not the one shown.
+	if let Some(catalog) = &app.package_catalog
+		&& !noxios_settings_core::inquiry::installs_as_shown(catalog.source())
+	{
+		let view = noxios_settings_core::inquiry::install_from_other_source(&hit, catalog.source());
+		crate::report::show(app, view);
+		return;
+	}
 
 	let scope = app.session.engine.config.target;
 	let attr = hit.attr.clone();
@@ -703,7 +711,10 @@ mod tests {
 	async fn an_unusable_lock_stops_the_search_until_the_user_picks_a_channel() {
 		let (tx, mut rx) = mpsc::channel(4);
 		let mut app = test_app();
+		// A flake without a lock; a directory without flake.nix would answer
+		// from <nixpkgs> instead.
 		let empty = tempfile::tempdir().unwrap();
+		std::fs::write(empty.path().join("flake.nix"), "{ outputs = _: { }; }\n").unwrap();
 		app.session.engine.config.config_dir = Some(empty.path().into());
 		app.input = VimInput::new("ripgrep".into());
 

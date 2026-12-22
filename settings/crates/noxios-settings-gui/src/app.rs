@@ -621,6 +621,15 @@ impl SettingsApp {
 		let Some(hit) = self.results.get(index).cloned() else {
 			return;
 		};
+		// `pkgs.NAME` would build the lock's version, not the one shown.
+		if let Some(catalog) = &self.catalog
+			&& !noxios_settings_core::inquiry::installs_as_shown(catalog.source())
+		{
+			let view =
+				noxios_settings_core::inquiry::install_from_other_source(&hit, catalog.source());
+			self.show_report(view, window, cx);
+			return;
+		}
 		let scope = self.session.engine.config.target;
 		if self.session.engine.is_tracked(&hit.attr, scope) {
 			self.set_status(format!("{} is already tracked.", hit.attr), cx);

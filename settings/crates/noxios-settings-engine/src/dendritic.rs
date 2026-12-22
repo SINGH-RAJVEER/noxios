@@ -1268,6 +1268,15 @@ impl Layout {
 	}
 }
 
+/// The bytes [`write`] would put in `path` for `content`.
+pub(crate) fn rendered(path: &Path, content: String, style: &NixFormat) -> Result<String> {
+	let content = crate::format::format(&content, style);
+	match Layout::for_file(path)? {
+		Some(layout) => layout.render_indented(path, &content, &style.unit()),
+		None => Ok(content),
+	}
+}
+
 /// Write the generated module and its root import as one recoverable edit.
 ///
 /// `style` formats the module body; files noxios-settings does not own never pass

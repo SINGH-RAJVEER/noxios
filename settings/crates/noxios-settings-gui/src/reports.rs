@@ -247,10 +247,15 @@ impl SettingsApp {
 			.active_filter()
 			.map(|input| input.read(cx).value().trim().to_string())
 			.unwrap_or_default();
+		self.show_report(menu(package.as_deref(), &typed), window, cx);
+	}
+
+	/// Opens the dialog on `view`.
+	pub fn show_report(&mut self, view: ReportView, window: &mut Window, cx: &mut Context<Self>) {
 		let app = cx.entity().downgrade();
 		let reports = cx.new(|_| Reports {
 			app,
-			reports: vec![menu(package.as_deref(), &typed)],
+			reports: vec![view],
 			error: None,
 			waiting: None,
 		});
@@ -327,6 +332,46 @@ mod tests {
 			assert!(!window.has_active_dialog(cx));
 		})
 		.expect("window");
+	}
+
+	#[gpui_kit::test]
+	async fn installing_from_a_channel_offers_the_pin_instead(cx: &mut TestAppContext) {
+		let (app, handle, _runtime) = open_default(cx);
+		let rev = "43cfbab572cc6333b7431921eb79ae0027d921e3";
+		cx.update_window(handle.into(), |_, window, cx| {
+			app.update(cx, |app, cx| {
+				app.results = vec![SearchHit {
+					attr: "ripgrep".into(),
+					pname: "ripgrep".into(),
+					version: "16.0.0".into(),
+					description: String::new(),
+				}];
+				let source = noxios_settings_engine::source::PackageSource::channel_for_test(
+					"nixos-unstable",
+					rev,
+					"x86_64-linux",
+				);
+				app.catalog = Some(std::sync::Arc::new(
+					noxios_settings_engine::search::PackageCatalog::from_hits_for_test(
+						source,
+						app.results.clone(),
+					),
+				));
+				app.install(0, window, cx);
+			});
+		})
+		.expect("window");
+		app.read_with(cx, |app, _| assert!(app.session.queue.is_empty()));
+		let reports = app
+			.read_with(cx, |app, _| app.reports.clone())
+			.expect("an explanation instead of an install");
+		reports.read_with(cx, |reports, _| {
+			let shown = &reports.reports[0];
+			assert!(shown.title.starts_with("ripgrep 16.0.0 from nixpkgs 43cfbab572cc"), "{}", shown.title);
+			assert!(
+				matches!(&shown.actions[0].step, Step::Ask(noxios_settings_core::report_view::Question::Pin { revision, .. }) if revision == rev)
+			);
+		});
 	}
 
 	#[gpui_kit::test]

@@ -8,7 +8,8 @@ use std::sync::Arc;
 
 use anyhow::Result;
 use noxios_settings_config::Config;
-use noxios_settings_engine::search::PackageCatalog;
+use noxios_settings_engine::search::{PackageCatalog, SearchHit};
+use noxios_settings_engine::source::{Origin, PackageSource, short};
 
 use crate::Engine;
 use crate::applications::{Applications, Change};
@@ -18,6 +19,58 @@ use crate::providers::{Environment, explain};
 use crate::report_view::{Question, ReportView, Step};
 use crate::search::{SourceChoice, cache_dir, load_catalog};
 use crate::versions::{Lookup, PinChoice, check_pin, versions};
+
+/// Whether installing from `source` writes what was shown. The configuration
+/// takes `pkgs.NAME` from its own nixpkgs, so only the lock's results do.
+#[must_use]
+pub fn installs_as_shown(source: &PackageSource) -> bool {
+	matches!(
+		source.origin,
+		Origin::Locked { .. } | Origin::SearchPath { .. }
+	)
+}
+
+/// Why `hit`, found in a nixpkgs other than the lock, is not installed as
+/// shown, and the pin that would install that version.
+#[must_use]
+pub fn install_from_other_source(hit: &SearchHit, source: &PackageSource) -> ReportView {
+	let mut view = ReportView::new(format!("{} {} from {source}", hit.attr, hit.version));
+	let mut lines = vec![format!(
+		"Your configuration takes pkgs.{} from the nixpkgs in its lock, so installing it here would build that version, not {}.",
+		hit.attr, hit.version
+	)];
+	match source.as_locked_nixpkgs() {
+		Some(locked) => {
+			lines.push(format!(
+				"Pinning it to nixpkgs {} installs {} after a check: `noxi settings pin {} --revision {}`.",
+				short(&locked.rev),
+				hit.version,
+				hit.attr,
+				locked.rev
+			));
+			view.section("Not installed", lines);
+			view.action(
+				format!(
+					"Check pinning {} to nixpkgs {}",
+					hit.attr,
+					short(&locked.rev)
+				),
+				Step::Ask(Question::Pin {
+					attr: hit.attr.clone(),
+					revision: locked.rev,
+				}),
+			);
+		}
+		None => {
+			lines.push(
+				"This source records no GitHub nixpkgs revision, so it cannot be pinned. Search your lock to install it."
+					.into(),
+			);
+			view.section("Not installed", lines);
+		}
+	}
+	view
+}
 
 /// The questions an interface offers about `package`, and about `typed` as an
 /// executable name when the user searched for something else.

@@ -78,12 +78,13 @@ pub fn render(overrides: &Overrides, home: bool) -> String {
 }
 
 /// Reads what a rendered module holds.
-#[must_use]
-pub fn parse(raw: &str) -> Overrides {
-	raw.lines()
+pub fn parse(raw: &str) -> Result<Overrides> {
+	let json = raw
+		.lines()
 		.find_map(|line| line.strip_prefix(MARKER))
-		.and_then(|json| serde_json::from_str(json).ok())
-		.unwrap_or_default()
+		.with_context(|| format!("it has no `{}` line", MARKER.trim_end()))?;
+	serde_json::from_str(json)
+		.with_context(|| format!("its `{}` line is not valid", MARKER.trim_end()))
 }
 
 pub struct OverridesFile {
@@ -105,7 +106,56 @@ impl OverridesFile {
 		}
 		let raw = fs::read_to_string(&self.path)
 			.with_context(|| format!("reading {}", self.path.display()))?;
-		Ok(parse(&raw))
+		parse(&raw).with_context(|| format!("reading {}", self.path.display()))
+	}
+
+	/// Reads the module before changing it, with the bytes it had. Refuses a
+	/// module that would not be written back exactly as it is, because
+	/// rewriting it would lose whatever made it differ.
+	pub fn load_for_edit(
+		&self,
+		home: bool,
+		style: &noxios_settings_config::NixFormat,
+	) -> Result<(Overrides, Option<Vec<u8>>)> {
+		let raw = match fs::read(&self.path) {
+			Ok(raw) => raw,
+			Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+				return Ok((Overrides::default(), None));
+			}
+			Err(error) => {
+				return Err(error).with_context(|| format!("reading {}", self.path.display()));
+			}
+		};
+		let overrides = parse(&String::from_utf8_lossy(&raw)).with_context(|| {
+			format!(
+				"{} cannot be read back, so changing it would lose its pins; fix or delete the file",
+				self.path.display()
+			)
+		})?;
+		let expected = crate::dendritic::rendered(&self.path, render(&overrides, home), style)?;
+		anyhow::ensure!(
+			expected.as_bytes() == raw,
+			"{} was edited by hand; move those edits to another module or delete the file, because this change would overwrite them",
+			self.path.display()
+		);
+		Ok((overrides, Some(raw)))
+	}
+
+	/// Writes the module if it still has the bytes `previous` that
+	/// [`Self::load_for_edit`] returned.
+	pub fn write_over(
+		&self,
+		previous: Option<&[u8]>,
+		overrides: &Overrides,
+		home: bool,
+		style: &noxios_settings_config::NixFormat,
+	) -> Result<()> {
+		anyhow::ensure!(
+			fs::read(&self.path).ok().as_deref() == previous,
+			"{} changed while this change was prepared; run it again",
+			self.path.display()
+		);
+		self.write(overrides, home, style)
 	}
 
 	pub fn write(
@@ -140,12 +190,60 @@ mod tests {
 			.into(),
 		};
 		let rendered = render(&overrides, false);
-		assert_eq!(parse(&rendered), overrides);
+		assert_eq!(parse(&rendered).unwrap(), overrides);
 		assert!(rendered.contains("\t\t(lib.hiPrio pkgs.fd)\n"));
 		assert!(rendered.contains("\t\tpinned0.zed-editor\n"));
 		assert!(rendered.contains("\t\tpinned0.python3Packages.foo\n"));
 		assert_eq!(rendered.matches("fetchTree").count(), 1);
 		assert!(rendered.contains("environment.systemPackages = ["));
 		assert!(render(&Overrides::default(), true).contains("home.packages = [\n\t];"));
+	}
+
+	#[test]
+	fn a_module_that_would_not_render_back_is_refused() {
+		let dir = tempfile::tempdir().unwrap();
+		let file = OverridesFile::new(dir.path().join("overrides.nix"));
+		let style = noxios_settings_config::NixFormat::default();
+		let locked = LockedNixpkgs {
+			owner: "NixOS".into(),
+			repo: "nixpkgs".into(),
+			rev: "ef34".into(),
+			nar_hash: "sha256-x=".into(),
+		};
+		let overrides = Overrides {
+			pins: [("finder".to_string(), locked)].into(),
+			..Overrides::default()
+		};
+		assert_eq!(
+			file.load_for_edit(false, &style).unwrap(),
+			(Overrides::default(), None)
+		);
+		file.write(&overrides, false, &style).unwrap();
+		let (read, previous) = file.load_for_edit(false, &style).unwrap();
+		assert_eq!(read, overrides);
+		let written = std::fs::read_to_string(file.path()).unwrap();
+
+		let edited = written.replace(
+			"\t\tpinned0.finder\n",
+			"\t\tpinned0.finder\n\t\tpkgs.viewer # mine\n",
+		);
+		assert_ne!(edited, written);
+		std::fs::write(file.path(), &edited).unwrap();
+		let error = file.load_for_edit(false, &style).unwrap_err().to_string();
+		assert!(error.contains("edited by hand"), "{error}");
+		// Nor is a module that changed after it was read overwritten.
+		let error = file
+			.write_over(previous.as_deref(), &overrides, false, &style)
+			.unwrap_err()
+			.to_string();
+		assert!(error.contains("changed while"), "{error}");
+		assert_eq!(std::fs::read_to_string(file.path()).unwrap(), edited);
+
+		let broken = written.replace("{\"priorities\"", "{\"priorities\"!");
+		assert_ne!(broken, written);
+		std::fs::write(file.path(), &broken).unwrap();
+		let error = format!("{:#}", file.load_for_edit(false, &style).unwrap_err());
+		assert!(error.contains("cannot be read back"), "{error}");
+		assert!(file.load().is_err());
 	}
 }

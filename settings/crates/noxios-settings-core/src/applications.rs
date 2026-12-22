@@ -184,9 +184,10 @@ pub struct SystemState {
 
 impl SystemState {
 	fn read() -> Self {
+		let root = crate::providers::profile_root();
 		Self {
-			running: fs::read_link("/run/current-system").ok(),
-			boot_default: fs::read_link("/nix/var/nix/profiles/system").ok(),
+			running: fs::read_link(root.join("run/current-system")).ok(),
+			boot_default: fs::read_link(root.join("nix/var/nix/profiles/system")).ok(),
 		}
 	}
 }
@@ -954,6 +955,9 @@ impl Applications {
 	/// the new environment, undone otherwise. A declaration someone edited in
 	/// the meantime is left alone.
 	fn recover(&self) -> Result<Option<String>> {
+		// The caller holds the lock, so a candidate root left here belongs to
+		// a change that died.
+		let _ = fs::remove_file(self.paths.state.join("applications-candidate"));
 		let Ok(raw) = fs::read(self.paths.journal()) else {
 			return Ok(None);
 		};
@@ -1073,6 +1077,7 @@ pub async fn refresh(config: &Config, source: &PackageSource) -> Result<PackageS
 	match &source.origin {
 		Origin::Locked { .. } => PackageSource::locked(&config.config_root(), &source.system),
 		Origin::Channel { name } => PackageSource::channel(name, &source.system).await,
+		Origin::SearchPath { .. } => PackageSource::search_path(&source.system).await,
 	}
 }
 
