@@ -23,6 +23,7 @@ members = [
 	"crates/noxi/nix-compat-derive-tests",
 	"crates/compat-tests",
 	"crates/noxi-cli",
+	"crates/noxi-locate",
 	"crates/noxi-events",
 	"crates/noxi-test-support",
 ]

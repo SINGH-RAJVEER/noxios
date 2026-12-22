@@ -1,5 +1,6 @@
 use std::{env, path::PathBuf, process::ExitCode};
 
+mod locate;
 mod package;
 mod types;
 
@@ -32,6 +33,13 @@ fn main() -> ExitCode {
 			);
 		}
 		Some("explain") => return explain(native.collect()),
+		Some("locate") => return locate::main(native.collect()),
+		Some(locate::NIX_ENV) => {
+			return noxi_commands::cli::main("nix-env", |settings, args| {
+				// The first argument only selected this branch.
+				noxi_commands::nix_env::main(settings, args.into_iter().skip(1).collect())
+			});
+		}
 		Some("package") => return package::main(native.collect()),
 		Some("types") => return types::main(native.collect()),
 		Some(command @ ("lint" | "names" | "fix" | "lsp")) => {

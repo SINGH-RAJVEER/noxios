@@ -21,6 +21,7 @@ noxi-analysis = { path = "../noxi-analysis", version = "0.0.1" }
 noxi-commands = { path = "../noxi-commands", version = "0.0.5" }
 noxi-events = { path = "../noxi-events", version = "0.0.1" }
 noxi-flakeref = { path = "../noxi-flakeref", version = "0.0.3" }
+noxi-locate = { path = "../noxi-locate", version = "0.0.1" }
 noxi-system = { path = "../noxi-system", version = "0.0.5" }
 regex.workspace = true
 toml = "1.1"

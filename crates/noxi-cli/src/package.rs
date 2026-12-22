@@ -393,7 +393,7 @@ fn print_matches(
 
 /// The `flake.lock` of `flake`, or of the nearest directory above that has
 /// one.
-fn lock_file(flake: Option<&Path>) -> Result<PathBuf, String> {
+pub(crate) fn lock_file(flake: Option<&Path>) -> Result<PathBuf, String> {
 	if let Some(flake) = flake {
 		let path = flake.join("flake.lock");
 		return if path.is_file() {
@@ -418,7 +418,7 @@ fn lock_file(flake: Option<&Path>) -> Result<PathBuf, String> {
 		})
 }
 
-fn locked_input(path: &Path, input: &str) -> Result<FlakeRef, String> {
+pub(crate) fn locked_input(path: &Path, input: &str) -> Result<FlakeRef, String> {
 	let contents = std::fs::read_to_string(path)
 		.map_err(|error| format!("reading {}: {error}", path.display()))?;
 	// Reading a lock is what this command is for, so it needs no feature flag.
@@ -453,14 +453,14 @@ fn locked_input(path: &Path, input: &str) -> Result<FlakeRef, String> {
 		.ok_or_else(|| format!("input '{input}' is this flake itself"))
 }
 
-fn describe(locked: &FlakeRef) -> String {
+pub(crate) fn describe(locked: &FlakeRef) -> String {
 	match locked.input.get_rev() {
 		Ok(Some(revision)) => format!("revision {}", noxi_flakeref::input::git_rev(&revision)),
 		_ => format!("{locked}, which records no revision,"),
 	}
 }
 
-fn host_system() -> String {
+pub(crate) fn host_system() -> String {
 	let os = match std::env::consts::OS {
 		"macos" => "darwin",
 		other => other,
