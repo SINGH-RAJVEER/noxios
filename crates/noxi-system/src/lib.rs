@@ -9,6 +9,8 @@
 pub mod activation;
 pub mod candidate;
 pub mod changes;
+pub mod confirm;
+pub mod deploy;
 pub mod engine;
 pub mod enter;
 pub mod explain;

@@ -42,7 +42,7 @@ use crate::snapshot::{
 };
 use crate::units::ActiveUnits;
 
-pub const USAGE: &str = "usage: noxi system {build|test|boot|switch|dry-activate} [--flake PATH[#HOST] | --file PATH [--attr ATTR] [-I PATH] [--nixos-config PATH]] [--update [INPUT...]] [--profile-name NAME | --profile PATH] [--install-bootloader] [--no-snapshot] [--json] [--events] [--print-build-logs] [--out-link PATH] [--store-path PATH] [--expect-derivation DRV]\n       noxi system preview [--flake PATH[#HOST] | --file PATH [--attr ATTR] [-I PATH] [--nixos-config PATH]] [--no-build] [--baseline-lock PATH] [--trace-inputs] [--json] [--events] [--print-build-logs] [--store-path PATH] [--expect-derivation DRV]\n       noxi system candidate new|build|publish|refresh|show|list|discard ...\n       noxi system rollback [--to GENERATION] [--profile-name NAME | --profile PATH] [--no-snapshot] [--json] [--events]";
+pub const USAGE: &str = "usage: noxi system {build|test|boot|switch|dry-activate} [--flake PATH[#HOST] | --file PATH [--attr ATTR] [-I PATH] [--nixos-config PATH]] [--update [INPUT...]] [--profile-name NAME | --profile PATH] [--install-bootloader] [--no-snapshot] [--json] [--events] [--print-build-logs] [--out-link PATH] [--store-path PATH] [--expect-derivation DRV]\n       noxi system preview [--flake PATH[#HOST] | --file PATH [--attr ATTR] [-I PATH] [--nixos-config PATH]] [--no-build] [--baseline-lock PATH] [--trace-inputs] [--json] [--events] [--print-build-logs] [--store-path PATH] [--expect-derivation DRV]\n       noxi system candidate new|build|publish|refresh|show|list|discard ...\n       noxi system rollback [--to GENERATION] [--profile-name NAME | --profile PATH] [--no-snapshot] [--json] [--events]\n       noxi system deploy --target-host [USER@]HOST ...";
 
 /// Environment variable naming an explicit system profile path.
 pub const PROFILE_ENV: &str = "NOXI_SYSTEM_PROFILE";
@@ -2478,6 +2478,10 @@ fn tool(
 		Some("option") => Ok(crate::option::main(rest(), out, err)),
 		Some("init") => Ok(crate::init::main(rest(), out, err)),
 		Some("candidate") => Ok(crate::candidate::run_command(rest(), terminal, out, err)),
+		Some(
+			command @ ("deploy" | "deploy-activate" | "deploy-reset" | "deploy-wait"
+			| "deploy-confirm"),
+		) => Ok(crate::deploy::main(command, &rest())),
 		_ => Err(args),
 	}
 }

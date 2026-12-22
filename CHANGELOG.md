@@ -20,6 +20,10 @@ Changes that have not reached a version yet go under an `Unreleased` heading for
 
 - New crates and `noxi types check` command: infer the types of a Nix file and its imports and report type errors, using the inference copied from tix (2026-12-23).
 
+## noxi-system - Unreleased
+
+- `noxi system deploy --target-host` builds a system, copies it to another machine and switches it there; the machine switches back by itself unless the deployer can reach it again and confirm. The protocol is adapted from deploy-rs (2026-12-23).
+
 ## Repository - Unreleased
 - Every crate, including the noxios Settings workspace, is licensed GPL-3.0-or-later and carries the GPLv3 text in its `LICENSE`. The LGPL `COPYING` files, `NOTICE`, `THIRD_PARTY.md` and the cargo-about configuration are gone; copied CppNix, Nix and devenv files are distributed under GPL-3.0-or-later, and provenance stays in each crate's `PROVENANCE.md`. Published versions keep their existing license metadata (2026-12-22).
 - Removed `noxi-serde`, the serde bridge imported from `snix-serde`. No crate in the workspace used it. Published versions up to 0.0.4 stay on crates.io and receive no further releases (2026-12-22).

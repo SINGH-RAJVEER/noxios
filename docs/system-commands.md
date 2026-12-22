@@ -34,7 +34,7 @@ These are the exact differences:
 - noxi does not elevate privileges. An unprivileged `test`, `boot`, `switch`, or `rollback` is refused before it reads the profile (see below). nixos-rebuild offers `--sudo` for this.
 - noxi does not use the classic fallbacks `system.nix` in the current directory, `<nixos-system>`, or `/etc/nixos/system.nix`. Without `--flake` or `--file`, the only fallback is `<nixpkgs/nixos>`. `--attr` requires `--file`.
 - `rollback` is a separate subcommand, and it always activates with `switch`. nixos-rebuild also has `test --rollback` and `boot --rollback`.
-- Unsupported nixos-rebuild options: `--upgrade`, `--upgrade-all`, `--target-host`, `--build-host`, `--specialisation`, `build-vm`, `build-image`, `repl`, `edit`, `list-generations`, and pass-through Nix flags.
+- Unsupported nixos-rebuild options: `--upgrade`, `--upgrade-all`, `--target-host` (for switching another machine see [Deploying to another machine](#deploying-to-another-machine)), `--build-host`, `--specialisation`, `build-vm`, `build-image`, `repl`, `edit`, `list-generations`, and pass-through Nix flags.
 - A switch whose closure is already the newest generation reuses that generation instead of creating a new one, as `nix-env --set` does.
 
 ## Flags
@@ -578,3 +578,21 @@ The following are not verified, or not implemented:
 - The `nixos-version` sanity check is not performed.
 - The evaluator prints its own trace above the diagnostic, which repeats only the phase and the configuration.
 - Serialization against competing activations, beyond the profile lock held while the generation is created, are not implemented.
+
+## Deploying to another machine
+
+```
+noxi system deploy --target-host [USER@]HOST [--flake PATH[#HOST] | --file PATH [--attr ATTR] | --store-path PATH] [--profile PATH] [--confirm-timeout SECONDS] [--activation-timeout SECONDS] [--remote-noxi PATH] [--sudo] [--no-copy] [--ssh-option OPTION]...
+```
+
+`deploy` switches a machine reached over SSH, and has it switch back by itself if the change cuts it off. The protocol is [deploy-rs](https://github.com/serokell/deploy-rs)'s magic rollback.
+
+1. The system is built here, as `noxi system build` does, unless `--store-path` names a built one.
+2. It is copied with `noxi copy --to ssh-ng://HOST`, together with this `noxi` when it runs from the store. Otherwise `--remote-noxi` names the `noxi` on the target.
+3. The target runs `noxi system switch --store-path` in a transient systemd unit, which survives the loss of the connection, and records it in its own snapshot journal.
+4. It then waits, 30 seconds by default (`--confirm-timeout`), for the deployer to confirm over a new SSH connection that shares nothing with the earlier ones.
+5. If the activation fails, or no confirmation arrives, it runs `noxi system rollback` to the generation that was current before.
+
+The command succeeds only when the new system is confirmed. The connecting user must be root on the target, or have passwordless `sudo` and pass `--sudo`. State is in `/run/noxi-deploy`, which only root can write.
+
+The limits: a target that reboots or loses power while waiting comes back with the new system as its boot default. A profile without a generation is refused, because there would be nothing to return to. The rolled-back generation stays in the profile. One machine is deployed at a time, and nothing orders or coordinates several. Confirmation shows that a new SSH login works, not that services are healthy. Deploying to a real remote machine has not been tried; the tests stand a local script in for `ssh`.
