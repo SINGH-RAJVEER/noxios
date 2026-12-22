@@ -332,7 +332,7 @@ impl Compiler<'_, '_> {
 					self.push_op(Op::CoerceToString, &ipol);
 					let encoded: u8 = CoercionKind {
 						strong: false,
-						import_paths: true,
+						import_paths: false,
 					}
 					.into();
 					self.push_u8(encoded);
