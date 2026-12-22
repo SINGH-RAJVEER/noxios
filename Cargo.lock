@@ -1863,6 +1863,7 @@ dependencies = [
  "bytes",
  "data-encoding",
  "libc",
+ "libmimalloc-sys",
  "lzma-rust2",
  "mimalloc",
  "noxi-build",

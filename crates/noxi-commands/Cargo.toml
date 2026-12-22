@@ -55,6 +55,7 @@ bstr.workspace = true
 # THP defrag mode is `madvise`, every first touch of a 2 MiB region then stalls in
 # direct compaction, which fails on fragmented memory and still faults 4 KiB pages.
 mimalloc = { workspace = true, features = ["no_thp"] }
+libmimalloc-sys = "0.1.49"
 nix-compat = { package = "noxi-compat", path = "../noxi/nix-compat", version = "0.0.5" }
 noxi-eval = { path = "../noxi/eval", version = "0.0.5", default-features = false, features = ["impure"] }
 noxi-build = { path = "../noxi-build", version = "0.0.4" }

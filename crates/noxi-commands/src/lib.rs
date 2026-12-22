@@ -5,6 +5,7 @@
 
 #[cfg(feature = "eval-allocation-diagnostics")]
 mod allocation_diagnostics;
+mod allocator;
 
 pub mod build;
 pub mod build_remote;
@@ -35,7 +36,7 @@ pub mod user_env;
 // serves faster than the system allocator.
 #[cfg(not(feature = "eval-allocation-diagnostics"))]
 #[global_allocator]
-static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+static GLOBAL: allocator::Allocator = allocator::Allocator;
 
 #[cfg(feature = "eval-allocation-diagnostics")]
 #[global_allocator]

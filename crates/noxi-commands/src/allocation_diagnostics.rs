@@ -198,13 +198,13 @@ pub(crate) struct CountingMiMalloc;
 // production. Accounting performs only atomic operations and cannot allocate.
 unsafe impl GlobalAlloc for CountingMiMalloc {
 	unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-		let ptr = unsafe { mimalloc::MiMalloc.alloc(layout) };
+		let ptr = unsafe { crate::allocator::Allocator.alloc(layout) };
 		ACCOUNTING.allocated(layout.size(), !ptr.is_null());
 		ptr
 	}
 
 	unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-		let ptr = unsafe { mimalloc::MiMalloc.alloc_zeroed(layout) };
+		let ptr = unsafe { crate::allocator::Allocator.alloc_zeroed(layout) };
 		ACCOUNTING.allocated(layout.size(), !ptr.is_null());
 		ptr
 	}
@@ -212,11 +212,11 @@ unsafe impl GlobalAlloc for CountingMiMalloc {
 	unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
 		// Record before making the storage available to another thread.
 		ACCOUNTING.deallocated(layout.size());
-		unsafe { mimalloc::MiMalloc.dealloc(ptr, layout) };
+		unsafe { crate::allocator::Allocator.dealloc(ptr, layout) };
 	}
 
 	unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-		let result = unsafe { mimalloc::MiMalloc.realloc(ptr, layout, new_size) };
+		let result = unsafe { crate::allocator::Allocator.realloc(ptr, layout, new_size) };
 		ACCOUNTING.reallocated(layout.size(), new_size, !result.is_null());
 		result
 	}
