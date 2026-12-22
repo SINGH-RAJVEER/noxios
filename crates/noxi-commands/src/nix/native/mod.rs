@@ -69,6 +69,27 @@ const COMMANDS: &[Native] = &[
 		run: liveness::reclaim,
 	},
 	Native {
+		words: &["store", "expire"],
+		usage: liveness::expire::EXPIRE_USAGE,
+		flags: &[
+			("older-than", Takes::Value),
+			("match", Takes::Value),
+			("generations", Takes::Nothing),
+			("keep-latest", Takes::Value),
+			("delete", Takes::Nothing),
+			("json", Takes::Nothing),
+		],
+		installables: false,
+		run: liveness::expire::expire,
+	},
+	Native {
+		words: &["store", "touch"],
+		usage: liveness::expire::TOUCH_USAGE,
+		flags: &[],
+		installables: false,
+		run: liveness::expire::touch,
+	},
+	Native {
 		words: &["inputs", "ambient"],
 		usage: ambient::USAGE,
 		flags: &[

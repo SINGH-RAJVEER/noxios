@@ -21,3 +21,7 @@ The following material comes from CppNix 2.35.2, revision `2c73b59da29606068c0c9
 ## Devenv bootstrap
 
 `src/nix/devenv.nix` adapts the module bootstrap from [cachix/devenv](https://github.com/cachix/devenv/blob/50b339bab7c7cfefd7786c2ee9f31b2afd6d486c/devenv-nix-backend/bootstrap/bootstrapLib.nix) at revision `50b339bab7c7cfefd7786c2ee9f31b2afd6d486c`, Apache-2.0 upstream and distributed here under GPL-3.0-or-later. Noxi supplies configuration and resolved inputs from Rust and invokes the upstream module definitions directly.
+
+## angrr
+
+The retention rules of `src/nix/native/liveness/expire.rs` follow `angrr/src/policy/temporary.rs`, `policy/profile.rs` and `touch.rs` of [angrr](https://github.com/linyinfeng/angrr), revision `c5a1616fe1928e54186ecfd0e3fdf1a917267fa5`, licensed MIT, copyright 2024-2025 Lin Yinfeng; [LICENSE.angrr](LICENSE.angrr) holds its notice. The code was rewritten on 2026-12-23 over noxi's own root classification; angrr's configuration file, filters and buckets are not included.

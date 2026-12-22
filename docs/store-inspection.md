@@ -22,6 +22,14 @@ A link in `gcroots` may point at another link instead of at a store path. NixOS 
 
 Every link is checked, including that this process may remove it, before the first one is removed. Roots of processes that belong to other users cannot all be inspected without root, and the report says how many there were. Through a daemon, the preview follows the client's `keep-outputs` and `keep-derivations`, while the daemon collects with its own; the output says so. Overlay stores are refused.
 
+## Expiring roots by age
+
+`noxi store expire --older-than AGE` lists the out-links, such as `result` or those of a development shell, that have not been written for `AGE` (`30m`, `12h`, `14d`, `2w`) and that the caller owns and `gcroots/auto` names; run as root, only those below root's home. `--match REGEX` narrows them by path. `--generations` adds old generations of profiles; the current generation, the booted system and the running system are kept, and `--keep-latest N` keeps the N newest of the others too. A root that `noxi store reclaim --delete` would refuse to remove without an extra flag, such as a pinned generation, is never listed. Nothing is removed without `--delete`, and removing a root deletes no store path: collect garbage afterwards.
+
+`noxi store touch [DIRECTORY]` sets the time of every link into the store below a directory to now, so a project still in use does not expire. It does not descend into `.git` or follow links to other directories. A direnv setup can run it on entering a project.
+
+The rules follow [angrr](https://github.com/linyinfeng/angrr). Its configuration file, per-bucket retention and scheduled service are not part of noxi.
+
 ## Reuse of fixed outputs
 
 Nix finds a fixed output by its name and hash. If the URL or revision of a source changes and the hash does not, a build reuses the old content without a message. `noxi fod check INSTALLABLE...` compares the derivation that made each output with the one that asks for it, and reports a source that changed. It looks at the installable and its direct inputs, or at everything below them with `--recursive`. If the store does not record what fetched an output, or no attribute names the source, the report says that it is unknown.

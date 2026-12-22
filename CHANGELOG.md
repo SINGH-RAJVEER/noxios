@@ -11,6 +11,7 @@ Changes that have not reached a version yet go under an `Unreleased` heading for
 
 ## noxi-commands - Unreleased
 
+- `noxi store expire` lists, and with `--delete` removes, out-links and profile generations older than a given age; `noxi store touch` refreshes the links of a project. The rules follow angrr (2026-12-23).
 - Values aligned to at most a word are allocated without mimalloc's alignment checks, which takes 2.9% to 3.2% off the instructions of two Nixpkgs evaluations (2026-12-23).
 - `noxi env up` and `noxi env task` run the processes and tasks of a devenv project in the foreground, with dependency order, readiness probes, restarts and ordered shutdown (2026-12-23).
 

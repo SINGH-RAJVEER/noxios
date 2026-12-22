@@ -20,6 +20,7 @@ Code copied or adapted from other projects is distributed as part of noxi under 
 | NixBox | nightly `nightly-20261213T200302Z.168` | GPL-3.0-or-later (from 0.5.4) | The noxios Settings workspace in `settings/` |
 | nix-init and nurl, https://github.com/nix-community | see `crates/noxi-cli/PROVENANCE.md` | MPL-2.0 | The approach of `noxi package init` in `crates/noxi-cli/src/package/init.rs`, which is MPL-2.0 (`crates/noxi-cli/LICENSE.mpl`) |
 | deploy-rs, https://github.com/serokell/deploy-rs | `0dda8bf218e333833cb7490fab343f86c5e26237` | MPL-2.0 | The confirm-or-roll-back protocol in `crates/noxi-system/src/confirm.rs`, which stays MPL-2.0 (`crates/noxi-system/LICENSE.deploy-rs`) |
+| angrr, https://github.com/linyinfeng/angrr | `c5a1616fe1928e54186ecfd0e3fdf1a917267fa5` | MIT | The retention rules of `noxi store expire` and `touch`, whose notice is in `crates/noxi-commands/LICENSE.angrr` |
 
 LGPL-2.1 section 3 lets the CppNix and Nix files be distributed under the GPL, and Apache-2.0 code can be included in a GPLv3 work. `get-env.sh` has no added notice, because `nix develop` adds its exact text to the store.
 

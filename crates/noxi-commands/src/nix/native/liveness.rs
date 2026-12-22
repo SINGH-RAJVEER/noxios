@@ -1,5 +1,7 @@
 //! `noxi store why-alive` and `noxi store reclaim`: which roots keep a path,
 //! and what giving a root up frees.
+pub(super) mod expire;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::os::unix::ffi::OsStrExt;
