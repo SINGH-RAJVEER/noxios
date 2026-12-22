@@ -58,7 +58,6 @@ in
 		pkgs.sqlite
 		pkgs.zstd
 		pkgs.cargo-deny
-		pkgs.cargo-about
 
 		# Native noxios Settings desktop compilation.
 		pkgs.fontconfig
