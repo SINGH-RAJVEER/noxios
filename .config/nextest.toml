@@ -43,7 +43,7 @@ threads-required = "num-test-threads"
 [profile.fast]
 default-filter = """
 package(noxi-compat) | package(noxi-hash) | package(noxi-flakeref)
-| package(noxi-serde) | package(noxi-compat-derive) | package(noxi-events)
+| package(noxi-compat-derive) | package(noxi-events)
 | (package(noxi-compat-tests) & (
 kind(lib)
 | (binary(/^upstream_/) - binary(upstream_functional) - binary(upstream_lang) - binary(upstream_filetransfer_retry))
@@ -59,7 +59,7 @@ junit.path = "junit.xml"
 default-filter = """
 (package(noxi-daemon) | binary(reference_daemon) | binary(reference_worker_wire)
 | binary(reference_daemon_client) | test(/daemon/))
-- package(noxi-compat) - package(noxi-hash) - package(noxi-flakeref) - package(noxi-serde)
+- package(noxi-compat) - package(noxi-hash) - package(noxi-flakeref)
 - package(noxi-compat-derive) - package(noxi-events) - package(nix-compat-derive-tests)
 - (package(noxi-compat-tests) & (kind(lib)
 | (binary(/^upstream_/) - binary(upstream_functional) - binary(upstream_lang) - binary(upstream_filetransfer_retry))
@@ -73,7 +73,7 @@ junit.path = "junit.xml"
 [profile.store]
 default-filter = """
 all()
-- package(noxi-compat) - package(noxi-hash) - package(noxi-flakeref) - package(noxi-serde)
+- package(noxi-compat) - package(noxi-hash) - package(noxi-flakeref)
 - package(noxi-compat-derive) - package(noxi-events) - package(nix-compat-derive-tests)
 - (package(noxi-compat-tests) & (kind(lib)
 | (binary(/^upstream_/) - binary(upstream_functional) - binary(upstream_lang) - binary(upstream_filetransfer_retry))

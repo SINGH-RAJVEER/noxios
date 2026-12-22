@@ -12,7 +12,7 @@ Snix, https://git.snix.dev/snix/snix
 	Revision 22ca63bdb71c221001526304eca934385fb47c26 (2026-09-24).
 	GPL-3.0-only. Compiled in: the evaluator and its builtin macros, the hash,
 	flake reference and compatibility crates, and parts of noxi-glue. The
-	noxi-compat-derive and noxi-serde crates also derive from it.
+	noxi-compat-derive crate also derives from it.
 
 CppNix (Nix), https://github.com/NixOS/nix
 	Release 2.35.2, revision 2c73b59da29606068c0c98db015dd3a66955525d.

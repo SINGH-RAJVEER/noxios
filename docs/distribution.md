@@ -73,7 +73,7 @@ The crates below are intended for publication on crates.io under the SINGH-RAJVE
 | [`noxi-flakeref`](https://crates.io/crates/noxi-flakeref) | 0.0.3 | GPL-3.0-only | Flake reference parser and formatter |
 | [`noxi-compat`](https://crates.io/crates/noxi-compat) | 0.0.5 | GPL-3.0-only | Nix formats and protocol values |
 | [`noxi-compat-derive`](https://crates.io/crates/noxi-compat-derive) | 0.0.3 | GPL-3.0-only | Wire derive macros |
-| [`noxi-serde`](https://crates.io/crates/noxi-serde) | 0.0.4 | GPL-3.0-only | Bidirectional serde bridge |
+| [`noxi-serde`](https://crates.io/crates/noxi-serde) | 0.0.4 | GPL-3.0-only | Bidirectional serde bridge. Removed from the workspace on 2026-12-22; no further releases. |
 | [`noxi-glue`](https://crates.io/crates/noxi-glue) | 0.0.4 | GPL-3.0-only | Read-only store-aware evaluation on Unix |
 | [`noxi-commands`](https://crates.io/crates/noxi-commands) | 0.0.5 | GPL-3.0-only | CppNix-compatible legacy and modern command implementations |
 | [`noxi-store`](https://crates.io/crates/noxi-store) | 0.0.5 | GPL-3.0-only | Experimental local store and cache substitution |

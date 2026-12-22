@@ -17,7 +17,6 @@ members = [
 	"crates/noxi-system",
 	"crates/noxi/nix-compat-derive",
 	"crates/noxi/nix-compat-derive-tests",
-	"crates/noxi/serde",
 	"crates/compat-tests",
 	"crates/noxi-cli",
 	"crates/noxi-events",

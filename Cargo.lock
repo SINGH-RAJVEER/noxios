@@ -1914,15 +1914,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "noxi-serde"
-version = "0.0.4"
-dependencies = [
- "bstr",
- "noxi-eval",
- "serde",
-]
-
-[[package]]
 name = "noxi-store"
 version = "0.0.5"
 dependencies = [

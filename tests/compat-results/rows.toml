@@ -68,7 +68,6 @@ real-flake-output-evaluation = [
 derivation-and-path-formats = [
 	"noxi-compat",
 	"noxi-compat-derive",
-	"noxi-serde",
 	"noxi-compat-tests::derivation_parser_extensions",
 	"noxi-compat-tests::reference_derivation_aterm",
 	"noxi-compat-tests::upstream_derivations",
