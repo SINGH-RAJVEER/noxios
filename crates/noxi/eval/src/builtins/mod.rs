@@ -1569,8 +1569,7 @@ mod pure_builtins {
 			return Ok(Value::attrs(NixAttrs::empty()));
 		}
 
-		let common = left_set.intersect(&right_set);
-		Ok(Value::attrs(common.recorded_positions(&right_set)))
+		Ok(Value::attrs(left_set.intersect(&right_set)))
 	}
 
 	#[builtin("isAttrs")]
@@ -1706,7 +1705,8 @@ mod pure_builtins {
 				.select_required("value")
 				.trace(None, "in a {name=...; value=...;} pair")?
 				.clone();
-			bindings.push((name, value));
+			// CppNix gives the attribute the position of `value`.
+			bindings.push((name, value, attrs.get_attr_pos("value")));
 		}
 		// Entries earlier in the list take precedence over later entries.
 		Ok(Value::attrs(NixAttrs::from_first_bindings(bindings)))
@@ -1915,8 +1915,7 @@ mod pure_builtins {
 			check_argument(&key, ArgumentType::StringNoCtx, hint)?;
 			names.insert(key.to_str()?);
 		}
-		let kept = attrs.filter_names(|key| !names.contains(key));
-		Ok(Value::attrs(kept.recorded_positions(&attrs)))
+		Ok(Value::attrs(attrs.filter_names(|key| !names.contains(key))))
 	}
 
 	#[builtin("replaceStrings")]

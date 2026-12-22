@@ -211,6 +211,14 @@ fn function_text<'t>(apply: ast::Apply<'t>) -> Option<&'t str> {
 /// Where the expression `node` stands: the binding, call or list it is a
 /// direct part of.
 pub(super) fn place_of(node: ast::AnyNode<'_>) -> Place {
+	place_in(node, false)
+}
+
+/// The place of `node` as in [`place_of`], except that if `module` is set, a
+/// binding is only one whose path reaches the top of the file, as the
+/// definitions of a module do: not a set passed to a function other than a
+/// module wrapper, an element of a list, or the body of an inner function.
+fn place_in(node: ast::AnyNode<'_>, module: bool) -> Place {
 	let mut path: Vec<String> = vec![];
 	let mut current = node;
 	// `inherit` binds names rather than a value expression.
@@ -271,12 +279,13 @@ pub(super) fn place_of(node: ast::AnyNode<'_>) -> Place {
 				let wrapper =
 					function_name(apply).is_some_and(|name| TRANSPARENT.contains(&name.as_str()));
 				if !wrapper {
-					return done(
-						path,
-						function_text(apply).map_or(Place::Expression, |function| {
-							Place::Argument(function.to_owned())
-						}),
-					);
+					let place = function_text(apply).map_or(Place::Expression, |function| {
+						Place::Argument(function.to_owned())
+					});
+					if module {
+						return place;
+					}
+					return done(path, place);
 				}
 			} else {
 				return done(path, Place::Expression);
@@ -289,6 +298,9 @@ pub(super) fn place_of(node: ast::AnyNode<'_>) -> Place {
 				.and_then(function_name)
 				.is_some_and(|name| name == "mkMerge");
 			if !merged {
+				if module {
+					return Place::Element;
+				}
 				return done(path, Place::Element);
 			}
 		} else if parent.cast::<ast::Lambda>().is_some() {
@@ -296,6 +308,9 @@ pub(super) fn place_of(node: ast::AnyNode<'_>) -> Place {
 			let mut outer = Some(parent);
 			while let Some(lambda) = outer.filter(|node| node.cast::<ast::Lambda>().is_some()) {
 				outer = lambda.parent();
+			}
+			if module && outer.is_some() {
+				return Place::Expression;
 			}
 			if !path.is_empty() || outer.is_some() {
 				return done(path, Place::Expression);
@@ -336,7 +351,7 @@ pub(super) fn definitions(code: &str, option: &[String]) -> Vec<std::ops::Range<
 		let Some(value) = binding.value() else {
 			continue;
 		};
-		let Place::Binding(mut path) = place_of(value.any()) else {
+		let Place::Binding(mut path) = place_in(value.any(), true) else {
 			continue;
 		};
 		if path.first().is_some_and(|name| name == "config") {

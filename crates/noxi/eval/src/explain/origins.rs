@@ -42,6 +42,8 @@ pub struct Operand {
 	pub unknown: Option<String>,
 }
 
+/// The most attributes of a set that is named by one of them.
+const MAX_NAMED_SET: usize = 64;
 /// The most operands explained.
 const MAX_OPERANDS: usize = 4;
 /// The most bindings, arguments and files one value is followed through.
@@ -62,6 +64,8 @@ enum Next {
 		lambda: Range<u32>,
 		inner: usize,
 		path: Vec<String>,
+		/// The default of a parameter in a pattern, for an argument without it.
+		default: Option<Range<u32>>,
 	},
 	/// The value is in the file an `import` names.
 	Import {
@@ -167,6 +171,7 @@ fn lookup(node: ast::AnyNode<'_>, path: Vec<String>) -> Next {
 			Lookup::Outside | Lookup::Missing => {}
 		}
 		if let Some(lambda) = parent.cast::<ast::Lambda>() {
+			let mut default = None;
 			let selected = match lambda.param() {
 				Some(ast::Param::IdentParam(param)) => {
 					(param.text() == name).then(|| path[1..].to_vec())
@@ -179,10 +184,14 @@ fn lookup(node: ast::AnyNode<'_>, path: Vec<String>) -> Next {
 					if bound {
 						Some(path[1..].to_vec())
 					} else {
-						pattern
+						let entry = pattern
 							.pat_entries()
-							.any(|entry| entry.ident().is_some_and(|ident| ident.text() == name))
-							.then(|| path.clone())
+							.find(|entry| entry.ident().is_some_and(|ident| ident.text() == name));
+						default = entry
+							.as_ref()
+							.and_then(|entry| entry.default())
+							.map(|default| range(default.any()));
+						entry.map(|_| path.clone())
 					}
 				}
 				None => None,
@@ -193,6 +202,7 @@ fn lookup(node: ast::AnyNode<'_>, path: Vec<String>) -> Next {
 					lambda: range(parent),
 					inner,
 					path,
+					default,
 				};
 			}
 			inner += 1;
@@ -290,6 +300,31 @@ fn step<'t>(
 			super::files::shorten(expr.text())
 		)),
 	})
+}
+
+/// Whether the set at `at` has the attribute `name`, if that can be told
+/// from its literal entries.
+fn has_attribute(tree: &crate::syntax::Tree<'_>, at: Range<u32>, name: &str) -> Option<bool> {
+	let mut expr = syntax::expression_at(tree, &at)?;
+	while let ast::Expr::Paren(paren) = expr {
+		expr = paren.expr()?;
+	}
+	let path = [name.to_owned()];
+	match expr {
+		ast::Expr::AttrSet(set) => match entry(set, &path) {
+			Lookup::Found(_) | Lookup::Outside => Some(true),
+			Lookup::Missing => Some(false),
+			Lookup::Computed => None,
+		},
+		ast::Expr::BinOp(update) if update.operator() == Some(BinOpKind::Update) => {
+			let range = |expr: ast::Expr<'_>| range(expr.any());
+			match has_attribute(tree, range(update.rhs()?), name)? {
+				true => Some(true),
+				false => has_attribute(tree, range(update.lhs()?), name),
+			}
+		}
+		_ => None,
+	}
 }
 
 /// The loaded file that `path`, written in `file`, refers to.
@@ -434,6 +469,8 @@ impl Tracer<'_> {
 			} else if self
 				.missing
 				.is_some_and(|missing| set.select(missing).is_none())
+				// One attribute of a package set says nothing about it.
+				&& set.len() <= MAX_NAMED_SET
 			{
 				set.iter_sorted()
 					.find_map(|(name, _)| set.get_attr_pos(name))
@@ -507,6 +544,7 @@ impl Tracer<'_> {
 					lambda,
 					inner,
 					path,
+					default,
 				} => {
 					let site = self.call(&file, &lambda, inner);
 					let passed = site.and_then(|site| {
@@ -516,12 +554,52 @@ impl Tracer<'_> {
 						.map(|argument| (self.files.source.get_file(site), argument))
 					});
 					let is_config = path.first().is_some_and(|name| name == "config");
+					// Whether the argument has the attribute, if a default
+					// would be used otherwise.
+					let given = |caller: &Arc<File>, argument: &Range<u32>| {
+						default.as_ref()?;
+						let span = Self::span(caller, argument);
+						syntax::with_tree(&self.files.source, span, |tree, at| {
+							Some(has_attribute(tree, at, &name))
+						})
+						.flatten()
+					};
+					let default_text = || {
+						default
+							.as_ref()
+							.and_then(|default| self.files.locate(Self::span(&file, default)))
+							.map(|default| {
+								format!(
+									"the default `{}` at {}:{}:{}",
+									default.expression,
+									super::files::file_name(&default.file),
+									default.line,
+									default.column
+								)
+							})
+							.unwrap_or_else(|| "its default".into())
+					};
 					match passed {
 						Some((caller, argument))
 							if self.files.origin(caller.name()) != Origin::Framework =>
 						{
-							file = caller;
-							target = (argument, path);
+							match (default.clone(), given(&caller, &argument)) {
+								(Some(default), Some(false)) => {
+									// The argument lacks it, so the default is used.
+									target = (default, path[1..].to_vec());
+								}
+								(Some(_), None) => {
+									operand.unknown = Some(format!(
+										"`{name}` is the argument's attribute if it has one, and otherwise {}",
+										default_text()
+									));
+									return Some(operand);
+								}
+								_ => {
+									file = caller;
+									target = (argument, path);
+								}
+							}
 						}
 						_ if is_config && path.len() > 1 => {
 							operand.definitions = self.option(&path[1..]);
@@ -531,6 +609,13 @@ impl Tracer<'_> {
 									super::failure::binding_name(&path[1..])
 								));
 							}
+							return Some(operand);
+						}
+						_ if default.is_some() => {
+							operand.unknown = Some(format!(
+								"`{name}` is an argument, and the call that passed it is not part of the failure; if the argument does not have it, it is {}",
+								default_text()
+							));
 							return Some(operand);
 						}
 						_ => {
@@ -657,4 +742,70 @@ pub(super) fn operands(
 		.take(MAX_OPERANDS)
 		.filter_map(|range| tracer.trace(file.clone(), range))
 		.collect()
+}
+
+/// The name used at `span` and the expression its binding gives it, if the
+/// expression there is a name bound in the file.
+pub(super) fn binding_of(source: &crate::SourceCode, span: Span) -> Option<(String, Span)> {
+	let file = source.get_file(source.original_span(span));
+	let (name, value) = syntax::with_tree(source, span, |tree, at| {
+		let mut expr = syntax::expression_at(tree, &at)?;
+		// An interpolation is raised at `${…}`.
+		if let ast::Expr::Str(string) = expr {
+			expr = string.parts().find_map(|part| match part {
+				ast::InterpolPart::Interpolation(part) => part.expr(),
+				ast::InterpolPart::Literal(_) => None,
+			})?;
+		}
+		// An attribute name is raised at itself, not at its selection.
+		if let Some(path) = expr.any().parent()
+			&& path.kind() == rnix::SyntaxKind::NODE_ATTRPATH
+			&& let Some(select) = path.parent().and_then(|node| node.cast::<ast::Select>())
+		{
+			expr = ast::Expr::Select(select);
+		}
+		let mut target: Target = (range(expr.any()), vec![]);
+		let mut name = None;
+		for _ in 0..MAX_HOPS {
+			let expr = syntax::expression_at(tree, &target.0)?;
+			let mut named = None;
+			let next = match expr {
+				ast::Expr::Ident(ident) => {
+					let mut full = vec![ident.text().to_owned()];
+					full.extend(target.1.clone());
+					name = full.last().cloned();
+					named = Some(full.clone());
+					lookup(ident.any(), full)
+				}
+				ast::Expr::Select(select) => {
+					let mut full = names(select.attrpath()?)?;
+					full.extend(target.1.clone());
+					name = full.last().cloned();
+					Next::Follow((range(select.expr()?.any()), full))
+				}
+				ast::Expr::Paren(paren) => {
+					Next::Follow((range(paren.expr()?.any()), target.1.clone()))
+				}
+				ast::Expr::AttrSet(set) if !target.1.is_empty() => match entry(set, &target.1) {
+					Lookup::Found(found) => Next::Follow(found),
+					_ => return None,
+				},
+				_ => return None,
+			};
+			let Next::Follow(next) = next else {
+				return None;
+			};
+			// The value of a binding, or the set `inherit (set) name;` takes
+			// it from, which keeps the whole path.
+			if next.1.is_empty() || named.as_ref() == Some(&next.1) && next.1.len() == 1 {
+				return Some((name?, next.0));
+			}
+			target = next;
+		}
+		None
+	})?;
+	Some((
+		name,
+		file.span.subspan(value.start.into(), value.end.into()),
+	))
 }

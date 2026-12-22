@@ -2,12 +2,15 @@
 //!
 //! A string carries its dependencies without a record of how it got them, so
 //! an observer notes every operation that joins, transforms or creates such
-//! strings while the evaluation runs a second time. Strings are recognised by
-//! their text, since equal strings have no identity of their own. The report
-//! says so where the same text was produced at more than one place.
+//! strings while the evaluation runs a second time. Strings with dependencies
+//! are recognised by their text and dependencies, since equal strings have
+//! no identity of their own. The report says so where the same text was
+//! produced at more than one place. A string without dependencies whose text
+//! is also written in the source, as interned texts are, is not known to
+//! come from any operation.
 
 use std::collections::VecDeque;
-use std::hash::{DefaultHasher, Hash, Hasher};
+use std::hash::Hasher;
 use std::ops::Range;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -69,6 +72,8 @@ pub struct Hop {
 	pub other_parts: usize,
 	/// How many other places produced a string with the same text.
 	pub other_places: usize,
+	/// Whether more places than `other_places` did, which were not counted.
+	pub more_places: bool,
 }
 
 /// Where a dependency entered the evaluation.
@@ -153,9 +158,19 @@ const MAX_ARGUMENTS: usize = 256;
 type Text = u64;
 
 fn text_of(string: &NixString) -> Text {
-	let mut hasher = DefaultHasher::new();
-	string.as_bytes().hash(&mut hasher);
+	let mut hasher = rustc_hash::FxHasher::default();
+	hasher.write_usize(string.as_bytes().len());
+	hasher.write(string.as_bytes());
 	hasher.finish()
+}
+
+/// Whether a string without dependencies can be told by its text: `None`
+/// for one with dependencies, which are told by their text and
+/// dependencies. An interned text, which literals have, is written in the
+/// source as well, where no operation records it, so a string with such a
+/// text is not known to be the result of an operation.
+fn allocation(string: &NixString, context: &[Element]) -> Option<bool> {
+	context.is_empty().then(|| !string.interned_text())
 }
 
 /// A dependency, by its index in the observer.
@@ -170,10 +185,12 @@ enum Operation {
 	Builtin(&'static str),
 }
 
+#[derive(Clone)]
 struct Input {
 	/// The index of the operand, in source order.
 	operand: usize,
 	text: Text,
+	allocation: Option<bool>,
 	context: Box<[Element]>,
 }
 
@@ -184,6 +201,23 @@ struct Event {
 	callers: Box<[Span]>,
 	inputs: Box<[Input]>,
 	context: Box<[Element]>,
+	allocation: Option<bool>,
+	/// Whether the same operation at the same place ran again later, with
+	/// other callers, which are not noted.
+	repeated: bool,
+}
+
+impl Event {
+	/// Whether this event produced the string `input` describes.
+	/// Whether this event produced a string with its text, `allocation` as
+	/// returned for it, and `context`.
+	fn produced(&self, allocation: Option<bool>, context: &[Element]) -> bool {
+		match (self.allocation, allocation) {
+			(Some(produced), Some(used)) => produced && used,
+			(None, None) => !context.is_empty() && *self.context == *context,
+			_ => false,
+		}
+	}
 }
 
 enum Awaited {
@@ -210,7 +244,8 @@ struct Running {
 struct Built {
 	name: String,
 	written: Option<Span>,
-	arguments: Value,
+	/// Kept only for the derivation the report is about.
+	arguments: Option<Value>,
 }
 
 /// Notes the operations on strings with store dependencies.
@@ -224,8 +259,16 @@ pub(crate) struct ContextObserver {
 	known: FxHashMap<NixContextElement, Element>,
 	events: Vec<Event>,
 	by_text: FxHashMap<Text, Vec<u32>>,
+	/// Texts produced at more places than are noted.
+	crowded: FxHashSet<Text>,
+	/// The lengths of strings without dependencies that operations produced.
+	/// Only a string of such a length can be one of them, so others are not
+	/// looked at further.
+	plain_lengths: FxHashSet<usize>,
 	/// The derivations created, by the path of their `.drv` file.
 	built: FxHashMap<String, Built>,
+	/// The `.drv` path of the derivation the report is about.
+	target: Option<String>,
 	full: bool,
 }
 
@@ -258,13 +301,35 @@ impl ContextObserver {
 		found.into()
 	}
 
-	/// An operand, if its dependencies or their loss matter.
+	/// The observer for an evaluation of the derivation at `target`, or of
+	/// a string.
+	pub(crate) fn new(target: Option<String>) -> Self {
+		Self {
+			target,
+			..Self::default()
+		}
+	}
+
+	/// An operand, if its dependencies or their loss matter: if it has
+	/// dependencies, or was produced by an operation that is noted.
 	fn input(&mut self, operand: usize, string: &NixString) -> Option<Input> {
 		let context = self.context(string);
+		if context.is_empty() && !self.plain_lengths.contains(&string.as_bytes().len()) {
+			return None;
+		}
+		let allocation = allocation(string, &context);
 		let text = text_of(string);
-		(!context.is_empty() || self.by_text.contains_key(&text)).then_some(Input {
+		let produced = || {
+			self.by_text.get(&text).is_some_and(|places| {
+				places
+					.iter()
+					.any(|&place| self.events[place as usize].produced(allocation, &context))
+			})
+		};
+		(!context.is_empty() || produced()).then_some(Input {
 			operand,
 			text,
+			allocation,
 			context,
 		})
 	}
@@ -329,15 +394,25 @@ impl ContextObserver {
 		}
 		let text = text_of(output);
 		let context = self.context(output);
+		let allocation = allocation(output, &context);
 		let id = self.events.len() as u32;
 		if let Some(places) = self.by_text.get(&text) {
-			let repeated = places.iter().any(|&place| {
+			let repeated = places.iter().copied().find(|&place| {
 				let event = &self.events[place as usize];
-				event.site == site && event.operation == operation
+				event.site == site && event.operation == operation && *event.context == *context
 			});
-			if repeated || places.len() >= MAX_PLACES {
+			if let Some(place) = repeated {
+				let event = &mut self.events[place as usize];
+				event.repeated = true;
 				return;
 			}
+			if places.len() >= MAX_PLACES {
+				self.crowded.insert(text);
+				return;
+			}
+		}
+		if allocation.is_some() {
+			self.plain_lengths.insert(output.as_bytes().len());
 		}
 		let callers = self.callers();
 		self.by_text.entry(text).or_default().push(id);
@@ -347,6 +422,8 @@ impl ContextObserver {
 			callers,
 			inputs: inputs.into(),
 			context,
+			allocation,
+			repeated: false,
 		});
 	}
 
@@ -388,14 +465,16 @@ impl ContextObserver {
 					Some(Value::String(name)) => name.to_str_lossy().into_owned(),
 					_ => String::new(),
 				};
+				let path = path.to_str_lossy().into_owned();
+				let target = self.target.as_ref() == Some(&path);
 				self.built.insert(
-					path.to_str_lossy().into_owned(),
+					path,
 					Built {
 						name,
 						written: attrs
 							.get_attr_pos("pname")
 							.or_else(|| attrs.get_attr_pos("name")),
-						arguments: Value::Attrs(attrs),
+						arguments: target.then_some(Value::Attrs(attrs)),
 					},
 				);
 			}
@@ -413,18 +492,29 @@ impl ContextObserver {
 						.collect(),
 					_ => return,
 				};
+				let given = self.inputs(&arguments);
 				for output in outputs {
+					let context = self.context(&output);
+					let inputs = given.clone();
+					if inputs.is_empty() && context.is_empty() {
+						continue;
+					}
 					let text = text_of(&output);
-					// A function the builtin called produced the text itself.
+					// A function the builtin called produced the string itself.
+					// A builtin that adds dependencies is noted anyway, as
+					// the string it returns has them from it.
+					let allocation = allocation(&output, &context);
 					let inside = !DROPPING.contains(&name)
+						&& !introduces(name)
 						&& self.by_text.get(&text).is_some_and(|places| {
-							places.iter().any(|&place| place as usize >= since)
+							places.iter().any(|&place| {
+								place as usize >= since
+									&& self.events[place as usize].produced(allocation, &context)
+							})
 						});
 					if inside {
 						continue;
 					}
-					let inputs = self.inputs(&arguments);
-					let context = self.context(&output);
 					let introduced =
 						introduces(name) && (!context.is_empty() || !inputs.is_empty());
 					let dropped = DROPPING.contains(&name)
@@ -567,11 +657,13 @@ impl Reporter {
 		self.files.locate(span)
 	}
 
-	/// The caller in the user's files, for an operation outside them.
+	/// The caller in the user's files, for an operation outside them. Not
+	/// known for an operation that ran again for other callers.
 	fn called_from(&self, event: &Event, location: &Option<Location>) -> Option<Location> {
-		if location
-			.as_ref()
-			.is_some_and(|location| location.origin == Origin::User)
+		if event.repeated
+			|| location
+				.as_ref()
+				.is_some_and(|location| location.origin == Origin::User)
 		{
 			return None;
 		}
@@ -702,6 +794,7 @@ impl Reporter {
 				part: self.part(event, input.operand),
 				other_parts: carriers.count(),
 				other_places: carrying.len() - 1,
+				more_places: self.observer.crowded.contains(&text),
 			});
 			text = input.text;
 		}
@@ -736,21 +829,73 @@ impl Reporter {
 		dependencies
 	}
 
-	/// The dependencies lost on the way to the string with `text`, which has
-	/// those in `kept`.
-	fn dropped(&self, text: Text, kept: &[Element]) -> Vec<Dropped> {
+	/// The dependencies lost on the way to `string`, reached through
+	/// `attribute`. Only the operations that produced the string, and those
+	/// that produced their operands, are looked at. Others that produced the
+	/// same text and dropped dependencies are noted as unknown, since the
+	/// string may be a literal, which is not recorded.
+	fn dropped(&mut self, string: &NixString, attribute: Option<&str>) -> Vec<Dropped> {
+		let kept = self.observer.context(string);
+		let start = (text_of(string), allocation(string, &kept), kept.clone());
 		let mut found: Vec<Dropped> = vec![];
-		let mut seen = FxHashSet::from_iter([text]);
-		let mut queue = VecDeque::from([text]);
-		while let Some(text) = queue.pop_front() {
+		let mut seen = FxHashSet::from_iter([(start.0, start.1)]);
+		let produced = |(text, allocation, context): &(Text, Option<bool>, Box<[Element]>)| {
+			self.observer
+				.by_text
+				.get(text)
+				.into_iter()
+				.flatten()
+				.copied()
+				.filter(|&id| self.observer.events[id as usize].produced(*allocation, context))
+				.collect::<Vec<u32>>()
+		};
+		let elsewhere = {
+			let linked = produced(&start);
+			if !linked.is_empty() {
+				0
+			} else {
+				self.observer
+					.by_text
+					.get(&start.0)
+					.into_iter()
+					.flatten()
+					.filter(|id| !linked.contains(id))
+					.filter(|&&id| {
+						let event = &self.observer.events[id as usize];
+						matches!(event.operation, Operation::Builtin(name) if DROPPING.contains(&name))
+							&& event.inputs.iter().any(|input| {
+								input
+									.context
+									.iter()
+									.any(|element| event.context.binary_search(element).is_err())
+							})
+					})
+					.count()
+			}
+		};
+		let note = (elsewhere > 0).then(|| {
+			let subject = match attribute {
+				Some(attribute) => format!("the attribute `{attribute}`"),
+				None => "this string".into(),
+			};
+			let operations = match elsewhere {
+				1 => "an operation".to_owned(),
+				number => format!("{number} operations"),
+			};
+			format!(
+				"{operations} that produced the same text as {subject} dropped store dependencies, but no recorded operation produced {subject} itself, so whether it lost any is not known; literals are not recorded"
+			)
+		});
+		let mut queue = VecDeque::from([start]);
+		while let Some(node) = queue.pop_front() {
 			if seen.len() > MAX_HOPS * MAX_PLACES {
 				break;
 			}
-			for &id in self.observer.by_text.get(&text).into_iter().flatten() {
+			for id in produced(&node) {
 				let event = &self.observer.events[id as usize];
 				for input in &event.inputs {
-					if seen.insert(input.text) {
-						queue.push_back(input.text);
+					if seen.insert((input.text, input.allocation)) {
+						queue.push_back((input.text, input.allocation, input.context.clone()));
 					}
 					let Operation::Builtin(name) = event.operation else {
 						continue;
@@ -781,6 +926,7 @@ impl Reporter {
 				}
 			}
 		}
+		self.unknown.extend(note);
 		found
 	}
 
@@ -803,6 +949,7 @@ impl Reporter {
 				called_from: None,
 				other_parts: 0,
 				other_places: 0,
+				more_places: false,
 			};
 			let mut queue = VecDeque::from([value.clone()]);
 			let mut budget = MAX_ARGUMENTS * 16;
@@ -816,8 +963,7 @@ impl Reporter {
 				budget -= 1;
 				let found = match ready(&value) {
 					Some(Value::String(string)) => {
-						let kept = self.observer.context(&string);
-						for lost in self.dropped(text_of(&string), &kept) {
+						for lost in self.dropped(&string, Some(&name)) {
 							if !dropped.contains(&lost) {
 								dropped.push(lost);
 							}
@@ -896,9 +1042,8 @@ pub(super) fn report(
 	let value = ready(value).unwrap_or(Value::Null);
 	let (kind, shown, dependencies, dropped) = match &value {
 		Value::String(string) => {
-			let kept = reporter.observer.context(string);
 			let dependencies = reporter.string(string, None, None);
-			let dropped = reporter.dropped(text_of(string), &kept);
+			let dropped = reporter.dropped(string, None);
 			(
 				"string".to_owned(),
 				shorten(&string.to_str_lossy()),
@@ -914,7 +1059,7 @@ pub(super) fn report(
 			let built = path
 				.as_ref()
 				.and_then(|path| reporter.observer.built.get(path))
-				.map(|built| (built.name.clone(), built.arguments.clone()));
+				.and_then(|built| Some((built.name.clone(), built.arguments.clone()?)));
 			match (path, built) {
 				(_, Some((name, arguments))) => {
 					let (dependencies, dropped) = reporter.derivation(&arguments);

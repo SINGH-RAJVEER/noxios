@@ -443,7 +443,13 @@ fn quoted<'a>(text: &'a str, open: &'a str) -> impl Iterator<Item = &'a str> {
 
 /// The definitions the module system's message is about. Its messages name
 /// the option and the files defining it, but no position in them.
-fn named_definitions(explainer: &Explainer, message: &str, steps: &[Step]) -> Vec<Location> {
+/// The definitions in the user's files that the message is about, found by
+/// the option's name, and the user's files the message names.
+fn named_definitions(
+	explainer: &Explainer,
+	message: &str,
+	steps: &[Step],
+) -> (Vec<Location>, Vec<String>) {
 	let contexts = || {
 		steps
 			.iter()
@@ -459,7 +465,9 @@ fn named_definitions(explainer: &Explainer, message: &str, steps: &[Step]) -> Ve
 			.then(|| contexts().find_map(|text| quoted(text, "the option `").next()))
 			.flatten()
 	});
-	let Some(option) = option else { return vec![] };
+	let Some(option) = option else {
+		return (vec![], vec![]);
+	};
 	let option = syntax::option_path(option);
 	let mut named: Vec<&str> = quoted(message, "In `").collect();
 	if named.is_empty() {
@@ -469,16 +477,19 @@ fn named_definitions(explainer: &Explainer, message: &str, steps: &[Step]) -> Ve
 			.collect();
 	}
 	let mut found = vec![];
+	let mut own = vec![];
 	for file in &explainer.files.loaded {
 		if !explainer.is_own(Some(explainer.files.origin(file.name()))) {
 			continue;
 		}
 		let shown = explainer.files.source.display_name(file);
-		if !named.is_empty()
-			&& !named
-				.iter()
-				.any(|name| *name == file.name() || *name == shown.as_ref())
-		{
+		let is_named = named
+			.iter()
+			.any(|name| *name == file.name() || *name == shown.as_ref());
+		if is_named && !own.contains(&shown.to_string()) {
+			own.push(shown.to_string());
+		}
+		if !named.is_empty() && !is_named {
 			continue;
 		}
 		for range in syntax::definitions(file.source(), &option) {
@@ -486,7 +497,7 @@ fn named_definitions(explainer: &Explainer, message: &str, steps: &[Step]) -> Ve
 			found.extend(explainer.files.locate(span));
 		}
 	}
-	found
+	(found, own)
 }
 
 /// Whether the error is about the values the failing expression used.
@@ -514,6 +525,7 @@ pub(super) fn explain(
 	error: &Error,
 	capture: Option<Capture>,
 	earlier: Option<Capture>,
+	missing: Option<String>,
 	loaded: Vec<Arc<codemap::File>>,
 ) -> Failure {
 	let info = diagnostics::error_info(error);
@@ -562,7 +574,17 @@ pub(super) fn explain(
 					.any(|location| explainer.is_own(Some(location.origin)))
 			})
 	};
-	let definitions = named_definitions(&explainer, &info.message, &steps);
+	let (definitions, named_files) = named_definitions(&explainer, &info.message, &steps);
+	if definitions.is_empty() && !named_files.is_empty() {
+		unknown.push(format!(
+			"the definitions in {} that the message names could not be located by the option's name, which happens when they are made by a function such as `genAttrs` or `mapAttrs`",
+			named_files
+				.iter()
+				.map(|file| format!("`{}`", super::files::file_name(file)))
+				.collect::<Vec<_>>()
+				.join(", ")
+		));
+	}
 	let mut operands = match &raised_at {
 		Some(raised) if concerns_operands(&inner.kind) => origins::operands(
 			&explainer.files,
@@ -597,7 +619,8 @@ pub(super) fn explain(
 				.chain(&operand.set_at)
 				.any(|location| location.origin == Origin::User)
 		});
-		if touches(&explainer) || named || !definitions.is_empty() {
+		// A file of the user's that the message names takes part.
+		if touches(&explainer) || named || !definitions.is_empty() || !named_files.is_empty() {
 			break;
 		}
 		explainer.own.push(origin);
@@ -641,7 +664,9 @@ pub(super) fn explain(
 					.into(),
 			)
 		}
-		None => unknown.push("the evaluator recorded no chain for this error".into()),
+		None => unknown.push(
+			missing.unwrap_or_else(|| "the evaluator recorded no chain for this error".into()),
+		),
 		Some(capture) if capture.skipped > 0 => {
 			unknown.push(format!("{} outer steps were not recorded", capture.skipped))
 		}
@@ -654,7 +679,12 @@ pub(super) fn explain(
 		earlier_steps.as_deref().unwrap_or(&steps),
 		&steps,
 	);
-	if cause.is_none() && definitions.is_empty() && operands.is_empty() {
+	if cause.is_none()
+		&& definitions.is_empty()
+		&& named_files.is_empty()
+		&& operands.is_empty()
+		&& capture.is_some()
+	{
 		unknown.push("no expression in a source file led to this error".into());
 	}
 
@@ -674,22 +704,78 @@ pub(super) fn explain(
 								})
 					})
 				});
-			if first.is_none() {
-				unknown.push(
+			// A value that only names another one is computed without a
+			// record. Where it is the one that needs itself, it starts after
+			// the outermost step that selects it.
+			let named = match first {
+				Some(_) => None,
+				None if steps.is_empty() => None,
+				None => raised_at.as_ref().and_then(|raised| {
+					let (last, span) = origins::binding_of(&error.source, raised.span.0)?;
+					let location = explainer.files.locate(span)?;
+					let name = match explainer.place(span) {
+						Some(Place::Binding(path)) => binding_name(&path),
+						_ => last.clone(),
+					};
+					let selects = |location: &Option<Location>| {
+						location.as_ref().is_some_and(|location| {
+							let text = location.expression.trim_end_matches(')');
+							text == last || text.ends_with(&format!(".{last}"))
+						})
+					};
+					// If no step selects it, only names lead to it, and the
+					// cycle is that of names.
+					let selected = steps
+						.iter()
+						.position(|step| selects(&step.written) || selects(&step.waiting_for))
+						.unwrap_or(steps.len().saturating_sub(1));
+					let step = Step {
+						kind: StepKind::Value,
+						name: format!("`{name}`"),
+						written: Some(location),
+						needed_at: None,
+						waiting_for: None,
+						id: None,
+						function: None,
+						call_site: None,
+					};
+					Some((selected + 1, step))
+				}),
+			};
+			match (first, &named) {
+				(None, None) => unknown.push(
 					if steps.is_empty() {
 						"the evaluator found the recursion before it computed any value, so there is no recorded cycle"
 					} else {
-						"the value that needs itself is not in a source file, so the start of the cycle could not be determined"
+						"the value that needs itself was not among the recorded values, so the cycle could not be determined"
 					}
 					.into(),
-				);
+				),
+				(None, Some(_)) => unknown.push(
+					"values that only name another value are computed without a record, so the cycle can pass through more of them than are shown"
+						.into(),
+				),
+				_ => {}
 			}
-			first.map(|first| {
-				let (before, steps) = steps.split_at(first);
+			let parts = match (first, named) {
+				(Some(first), _) => {
+					let (before, steps) = steps.split_at(first);
+					Some((before.to_vec(), steps.to_vec()))
+				}
+				(None, Some((start, step))) => {
+					let (before, steps) = steps.split_at(start);
+					Some((
+						before.to_vec(),
+						std::iter::once(step).chain(steps.iter().cloned()).collect(),
+					))
+				}
+				(None, None) => None,
+			};
+			parts.map(|(before, steps)| {
 				let own = steps
 					.iter()
 					.position(|step| explainer.is_own(step.origin()));
-				let mut closed = close(steps, &raised_at);
+				let mut closed = close(&steps, &raised_at);
 				closed.rotate_left(own.unwrap_or(0));
 				Cycle {
 					in_user_files: steps.iter().any(|step| step.origin() == Some(Origin::User)),
@@ -698,14 +784,15 @@ pub(super) fn explain(
 						.filter(|step| step.kind != StepKind::Context)
 						.count(),
 					links: explainer.links(&closed),
-					reached_through: explainer.links(before),
+					reached_through: explainer.links(&before),
 				}
 			})
 		}
 		_ => None,
 	};
 
-	if cycle.is_some() {
+	// Names that stand for each other are shown by the values used.
+	if cycle.as_ref().is_some_and(|cycle| cycle.steps > 1) {
 		operands.clear();
 	}
 	let chain = explainer.links(&steps);

@@ -98,9 +98,16 @@ mod force {
 				continue;
 			}
 			if depth > budget {
-				return Err(ErrorKind::EvalError(
-					"stack overflow; max-call-depth exceeded".into(),
-				));
+				// Where the value too deep to compute was written, as
+				// `noxi eval` names it.
+				let message = "stack overflow; max-call-depth exceeded".to_owned();
+				return Err(match &value {
+					Value::Thunk(thunk) => match thunk.determining_span() {
+						Some(span) => ErrorKind::At { message, span },
+						None => ErrorKind::EvalError(message),
+					},
+					_ => ErrorKind::EvalError(message),
+				});
 			}
 			let value = generators::request_force(&co, value).await;
 			if value.is_catchable() {
@@ -214,45 +221,128 @@ pub(super) fn run(parsed: Parsed, request: Request) -> Result<ExitCode, Failure>
 			};
 			let failure = recording.explain(error);
 			nix_compat::log::logger::stop();
-			print(&if request.json {
-				failure_json(&failure)?
+			if request.json {
+				print(&failure_json(&failure)?)?;
 			} else {
-				failure_text(&failure, request.full)
-			})?;
+				print_text(&failure_text(&failure, request.full))?;
+			}
 			return Ok(code);
 		}
 	};
 	drop(recording);
+	let value = match value {
+		Value::Thunk(thunk) if thunk.is_evaluated() => thunk.value().clone(),
+		value => value,
+	};
 
 	// Following dependencies slows the evaluation down several times, so it
 	// is a second one, made only for a value that can have any.
-	let mut recording = None;
-	let mut value = value;
-	if matches!(value, Value::String(_) | Value::Attrs(_)) {
-		options.quiet = true;
-		recording = Some(Recording::with_contexts());
-		value = match evaluate(&options) {
-			Ok(evaluated) => evaluated.results.into_iter().next().unwrap_or(Value::Null),
-			Err(_) => {
-				return Err(Failure::Error(
-					"the evaluation succeeded, but failed when it was repeated to follow store dependencies".into(),
-				));
-			}
-		};
+	let first = identity(&value);
+	if first.is_none() {
+		nix_compat::log::logger::stop();
+		if request.json {
+			print(&format!("{:#}\n", json!({ "version": 1, "status": "ok" })))?;
+		} else {
+			print_text(&format!("{}\n", no_dependencies(value.type_of())))?;
+		}
+		return Ok(ExitCode::SUCCESS);
 	}
+	options.quiet = true;
+	let derivation = !matches!(value, Value::String(_));
+	let kind = value.type_of();
+	drop(value);
+	let target = derivation
+		.then(|| String::from_utf8_lossy(first.as_deref().unwrap_or_default()).into_owned());
+	let recording = Recording::with_contexts(target);
+	let repeated = evaluate(&options);
 	nix_compat::log::logger::stop();
-	let report = recording.and_then(|recording| recording.dependencies(&value));
-	print(&match (report, request.json) {
-		(Some(report), true) => report_json(&report)?,
-		(Some(report), false) => report_text(&report),
-		(None, true) => format!("{:#}\n", json!({ "version": 1, "status": "ok" })),
-		(None, false) => format!("{}\n", no_dependencies(value.type_of())),
-	})?;
+	let report = match repeated {
+		Ok(evaluated) => {
+			let value = evaluated.results.into_iter().next().unwrap_or(Value::Null);
+			let second = identity(&value);
+			let report = recording.dependencies(&value);
+			report.map(|mut report| {
+				if second != first {
+					report.unknown.insert(
+						0,
+						"the evaluation gave another value when it was repeated to follow store dependencies, and this report is about the repeated one"
+							.into(),
+					);
+				}
+				report
+			})
+		}
+		Err(code) => {
+			let errors = std::mem::take(&mut *errors.borrow_mut());
+			let reason = match errors.last() {
+				Some(error) => {
+					let failure = recording.explain(error);
+					let at = failure
+						.raised_at
+						.as_ref()
+						.map(|location| format!(" at {}", self::at(location)))
+						.unwrap_or_default();
+					let message = failure
+						.message
+						.lines()
+						.next()
+						.unwrap_or_default()
+						.to_owned();
+					format!("`{message}`{at}")
+				}
+				None => format!("exit status {code:?}"),
+			};
+			Some(ContextReport {
+				kind: if derivation {
+					"derivation".into()
+				} else {
+					"string".into()
+				},
+				value: String::from_utf8_lossy(first.as_deref().unwrap_or_default()).into_owned(),
+				dependencies: vec![],
+				dropped: vec![],
+				unknown: vec![format!(
+					"the evaluation succeeded, but failed with {reason} when it was repeated to follow store dependencies, so they are not known"
+				)],
+			})
+		}
+	};
+	match (report, request.json) {
+		(Some(report), true) => print(&report_json(&report)?)?,
+		(Some(report), false) => print_text(&report_text(&report))?,
+		(None, true) => print(&format!("{:#}\n", json!({ "version": 1, "status": "ok" })))?,
+		(None, false) => print_text(&format!("{}\n", no_dependencies(kind)))?,
+	}
 	Ok(ExitCode::SUCCESS)
+}
+
+/// What identifies a value that can have store dependencies: a string's
+/// text, or a derivation's `drvPath`.
+fn identity(value: &Value) -> Option<Vec<u8>> {
+	let value = match value {
+		Value::Thunk(thunk) if thunk.is_evaluated() => thunk.value().clone(),
+		Value::Thunk(_) => return None,
+		value => value.clone(),
+	};
+	match value {
+		Value::String(text) => Some(text.as_bytes().to_vec()),
+		Value::Attrs(attrs) if attrs.is_derivation() => {
+			identity(&attrs.select("drvPath")?.clone()).or_else(|| Some(vec![]))
+		}
+		_ => None,
+	}
 }
 
 fn print(text: &str) -> Result<(), Failure> {
 	std::io::stdout().lock().write_all(text.as_bytes())?;
+	Ok(())
+}
+
+/// Print text that quotes values and source code, which may hold terminal
+/// escapes, without them, as the messages of `noxi eval` are.
+fn print_text(text: &str) -> Result<(), Failure> {
+	let text = nix_compat::log::filter_ansi_escapes(text.as_bytes(), true);
+	std::io::stdout().lock().write_all(&text)?;
 	Ok(())
 }
 
@@ -605,8 +695,10 @@ fn failure_text(failure: &Explanation, full: bool) -> String {
 			"\n{} {}{binding}",
 			if cause.direct {
 				"Raised at"
-			} else {
+			} else if cause.location.origin == Origin::User {
 				"Last expression in your files:"
+			} else {
+				"Last expression shown:"
 			},
 			at(&cause.location)
 		);
@@ -746,7 +838,8 @@ fn write_hop(out: &mut String, hop: &Hop) {
 	if hop.other_places > 0 {
 		let _ = writeln!(
 			out,
-			"      {} produced the same text; this is the last one",
+			"      {}{} produced the same text, and this is one of them",
+			if hop.more_places { "at least " } else { "" },
 			count(hop.other_places, "other place")
 		);
 	}

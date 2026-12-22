@@ -907,40 +907,75 @@ impl NixAttrs {
 		if self.is_empty() || other.is_empty() {
 			return Self::empty();
 		}
+		// Each binding keeps the position it has on the right, as in CppNix.
+		// A flat set gives it by offset, without a second lookup by name.
+		let rep = other.0.as_ref();
+		let flat = match rep {
+			AttrsRep::Map {
+				attrs: bindings,
+				pos: Some(_),
+				..
+			} => Some(bindings),
+			_ => None,
+		};
+		let positions = flat.is_some() || other.any_positions();
 		let mut attrs = Vec::with_capacity(self.len().min(other.len()));
+		let mut spans = Vec::with_capacity(if positions { attrs.capacity() } else { 0 });
 		if self.len() < other.len() {
 			for key in self.keys() {
-				if let Some(value) = other.select(key) {
+				if let Some(bindings) = flat {
+					if let Some(offset) = rep.offset(key.as_bstr()) {
+						attrs.push((key.clone(), bindings[offset].1.clone()));
+						spans.push(rep.position_at(offset));
+					}
+				} else if let Some(value) = other.select(key) {
 					attrs.push((key.clone(), value.clone()));
+					if positions {
+						spans.push(other.get_attr_pos(key));
+					}
 				}
 			}
 		} else {
-			for (key, value) in other {
+			for (offset, (key, value)) in other.iter().enumerate() {
 				if self.contains(key.as_bstr()) {
 					attrs.push((key.clone(), value.clone()));
+					if flat.is_some() {
+						spans.push(rep.position_at(offset));
+					} else if positions {
+						spans.push(other.get_attr_pos(key));
+					}
 				}
 			}
 		}
 		if attrs.is_empty() {
 			return Self::distinct_empty();
 		}
-		Self::from_sorted(attrs, None)
+		Self::from_sorted_spans(attrs, positions.then_some(spans))
 	}
 
-	/// This set, a selection from `source`, with the positions its attributes
-	/// have there if the evaluation is recorded for an explanation. CppNix
-	/// keeps them always; `builtins.unsafeGetAttrPos` otherwise returns null
-	/// for such a set.
-	#[inline]
-	pub(crate) fn recorded_positions(self, source: &Self) -> Self {
-		if !crate::explain::recording() || !source.0.has_positions() {
-			return self;
+	/// Whether any binding of this set may have a position.
+	fn any_positions(&self) -> bool {
+		match self.0.as_ref() {
+			AttrsRep::Layered { base, top, .. } => base.any_positions() || top.any_positions(),
+			rep => rep.has_positions(),
 		}
-		let bindings: Vec<_> = self
-			.iter()
-			.map(|(name, value)| (name.clone(), value.clone(), source.get_attr_pos(name)))
-			.collect();
-		Self::from_iter_with_pos(bindings)
+	}
+
+	/// A set of unique bindings in lexical order, with the position of each
+	/// at the same offset in `spans`.
+	fn from_sorted_spans(attrs: Vec<(NixString, Value)>, spans: Option<Vec<Option<Span>>>) -> Self {
+		match spans {
+			Some(spans) if !attrs.is_empty() && spans.iter().any(Option::is_some) => {
+				AttrsRep::Map {
+					attrs: attrs.into_boxed_slice(),
+					index: OnceCell::new(),
+					lookups: Cell::new(0),
+					pos: Some(SetPositions::Indexed(spans.into())),
+				}
+				.into()
+			}
+			_ => Self::from_sorted(attrs, None),
+		}
 	}
 
 	/// Returns whether this attr set is a derivation.
@@ -1002,29 +1037,66 @@ impl NixAttrs {
 		.into()
 	}
 
-	/// The bindings of this set whose names satisfy `keep`, without positions.
-	/// Like CppNix's `removeAttrs`, a nonempty set filtered to nothing is a
-	/// new empty set.
+	/// The bindings of this set whose names satisfy `keep`, with their
+	/// positions. Like CppNix's `removeAttrs`, a nonempty set filtered to
+	/// nothing is a new empty set.
 	pub(crate) fn filter_names(&self, mut keep: impl FnMut(&NixString) -> bool) -> NixAttrs {
-		let attrs: Vec<_> = self
-			.iter()
-			.filter(|(key, _)| keep(key))
-			.map(|(key, value)| (key.clone(), value.clone()))
-			.collect();
+		let mut attrs = Vec::new();
+		let spans = match self.0.as_ref() {
+			rep @ AttrsRep::Map {
+				attrs: bindings,
+				pos: Some(_),
+				..
+			} => {
+				let mut spans = Vec::with_capacity(bindings.len());
+				attrs.reserve(bindings.len());
+				for (offset, (key, value)) in bindings.iter().enumerate() {
+					if keep(key) {
+						attrs.push((key.clone(), value.clone()));
+						spans.push(rep.position_at(offset));
+					}
+				}
+				Some(spans)
+			}
+			_ => {
+				attrs.extend(
+					self.iter()
+						.filter(|(key, _)| keep(key))
+						.map(|(key, value)| (key.clone(), value.clone())),
+				);
+				self.any_positions().then(|| {
+					attrs
+						.iter()
+						.map(|(key, _)| self.get_attr_pos(key))
+						.collect()
+				})
+			}
+		};
 		if attrs.is_empty() && !self.is_empty() {
 			return Self::distinct_empty();
 		}
-		Self::from_sorted(attrs, None)
+		Self::from_sorted_spans(attrs, spans)
 	}
 
 	/// A set of `bindings` in any order where the first binding of a name
-	/// takes precedence, as in `builtins.listToAttrs`.
-	pub(crate) fn from_first_bindings(mut bindings: Vec<(NixString, Value)>) -> NixAttrs {
+	/// takes precedence, as in `builtins.listToAttrs`, each with the position
+	/// given beside it.
+	pub(crate) fn from_first_bindings(
+		mut bindings: Vec<(NixString, Value, Option<Span>)>,
+	) -> NixAttrs {
 		// Stable sorting keeps duplicates in list order; lists built from
 		// existing sets are often sorted already, which this detects.
-		bindings.sort_by(|(a, _), (b, _)| a.cmp(b));
-		bindings.dedup_by(|(a, _), (b, _)| a == b);
-		Self::from_sorted(bindings, None)
+		bindings.sort_by(|(a, ..), (b, ..)| a.cmp(b));
+		bindings.dedup_by(|(a, ..), (b, ..)| a == b);
+		let spans = bindings
+			.iter()
+			.any(|(.., span)| span.is_some())
+			.then(|| bindings.iter().map(|(.., span)| *span).collect());
+		let attrs = bindings
+			.into_iter()
+			.map(|(key, value, _)| (key, value))
+			.collect();
+		Self::from_sorted_spans(attrs, spans)
 	}
 
 	/// Build a compact set from unique bindings already in lexical order.

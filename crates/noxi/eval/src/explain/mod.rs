@@ -17,6 +17,7 @@ mod origins;
 mod syntax;
 
 use std::cell::{Cell, RefCell};
+use std::collections::VecDeque;
 use std::sync::Arc;
 
 use codemap::Span;
@@ -31,9 +32,13 @@ pub use failure::{Cause, Cycle, Failure, FileSteps, Link, Step, StepKind};
 pub use files::{Location, Origin};
 pub use origins::Operand;
 
-/// The recorded errors kept. `builtins.tryEval` can discard any number of
-/// them in a large evaluation, and only the last ones can be the failure.
+/// The caught errors whose records are kept, the most recent ones.
+/// `builtins.tryEval` can discard any number of errors in a large
+/// evaluation, and the failure is usually one of the last.
 const MAX_CAPTURES: usize = 4096;
+
+/// The highest number a record can have, which three bytes hold.
+const MAX_ID: u32 = (1 << 24) - 2;
 
 /// One entry of the VM's frame stack, outermost first.
 #[derive(Clone, Debug)]
@@ -72,8 +77,6 @@ pub(crate) enum Captured {
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct CaptureId([u8; 3]);
 
-const _: () = assert!(MAX_CAPTURES < 1 << 24);
-
 impl CaptureId {
 	pub(crate) fn get(self) -> Option<u32> {
 		let [low, middle, high] = self.0;
@@ -109,11 +112,20 @@ pub(crate) struct Capture {
 struct State {
 	source: Option<SourceCode>,
 	files: Vec<Arc<codemap::File>>,
-	captures: Vec<Capture>,
-	/// The last error that nothing could catch, which ends the evaluation.
-	fatal: Option<u32>,
+	/// The most recent records of catchable errors.
+	captures: VecDeque<Capture>,
+	/// The number of the first entry of `captures`. Numbers only grow, so a
+	/// record that was dropped is never mistaken for a later one.
+	first: u32,
+	/// Catchable errors that got no number, all numbers being used.
+	unnumbered: bool,
+	/// The record of the last error that nothing could catch, which ends the
+	/// evaluation.
+	fatal: Option<Capture>,
 	repeated: Option<usize>,
-	follow_contexts: bool,
+	/// Whether to follow string contexts, and for the derivation at which
+	/// `.drv` path, if the value is one.
+	follow_contexts: Option<Option<String>>,
 	contexts: Option<ContextObserver>,
 }
 
@@ -135,21 +147,48 @@ fn with_state<T>(update: impl FnOnce(&mut State) -> T) -> Option<T> {
 pub(crate) fn record(mut capture: Capture) -> Option<u32> {
 	with_state(|state| {
 		capture.repeated = state.repeated.take();
-		// The final failure is always kept, in place of one that was caught.
-		if state.captures.len() >= MAX_CAPTURES {
-			if !capture.fatal {
-				return None;
-			}
-			state.captures.pop();
-		}
-		let id = state.captures.len() as u32;
 		if capture.fatal {
-			state.fatal = Some(id);
+			state.fatal = Some(capture);
+			return None;
 		}
-		state.captures.push(capture);
+		let id = state.first + state.captures.len() as u32;
+		if id > MAX_ID {
+			state.unnumbered = true;
+			return None;
+		}
+		if state.captures.len() == MAX_CAPTURES {
+			state.captures.pop_front();
+			state.first += 1;
+		}
+		state.captures.push_back(capture);
 		Some(id)
 	})
 	.flatten()
+}
+
+impl State {
+	/// The record numbered `id`, if it is still kept.
+	fn capture(&self, id: u32) -> Option<&Capture> {
+		self.captures.get(id.checked_sub(self.first)? as usize)
+	}
+
+	fn capture_mut(&mut self, id: u32) -> Option<&mut Capture> {
+		self.captures.get_mut(id.checked_sub(self.first)? as usize)
+	}
+
+	/// Why the record of a catchable error numbered `id` is missing.
+	fn missing(&self, id: Option<u32>) -> String {
+		match id {
+			Some(_) => format!(
+				"the chain of this error was not kept: more than {MAX_CAPTURES} errors were caught after it"
+			),
+			None if self.unnumbered => format!(
+				"the chain of this error was not kept: more than {} errors were caught before it",
+				MAX_ID + 1
+			),
+			None => "the evaluator recorded no chain for this error".into(),
+		}
+	}
 }
 
 /// Note the thunk that needed its own value, just before the error is made.
@@ -163,10 +202,11 @@ pub(crate) fn repeated_force(thunk: usize) {
 #[cold]
 pub(crate) fn context_message(failure: Option<Option<u32>>, index: usize, message: &str) {
 	with_state(|state| {
-		let Some(id) = failure.unwrap_or(state.fatal) else {
-			return;
+		let capture = match failure {
+			Some(id) => id.and_then(|id| state.capture_mut(id)),
+			None => state.fatal.as_mut(),
 		};
-		if let Some(capture) = state.captures.get_mut(id as usize) {
+		if let Some(capture) = capture {
 			for (frame, captured) in &mut capture.frames {
 				if *frame == index
 					&& let Captured::Context { text } = captured
@@ -188,7 +228,7 @@ pub(crate) fn record_file(file: &Arc<codemap::File>) {
 
 /// The observer that follows string contexts, if this recording asked for it.
 pub(crate) fn context_observer() -> Option<ContextObserver> {
-	with_state(|state| state.follow_contexts.then(ContextObserver::default)).flatten()
+	with_state(|state| state.follow_contexts.clone().map(ContextObserver::new)).flatten()
 }
 
 pub(crate) fn record_contexts(observer: ContextObserver) {
@@ -219,9 +259,11 @@ impl Recording {
 
 	/// Also follow the string contexts of the evaluation, which makes it
 	/// several times slower.
-	pub fn with_contexts() -> Self {
+	/// `target` is the `.drv` path of the derivation the report will be
+	/// about, if it is not a string.
+	pub fn with_contexts(target: Option<String>) -> Self {
 		let recording = Self::start();
-		with_state(|state| state.follow_contexts = true);
+		with_state(|state| state.follow_contexts = Some(target));
 		recording
 	}
 
@@ -233,19 +275,21 @@ impl Recording {
 	pub fn explain(self, error: &Error) -> Failure {
 		let state = self.finish();
 		let inner = error.innermost();
-		let capture = match &inner.kind {
-			ErrorKind::CatchableError(kind) => kind.trace().and_then(|info| info.capture.get()),
-			_ => state.fatal,
+		let (capture, missing) = match &inner.kind {
+			ErrorKind::CatchableError(kind) => {
+				let id = kind.trace().and_then(|info| info.capture.get());
+				let capture = id.and_then(|id| state.capture(id)).cloned();
+				let missing = capture.is_none().then(|| state.missing(id));
+				(capture, missing)
+			}
+			_ => (state.fatal.clone(), None),
 		};
-		let capture = capture
-			.and_then(|id| state.captures.get(id as usize))
-			.cloned();
 		let earlier = capture
 			.as_ref()
 			.and_then(|capture| capture.earlier)
-			.and_then(|id| state.captures.get(id as usize))
+			.and_then(|id| state.capture(id))
 			.cloned();
-		failure::explain(error, capture, earlier, state.files)
+		failure::explain(error, capture, earlier, missing, state.files)
 	}
 
 	/// Explain the store dependencies of a value of the recorded evaluation.

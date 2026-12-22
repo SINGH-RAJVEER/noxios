@@ -800,6 +800,12 @@ impl NixString {
 		BStr::new(self.as_bytes())
 	}
 
+	/// Whether the text is interned, as literals in the source and short
+	/// strings are.
+	pub(crate) fn interned_text(&self) -> bool {
+		INTERNER.with(|interner| interner.order(self.as_bytes()).is_some())
+	}
+
 	pub fn as_bytes(&self) -> &[u8] {
 		// SAFETY: There's no way to construct an uninitialized NixString (see the SAFETY comment in
 		// `new`)

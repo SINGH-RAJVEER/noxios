@@ -202,6 +202,11 @@ pub(super) fn shorten(text: &str) -> String {
 	line
 }
 
+/// The last component of a file's path, for a message that names it.
+pub(super) fn file_name(path: &str) -> &str {
+	path.rsplit('/').next().unwrap_or(path)
+}
+
 #[cfg(test)]
 mod tests {
 	use super::*;
