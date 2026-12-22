@@ -17,9 +17,10 @@ noxi-commands = { path = "../noxi-commands", version = "0.0.5" }
 noxi-events = { path = "../noxi-events", version = "0.0.1" }
 noxi-flakeref = { path = "../noxi-flakeref", version = "0.0.3" }
 noxi-system = { path = "../noxi-system", version = "0.0.5" }
+regex.workspace = true
+serde_json.workspace = true
 
 [dev-dependencies]
 libc.workspace = true
 noxi-test-support = { path = "../noxi-test-support" }
-serde_json.workspace = true
 tempfile.workspace = true

@@ -41,10 +41,15 @@ fn lock(root: &Path, input: &str, version: &str) {
 			"legacyPackages.{system}.finder = derivation {{ name = \"finder-{version}\"; system = \"{system}\"; builder = \"/bin/sh\"; }} // {{ pname = \"finder\"; version = \"{version}\"; meta.description = \"finds things\"; }};"
 		)
 	};
+	// An input of its own, which a search would otherwise lock into the set.
+	let helper = root.join("helper");
+	std::fs::create_dir_all(&helper).unwrap();
+	std::fs::write(helper.join("flake.nix"), "{ outputs = _: { }; }").unwrap();
 	std::fs::write(
 		set.join("flake.nix"),
 		format!(
-			"{{ outputs = _: {{ {} {} }}; }}",
+			"{{ inputs.helper.url = \"path:{}\"; outputs = _: {{ {} {} }}; }}",
+			helper.display(),
 			package(&system, version),
 			package("riscv64-linux", "9.9")
 		),
@@ -106,6 +111,30 @@ fn searches_the_locked_set_and_says_which_one() {
 	assert!(
 		last.starts_with("Searched ") && last.ends_with("flake.lock."),
 		"{said}"
+	);
+
+	// The input had no lock of its own, and the search wrote none into it.
+	assert!(!root.join("set-1.0/flake.lock").exists());
+
+	// The revision was evaluated once; its catalog answers without it.
+	std::fs::remove_dir_all(root.join("set-1.0")).unwrap();
+	let output = run(
+		root,
+		&root.join("project"),
+		&["package", "search", "--json", "find"],
+	);
+	assert!(output.status.success(), "{}", text(&output.stderr));
+	assert!(text(&output.stdout).contains("\"version\":\"1.0\""));
+	let output = run(
+		root,
+		&root.join("project"),
+		&["package", "search", "finder", "--exclude", "things"],
+	);
+	assert_eq!(output.status.code(), Some(1));
+	assert!(
+		text(&output.stderr).contains("no results"),
+		"{}",
+		text(&output.stderr)
 	);
 
 	// A new lock is a new answer.

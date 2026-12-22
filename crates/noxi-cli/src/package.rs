@@ -3,9 +3,16 @@
 //! `noxi search` keeps the behavior of `nix search`, which answers from
 //! whatever reference it is given. This command takes the reference from
 //! `flake.lock` instead, and says which revision and platform it used.
+//!
+//! The first search of a locked revision and platform evaluates every package
+//! once and keeps the result; later searches of it read that catalog.
 
+use std::io::IsTerminal as _;
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitCode};
+use std::process::{Command, ExitCode, Stdio};
+
+use regex::{Regex, RegexBuilder};
+use serde_json::{Map, Value};
 
 use noxi_flakeref::flake_ref::FlakeRef;
 use noxi_flakeref::input::FetchSettings;
@@ -18,8 +25,8 @@ struct Search {
 	flake: Option<PathBuf>,
 	input: Option<String>,
 	system: Option<String>,
-	/// Passed through to `search` unchanged.
-	options: Vec<String>,
+	json: bool,
+	excludes: Vec<String>,
 	patterns: Vec<String>,
 }
 
@@ -56,11 +63,8 @@ fn parse(args: &[String]) -> Result<Search, String> {
 			"--flake" => search.flake = Some(value()?.into()),
 			"--input" => search.input = Some(value()?),
 			"--system" => search.system = Some(value()?),
-			"--json" => search.options.push(arg.clone()),
-			"--exclude" | "-e" => {
-				let pattern = value()?;
-				search.options.extend(["--exclude".into(), pattern]);
-			}
+			"--json" => search.json = true,
+			"--exclude" | "-e" => search.excludes.push(value()?),
 			"--" => search.patterns.extend(args.by_ref().cloned()),
 			flag if flag.starts_with('-') => return Err(format!("unrecognised flag '{flag}'")),
 			_ => search.patterns.push(arg.clone()),
@@ -89,40 +93,224 @@ fn run(search: Search) -> ExitCode {
 		describe(&locked),
 		path.display()
 	);
-	eprintln!("Searching {source}.");
-	let program = match std::env::current_exe() {
-		Ok(program) => program,
-		Err(error) => {
-			eprintln!("error: locating noxi: {error}");
+	let compile = |patterns: &[String]| -> Result<Vec<Regex>, String> {
+		patterns
+			.iter()
+			.map(|pattern| {
+				RegexBuilder::new(pattern)
+					.case_insensitive(true)
+					.build()
+					.map_err(|error| error.to_string())
+			})
+			.collect()
+	};
+	let (patterns, excludes) = match (compile(&search.patterns), compile(&search.excludes)) {
+		(Ok(patterns), Ok(excludes)) => (patterns, excludes),
+		(Err(error), _) | (_, Err(error)) => {
+			eprintln!("error: {error}");
 			return ExitCode::FAILURE;
 		}
 	};
-	let status = Command::new(program)
+	eprintln!("Searching {source}.");
+	let packages = match catalog(&locked, &system) {
+		Ok(packages) => packages,
+		Err(message) => {
+			eprintln!("error: {message}");
+			return ExitCode::FAILURE;
+		}
+	};
+	let found = print_matches(&packages, &patterns, &excludes, search.json);
+	// Progress output can scroll the first line away.
+	eprintln!("Searched {source}.");
+	if found == 0 && !search.json {
+		eprintln!("error: no results for the given search term(s)!");
+		return ExitCode::FAILURE;
+	}
+	ExitCode::SUCCESS
+}
+
+/// Every package of `locked` for `system`, as `nix search --json` reports
+/// them, from the cache when this revision was searched before.
+fn catalog(locked: &FlakeRef, system: &str) -> Result<Map<String, Value>, String> {
+	let reference = locked.to_string();
+	// Only a reference with a revision or hash names fixed contents.
+	let immutable = reference.contains("rev=")
+		|| reference.contains("narHash=")
+		|| matches!(locked.input.get_rev(), Ok(Some(_)));
+	let file = cache_dir().map(|dir| {
+		dir.join(format!(
+			"{:016x}.json",
+			fnv(&format!("{reference}\n{system}"))
+		))
+	});
+	if immutable
+		&& let Some(file) = &file
+		&& let Ok(bytes) = std::fs::read(file)
+		&& let Ok(cached) = serde_json::from_slice::<Value>(&bytes)
+		&& cached["reference"] == reference.as_str()
+		&& cached["system"] == system
+		&& let Some(packages) = cached["packages"].as_object()
+	{
+		return Ok(packages.clone());
+	}
+	let program = std::env::current_exe().map_err(|error| format!("locating noxi: {error}"))?;
+	let output = Command::new(program)
 		.args([
 			"--extra-experimental-features",
 			"nix-command flakes",
 			"search",
 			"--system",
-			&system,
+			system,
+			// A path input without a lock of its own must not get one.
+			"--no-write-lock-file",
+			"--json",
+			"--no-pretty",
 		])
-		.args(&search.options)
-		.arg(locked.to_string())
-		.args(&search.patterns)
-		.status();
-	match status {
-		Ok(status) => {
-			// Progress output can scroll the first line away.
-			eprintln!("Searched {source}.");
-			status
-				.code()
-				.and_then(|code| u8::try_from(code).ok())
-				.map_or(ExitCode::FAILURE, ExitCode::from)
-		}
-		Err(error) => {
-			eprintln!("error: starting the search: {error}");
-			ExitCode::FAILURE
+		.arg(&reference)
+		.arg("^")
+		.stderr(Stdio::inherit())
+		.output()
+		.map_err(|error| format!("starting the search: {error}"))?;
+	if !output.status.success() {
+		return Err(format!("evaluating the packages of {reference} failed"));
+	}
+	let packages: Map<String, Value> = serde_json::from_slice(&output.stdout)
+		.map_err(|error| format!("reading the packages of {reference}: {error}"))?;
+	if immutable && let Some(file) = &file {
+		let cached =
+			serde_json::json!({ "reference": reference, "system": system, "packages": packages });
+		// The cache only saves time, so failing to write it is no error.
+		if let Some(dir) = file.parent()
+			&& std::fs::create_dir_all(dir).is_ok()
+		{
+			let partial = file.with_extension(format!("{}.partial", std::process::id()));
+			if std::fs::write(&partial, cached.to_string()).is_ok() {
+				let _ = std::fs::rename(&partial, file);
+			}
 		}
 	}
+	Ok(packages)
+}
+
+fn cache_dir() -> Option<PathBuf> {
+	std::env::var_os("XDG_CACHE_HOME")
+		.filter(|dir| !dir.is_empty())
+		.map(PathBuf::from)
+		.or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".cache")))
+		.map(|dir| dir.join("noxi/package-search"))
+}
+
+/// FNV-1a, enough to name a cache file whose contents are checked.
+fn fnv(text: &str) -> u64 {
+	text.bytes().fold(0xcbf2_9ce4_8422_2325, |hash, byte| {
+		(hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+	})
+}
+
+/// Prints the packages that match as `nix search` does, and counts them.
+/// Every pattern must match the attribute path, name, or description, and
+/// no exclusion may match any of them.
+fn print_matches(
+	packages: &Map<String, Value>,
+	patterns: &[Regex],
+	excludes: &[Regex],
+	json: bool,
+) -> usize {
+	let field = |package: &Value, key: &str| package[key].as_str().unwrap_or_default().to_owned();
+	// `nix search` walks the attribute tree, so `a.b` comes before `a-b`.
+	let mut paths: Vec<&String> = packages.keys().collect();
+	paths.sort_by(|left, right| left.split('.').cmp(right.split('.')));
+	let mut matched = Map::new();
+	let mut count = 0;
+	for path in paths {
+		let package = &packages[path.as_str()];
+		let (name, version, description) = (
+			field(package, "pname"),
+			field(package, "version"),
+			field(package, "description"),
+		);
+		let targets = [path.as_str(), name.as_str(), description.as_str()];
+		if excludes
+			.iter()
+			.any(|regex| targets.iter().any(|target| regex.is_match(target)))
+		{
+			continue;
+		}
+		if !patterns
+			.iter()
+			.all(|regex| targets.iter().any(|target| regex.is_match(target)))
+		{
+			continue;
+		}
+		count += 1;
+		if json {
+			matched.insert(path.clone(), package.clone());
+			continue;
+		}
+		let spans = |text: &str| -> Vec<(usize, usize)> {
+			patterns
+				.iter()
+				.flat_map(|regex| {
+					regex
+						.find_iter(text)
+						.map(|found| (found.start(), found.end()))
+				})
+				.collect()
+		};
+		if count > 1 {
+			println!();
+		}
+		let version = if version.is_empty() {
+			String::new()
+		} else {
+			format!(" ({version})")
+		};
+		println!(
+			"* \x1b[0;1m{}\x1b[0m{version}",
+			hilite(path, spans(path), "\x1b[32;1m", "\x1b[0;1m")
+		);
+		if !description.is_empty() {
+			println!(
+				"  {}",
+				hilite(&description, spans(&description), "\x1b[32;1m", "\x1b[0m")
+			);
+		}
+	}
+	if json {
+		let json = Value::Object(matched);
+		if std::io::stdout().is_terminal() {
+			println!(
+				"{}",
+				serde_json::to_string_pretty(&json).unwrap_or_default()
+			);
+		} else {
+			println!("{json}");
+		}
+	}
+	count
+}
+
+/// Wraps the merged `matches` of `text` in `prefix` and `postfix`.
+fn hilite(text: &str, mut matches: Vec<(usize, usize)>, prefix: &str, postfix: &str) -> String {
+	matches.sort_by_key(|found| found.0);
+	let mut out = String::new();
+	let mut last = 0;
+	let mut index = 0;
+	while index < matches.len() {
+		let (start, mut end) = matches[index];
+		index += 1;
+		while index < matches.len() && matches[index].0 <= end {
+			end = end.max(matches[index].1);
+			index += 1;
+		}
+		out.push_str(&text[last..start]);
+		out.push_str(prefix);
+		out.push_str(&text[start..end]);
+		out.push_str(postfix);
+		last = end;
+	}
+	out.push_str(&text[last..]);
+	out
 }
 
 /// The `flake.lock` of `flake`, or of the nearest directory above that has
@@ -189,10 +377,7 @@ fn locked_input(path: &Path, input: &str) -> Result<FlakeRef, String> {
 
 fn describe(locked: &FlakeRef) -> String {
 	match locked.input.get_rev() {
-		Ok(Some(revision)) => format!(
-			"nixpkgs revision {}",
-			noxi_flakeref::input::git_rev(&revision)
-		),
+		Ok(Some(revision)) => format!("revision {}", noxi_flakeref::input::git_rev(&revision)),
 		_ => format!("{locked}, which records no revision,"),
 	}
 }

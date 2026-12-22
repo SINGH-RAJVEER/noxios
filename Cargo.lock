@@ -1620,6 +1620,7 @@ dependencies = [
  "noxi-flakeref",
  "noxi-system",
  "noxi-test-support",
+ "regex",
  "serde_json",
  "tempfile",
 ]
