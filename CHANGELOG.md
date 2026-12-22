@@ -6,6 +6,7 @@ Changes that have not reached a version yet go under an `Unreleased` heading for
 
 ## noxi-eval - Unreleased
 
+- Source text is tokenized from its bytes, without the `String` rnix allocates for each token, which takes a further 3.9% to 6.9% off the instructions of two Nixpkgs evaluations (2026-12-23).
 - Interpolating a path into a path literal no longer copies it into the store, and `unsafeGetAttrPos`, `__curPos` and source positions count columns in bytes, both as CppNix does (2026-12-23).
 
 ## noxi-commands - Unreleased

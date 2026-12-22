@@ -2,7 +2,7 @@
 //!
 //! rnix builds a lossless rowan tree, which allocates a node or token for
 //! every element and a cursor for every step through it. The compiler needs
-//! neither the trivia nor the cursors, so this module parses rnix's tokens
+//! neither the trivia nor the cursors, so this module parses its own tokens
 //! into flat arrays instead: each node records its kind, the tokens it spans
 //! and its child nodes. Typed views in [`ast`] read it as rnix's typed AST
 //! does.
@@ -16,6 +16,7 @@
 
 pub mod ast;
 mod parser;
+mod tokenizer;
 
 use rnix::{SyntaxKind, TextRange, TextSize};
 

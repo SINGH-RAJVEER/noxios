@@ -1213,3 +1213,31 @@ The medians are from seed 0. A debug build of the current tree, pointed at eithe
 The package built from this change maps 13 objects in place of 16, and its tests pass in the build sandbox. Its binary was compared with a copy whose RUNPATH points at the stock libarchive, with 300 pairs and seed 0. The host had a load average of about 11 and ran on battery, which roughly doubled every time, so only the paired ratios are comparable with the table above. `--version` took 4.331 ms against 5.710 ms, 1.305× [1.269, 1.340]. `eval` with `6 * 7` took 7.412 ms against 8.662 ms, 1.159× [1.141, 1.176], and the 10,000-integer sum gave 1.099× [1.083, 1.116].
 
 SQLite is the largest remaining library cost at 0.25 ms. Linking it statically would remove that object and should be measured next.
+
+## Allocation path, tokenizer and lambda layout, 2026-12-23
+
+Five evaluator changes were tried one after another, each on top of the ones before it. A change was kept if it removed at least 0.5% of user-space instructions or a real part of peak memory on one workload without a regression on the other, and if the evaluator tests, the upstream language fixtures and the 10,210 generated cases passed.
+
+Each figure is the median of three `eval-profile.py --mode stat` runs per binary, interleaved with the base, on release builds without PGO. All oracles passed. The base is `9a785d0e`.
+
+| Workload | Counter | Base | Both kept changes | Change |
+| --- | --- | ---: | ---: | ---: |
+| EVAL-08 | instructions:u | 97.426 G | 90.891 G | -6.7% |
+| EVAL-08 | cycles:u | 48.370 G | 46.294 G | -4.3% |
+| EVAL-08 | peak RSS | 1,765 MB | 1,761 MB | -0.2% |
+| EVAL-PKG-PATHS | instructions:u | 5.106 G | 4.600 G | -9.9% |
+| EVAL-PKG-PATHS | cycles:u | 2.439 G | 2.286 G | -6.3% |
+| EVAL-PKG-PATHS | peak RSS | 211 MB | 211 MB | +0.1% |
+
+Three runs separate the instruction counts clearly. The cycle counts of one binary spread by up to 6%, so treat those rows as approximate. A PGO build has not been measured.
+
+Kept:
+
+- The global allocator calls `mi_malloc`, `mi_zalloc` and `mi_realloc` for alignments up to one word. `mimalloc::MiMalloc` sends every request through the aligned functions, which check the alignment first, and mimalloc's blocks are already word-aligned. Alone this is -2.9% and -3.2% of instructions.
+- `syntax/tokenizer.rs` is a byte-level port of the rnix 0.14.0 tokenizer. It keeps ranges instead of a `String` per token and drops whitespace and comments. This is the saving that the 2026-11-23 section left waiting for a release of rnix. A source it cannot tokenize still goes to rnix, which reports the error. Debug builds compare every token stream with rnix, and a test does so for 200,000 generated sources.
+
+Rejected:
+
+- Non-atomic reference counts for `NixString` added 0.2% instructions on both workloads.
+- Running `map`, `all` and similar list builtins without a generator changed nothing measurable.
+- `Lambda` in 112 bytes, with 32-bit vector lengths and boxed formals, cut peak RSS by 3.2% on EVAL-08 and 4.5% on EVAL-PKG-PATHS. It cost 4.4% and 3.6% more cycles at an almost equal instruction count, and a second layout with one less pointer to follow per call did not recover them.

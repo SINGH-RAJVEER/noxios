@@ -42,26 +42,9 @@ struct Parser<'s> {
 	depth: u32,
 }
 
-/// Rejecting non-ASCII input around tokens keeps the tokenizer's Unicode
-/// whitespace and identifier rules out of question; rnix handles it.
 pub(super) fn parse(src: &str) -> Option<Tree<'_>> {
-	let len = u32::try_from(src.len()).ok()?;
-	let mut tokens = Vec::with_capacity(src.len() / 4);
-	let mut offset = 0u32;
-	for (kind, text) in rnix::tokenize(src) {
-		let start = offset;
-		offset += text.len() as u32;
-		match kind {
-			TOKEN_WHITESPACE | TOKEN_COMMENT => {}
-			TOKEN_ERROR => return None,
-			kind => tokens.push(Token {
-				kind,
-				start,
-				end: offset,
-			}),
-		}
-	}
-	debug_assert_eq!(offset, len);
+	u32::try_from(src.len()).ok()?;
+	let tokens = super::tokenizer::tokenize(src)?;
 
 	let mut parser = Parser {
 		src,
