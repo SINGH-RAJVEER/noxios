@@ -27,6 +27,16 @@ pub struct ResumeArgs {
 		conflicts_with_all = ["discard", "dry_run", "no_rebuild"])]
 	pub recovery: Option<usize>,
 
+	/// Settle the files that both the edited copy and the configuration
+	/// changed with the configuration's version, keeping the other edits.
+	#[arg(long, conflicts_with_all = ["discard", "dry_run", "no_rebuild", "recovery", "keep_staged"])]
+	pub keep_original: bool,
+
+	/// Settle the files that both the edited copy and the configuration
+	/// changed with the copy's version.
+	#[arg(long, conflicts_with_all = ["discard", "dry_run", "no_rebuild", "recovery"])]
+	pub keep_staged: bool,
+
 	#[command(flatten)]
 	pub apply: ApplyOpts,
 }
@@ -40,6 +50,8 @@ pub async fn run(args: &ResumeArgs, global: &GlobalArgs) -> Result<ExitCode> {
 		&& saved.in_progress.is_none()
 		&& saved.last_error.is_none()
 		&& !args.discard
+		&& !args.keep_original
+		&& !args.keep_staged
 	{
 		eprintln!("Nothing to resume.");
 		if !saved.unsynced.is_empty() {
@@ -89,6 +101,9 @@ pub async fn run(args: &ResumeArgs, global: &GlobalArgs) -> Result<ExitCode> {
 		PersistedState::clear()?;
 		eprintln!("Discarded the saved work.");
 		return Ok(ExitCode::SUCCESS);
+	}
+	if args.keep_original || args.keep_staged {
+		return settle(&saved, args.keep_original, global);
 	}
 	let selected = global.engine()?;
 	saved.ensure_context(&selected.config)?;
@@ -177,6 +192,33 @@ pub async fn run(args: &ResumeArgs, global: &GlobalArgs) -> Result<ExitCode> {
 		}
 	}
 	Ok(last)
+}
+
+/// Settles the files that stopped a rebuild of the edited copy, so that the
+/// rebuild can run again.
+fn settle(saved: &PersistedState, keep_original: bool, global: &GlobalArgs) -> Result<ExitCode> {
+	let Some(draft) = saved
+		.draft
+		.as_ref()
+		.filter(|draft| noxios_settings_core::draft::exists(draft))
+	else {
+		anyhow::bail!("there is no edited copy to settle");
+	};
+	let selected = global.engine()?;
+	saved.ensure_context(&selected.config)?;
+	noxios_settings_core::draft::settle(draft, keep_original)?;
+	let mut state = PersistedState::load().unwrap_or_default();
+	state.last_error = None;
+	state.save()?;
+	eprintln!(
+		"{} The other edits in the copy stay; run the rebuild again to save them.",
+		if keep_original {
+			"Took your configuration's version of the files that both sides changed."
+		} else {
+			"Kept the edited copy's version of the files that both sides changed."
+		}
+	);
+	Ok(ExitCode::SUCCESS)
 }
 
 /// Clears the interrupted rebuild without touching a queue the TUI may have

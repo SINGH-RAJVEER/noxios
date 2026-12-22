@@ -10,11 +10,12 @@
 use std::collections::BTreeSet;
 
 use nix_compat::nixcpp::settings::Settings;
+use nix_compat::store_path::StorePath;
 use noxi_commands::nix::target::{self, Overrides, Source};
 use serde_json::{Value, json};
 
 use crate::engine::{Target, evaluate, quietly, source};
-use crate::explain::{Build, Cause, Explanation, changed_against};
+use crate::explain::{Build, Cause, Explanation, changed_against, compare_against};
 use crate::flake::diff_locks;
 use crate::rebuild::{BuildRequest, TOPLEVEL};
 
@@ -28,7 +29,17 @@ pub enum Origin {
 	Configuration,
 	/// One of these inputs; a single one is certain.
 	Inputs(Vec<String>),
+	/// One of these inputs, and the configuration as well: with the earlier
+	/// lock file it still differs from the running system.
+	Both(Vec<String>),
 	Unknown(String),
+}
+
+fn inputs_text(inputs: &[String]) -> String {
+	match inputs {
+		[input] => format!("flake input {input}"),
+		inputs => format!("one of the flake inputs {}", inputs.join(", ")),
+	}
 }
 
 impl Origin {
@@ -36,10 +47,13 @@ impl Origin {
 		Some(match self {
 			Origin::NotTraced => return None,
 			Origin::Configuration => "changed by the configuration".to_owned(),
-			Origin::Inputs(inputs) => match &inputs[..] {
-				[input] => format!("changed by flake input {input}"),
-				inputs => format!("changed by one of the flake inputs {}", inputs.join(", ")),
-			},
+			Origin::Inputs(inputs) => format!("changed by {}", inputs_text(inputs)),
+			Origin::Both(inputs) => {
+				format!(
+					"changed by {} and by the configuration",
+					inputs_text(inputs)
+				)
+			}
 			Origin::Unknown(reason) => {
 				format!("whether the configuration or an input changed it is not known: {reason}")
 			}
@@ -51,6 +65,7 @@ impl Origin {
 			Origin::NotTraced => Value::Null,
 			Origin::Configuration => json!({ "kind": "configuration" }),
 			Origin::Inputs(inputs) => json!({ "kind": "inputs", "inputs": inputs }),
+			Origin::Both(inputs) => json!({ "kind": "both", "inputs": inputs }),
 			Origin::Unknown(reason) => json!({ "kind": "unknown", "reason": reason }),
 		}
 	}
@@ -120,7 +135,7 @@ pub(crate) fn trace(
 		.iter()
 		.map(|build| build.derivation.clone())
 		.collect();
-	let changed_with = |lock: &Value| -> Result<BTreeSet<String>, String> {
+	let evaluated = |lock: &Value| -> Result<StorePath, String> {
 		let file = tempfile::NamedTempFile::new().map_err(|e| e.to_string())?;
 		std::fs::write(file.path(), lock.to_string()).map_err(|e| e.to_string())?;
 		let overrides = Overrides {
@@ -129,16 +144,46 @@ pub(crate) fn trace(
 			include: Vec::new(),
 		};
 		let (other, _) = quietly(trace.owns_stderr, || evaluate(request, &overrides));
-		let other = other.map_err(|_| {
+		other.map(|other| other.drv).map_err(|_| {
 			"the configuration does not evaluate with the lock file of the running system"
 				.to_owned()
-		})?;
+		})
+	};
+	let changed_with = |lock: &Value| -> Result<BTreeSet<String>, String> {
 		Ok(changed_against(
 			target.store.as_ref(),
 			&target.drv,
-			&other.drv,
+			&evaluated(lock)?,
 			&names,
 		))
+	};
+	// Changed by the inputs, and of those, the ones the configuration
+	// changed too: their counterparts with the earlier lock file still
+	// differ from the running system.
+	let baseline = explanation
+		.baseline
+		.as_deref()
+		.and_then(|path| StorePath::from_absolute_path(path.as_bytes()).ok());
+	let changed_by_inputs = |lock: &Value| -> Result<(BTreeSet<String>, BTreeSet<String>), String> {
+		let old = evaluated(lock)?;
+		let store = target.store.as_ref();
+		let (changed, pairs) = compare_against(store, &target.drv, &old, &names);
+		let Some(baseline) = &baseline else {
+			return Ok((changed, BTreeSet::new()));
+		};
+		let counterparts: BTreeSet<String> =
+			pairs.values().map(|drv| drv.to_absolute_path()).collect();
+		let configured = changed_against(store, &old, baseline, &counterparts);
+		let both = changed
+			.iter()
+			.filter(|name| {
+				pairs
+					.get(*name)
+					.is_some_and(|old| configured.contains(&old.to_absolute_path()))
+			})
+			.cloned()
+			.collect();
+		Ok((changed, both))
 	};
 	let origin: Box<dyn Fn(&str) -> Origin> = match &trace.locks {
 		Err(reason) => {
@@ -157,9 +202,9 @@ pub(crate) fn trace(
 			if inputs.is_empty() {
 				Box::new(|_| Origin::Configuration)
 			} else {
-				match changed_with(&locks.old) {
+				match changed_by_inputs(&locks.old) {
 					Err(reason) => Box::new(move |_| Origin::Unknown(reason.clone())),
-					Ok(changed) => {
+					Ok((changed, both)) => {
 						let mut single = Vec::new();
 						if trace.each_input && inputs.len() > 1 {
 							for input in &inputs {
@@ -181,11 +226,16 @@ pub(crate) fn trace(
 								})
 								.map(|(input, _)| input.clone())
 								.collect();
-							Origin::Inputs(if found.is_empty() {
+							let found = if found.is_empty() {
 								inputs.iter().cloned().collect()
 							} else {
 								found
-							})
+							};
+							if both.contains(name) {
+								Origin::Both(found)
+							} else {
+								Origin::Inputs(found)
+							}
 						})
 					}
 				}

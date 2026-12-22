@@ -28,6 +28,10 @@ pub const STAGED_NOTE: &str =
 /// Shown when a build fails and the copy is kept.
 pub const KEPT_NOTE: &str = "Your configuration was not changed. The edited copy is kept, and the next rebuild uses it; Undo drops it.";
 
+/// Begins the error of a rebuild that stopped because the copy and the
+/// configuration both changed the files it names; [`settle`] resolves it.
+pub const CONFLICT: &str = "both the edited copy and your configuration changed";
+
 /// Where edits go.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Staging {
@@ -198,6 +202,18 @@ fn uncovered(config: &Config, draft: &Draft, source: &Path) -> Option<String> {
 pub fn discard(draft: &Draft) -> Result<()> {
 	forget_journal(draft);
 	candidate(&["discard", &draft.id]).map(drop)
+}
+
+/// Settles the files that both the copy and the configuration changed since
+/// it was made: with the configuration's version when `keep_original`,
+/// otherwise with the copy's. The other edits in the copy stay.
+pub fn settle(draft: &Draft, keep_original: bool) -> Result<()> {
+	let side = if keep_original {
+		"--keep-original"
+	} else {
+		"--keep-staged"
+	};
+	candidate(&["refresh", &draft.id, side]).map(drop)
 }
 
 /// Whether the copy still exists.
@@ -414,8 +430,15 @@ fn step(command: RebuildCommand, draft: &Draft, activation: Activation) -> Resul
 	})
 }
 
+/// What a build of the copy gave.
+struct Built {
+	closure: String,
+	derivation: String,
+}
+
 /// Adds what was built to the command that activates it.
-fn with_closure(mut step: Step, activation: Activation, closure: &str) -> RebuildCommand {
+fn with_closure(mut step: Step, activation: Activation, built: &Built) -> RebuildCommand {
+	let closure = built.closure.as_str();
 	match (&step.attribute, activation) {
 		(None, _) => {
 			// The noxi that built and verified the copy activates it: the
@@ -428,9 +451,15 @@ fn with_closure(mut step: Step, activation: Activation, closure: &str) -> Rebuil
 			{
 				*program = own;
 			}
-			step.activate
-				.args
-				.extend(["--store-path".into(), closure.into(), "--events".into()]);
+			// The saved source has to be what it was built from, also if
+			// someone edited it after the publish.
+			step.activate.args.extend([
+				"--store-path".into(),
+				closure.into(),
+				"--expect-derivation".into(),
+				built.derivation.clone(),
+				"--events".into(),
+			]);
 		}
 		(Some(_), Activation::Packages) => {
 			if let Some(installable) = step.activate.args.last_mut() {
@@ -483,6 +512,11 @@ async fn perform(
 		Ended::Done(_) => {}
 		Ended::Cancelled => return Ok(false),
 		Ended::Failed(report, error) if report.is_null() => bail!(error),
+		Ended::Failed(report, _) if report["outcome"]["code"] == "R0003" => {
+			let mut outcome = report["outcome"].clone();
+			outcome["message"] = CONFLICT.into();
+			bail!(failure(&outcome))
+		}
 		Ended::Failed(report, _) => bail!(failure(&report["outcome"])),
 	}
 	let commands = tokio::select! {
@@ -563,14 +597,21 @@ async fn perform(
 			return Ok(false);
 		}
 		let candidate = &report["candidate"];
-		let closure = candidate["builds"]
+		let built = candidate["builds"]
 			.as_array()
 			.into_iter()
 			.flatten()
-			.find(|build| build["attribute"].as_str() == step.attribute.as_deref())
-			.and_then(|build| build["closure"].as_str())
-			.context("noxi named no build result")?
-			.to_string();
+			.find(|build| build["attribute"].as_str() == step.attribute.as_deref());
+		let field = |name: &str| {
+			built
+				.and_then(|build| build[name].as_str())
+				.map(str::to_string)
+				.context("noxi named no build result")
+		};
+		let built = Built {
+			closure: field("closure")?,
+			derivation: field("derivation")?,
+		};
 		let root = candidate["root"].as_str().map(PathBuf::from);
 		added = candidate["changes"]
 			.as_array()
@@ -587,7 +628,7 @@ async fn perform(
 			.map(|line| draft.live_text(line))
 			.collect();
 		let _ = runner.tx.send(BuildEvent::Preview(summary)).await;
-		steps.push((step, closure));
+		steps.push((step, built));
 	}
 	if config.run.preview {
 		return Ok(true);
@@ -615,8 +656,8 @@ async fn perform(
 
 	// The copy's result links keep what was built until it is activated.
 	let mut result = Ok(true);
-	for (step, closure) in steps {
-		let command = with_closure(step, activation, &closure).escalated(escalation);
+	for (step, built) in steps {
+		let command = with_closure(step, activation, &built).escalated(escalation);
 		match runner.run(command, true).await {
 			Ended::Done(_) => {}
 			Ended::Cancelled => result = Ok(false),

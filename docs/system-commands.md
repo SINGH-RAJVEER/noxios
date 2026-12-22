@@ -5,8 +5,8 @@
 The implementation is `crates/noxi-system/src/rebuild.rs`, and the `noxi` binary dispatches to it.
 
 ```
-noxi system build|test|boot|switch|dry-activate [--flake PATH[#HOST] | --file PATH [--attr ATTR]] [--update [INPUT...]] [--profile-name NAME | --profile PATH] [--install-bootloader] [--no-snapshot] [--json] [--events] [--print-build-logs] [--out-link PATH] [--store-path PATH | --expect-derivation DRV]
-noxi system preview [--flake PATH[#HOST] | --file PATH [--attr ATTR]] [--no-build] [--baseline-lock PATH] [--trace-inputs] [--json] [--events] [--print-build-logs] [--store-path PATH | --expect-derivation DRV]
+noxi system build|test|boot|switch|dry-activate [--flake PATH[#HOST] | --file PATH [--attr ATTR]] [--update [INPUT...]] [--profile-name NAME | --profile PATH] [--install-bootloader] [--no-snapshot] [--json] [--events] [--print-build-logs] [--out-link PATH] [--store-path PATH] [--expect-derivation DRV]
+noxi system preview [--flake PATH[#HOST] | --file PATH [--attr ATTR]] [--no-build] [--baseline-lock PATH] [--trace-inputs] [--json] [--events] [--print-build-logs] [--store-path PATH] [--expect-derivation DRV]
 noxi system rollback [--to GENERATION] [--profile-name NAME | --profile PATH] [--no-snapshot] [--json] [--events]
 ```
 
@@ -52,7 +52,7 @@ These are the exact differences:
 | `--json` | Print one JSON object on standard output instead of the text report. |
 | `--events` | Write one JSON object per line to standard error instead of status lines. See [Events](#events). |
 | `--print-build-logs`, `-L` | Show the builds' own output, each line prefixed with its build. |
-| `--store-path PATH` | Use this system, which is already built and in the store, instead of evaluating and building one. |
+| `--store-path PATH` | Use this system, which is already built and in the store, instead of evaluating and building one. With `--expect-derivation`, the configuration is still evaluated, not built, and must give that derivation, so the lock file recorded in the snapshot is the one the system was built from. |
 | `--expect-derivation DRV` | Fail in the evaluate phase with `E0002` unless the configuration evaluates to this derivation. |
 | `--out-link PATH` | `build` only. The result link; `./result` by default. |
 | `--to GENERATION` | `rollback` only. The generation to select; by default, the newest one older than the current. |
@@ -232,7 +232,7 @@ Why it is needed: the derivation is compared with the one in the graph of the ru
 
 `preview` also says where a cause comes from:
 
-- The lock file of the running system is the copy in its latest snapshot record, or the one given with `--baseline-lock`. If inputs changed since, the configuration is evaluated once more with that lock file. A build that no longer differs then was changed by an input, and any other by the configuration. With several changed inputs the report names all of them, and `--trace-inputs` evaluates once per input to tell which. A build that both changed is attributed to the input.
+- The lock file of the running system is the copy in its latest snapshot record, or the one given with `--baseline-lock`. If inputs changed since, the configuration is evaluated once more with that lock file. A build that no longer differs then was changed by an input, and any other by the configuration. With several changed inputs the report names all of them, and `--trace-inputs` evaluates once per input to tell which. A build that an input changed is compared once more: if, with that lock file, it still differs from the running system, the configuration changed it too, and the report says "changed by flake input pkgs and by the configuration" (`"kind": "both"` in JSON).
 - For the derivations NixOS generates from an option, namely units, unit scripts, `/etc` files, `system-path`, `nix.conf` and the user database, the report names the option and the files that define it.
 
 Limits: substituters that a flake sets in its own `nixConfig` are not asked, and with a remote or daemon store the client's `trusted-public-keys` decide what counts as signed.
@@ -274,7 +274,7 @@ $ noxi system candidate publish 19b43f0a2c8-1f4a
 | `new [--flake PATH[#HOST] \| --file PATH [--attr ATTR] [--nixos-config PATH]]` | Copies the configuration and records the SHA-256 digest of every file |
 | `build CANDIDATE [--attr ATTR]` | Evaluates and builds the copy, with the report of [`noxi system preview`](#preview), and keeps the result. `--attr` builds another output of the flake, such as `homeConfigurations.user.activationPackage`, next to the system |
 | `publish CANDIDATE` | Replaces the original files, evaluates them again, and prints the command that activates the result |
-| `refresh CANDIDATE [--keep-staged]` | Takes over the files that changed in the original. A file that changed on both sides is a conflict and stays as it is; `--keep-staged` settles conflicts in favour of the copy |
+| `refresh CANDIDATE [--keep-staged \| --keep-original]` | Takes over the files that changed in the original. A file that changed on both sides is a conflict and stays as it is (`R0003`, naming the files); `--keep-staged` settles conflicts in favour of the copy and `--keep-original` in favour of the original, and both keep the other staged edits |
 | `show CANDIDATE`, `list` | Shows candidates with their changes and conflicts |
 | `discard CANDIDATE` | Removes the copy |
 
@@ -282,7 +282,7 @@ Every command takes `--json`. `build` and `publish` take `--events`, with the [e
 
 What is copied: for a flake in a Git repository the files Git knows, with a repository of its own at the same commit and with the same index, so that the revision, the dirty state and untracked files mean the same as in the original. For a `path:` flake, a jj repository without Git, and a configuration file, everything in the directory, except that `.git` and `.jj` of a `path:` flake are copied again before each build because they are part of its hash. A main file that is a link is edited where it leads to, unless that is in the store.
 
-`publish` refuses, without changing a file, when a file differs from what was copied (`R0003`, naming the files) or the copy was edited after it was built (`R0005`). The files are then replaced one by one under a lock, each by a rename that keeps its mode and owner. A journal has the old content, and an interrupted publish is undone by the next command that opens the candidate. If the saved configuration evaluates to another derivation than the one built, the old files are put back (`E0002`). A file that someone else edited in that moment is left alone and named.
+`publish` refuses, without changing a file, when a file differs from what was copied (`R0003`, naming the files) or the copy was edited after it was built (`R0005`). The files are then replaced one by one under a lock, each by a rename that keeps its mode and owner, and each only if it still has the content that was checked; otherwise the files already replaced are put back (`R0003`). A journal has the old content. An interrupted publish is undone by the next `new`, `build`, `refresh`, `publish` or `discard` of a candidate of the same configuration; `show` and `list` do not change files, and `noxi system build` or `switch` on the original read it as it is. If the saved configuration evaluates to another derivation than the one built, the old files are put back (`E0002`). A file that someone else edited in that moment is left alone and named.
 
 The JSON has `candidate`, `report` (the [JSON report](#json-output) of the build), `summary` (the lines of the comparison) and `outcome`. `candidate` has `id`, `source` (the copy), `entry` and `nixos_config` (its main files), `changes` and `conflicts` as `path` and `kind`, `built`, `derivation`, `closure`, `builds` (one per `--attr`), and `published`.
 

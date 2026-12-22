@@ -1222,8 +1222,20 @@ pub fn changed_against(
 	other: &StorePath,
 	builds: &BTreeSet<String>,
 ) -> BTreeSet<String> {
+	compare_against(store, top, other, builds).0
+}
+
+/// [`changed_against`], and for each of `builds` the derivation it was
+/// paired with in the graph of `other`.
+pub fn compare_against(
+	store: &dyn Store,
+	top: &StorePath,
+	other: &StorePath,
+	builds: &BTreeSet<String>,
+) -> (BTreeSet<String>, BTreeMap<String, StorePath>) {
 	let graph = Graph::new(store);
 	let mut changed = BTreeSet::new();
+	let mut pairs = BTreeMap::new();
 	let mut seen = BTreeSet::new();
 	let mut queue = VecDeque::from([(top.clone(), Some(other.clone()))]);
 	while let Some((drv, old)) = queue.pop_front() {
@@ -1233,6 +1245,9 @@ pub fn changed_against(
 		let name = drv.to_absolute_path();
 		if !builds.contains(&name) {
 			continue;
+		}
+		if let Some(old) = &old {
+			pairs.insert(name.clone(), old.clone());
 		}
 		let (Some(node), old) = (graph.node(&drv), old.and_then(|old| graph.node(&old))) else {
 			continue;
@@ -1257,5 +1272,5 @@ pub fn changed_against(
 			}
 		}
 	}
-	changed
+	(changed, pairs)
 }

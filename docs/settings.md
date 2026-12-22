@@ -86,11 +86,11 @@ A change to a system or Home Manager configuration is made in a staged copy, a [
 1. The configuration is copied, and the edits, lock updates and overrides are made in the copy.
 2. The copy is evaluated and built. Its comparison with the running system is shown as the step **Changes**: inputs, expected work, packages, services and disk space.
 3. The files are saved, if nobody edited them since. The saved configuration is evaluated again and has to give the derivation that was built.
-4. The build is activated with `noxi system switch --store-path`, so nothing is built a second time, or with `home-manager switch`. The `noxi` that built and verified it activates it, from `NOXIOS_SETTINGS_ENGINE_DIR`, so a running system with an older `noxi` can still apply the change.
+4. The build is activated with `noxi system switch --store-path --expect-derivation`, so nothing is built a second time and the configuration has to evaluate to the derivation that was built, or with `home-manager switch`. The `noxi` that built and verified it activates it, from `NOXIOS_SETTINGS_ENGINE_DIR`, so a running system with an older `noxi` can still apply the change.
 
 When a step before the save fails or is cancelled, the configuration is as it was. The edited copy is kept, also after a restart, so that a recovery action or a corrected change continues from it. **Undo** in the recovery options, or `noxi settings resume --discard`, drops the copy. When only the activation fails, the change is saved and Settings says that the system does not run it yet.
 
-A file edited by someone else during the build is never overwritten. The next attempt takes over edits to other files. For a file that changed on both sides, Settings names it and stops.
+A file edited by someone else during the build is never overwritten. The next attempt takes over edits to other files. For a file that changed on both sides, Settings names it and stops. `noxi settings resume --keep-original` then takes your version of those files into the copy, and `noxi settings resume --keep-staged` keeps the copy's; the other edits in the copy stay either way, and the next apply continues from it. The TUI and GUI do not offer this yet.
 
 `noxi settings install PACKAGE --preview`, and `--preview` on the other commands that change packages, builds the change, prints the comparison and drops the copy. Nothing is saved or activated.
 

@@ -123,6 +123,102 @@ fn a_failed_build_names_the_derivation_its_step_and_what_needs_it() {
 	assert!(!run.err.contains('\u{1b}'), "{}", run.err);
 }
 
+/// Serves `body` to one request and then stops listening. Returns the URL.
+fn serve_once(body: &'static str) -> (String, std::thread::JoinHandle<()>) {
+	use std::io::{Read, Write};
+	let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+	let url = format!("http://{}/x/default.nix", listener.local_addr().unwrap());
+	let server = std::thread::spawn(move || {
+		let (mut stream, _) = listener.accept().unwrap();
+		let mut request = [0; 4096];
+		let _ = stream.read(&mut request);
+		let _ = write!(
+			stream,
+			"HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+			body.len()
+		);
+	});
+	(url, server)
+}
+
+#[test]
+fn a_source_replaced_by_its_cached_copy_is_not_blamed_for_later_failures() {
+	let mut machine = Machine::new();
+	// Every evaluation asks the server again.
+	machine.config = "tarball-ttl = 0".to_owned();
+	let (url, server) = serve_once("\"fetched\"");
+	let system = |toplevel: &str| {
+		machine.write(
+			"etc/nixos/sys.nix",
+			&format!(
+				"{{ config.system.build.toplevel = let lib = import ./lib.nix; fetched = import (builtins.fetchurl \"{url}\"); in {toplevel}; }}"
+			),
+		)
+	};
+	let file = machine.path("etc/nixos/sys.nix");
+	let build = |extra: &[&str]| {
+		machine.finish(
+			machine
+				.command()
+				.args(["system", "build", "--file"])
+				.arg(&file)
+				.args(extra),
+		)
+	};
+	system("lib.system { extra.marker = fetched; }");
+	build(&[]).success();
+	server.join().unwrap();
+
+	// The server is gone, so the cached copy is used, and that is said once.
+	let run = build(&["--json", "--events"]).success();
+	let events = run.events();
+	assert!(
+		events.iter().any(|event| event["kind"] == "message"
+			&& event["severity"] == "warning"
+			&& event["text"]
+				.as_str()
+				.is_some_and(|text| text.ends_with("; using cached version"))),
+		"{}",
+		run.err
+	);
+	assert!(
+		!events
+			.iter()
+			.any(|event| event["kind"] == "activity-finished" && event["outcome"] == "failed"),
+		"{}",
+		run.err
+	);
+
+	// An error in the configuration is the configuration's.
+	system("builtins.seq fetched (throw \"boom in my configuration\")");
+	let report = build(&["--json", "--events"]).failure().json();
+	assert_eq!(report["outcome"]["phase"], "evaluate");
+	assert_eq!(report["outcome"]["code"], "E0001", "{report:#}");
+
+	// A failed build is the build's.
+	system("lib.system { extra.marker = fetched; packages = [ (lib.broken \"crash-2.0\") ]; }");
+	let report = build(&["--json"]).failure().json();
+	assert_eq!(report["outcome"]["code"], "B0001", "{report:#}");
+	assert_eq!(report["outcome"]["failures"][0]["name"], "crash-2.0");
+	assert_eq!(report["outcome"]["failures"].as_array().unwrap().len(), 1);
+	let run = build(&[]).failure();
+	assert!(
+		run.err
+			.contains("error[B0001]: build of `crash-2.0` failed in buildPhase"),
+		"{}",
+		run.err
+	);
+	// The warning has a line of its own.
+	assert!(
+		run.err
+			.lines()
+			.any(|line| line.starts_with("warning: ") && line.ends_with("; using cached version")),
+		"{}",
+		run.err
+	);
+	assert!(!run.err.contains("Failed http"), "{}", run.err);
+}
+
 #[test]
 fn a_source_that_cannot_be_fetched_is_not_a_build_failure() {
 	let machine = Machine::new();
@@ -149,6 +245,13 @@ fn a_source_that_cannot_be_fetched_is_not_a_build_failure() {
 		"http://127.0.0.1:1/source.tar.gz"
 	);
 	assert!(kinds(&run.events()).contains(&"fetch http://127.0.0.1:1/source.tar.gz".to_owned()));
+	// The failure is held until evaluation ends, and then reported once.
+	let failed = run
+		.events()
+		.iter()
+		.filter(|event| event["kind"] == "activity-finished" && event["outcome"] == "failed")
+		.count();
+	assert_eq!(failed, 1, "{}", run.err);
 }
 
 #[test]
@@ -182,6 +285,22 @@ fn events_follow_a_switch_from_evaluation_to_the_failed_service() {
 	let report = run.json();
 	assert_eq!(report["outcome"]["code"], "E0002");
 	assert_eq!(report["generation"]["after"], 1);
+	assert!(!machine.path("activation.log").exists());
+
+	// A system that is already built is checked against its source too.
+	let run = machine
+		.finish(
+			machine
+				.command()
+				.env("NOXI_ACTIVATION_PROGRAM", &program)
+				.args(["system", "switch", "--flake", &machine.reference()])
+				.args(["--json", "--store-path", &candidate, "--expect-derivation"])
+				.arg("/nix/store/00000000000000000000000000000000-other.drv"),
+		)
+		.failure();
+	let report = run.json();
+	assert_eq!(report["outcome"]["code"], "E0002", "{report:#}");
+	assert_eq!(report["outcome"]["phase"], "evaluate");
 	assert!(!machine.path("activation.log").exists());
 
 	let run = machine
@@ -277,7 +396,7 @@ fn a_preview_joins_inputs_builds_packages_services_and_disk() {
 	write_configuration(
 		&machine,
 		&format!(
-			"{{ {multi_user}; \"web.service\" = \"[Service]\\nExecStart=/web 1\"; \"old.service\" = \"[Service]\\nExecStart=/old\"; \"db.service\" = \"[Service]\\nExecStart=/db 1\\nX-RestartIfChanged=false\"; }}"
+			"{{ {multi_user}; \"web.service\" = \"[Service]\\nExecStart=/web-${{import \"${{pkgs}}/version.nix\"}} 1\"; \"old.service\" = \"[Service]\\nExecStart=/old\"; \"db.service\" = \"[Service]\\nExecStart=/db 1\\nX-RestartIfChanged=false\"; }}"
 		),
 		"(lib.package \"gone-3.1\" { })",
 	);
@@ -300,7 +419,7 @@ fn a_preview_joins_inputs_builds_packages_services_and_disk() {
 	write_configuration(
 		&machine,
 		&format!(
-			"{{ {multi_user}; \"web.service\" = \"[Service]\\nExecStart=/web 2\"; \"new.service\" = \"[Service]\\nExecStart=/new\"; \"db.service\" = \"[Service]\\nExecStart=/db 2\\nX-RestartIfChanged=false\"; }}"
+			"{{ {multi_user}; \"web.service\" = \"[Service]\\nExecStart=/web-${{import \"${{pkgs}}/version.nix\"}} 2\"; \"new.service\" = \"[Service]\\nExecStart=/new\"; \"db.service\" = \"[Service]\\nExecStart=/db 2\\nX-RestartIfChanged=false\"; }}"
 		),
 		"(lib.package \"hello-2.0\" { })",
 	);
@@ -340,8 +459,12 @@ fn a_preview_joins_inputs_builds_packages_services_and_disk() {
 	assert_eq!(base["substitution"]["reason"], "no-substituter");
 	let tool = build(&report, "tool-1.0");
 	assert_eq!(tool["roots"], serde_json::json!([base["derivation"]]));
+	// The input's version and the configuration both changed this unit.
 	let web = build(&report, "unit-web.service");
-	assert_eq!(web["origin"]["kind"], "configuration");
+	assert_eq!(web["origin"]["kind"], "both", "{:#}", web["origin"]);
+	assert_eq!(web["origin"]["inputs"], serde_json::json!(["pkgs"]));
+	let new = build(&report, "unit-new.service");
+	assert_eq!(new["origin"]["kind"], "configuration");
 	assert_eq!(web["cause"]["attributes"], serde_json::json!(["text"]));
 	assert_eq!(web["option"]["name"], "systemd.services.web");
 	let files = web["option"]["files"].as_array().unwrap();
@@ -354,6 +477,12 @@ fn a_preview_joins_inputs_builds_packages_services_and_disk() {
 	assert_eq!(hello["cause"]["kind"], "added");
 	assert_eq!(hello["option"]["name"], "environment.systemPackages");
 	assert_eq!(hello["option"]["files"].as_array().unwrap().len(), 1);
+
+	let text = preview(&["--no-build"]).success().out;
+	assert!(
+		text.contains("changed by flake input pkgs and by the configuration"),
+		"{text}"
+	);
 
 	// In full: what the built system changes.
 	let run = preview(&["--json"]).success();

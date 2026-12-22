@@ -39,6 +39,8 @@ pub struct RealiseOptions {
 	pub expect_derivation: Option<String>,
 	/// Stop once the plan is known.
 	pub plan_only: bool,
+	/// Stop once the derivation is known and checked.
+	pub evaluate_only: bool,
 	/// Explain the expected builds against this running system.
 	pub explain: Option<PathBuf>,
 	/// Find out what changed them, too.
@@ -258,7 +260,10 @@ fn realise_here(
 	emitter: &Emitter,
 	sink: &EngineSink,
 ) -> Result<Realised, BuildError> {
-	let target = evaluate(request, &options.overrides)?;
+	let target = evaluate(request, &options.overrides);
+	// What failed during the evaluation and was not recovered from.
+	noxi_glue::fetch::settle_failed_fetches();
+	let target = target?;
 	let derivation = target.drv.to_absolute_path();
 	emitter.info(Kind::PhaseFinished {
 		phase: "evaluate".to_owned(),
@@ -272,6 +277,13 @@ fn realise_here(
 			format!("the configuration evaluates to {derivation}, not to the expected {expected}"),
 		)
 		.with_code(codes::DERIVATION_MISMATCH));
+	}
+	if options.evaluate_only {
+		return Ok(Realised {
+			closure: None,
+			derivation: Some(derivation),
+			plan: None,
+		});
 	}
 	let build = |message: String| BuildError::new(Phase::Build, message);
 	let store = target.store.as_ref();
@@ -412,7 +424,10 @@ pub fn realise(
 	result.map_err(|mut error| {
 		if error.phase == Phase::Evaluate {
 			error.detail = output.filter(|text| !text.is_empty());
-			if error.code.is_none() && console.fetch_failed() {
+			let fetch = |text: &str| console.is_fetch_error(text);
+			if error.code.is_none()
+				&& (fetch(&error.message) || error.detail.as_deref().is_some_and(fetch))
+			{
 				error.code = Some(codes::FETCH_SOURCE);
 			}
 		}

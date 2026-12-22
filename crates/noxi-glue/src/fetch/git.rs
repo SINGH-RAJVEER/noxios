@@ -217,9 +217,12 @@ fn remote_repo(
 		if !valid || revision.is_some() {
 			return Err(error);
 		}
-		warn(&format!(
+		let warning = format!(
 			"could not update local clone of Git repository '{url}'; continuing with the most recent version"
-		));
+		);
+		if !super::observe::recovered(&warning) {
+			warn(&warning);
+		}
 	}
 	if boolean(input, "allRefs")? && !shallow {
 		transfer(&["fetch", "--quiet", "--", url, &refspec])?;

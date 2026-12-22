@@ -39,7 +39,7 @@ use crate::snapshot::{SourceKind, Status};
 pub const USAGE: &str = "usage: noxi system candidate new [--flake PATH[#HOST] | --file PATH [--attr ATTR] [--nixos-config PATH]] [--json]
        noxi system candidate build CANDIDATE [--attr ATTR] [--json] [--events] [--print-build-logs]
        noxi system candidate publish CANDIDATE [--json] [--events]
-       noxi system candidate refresh CANDIDATE [--keep-staged] [--json]
+       noxi system candidate refresh CANDIDATE [--keep-staged | --keep-original] [--json]
        noxi system candidate show|discard CANDIDATE [--json]
        noxi system candidate list [--json]";
 
@@ -1006,9 +1006,9 @@ impl Candidate {
 	}
 
 	/// Carry edits of the original over to the copy. Files that both changed
-	/// stay as they are and are reported, unless `keep_staged` says that the
-	/// copy already has what they should become.
-	fn refresh(&mut self, keep_staged: bool) -> Result<Vec<String>> {
+	/// stay as they are and are reported, unless `settle` says which side
+	/// has what they should become.
+	fn refresh(&mut self, settle: Settle) -> Result<Vec<String>> {
 		self.with_lock(|candidate| {
 			candidate.recover()?;
 			let staged = candidate.manifest(&candidate.source(), true)?;
@@ -1022,11 +1022,11 @@ impl Candidate {
 					now.get(&name).cloned(),
 				);
 				let both = ours != base && ours != theirs;
-				if both && !keep_staged {
+				if both && settle == Settle::Report {
 					conflicts.push(name);
 					continue;
 				}
-				if ours != theirs && !both {
+				if ours != theirs && (!both || settle == Settle::Original) {
 					let to = candidate.source().join(&name);
 					let _ = fs::remove_file(&to);
 					candidate.copy_one(&name)?;
@@ -1151,6 +1151,16 @@ impl Candidate {
 			}
 			for file in &journal.files {
 				let target = self.target(&file.path);
+				// An edit since the conflict check is not overwritten.
+				let current = entry(&self.record.root, &file.path, &self.record.followed)
+					.map_err(during("read", &target))?;
+				if current != file.before {
+					return Err(Error::new(
+						codes::SOURCE_CHANGED,
+						"the configuration was edited while it was published; the other files were restored",
+					)
+					.files(vec![file.path.clone()]));
+				}
 				if file.after.is_some() {
 					replace(&source.join(&file.path), &target)
 						.map_err(during("replace", &target))?;
@@ -1170,6 +1180,9 @@ impl Candidate {
 			Ok(()) => Ok(journal),
 			Err(e) => {
 				let kept = self.restore()?;
+				if e.code == codes::SOURCE_CHANGED {
+					return Err(e);
+				}
 				Err(failed(e).files(kept))
 			}
 		}
@@ -1441,6 +1454,8 @@ fn build(
 			"'--attr' names an output of a flake, and this is a file",
 		));
 	}
+	// The original, which the copy is compared with, is whole again.
+	candidate.with_lock(Candidate::recover)?;
 	candidate.copy_vcs()?;
 	candidate.track()?;
 	let source = candidate.source();
@@ -1639,10 +1654,13 @@ fn publish(candidate: &mut Candidate, display: Display, err: &mut dyn Write) -> 
 			)
 			.files(if kept.is_empty() { edited } else { kept }));
 		}
+		// Without the journal, nothing undoes the publish any more: an
+		// interruption before the record is saved leaves a candidate that
+		// refuses to publish again, never a reverted configuration.
+		fs::remove_file(&journal).map_err(during("remove", &journal))?;
 		candidate.record.published = true;
 		candidate.record.base = now;
 		candidate.save()?;
-		fs::remove_file(&journal).map_err(during("remove", &journal))?;
 		console.end(
 			"publish",
 			"Published",
@@ -1669,9 +1687,20 @@ struct Arguments {
 	/// `build --attr`.
 	attribute: Option<String>,
 	nixos_config: Option<PathBuf>,
-	keep_staged: bool,
+	settle: Settle,
 	json: bool,
 	display: Display,
+}
+
+/// How `refresh` settles a file that both the copy and the original changed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Settle {
+	/// It does not; the file is reported.
+	Report,
+	/// `--keep-staged`: the copy's version stays.
+	Staged,
+	/// `--keep-original`: the original's version replaces the copy's.
+	Original,
 }
 
 fn parse(args: Vec<String>) -> std::result::Result<Arguments, String> {
@@ -1687,7 +1716,7 @@ fn parse(args: Vec<String>) -> std::result::Result<Arguments, String> {
 	let runs = matches!(command.as_str(), "build" | "publish");
 	let (mut id, mut flake, mut file, mut attribute, mut nixos_config) =
 		(None, None, None, None, None);
-	let (mut json, mut keep_staged) = (false, false);
+	let (mut json, mut settle) = (false, Settle::Report);
 	let mut display = Display::default();
 	while let Some(arg) = args.next() {
 		let mut value = || {
@@ -1696,7 +1725,8 @@ fn parse(args: Vec<String>) -> std::result::Result<Arguments, String> {
 		};
 		match arg.as_str() {
 			"--json" => json = true,
-			"--keep-staged" if command == "refresh" => keep_staged = true,
+			"--keep-staged" if command == "refresh" => settle = Settle::Staged,
+			"--keep-original" if command == "refresh" => settle = Settle::Original,
 			"--events" if runs => display.format = crate::progress::Format::Json,
 			"--print-build-logs" | "-L" if command == "build" => display.build_logs = true,
 			"--flake" if new => flake = Some(value()?),
@@ -1738,7 +1768,7 @@ fn parse(args: Vec<String>) -> std::result::Result<Arguments, String> {
 		source,
 		attribute: built,
 		nixos_config,
-		keep_staged,
+		settle,
 		json,
 		display,
 	})
@@ -1787,7 +1817,7 @@ fn perform(args: &Arguments, err: &mut dyn Write) -> Result<Done> {
 			})
 		}
 		"refresh" => {
-			let conflicts = candidate.refresh(args.keep_staged)?;
+			let conflicts = candidate.refresh(args.settle)?;
 			let outcome = if conflicts.is_empty() {
 				Outcome::Success
 			} else {
@@ -1798,7 +1828,7 @@ fn perform(args: &Arguments, err: &mut dyn Write) -> Result<Done> {
 					)
 					.files(conflicts)
 					.help(
-						"edit the staged files to what they should become, then refresh with --keep-staged",
+						"refresh with --keep-original to use the configuration's version of these files, or with --keep-staged to keep the staged one",
 					),
 				)
 			};
@@ -2011,5 +2041,41 @@ mod tests {
 			fs::read_to_string(next.source().join("a.nix")).unwrap(),
 			"edited"
 		);
+	}
+
+	#[test]
+	fn an_edit_made_after_the_conflict_check_is_not_overwritten() {
+		let dir = tempfile::tempdir().unwrap();
+		let root = fs::canonicalize(dir.path()).unwrap().join("etc");
+		fs::create_dir(&root).unwrap();
+		let read = |name: &str| fs::read_to_string(root.join(name)).unwrap();
+		for name in ["default.nix", "a.nix"] {
+			fs::write(root.join(name), "old").unwrap();
+		}
+		let candidates = Candidates::at(dir.path().join("candidates"));
+		let choice = SourceChoice::File {
+			path: root.join("default.nix").to_string_lossy().into_owned(),
+			attribute: None,
+		};
+		let candidate = candidates.stage(&choice, None, None).unwrap();
+		let source = candidate.source();
+		for name in ["default.nix", "a.nix"] {
+			fs::write(source.join(name), "new").unwrap();
+		}
+		let staged = candidate.manifest(&source, true).unwrap();
+		let changed = candidate.changes().unwrap();
+		assert!(candidate.conflicts().unwrap().is_empty());
+
+		// An editor saves the second file after the check: `a.nix` is
+		// replaced first, then `default.nix` is found edited.
+		fs::write(root.join("default.nix"), "mine").unwrap();
+		let e = candidate.write(&changed, &staged).unwrap_err();
+		assert_eq!(
+			(e.code, e.files),
+			(codes::SOURCE_CHANGED, vec!["default.nix".to_owned()])
+		);
+		assert_eq!(read("default.nix"), "mine");
+		assert_eq!(read("a.nix"), "old");
+		assert!(!candidate.dir.join(JOURNAL).exists());
 	}
 }

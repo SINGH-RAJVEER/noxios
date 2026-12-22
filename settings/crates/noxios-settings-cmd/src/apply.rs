@@ -495,10 +495,19 @@ pub(crate) async fn run_activation(
 			} else {
 				eprintln!("Activation failed: {error}");
 			}
-			eprintln!(
-				"{state_note} Fix the error and run `{}{retry}`.",
-				crate::program()
-			);
+			if kept.is_some() && error.contains(draft::CONFLICT) {
+				// Fixing files by hand cannot settle this; the copy has to
+				// take one side.
+				let program = crate::program();
+				eprintln!(
+					"Your configuration was not changed. Run `{program} resume --keep-original` to take your configuration's version of these files, or `{program} resume --keep-staged` to keep the edited copy's; the other edits in the copy stay either way. Then run `{program}{retry}`. `{program} resume --discard` drops the copy."
+				);
+			} else {
+				eprintln!(
+					"{state_note} Fix the error and run `{}{retry}`.",
+					crate::program()
+				);
+			}
 		}
 	}
 	Ok(ExitCode::from(exit_code_for(&outcome)))

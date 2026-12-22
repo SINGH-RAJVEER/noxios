@@ -116,7 +116,10 @@ fn cached_file(
 		Ok(response) => response,
 		Err(e) => {
 			if let Some(mount) = cached_mount {
-				noxi_flakeref::warn(&format!("{e}; using cached version"));
+				let warning = format!("{e}; using cached version");
+				if !super::observe::recovered(&warning) {
+					noxi_flakeref::warn(&warning);
+				}
 				return Ok((mount, get_str_attr(&cached.as_ref().unwrap().value, "url")?));
 			} else {
 				return Err(e);

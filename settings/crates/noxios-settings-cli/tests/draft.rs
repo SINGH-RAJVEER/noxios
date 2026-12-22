@@ -25,6 +25,9 @@ const SYSTEM: &str = "module: let lib = import ./lib.nix; pkgs = { hello = lib.p
 const CONFIGURATION: &str =
 	"{ pkgs, ... }:\n{\n\tenvironment.systemPackages = with pkgs; [\n\t\thello\n\t\tjq\n\t];\n}\n";
 
+/// How to get the engine the tests need.
+const BUILD: &str = "run `cargo build -p noxi --bin noxi -p noxi-commands --bin nix` in the checkout, or set NOXI_TEST_ENGINE_DIR to a directory with both";
+
 struct Machine {
 	dir: tempfile::TempDir,
 	engine: PathBuf,
@@ -48,13 +51,34 @@ fn from_env(name: &str, default: &str) -> PathBuf {
 impl Machine {
 	/// A machine with the library and `configuration.nix`.
 	fn new() -> Self {
+		let engine = from_env("NOXI_TEST_ENGINE_DIR", "target/debug");
+		for name in ["noxi", "nix"] {
+			assert!(
+				engine.join(name).is_file(),
+				"{}/{name} is missing; {BUILD}",
+				engine.display()
+			);
+		}
 		let machine = Machine {
 			dir: tempfile::tempdir().unwrap(),
-			engine: from_env("NOXI_TEST_ENGINE_DIR", "target/debug"),
+			engine,
 		};
 		for dir in ["home", "conf", "profiles", "tmp", "bin"] {
 			fs::create_dir_all(machine.path(dir)).unwrap();
 		}
+		// An older build would make Settings edit in place, and every test
+		// here would then test that instead.
+		let candidates = machine
+			.isolated(machine.engine.join("noxi"))
+			.args(["system", "candidate", "list", "--json"])
+			.output()
+			.unwrap();
+		assert!(
+			candidates.status.success(),
+			"{} has no `system candidate`; {BUILD}\n{}",
+			machine.engine.join("noxi").display(),
+			String::from_utf8_lossy(&candidates.stderr)
+		);
 		let busybox = from_env("NOXI_TEST_BUSYBOX", "target/test-busybox");
 		machine.write(
 			"etc/nixos/lib.nix",
@@ -297,7 +321,8 @@ fn a_change_is_saved_only_once_it_is_built() {
 		sudo.starts_with(&format!(
 			"{} system switch --flake path:",
 			machine.engine.join("noxi").display()
-		)) && sudo.contains("--store-path /nix/store/"),
+		)) && sudo.contains("--store-path /nix/store/")
+			&& sudo.contains("--expect-derivation /nix/store/"),
 		"{sudo}"
 	);
 	assert_eq!(machine.candidates(), 0);
@@ -305,6 +330,82 @@ fn a_change_is_saved_only_once_it_is_built() {
 		fs::read_link(machine.path("profiles/system")).unwrap(),
 		Path::new("system-1-link")
 	);
+}
+
+#[test]
+fn a_file_changed_on_both_sides_is_settled_without_dropping_the_copy() {
+	let machine = Machine::flake();
+	machine
+		.settings(&["-t", "nixos", "remove", "hello", "--yes"])
+		.code(3)
+		.says("crash-2.0");
+	machine.write(
+		"etc/nixos/configuration.nix",
+		&format!("{CONFIGURATION}# first note\n"),
+	);
+
+	// Fixing the files by hand cannot help, so the advice is to take a side.
+	machine
+		.settings(&["-t", "nixos", "apply", "--yes"])
+		.code(3)
+		.says("both the edited copy and your configuration changed: configuration.nix")
+		.says("resume --keep-original")
+		.says("resume --keep-staged");
+	machine
+		.settings(&["-t", "nixos", "resume", "--keep-staged"])
+		.code(0)
+		.says("Kept the edited copy's version");
+	machine
+		.settings(&["-t", "nixos", "apply", "--yes"])
+		.code(3)
+		.says("crash-2.0")
+		.says("Fix the error");
+	assert_eq!(machine.candidates(), 1);
+
+	let edited = format!("{CONFIGURATION}# first note\n# second note\n");
+	machine.write("etc/nixos/configuration.nix", &edited);
+	machine
+		.settings(&["-t", "nixos", "apply", "--yes"])
+		.code(3)
+		.says("configuration.nix");
+	machine
+		.settings(&["-t", "nixos", "resume", "--keep-original"])
+		.code(0)
+		.says("Took your configuration's version");
+	machine
+		.settings(&["-t", "nixos", "apply", "--yes"])
+		.code(0)
+		.says("Done.");
+	assert_eq!(machine.read("etc/nixos/configuration.nix"), edited);
+	assert_eq!(machine.read("activation.log"), "switch\n");
+	assert_eq!(machine.candidates(), 0);
+}
+
+#[test]
+fn a_noxi_without_candidates_has_the_configuration_edited_in_place() {
+	let mut machine = Machine::flake();
+	// A noxi from before `system candidate`, with the same nix.
+	let (real, old) = (machine.engine.clone(), machine.path("old-engine"));
+	fs::create_dir_all(&old).unwrap();
+	std::os::unix::fs::symlink(real.join("nix"), old.join("nix")).unwrap();
+	fs::write(
+		old.join("noxi"),
+		format!(
+			"#!/bin/sh\ncase \"$1 $2\" in 'system candidate') echo \"error: unknown system command 'candidate'\" >&2; exit 2 ;; esac\nexec '{}' \"$@\"\n",
+			real.join("noxi").display()
+		),
+	)
+	.unwrap();
+	fs::set_permissions(old.join("noxi"), fs::Permissions::from_mode(0o755)).unwrap();
+	machine.engine = old;
+
+	machine
+		.settings(&["-t", "nixos", "remove", "jq", "--yes"])
+		.code(0)
+		.says("cannot stage a copy of the configuration, so the configuration is edited in place.");
+	assert!(!machine.read("etc/nixos/configuration.nix").contains("jq"));
+	assert_eq!(machine.read("activation.log"), "switch\n");
+	assert_eq!(machine.candidates(), 0);
 }
 
 #[test]

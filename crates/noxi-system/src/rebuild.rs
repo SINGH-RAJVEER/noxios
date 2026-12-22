@@ -42,7 +42,7 @@ use crate::snapshot::{
 };
 use crate::units::ActiveUnits;
 
-pub const USAGE: &str = "usage: noxi system {build|test|boot|switch|dry-activate} [--flake PATH[#HOST] | --file PATH [--attr ATTR]] [--update [INPUT...]] [--profile-name NAME | --profile PATH] [--install-bootloader] [--no-snapshot] [--json] [--events] [--print-build-logs] [--out-link PATH] [--store-path PATH | --expect-derivation DRV]\n       noxi system preview [--flake PATH[#HOST] | --file PATH [--attr ATTR]] [--no-build] [--baseline-lock PATH] [--trace-inputs] [--json] [--events] [--print-build-logs] [--store-path PATH | --expect-derivation DRV]\n       noxi system candidate new|build|publish|refresh|show|list|discard ...\n       noxi system rollback [--to GENERATION] [--profile-name NAME | --profile PATH] [--no-snapshot] [--json] [--events]";
+pub const USAGE: &str = "usage: noxi system {build|test|boot|switch|dry-activate} [--flake PATH[#HOST] | --file PATH [--attr ATTR]] [--update [INPUT...]] [--profile-name NAME | --profile PATH] [--install-bootloader] [--no-snapshot] [--json] [--events] [--print-build-logs] [--out-link PATH] [--store-path PATH] [--expect-derivation DRV]\n       noxi system preview [--flake PATH[#HOST] | --file PATH [--attr ATTR]] [--no-build] [--baseline-lock PATH] [--trace-inputs] [--json] [--events] [--print-build-logs] [--store-path PATH] [--expect-derivation DRV]\n       noxi system candidate new|build|publish|refresh|show|list|discard ...\n       noxi system rollback [--to GENERATION] [--profile-name NAME | --profile PATH] [--no-snapshot] [--json] [--events]";
 
 /// Environment variable naming an explicit system profile path.
 pub const PROFILE_ENV: &str = "NOXI_SYSTEM_PROFILE";
@@ -457,10 +457,9 @@ pub fn parse(
 	if update.is_some() && matches!(source, SourceChoice::File { .. }) {
 		return Err("'--update' re-locks flake inputs and needs a flake source".to_owned());
 	}
-	if store_path.is_some() && (update.is_some() || expect_derivation.is_some()) {
+	if store_path.is_some() && update.is_some() {
 		return Err(
-			"'--store-path' uses a system that is already built; it excludes '--update' and '--expect-derivation'"
-				.to_owned(),
+			"'--store-path' uses a system that is already built; it excludes '--update'".to_owned(),
 		);
 	}
 	if store_path.is_some() && preview.no_build {
@@ -810,12 +809,23 @@ impl Report {
 	}
 
 	/// The failed activity a diagnostic is about: the first one that is not
-	/// the activation itself.
+	/// the activation itself. A source fetch that failed while the
+	/// evaluation went on is the cause only when nothing else failed.
 	fn culprit(&self) -> Option<&FailedActivity> {
-		self.failure
-			.activities
+		let activities = &self.failure.activities;
+		activities
 			.iter()
-			.find(|activity| activity.kind != ActivityKind::Activation)
+			.find(|activity| {
+				!matches!(
+					activity.kind,
+					ActivityKind::Activation | ActivityKind::Fetch
+				)
+			})
+			.or_else(|| {
+				activities
+					.iter()
+					.find(|activity| activity.kind != ActivityKind::Activation)
+			})
 	}
 
 	pub(crate) fn json(&self) -> Value {
@@ -1675,7 +1685,7 @@ fn run_phases(
 		attribute: resolved.attribute.clone(),
 		link: link.clone(),
 	};
-	if options.store_path.is_none() {
+	if options.store_path.is_none() || options.expect_derivation.is_some() {
 		console.begin(
 			"evaluate",
 			"Evaluating",
@@ -1697,6 +1707,7 @@ fn run_phases(
 		.map(|preview| preview::baseline(preview, journal, running.as_deref()));
 	let realise = RealiseOptions {
 		explain: Some(options.current_system.clone()),
+		evaluate_only: false,
 		plan_only: options
 			.preview
 			.as_ref()
@@ -1719,13 +1730,44 @@ fn run_phases(
 		},
 	};
 	let realised = match &options.store_path {
-		Some(path) => options
-			.builder
-			.check_closure(path)
-			.map(|()| Realised::built(path.clone()))
-			.map_err(|message| {
-				BuildError::new(Phase::Build, message).with_code(codes::BUILD_RESULT)
-			}),
+		Some(path) => {
+			// The source is evaluated, not built, to confirm that it is what
+			// the given system was built from.
+			let checked = match &options.expect_derivation {
+				Some(_) => {
+					let only = RealiseOptions {
+						evaluate_only: true,
+						explain: None,
+						trace: None,
+						..realise.clone()
+					};
+					options
+						.builder
+						.realise(&request, &only, console)
+						.and_then(|evaluated| match evaluated.derivation {
+							Some(derivation) => Ok(Some(derivation)),
+							None => Err(BuildError::new(
+								Phase::Evaluate,
+								"this builder cannot confirm the derivation of the configuration",
+							)
+							.with_code(codes::DERIVATION_MISMATCH)),
+						})
+				}
+				None => Ok(None),
+			};
+			checked.and_then(|derivation| {
+				options
+					.builder
+					.check_closure(path)
+					.map(|()| Realised {
+						derivation,
+						..Realised::built(path.clone())
+					})
+					.map_err(|message| {
+						BuildError::new(Phase::Build, message).with_code(codes::BUILD_RESULT)
+					})
+			})
+		}
 		None => options.builder.realise(&request, &realise, console),
 	}
 	.and_then(|realised| {

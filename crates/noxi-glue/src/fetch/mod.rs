@@ -16,7 +16,7 @@ pub mod http;
 pub use tarball::{download_file, unpack as unpack_tarball};
 mod lfs;
 mod observe;
-pub use observe::{FetchObserver, set_fetch_observer, without_credentials};
+pub use observe::{FetchObserver, set_fetch_observer, settle_failed_fetches, without_credentials};
 pub(crate) mod lookup;
 pub(crate) mod mercurial;
 pub(crate) mod path;

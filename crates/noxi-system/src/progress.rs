@@ -470,6 +470,20 @@ impl noxi_glue::fetch::FetchObserver for EngineSink {
 			},
 		);
 	}
+
+	fn recovered(&self, id: u64, warning: &str) {
+		let Some(activity) = lock(&self.state).evaluation_fetches.remove(&id) else {
+			return;
+		};
+		self.finish(activity, ActivityOutcome::Cached);
+		self.emitter.emit(
+			Severity::Warning,
+			None,
+			Kind::Message {
+				text: format!("warning: {}", plain(warning)),
+			},
+		);
+	}
 }
 
 /// Sends everything the engine logs to `sink` until dropped.
@@ -531,7 +545,8 @@ pub struct Console<'a> {
 	plan: Option<serde_json::Value>,
 	finished_builds: usize,
 	failures: Vec<FailedActivity>,
-	last_fetch_failed: bool,
+	/// What the last source fetch failed with, if it did.
+	last_fetch_error: Option<String>,
 	/// The live status line is on the screen.
 	area: Option<String>,
 	phase: Option<&'static str>,
@@ -558,7 +573,7 @@ impl<'a> Console<'a> {
 			plan: None,
 			finished_builds: 0,
 			failures: Vec::new(),
-			last_fetch_failed: false,
+			last_fetch_error: None,
 			area: None,
 			phase: None,
 			phase_started: Instant::now(),
@@ -584,9 +599,12 @@ impl<'a> Console<'a> {
 		self.emitter.clone()
 	}
 
-	/// Whether the last source fetch failed.
-	pub fn fetch_failed(&self) -> bool {
-		self.last_fetch_failed
+	/// Whether `error` is the failure of the last source fetch, rather than
+	/// something that happened after a fetch that failed.
+	pub fn is_fetch_error(&self, error: &str) -> bool {
+		self.last_fetch_error
+			.as_deref()
+			.is_some_and(|fetch| !fetch.is_empty() && error.contains(fetch))
 	}
 
 	/// The expected work, once it is known.
@@ -984,7 +1002,8 @@ impl<'a> Console<'a> {
 		};
 		let elapsed = running.started.elapsed();
 		if running.kind == ActivityKind::Fetch {
-			self.last_fetch_failed = outcome == ActivityOutcome::Failed;
+			self.last_fetch_error = (outcome == ActivityOutcome::Failed)
+				.then(|| running.tail.back().cloned().unwrap_or_default());
 		}
 		let built = matches!(running.kind, ActivityKind::Build);
 		let derivation = running
