@@ -1,7 +1,7 @@
 //! noxi's commands as clients of the pinned CppNix 2.35.2 daemon.
 //!
-//! The reference makes a store holding the test busybox, which is copied
-//! three times. A reference `nix-daemon` serves two copies and the noxi
+//! The reference makes a store holding a private copy of the test busybox,
+//! which is copied three times. A reference `nix-daemon` serves two copies and the noxi
 //! daemon, started in this process, the third. The reference's commands
 //! run against the first reference daemon, and noxi's against the
 //! second and against the noxi daemon, through
@@ -118,15 +118,46 @@ impl Env {
 			daemons: Vec::new(),
 		};
 		let src = env.base.join("src");
-		let status = env
-			.command(reference_bin().join("nix"))
-			.args(["copy", "--no-check-sigs", "--to"])
+		// A process of the host that runs a store path is a runtime root of
+		// every store holding that path, so with the shared test busybox,
+		// which other tests run, garbage collection would depend on what
+		// else runs on the machine. Each environment adds its own copy.
+		let unique = env.dir.path().file_name().unwrap().to_string_lossy();
+		let private = env
+			.dir
+			.path()
+			.join(format!("busybox-{}", unique.trim_start_matches('.')));
+		for args in [
+			vec![
+				"-a".into(),
+				env.busybox.clone(),
+				private.display().to_string(),
+			],
+			vec!["-R".into(), "u+w".into(), private.display().to_string()],
+		] {
+			let program = if args[0] == "-a" { "cp" } else { "chmod" };
+			assert!(
+				Command::new(program)
+					.args(&args)
+					.status()
+					.unwrap()
+					.success()
+			);
+		}
+		let output = env
+			.command(reference_bin().join("nix-store"))
+			.arg("--store")
 			.arg(format!("local?root={}", src.display()))
-			.arg(&env.busybox)
-			.stderr(std::process::Stdio::null())
-			.status()
+			.arg("--add")
+			.arg(&private)
+			.output()
 			.unwrap();
-		assert!(status.success());
+		assert!(
+			output.status.success(),
+			"{}",
+			String::from_utf8_lossy(&output.stderr)
+		);
+		env.busybox = String::from_utf8_lossy(&output.stdout).trim().to_owned();
 		let expr = format!(
 			r#"let bb = builtins.storePath {}; in {{
   ok = derivation {{ name = "ok"; system = "x86_64-linux"; builder = "${{bb}}/bin/sh"; args = [ "-c" "echo building ok; printf 'tab\there\n'; echo $builder > $out" ]; }};
