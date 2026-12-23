@@ -32,7 +32,7 @@ Options:
 
 The options of `noxi eval` that select and configure an evaluation work here as well, such as --impure, --arg, -I and --override-input.
 
-The exit status is 1 if the evaluation failed.";
+If the evaluation failed, the exit status is that of `noxi eval`, such as 1, or 100 when a build it imports from failed. Otherwise it is 0.";
 
 /// The options of the command itself.
 pub(super) struct Request {
@@ -299,7 +299,7 @@ pub(super) fn run(parsed: Parsed, request: Request) -> Result<ExitCode, Failure>
 					"string".into()
 				},
 				value: String::from_utf8_lossy(first.as_deref().unwrap_or_default()).into_owned(),
-				dependencies: vec![],
+				dependencies: None,
 				dropped: vec![],
 				unknown: vec![format!(
 					"the evaluation succeeded, but failed with {reason} when it was repeated to follow store dependencies, so they are not known"
@@ -423,13 +423,24 @@ fn at(location: &Location) -> String {
 
 /// The source line of a location with the expression underlined.
 fn excerpt(out: &mut String, location: &Location, indent: &str) {
-	let line = location.source_line.trim_end();
-	let start = location.column.saturating_sub(1);
+	// The line is shown without terminal control sequences, and the marks
+	// are placed under what is left.
+	let filter = |text: &str| {
+		String::from_utf8_lossy(&nix_compat::log::filter_ansi_escapes(text.as_bytes(), true))
+			.into_owned()
+	};
+	let raw = location.source_line.trim_end();
+	let before = filter(
+		&raw.chars()
+			.take(location.column.saturating_sub(1))
+			.collect::<String>(),
+	);
+	let line = filter(raw);
+	let start = before.chars().count();
 	let number = location.line.to_string();
 	// Tabs keep the marks aligned however wide the terminal shows them.
-	let padding: String = line
+	let padding: String = before
 		.chars()
-		.take(start)
 		.map(|c| if c == '\t' { '\t' } else { ' ' })
 		.collect();
 	let rest = line.chars().count().saturating_sub(start).max(1);
@@ -446,13 +457,25 @@ fn count(number: usize, name: &str) -> String {
 	format!("{number} {name}{}", if number == 1 { "" } else { "s" })
 }
 
+/// The expression at `location`, with the attribute of it that is meant.
+fn selected(location: &Location) -> String {
+	let expression = &location.expression;
+	match &location.attribute {
+		None => expression.clone(),
+		Some(attribute) if expression.contains(char::is_whitespace) => {
+			format!("({expression}).{attribute}")
+		}
+		Some(attribute) => format!("{expression}.{attribute}"),
+	}
+}
+
 /// Write `step`, leaving out where it was needed if that is `waiting`, the
 /// expression just shown, or in code that is not shown.
 fn write_step(out: &mut String, label: &str, step: &Step, waiting: Option<&Location>, full: bool) {
 	let indent = " ".repeat(label.len());
 	let written = match &step.written {
 		Some(written) if step.kind == StepKind::Value => {
-			let quoted = format!("`{}`", written.expression);
+			let quoted = format!("`{}`", selected(written));
 			if step.name.contains(&quoted) {
 				format!("  {}", at(written))
 			} else if step.name.starts_with('`') {
@@ -485,7 +508,7 @@ fn write_step(out: &mut String, label: &str, step: &Step, waiting: Option<&Locat
 		let _ = writeln!(
 			out,
 			"{indent}{word} by `{}`  {}",
-			needed.expression,
+			selected(needed),
 			at(needed)
 		);
 	}
@@ -495,7 +518,7 @@ fn write_step(out: &mut String, label: &str, step: &Step, waiting: Option<&Locat
 		let _ = writeln!(
 			out,
 			"{indent}needs `{}`  {}",
-			waiting.expression,
+			selected(waiting),
 			at(waiting)
 		);
 	}
@@ -627,9 +650,14 @@ fn write_operands(out: &mut String, operands: &[Operand], direct: bool) {
 	for operand in operands {
 		let _ = write!(out, "  `{}`", operand.expression);
 		for (index, location) in operand.through.iter().enumerate() {
+			let attribute = location
+				.attribute
+				.as_ref()
+				.map(|attribute| format!(" the attribute `{attribute}` of"))
+				.unwrap_or_default();
 			let _ = write!(
 				out,
-				"{} `{}`  {}",
+				"{}{attribute} `{}`  {}",
 				if index == 0 { " is" } else { "\n    from" },
 				location.expression,
 				at(location)
@@ -875,27 +903,38 @@ fn write_dependency(out: &mut String, dependency: &Dependency) {
 
 fn report_text(report: &ContextReport) -> String {
 	let mut out = String::new();
-	let subject = match report.kind.as_str() {
-		"string" => format!("The string `{}`", report.value),
-		"derivation" => format!("The derivation `{}`", report.value),
+	let object = match report.kind.as_str() {
+		"string" => format!("the string `{}`", report.value),
+		"derivation" => format!("the derivation `{}`", report.value),
 		kind => {
 			let _ = writeln!(out, "{}", no_dependencies(kind));
+			write_unknown(&mut out, &report.unknown);
 			return out;
 		}
 	};
-	if report.dependencies.is_empty() {
-		let _ = writeln!(out, "{subject} has no store dependencies.");
-	} else {
-		let _ = writeln!(
-			out,
-			"{subject} has {}:",
-			match report.dependencies.len() {
-				1 => "1 store dependency".to_owned(),
-				number => format!("{number} store dependencies"),
+	let subject = format!("T{}", &object[1..]);
+	match report.dependencies.as_deref() {
+		None => {
+			let _ = writeln!(
+				out,
+				"The store dependencies of {object} could not be followed."
+			);
+		}
+		Some([]) => {
+			let _ = writeln!(out, "{subject} has no store dependencies.");
+		}
+		Some(dependencies) => {
+			let _ = writeln!(
+				out,
+				"{subject} has {}:",
+				match dependencies.len() {
+					1 => "1 store dependency".to_owned(),
+					number => format!("{number} store dependencies"),
+				}
+			);
+			for dependency in dependencies {
+				write_dependency(&mut out, dependency);
 			}
-		);
-		for dependency in &report.dependencies {
-			write_dependency(&mut out, dependency);
 		}
 	}
 	if !report.dropped.is_empty() {

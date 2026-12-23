@@ -7,7 +7,7 @@ use rustc_hash::FxHashMap;
 use serde::Serialize;
 
 use super::files::{Files, Location, Origin};
-use super::origins::{self, Operand};
+use super::origins::{self, Bound, Operand};
 use super::syntax::{self, Meant, Place};
 use super::{Capture, Captured};
 use crate::diagnostics;
@@ -469,10 +469,13 @@ fn named_definitions(
 		return (vec![], vec![]);
 	};
 	let option = syntax::option_path(option);
-	let mut named: Vec<&str> = quoted(message, "In `").collect();
+	// A module without `_file` is `<unknown-file>`, which names no file.
+	let known = |name: &&str| !name.starts_with('<');
+	let mut named: Vec<&str> = quoted(message, "In `").filter(known).collect();
 	if named.is_empty() {
 		named = contexts()
 			.flat_map(|text| quoted(text, "definitions from `"))
+			.filter(known)
 			.take(1)
 			.collect();
 	}
@@ -552,16 +555,35 @@ pub(super) fn explain(
 				.flatten()
 				.filter(|step| step.kind == StepKind::Builtin)
 				.and_then(|step| step.call_site);
-			info.span.or(thrown_at.map(|span| span.0)).or_else(|| {
-				earlier
-					.as_ref()
-					.or(capture.as_ref())
-					.map(|capture| capture.span)
-			})
+			info.span
+				.or(thrown_at.map(|span| span.0))
+				.or_else(|| {
+					earlier
+						.as_ref()
+						.or(capture.as_ref())
+						.map(|capture| capture.span)
+				})
+				// Without a record, the call that threw is still in the trace
+				// the error carries, and failing that the error's position.
+				.or_else(|| {
+					let thrown = info
+						.traces
+						.last()
+						.filter(|trace| trace.hint == "while calling the 'throw' builtin")
+						.and_then(|trace| trace.span);
+					capture.is_none().then(|| thrown.unwrap_or(error.span))
+				})
 		}
 		_ => info.span.or(Some(inner.span)),
 	};
-	let raised_at = raised.and_then(|span| explainer.files.locate(span));
+	// A selection from a value that is not a set is raised at the name of the
+	// attribute, which the operands are found from. It is shown whole.
+	let selection = raised
+		.filter(|_| matches!(inner.kind, ErrorKind::TypeError { .. }))
+		.and_then(|span| origins::selection_of(&error.source, span));
+	let raised_at = selection
+		.or(raised)
+		.and_then(|span| explainer.files.locate(span));
 
 	// Someone working on Nixpkgs or a flake input has no files of their own
 	// in the trace: that code is then what they can change.
@@ -585,10 +607,10 @@ pub(super) fn explain(
 				.join(", ")
 		));
 	}
-	let mut operands = match &raised_at {
-		Some(raised) if concerns_operands(&inner.kind) => origins::operands(
+	let mut operands = match raised {
+		Some(raised) if raised_at.is_some() && concerns_operands(&inner.kind) => origins::operands(
 			&explainer.files,
-			raised.span.0,
+			raised,
 			&inner.kind,
 			&steps,
 			capture.as_ref().map_or(&[], |capture| &capture.scope),
@@ -705,18 +727,25 @@ pub(super) fn explain(
 					})
 				});
 			// A value that only names another one is computed without a
-			// record. Where it is the one that needs itself, it starts after
-			// the outermost step that selects it.
-			let named = match first {
+			// record. Where it is the one that needs itself, the names from
+			// the raise lead through it to the outermost recorded step of the
+			// cycle, or around a cycle of names alone.
+			let by_names = match first {
 				Some(_) => None,
 				None if steps.is_empty() => None,
+				None => raised_at
+					.as_ref()
+					.and_then(|raised| names_around(&mut explainer, &error.source, raised, &steps)),
+			};
+			// Failing that, it starts after the outermost step that selects
+			// it.
+			let named = match first {
+				Some(_) => None,
+				None if steps.is_empty() || by_names.is_some() => None,
 				None => raised_at.as_ref().and_then(|raised| {
-					let (last, span) = origins::binding_of(&error.source, raised.span.0)?;
-					let location = explainer.files.locate(span)?;
-					let name = match explainer.place(span) {
-						Some(Place::Binding(path)) => binding_name(&path),
-						_ => last.clone(),
-					};
+					let (step, bound) =
+						named_binding(&mut explainer, &error.source, raised.span.0, &[])?;
+					let last = bound.name;
 					let selects = |location: &Option<Location>| {
 						location.as_ref().is_some_and(|location| {
 							let text = location.expression.trim_end_matches(')');
@@ -729,20 +758,17 @@ pub(super) fn explain(
 						.iter()
 						.position(|step| selects(&step.written) || selects(&step.waiting_for))
 						.unwrap_or(steps.len().saturating_sub(1));
-					let step = Step {
-						kind: StepKind::Value,
-						name: format!("`{name}`"),
-						written: Some(location),
-						needed_at: None,
-						waiting_for: None,
-						id: None,
-						function: None,
-						call_site: None,
-					};
-					Some((selected + 1, step))
+					Some((
+						selected + 1,
+						Step {
+							waiting_for: None,
+							..step
+						},
+					))
 				}),
 			};
 			match (first, &named) {
+				(None, None) if by_names.is_some() => {}
 				(None, None) => unknown.push(
 					if steps.is_empty() {
 						"the evaluator found the recursion before it computed any value, so there is no recorded cycle"
@@ -769,8 +795,17 @@ pub(super) fn explain(
 						std::iter::once(step).chain(steps.iter().cloned()).collect(),
 					))
 				}
-				(None, None) => None,
+				(None, None) => by_names,
 			};
+			let parts = parts.map(|(before, mut steps)| {
+				if complete_by_names(&mut explainer, &error.source, &mut steps, raised_at.as_ref()) {
+					unknown.push(
+						"the cycle passes through values that only name another, which could not all be followed to the next step, so it can have more steps than are shown"
+							.into(),
+					);
+				}
+				(before, steps)
+			});
 			parts.map(|(before, steps)| {
 				let own = steps
 					.iter()
@@ -840,6 +875,203 @@ fn close(steps: &[Step], raised_at: &Option<Location>) -> Vec<Step> {
 		first.needed_at = consumer;
 	}
 	steps
+}
+
+/// The most bindings followed from one name to the value it stands for.
+const MAX_NAMES: usize = 16;
+
+/// The binding that the attribute at `path` of the expression at `span`
+/// stands for, as a step of a cycle.
+fn named_binding(
+	explainer: &mut Explainer,
+	source: &crate::SourceCode,
+	span: Span,
+	path: &[String],
+) -> Option<(Step, Bound)> {
+	let bound = origins::binding_of(source, span, path)?;
+	let mut location = explainer.files.locate(bound.value)?;
+	let name = match explainer.place(bound.value) {
+		Some(Place::Binding(path)) => binding_name(&path),
+		_ => bound.name.clone(),
+	};
+	if !bound.path.is_empty() {
+		location.attribute = Some(binding_name(&bound.path));
+	}
+	let step = Step {
+		kind: StepKind::Value,
+		name: format!("`{name}`"),
+		written: Some(location.clone()),
+		needed_at: None,
+		// Its value is the name of the next one.
+		waiting_for: Some(location),
+		id: None,
+		function: None,
+		call_site: None,
+	};
+	Some((step, bound))
+}
+
+/// Where the value of `binding` is among `steps`.
+fn written_at(steps: &[Step], binding: &Step) -> Option<usize> {
+	steps
+		.iter()
+		.position(|step| step.kind == StepKind::Value && step.written == binding.written)
+}
+
+/// The steps before a cycle and the cycle, when the value that needs itself
+/// only names another and so has no step: from the name at the raise, the
+/// bindings it stands for, up to the first of `steps` whose value one of them
+/// names, which starts the recorded rest of the cycle, or back to one of them.
+fn names_around(
+	explainer: &mut Explainer,
+	source: &crate::SourceCode,
+	raised: &Location,
+	steps: &[Step],
+) -> Option<(Vec<Step>, Vec<Step>)> {
+	let mut chain: Vec<Step> = vec![];
+	let mut current = (raised.span.0, vec![]);
+	for _ in 0..MAX_NAMES {
+		let (binding, bound) = named_binding(explainer, source, current.0, &current.1)?;
+		if let Some(at) = written_at(&chain, &binding) {
+			// Names that stand for each other.
+			let cycle = chain.split_off(at);
+			let mut before = steps.to_vec();
+			before.extend(chain);
+			return Some((before, cycle));
+		}
+		if let Some(at) = written_at(steps, &binding) {
+			let (before, recorded) = steps.split_at(at);
+			chain.extend(recorded.iter().cloned());
+			return (chain.len() > recorded.len()).then(|| (before.to_vec(), chain));
+		}
+		current = (bound.value, bound.path);
+		chain.push(binding);
+	}
+	None
+}
+
+/// How a step of a cycle leads to the next one.
+enum Lead {
+	/// Through these bindings, which only name another one.
+	Through(Vec<Step>),
+	/// Nothing says that there is a binding in between.
+	Direct,
+	/// Through names that could not be followed to the next step.
+	Lost,
+}
+
+/// Follow the names from the attribute at `path` of the expression at `start`
+/// to the value of `target`.
+fn lead(
+	explainer: &mut Explainer,
+	source: &crate::SourceCode,
+	(start, path): (Span, Vec<String>),
+	target: &Step,
+	cycle: &[Step],
+) -> Lead {
+	let mut current = (start, path);
+	let mut names: Vec<Step> = vec![];
+	for _ in 0..MAX_NAMES {
+		let Some((binding, bound)) = named_binding(explainer, source, current.0, &current.1) else {
+			break;
+		};
+		if binding.written == target.written {
+			return Lead::Through(names);
+		}
+		if written_at(&names, &binding).is_some() || written_at(cycle, &binding).is_some() {
+			return Lead::Lost;
+		}
+		current = (bound.value, bound.path);
+		names.push(binding);
+	}
+	if !names.is_empty() {
+		return Lead::Lost;
+	}
+	// A name the source does not bind, such as an attribute of a parameter,
+	// does not stand for a binding of another name directly.
+	let own = |explainer: &Explainer, span: Span| {
+		let location = explainer.files.locate(span);
+		explainer.is_own(location.map(|location| location.origin))
+	};
+	let (Some(name), Some(written)) = (origins::name_at(source, start), &target.written) else {
+		return Lead::Direct;
+	};
+	if !own(explainer, start) || !explainer.is_own(Some(written.origin)) {
+		return Lead::Direct;
+	}
+	match explainer.place(written.span.0) {
+		Some(Place::Binding(path)) if path.last() != Some(&name) => Lead::Lost,
+		_ => Lead::Direct,
+	}
+}
+
+/// Insert into `cycle`, between each step and the next, the bindings that
+/// only name another, which the evaluator passes through without a record.
+/// Returns whether a link went through names that could not be followed to
+/// the next step.
+fn complete_by_names(
+	explainer: &mut Explainer,
+	source: &crate::SourceCode,
+	cycle: &mut Vec<Step>,
+	raised: Option<&Location>,
+) -> bool {
+	let ends: Vec<usize> = (0..cycle.len())
+		.filter(|&index| cycle[index].kind != StepKind::Context)
+		.collect();
+	let mut lost = false;
+	let mut inserts: Vec<(usize, Vec<Step>)> = vec![];
+	for (order, &index) in ends.iter().enumerate() {
+		let last = order + 1 == ends.len();
+		let target = &cycle[ends[(order + 1) % ends.len()]];
+		if target.kind != StepKind::Value {
+			continue;
+		}
+		let step = &cycle[index];
+		// What the step was computing when it needed the next one: the part
+		// it waits for, the raise for the last one, or else its own value.
+		let start = step
+			.waiting_for
+			.as_ref()
+			.or(if last { raised } else { None })
+			.or(if step.kind == StepKind::Value {
+				step.written.as_ref()
+			} else {
+				None
+			});
+		let Some(start) = start else {
+			continue;
+		};
+		let mut through: Vec<Vec<Step>> = vec![];
+		let mut direct = false;
+		let mut unclear = false;
+		let path = start
+			.attribute
+			.as_deref()
+			.map(syntax::option_path)
+			.unwrap_or_default();
+		for part in origins::needed_parts(source, start.span.0) {
+			match lead(explainer, source, (part, path.clone()), target, cycle) {
+				Lead::Through(names) => through.push(names),
+				Lead::Direct => direct = true,
+				Lead::Lost => unclear = true,
+			}
+		}
+		match through.len() {
+			1 => {
+				let names = through.remove(0);
+				if !names.is_empty() {
+					inserts.push((index + 1, names));
+				}
+			}
+			0 => lost |= unclear && !direct,
+			// Which of them the value came through is not known.
+			_ => lost |= through.iter().any(|names| !names.is_empty()),
+		}
+	}
+	for (at, names) in inserts.into_iter().rev() {
+		cycle.splice(at..at, names);
+	}
+	lost
 }
 
 /// The innermost expression in the user's files.

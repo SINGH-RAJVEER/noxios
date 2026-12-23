@@ -35,7 +35,8 @@ pub struct ContextReport {
 	pub kind: String,
 	/// The string's text, shortened, or the derivation's name.
 	pub value: String,
-	pub dependencies: Vec<Dependency>,
+	/// `None` if they could not be followed.
+	pub dependencies: Option<Vec<Dependency>>,
 	/// Dependencies of strings this one was made from that it does not have.
 	pub dropped: Vec<Dropped>,
 	/// What could not be determined, and why.
@@ -125,6 +126,22 @@ const DROPPING: &[&str] = &[
 	"fromTOML",
 ];
 
+/// Builtins that make their result from the text of their arguments alone,
+/// so that one with the text of an argument is a copy of it. Others can call
+/// a function or read a file that gives another string with that text.
+fn copies(name: &str) -> bool {
+	DROPPING.contains(&name)
+		|| matches!(
+			name,
+			"baseNameOf"
+				| "concatStringsSep"
+				| "dirOf"
+				| "replaceStrings"
+				| "substring"
+				| "toString"
+		)
+}
+
 /// Builtins that can return a string with dependencies their arguments did
 /// not have. Others, such as `getAttr`, only pass values on.
 fn introduces(name: &str) -> bool {
@@ -157,20 +174,53 @@ const MAX_ARGUMENTS: usize = 256;
 /// The identity of a text.
 type Text = u64;
 
+/// The longest text identified by all of its bytes. A longer one, which
+/// building a string piece by piece makes again at every step, is
+/// identified by its length and a sample of its bytes, so that following it
+/// costs the same at every step.
+const SAMPLED_TEXT: usize = 4096;
+/// The bytes taken from each end of a longer text, and spread over it.
+const SAMPLE: usize = 1024;
+
 fn text_of(string: &NixString) -> Text {
+	let bytes = string.as_bytes();
 	let mut hasher = rustc_hash::FxHasher::default();
-	hasher.write_usize(string.as_bytes().len());
-	hasher.write(string.as_bytes());
+	hasher.write_usize(bytes.len());
+	if bytes.len() <= SAMPLED_TEXT {
+		hasher.write(bytes);
+	} else {
+		hasher.write(&bytes[..SAMPLE]);
+		hasher.write(&bytes[bytes.len() - SAMPLE..]);
+		let spread: Vec<u8> = bytes
+			.iter()
+			.step_by(bytes.len() / SAMPLE)
+			.copied()
+			.collect();
+		hasher.write(&spread);
+	}
 	hasher.finish()
 }
 
-/// Whether a string without dependencies can be told by its text: `None`
-/// for one with dependencies, which are told by their text and
-/// dependencies. An interned text, which literals have, is written in the
-/// source as well, where no operation records it, so a string with such a
-/// text is not known to be the result of an operation.
-fn allocation(string: &NixString, context: &[Element]) -> Option<bool> {
-	context.is_empty().then(|| !string.interned_text())
+/// How a string is told from others with the same text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Identity {
+	/// By its dependencies.
+	Context,
+	/// By the address of its allocation. A string without dependencies is
+	/// shared rather than copied, so this is the string itself.
+	Address(usize),
+	/// Not at all: an interned text, which literals share.
+	Interned,
+}
+
+fn identity(string: &NixString, context: &[Element]) -> Identity {
+	if !context.is_empty() {
+		Identity::Context
+	} else if string.interned_text() {
+		Identity::Interned
+	} else {
+		Identity::Address(string.address())
+	}
 }
 
 /// A dependency, by its index in the observer.
@@ -190,7 +240,7 @@ struct Input {
 	/// The index of the operand, in source order.
 	operand: usize,
 	text: Text,
-	allocation: Option<bool>,
+	identity: Identity,
 	context: Box<[Element]>,
 }
 
@@ -201,28 +251,30 @@ struct Event {
 	callers: Box<[Span]>,
 	inputs: Box<[Input]>,
 	context: Box<[Element]>,
-	allocation: Option<bool>,
+	length: usize,
 	/// Whether the same operation at the same place ran again later, with
 	/// other callers, which are not noted.
 	repeated: bool,
 }
 
 impl Event {
-	/// Whether this event produced the string `input` describes.
-	/// Whether this event produced a string with its text, `allocation` as
-	/// returned for it, and `context`.
-	fn produced(&self, allocation: Option<bool>, context: &[Element]) -> bool {
-		match (self.allocation, allocation) {
-			(Some(produced), Some(used)) => produced && used,
-			(None, None) => !context.is_empty() && *self.context == *context,
-			_ => false,
-		}
+	/// Whether this is a builtin that left out dependencies of its input.
+	fn drops(&self) -> bool {
+		matches!(self.operation, Operation::Builtin(name) if DROPPING.contains(&name))
+			&& self.inputs.iter().any(|input| {
+				input
+					.context
+					.iter()
+					.any(|element| self.context.binary_search(element).is_err())
+			})
 	}
 }
 
 enum Awaited {
 	Joined(Operation, Vec<Input>),
-	Copied,
+	/// A value is coerced to a string, which copies a path to the store and
+	/// a deferred string in memory.
+	Coerced(Value),
 	Called(&'static str, Vec<Value>),
 }
 
@@ -259,8 +311,16 @@ pub(crate) struct ContextObserver {
 	known: FxHashMap<NixContextElement, Element>,
 	events: Vec<Event>,
 	by_text: FxHashMap<Text, Vec<u32>>,
+	/// The event that produced the string at an address, for strings
+	/// without dependencies.
+	by_address: FxHashMap<usize, u32>,
+	/// Those strings, kept so that their addresses are not reused by others.
+	pinned: Vec<NixString>,
 	/// Texts produced at more places than are noted.
 	crowded: FxHashSet<Text>,
+	/// Texts that a builtin which left out dependencies produced, other than
+	/// interned ones. Those are too common for an equal text to mean much.
+	stripped: FxHashSet<Text>,
 	/// The lengths of strings without dependencies that operations produced.
 	/// Only a string of such a length can be one of them, so others are not
 	/// looked at further.
@@ -269,6 +329,10 @@ pub(crate) struct ContextObserver {
 	built: FxHashMap<String, Built>,
 	/// The `.drv` path of the derivation the report is about.
 	target: Option<String>,
+	/// The `.drv` path and arguments of the last derivation created, which
+	/// is the one an evaluation of a derivation ends with, should that not
+	/// be the target.
+	latest: Option<(String, Value)>,
 	full: bool,
 }
 
@@ -277,6 +341,16 @@ pub(super) fn ready(value: &Value) -> Option<Value> {
 	match value {
 		Value::Thunk(thunk) => thunk.value_if_evaluated().and_then(|value| ready(&value)),
 		value => Some(value.clone()),
+	}
+}
+
+/// The string a value that needs no more evaluation is, read in place: a
+/// string with dependencies is copied whole when it is cloned.
+fn with_string<T>(value: &Value, read: impl FnOnce(&NixString) -> T) -> Option<T> {
+	match value {
+		Value::String(string) => Some(read(string)),
+		Value::Thunk(thunk) if thunk.is_evaluated() => with_string(&thunk.value(), read),
+		_ => None,
 	}
 }
 
@@ -310,26 +384,65 @@ impl ContextObserver {
 		}
 	}
 
+	/// Whether the event `id`, which produced the same text, produced the
+	/// string with `identity` and `context`.
+	fn produced(&self, id: u32, identity: Identity, context: &[Element]) -> bool {
+		match identity {
+			Identity::Address(address) => self.by_address.get(&address) == Some(&id),
+			Identity::Context => *self.events[id as usize].context == *context,
+			Identity::Interned => false,
+		}
+	}
+
+	/// Note that the event `id` produced `output`.
+	fn pin(&mut self, id: u32, output: &NixString, identity: Identity) {
+		let Identity::Address(address) = identity else {
+			return;
+		};
+		if self.by_address.contains_key(&address) {
+			return;
+		}
+		if self.pinned.len() >= MAX_EVENTS {
+			self.full = true;
+			return;
+		}
+		self.by_address.insert(address, id);
+		self.pinned.push(output.clone());
+		self.plain_lengths.insert(output.as_bytes().len());
+	}
+
+	/// Note that `copy` is the string at `address` in another place.
+	fn copied(&mut self, address: usize, copy: &NixString) {
+		if !copy.has_context()
+			&& let Some(&id) = self.by_address.get(&address)
+		{
+			self.pin(id, copy, identity(copy, &[]));
+		}
+	}
+
 	/// An operand, if its dependencies or their loss matter: if it has
-	/// dependencies, or was produced by an operation that is noted.
+	/// dependencies, or was produced by an operation that is noted, or has
+	/// the text of a string that lost some and can be that string.
 	fn input(&mut self, operand: usize, string: &NixString) -> Option<Input> {
 		let context = self.context(string);
-		if context.is_empty() && !self.plain_lengths.contains(&string.as_bytes().len()) {
+		let length = string.as_bytes().len();
+		if context.is_empty() && !self.plain_lengths.contains(&length) {
 			return None;
 		}
-		let allocation = allocation(string, &context);
+		let identity = identity(string, &context);
 		let text = text_of(string);
 		let produced = || {
 			self.by_text.get(&text).is_some_and(|places| {
 				places
 					.iter()
-					.any(|&place| self.events[place as usize].produced(allocation, &context))
+					.any(|&place| self.produced(place, identity, &context))
 			})
 		};
-		(!context.is_empty() || produced()).then_some(Input {
+		let stripped = identity != Identity::Interned && self.stripped.contains(&text);
+		(!context.is_empty() || stripped || produced()).then_some(Input {
 			operand,
 			text,
-			allocation,
+			identity,
 			context,
 		})
 	}
@@ -394,7 +507,7 @@ impl ContextObserver {
 		}
 		let text = text_of(output);
 		let context = self.context(output);
-		let allocation = allocation(output, &context);
+		let identity = identity(output, &context);
 		let id = self.events.len() as u32;
 		if let Some(places) = self.by_text.get(&text) {
 			let repeated = places.iter().copied().find(|&place| {
@@ -402,8 +515,8 @@ impl ContextObserver {
 				event.site == site && event.operation == operation && *event.context == *context
 			});
 			if let Some(place) = repeated {
-				let event = &mut self.events[place as usize];
-				event.repeated = true;
+				self.events[place as usize].repeated = true;
+				self.pin(place, output, identity);
 				return;
 			}
 			if places.len() >= MAX_PLACES {
@@ -411,20 +524,23 @@ impl ContextObserver {
 				return;
 			}
 		}
-		if allocation.is_some() {
-			self.plain_lengths.insert(output.as_bytes().len());
-		}
+		self.pin(id, output, identity);
 		let callers = self.callers();
 		self.by_text.entry(text).or_default().push(id);
-		self.events.push(Event {
+		let event = Event {
 			operation,
 			site,
 			callers,
 			inputs: inputs.into(),
 			context,
-			allocation,
+			length: output.as_bytes().len(),
 			repeated: false,
-		});
+		};
+		if identity != Identity::Interned && event.drops() {
+			self.stripped.insert(text);
+			self.plain_lengths.insert(event.length);
+		}
+		self.events.push(event);
 	}
 
 	/// The result of the innermost pending operation, if it was for `frame`.
@@ -441,16 +557,30 @@ impl ContextObserver {
 			awaited,
 			..
 		} = self.pending.pop().expect("checked above");
-		let Some(result) = stack.last().and_then(ready) else {
+		let Some(last) = stack.last() else {
+			return;
+		};
+		let awaited = match awaited {
+			Awaited::Joined(operation, inputs) => {
+				with_string(last, |output| self.note(output, operation, site, inputs));
+				return;
+			}
+			Awaited::Coerced(value) => {
+				with_string(last, |output| {
+					if let Some(address) = with_string(&value, NixString::address) {
+						self.copied(address, output);
+					} else if let Some(Value::Path(_)) = ready(&value) {
+						self.note(output, Operation::Copy, site, vec![]);
+					}
+				});
+				return;
+			}
+			awaited => awaited,
+		};
+		let Some(result) = ready(last) else {
 			return;
 		};
 		match (awaited, result) {
-			(Awaited::Joined(operation, inputs), Value::String(output)) => {
-				self.note(&output, operation, site, inputs);
-			}
-			(Awaited::Copied, Value::String(output)) => {
-				self.note(&output, Operation::Copy, site, vec![]);
-			}
 			(Awaited::Called("derivationStrict", mut arguments), Value::Attrs(result)) => {
 				let Some(Value::String(path)) = result.select("drvPath").and_then(ready) else {
 					return;
@@ -467,6 +597,7 @@ impl ContextObserver {
 				};
 				let path = path.to_str_lossy().into_owned();
 				let target = self.target.as_ref() == Some(&path);
+				self.latest = Some((path.clone(), Value::Attrs(attrs.clone())));
 				self.built.insert(
 					path,
 					Built {
@@ -503,13 +634,12 @@ impl ContextObserver {
 					// A function the builtin called produced the string itself.
 					// A builtin that adds dependencies is noted anyway, as
 					// the string it returns has them from it.
-					let allocation = allocation(&output, &context);
+					let identity = identity(&output, &context);
 					let inside = !DROPPING.contains(&name)
 						&& !introduces(name)
 						&& self.by_text.get(&text).is_some_and(|places| {
 							places.iter().any(|&place| {
-								place as usize >= since
-									&& self.events[place as usize].produced(allocation, &context)
+								place as usize >= since && self.produced(place, identity, &context)
 							})
 						});
 					if inside {
@@ -524,7 +654,19 @@ impl ContextObserver {
 								.iter()
 								.any(|element| context.binary_search(element).is_err())
 						});
-					let passed_on = inputs.iter().any(|input| input.text == text);
+					let same: FxHashSet<Identity> = inputs
+						.iter()
+						.filter(|input| input.text == text)
+						.map(|input| input.identity)
+						.collect();
+					let passed_on = !same.is_empty();
+					// A copy of the only argument with its text.
+					if copies(name)
+						&& same.len() == 1
+						&& let Some(&Identity::Address(address)) = same.iter().next()
+					{
+						self.copied(address, &output);
+					}
 					if dropped || introduced || (!inputs.is_empty() && !passed_on) {
 						self.note(&output, Operation::Builtin(name), site, inputs);
 					}
@@ -591,8 +733,8 @@ impl RuntimeObserver for ContextObserver {
 				let mut inputs = vec![];
 				// The first part of the string is on top.
 				for (operand, value) in stack.iter().rev().take(count as usize).enumerate() {
-					if let Some(Value::String(part)) = ready(value) {
-						inputs.extend(self.input(operand, &part));
+					if let Some(input) = with_string(value, |part| self.input(operand, part)) {
+						inputs.extend(input);
 					}
 				}
 				if !inputs.is_empty() {
@@ -603,22 +745,30 @@ impl RuntimeObserver for ContextObserver {
 				let site = site(ip);
 				let mut inputs = vec![];
 				for (operand, value) in stack.iter().rev().take(2).rev().enumerate() {
-					let part = match ready(value) {
-						Some(Value::Attrs(attrs)) => attrs.select("outPath").and_then(ready),
-						part => part,
+					let found = with_string(value, |part| self.input(operand, part));
+					let found = match found {
+						Some(found) => found,
+						// A derivation is added as its `outPath`.
+						None => match ready(value) {
+							Some(Value::Attrs(attrs)) => attrs
+								.select("outPath")
+								.and_then(|path| {
+									with_string(path, |part| self.input(operand, part))
+								})
+								.flatten(),
+							_ => None,
+						},
 					};
-					if let Some(Value::String(part)) = part {
-						inputs.extend(self.input(operand, &part));
-					}
+					inputs.extend(found);
 				}
 				if !inputs.is_empty() {
 					self.expect(site, Awaited::Joined(Operation::Concatenation, inputs));
 				}
 			}
 			Op::CoerceToString => {
-				if let Some(Value::Path(_)) = stack.last().and_then(ready) {
+				if let Some(value @ (Value::Path(_) | Value::Thunk(_))) = stack.last() {
 					let site = site(ip);
-					self.expect(site, Awaited::Copied);
+					self.expect(site, Awaited::Coerced(value.clone()));
 				}
 			}
 			_ => {}
@@ -647,6 +797,9 @@ struct Reporter {
 	files: Files,
 	observer: ContextObserver,
 	unknown: Vec<String>,
+	/// Whether a string with dependencies was followed by a sample of its
+	/// text.
+	sampled: std::cell::Cell<bool>,
 }
 
 /// The most operations a dependency is followed through.
@@ -766,6 +919,9 @@ impl Reporter {
 				break;
 			}
 			let event = &self.observer.events[id as usize];
+			if event.length > SAMPLED_TEXT {
+				self.sampled.set(true);
+			}
 			let location = self.locate(event.site);
 			let mut carriers = event
 				.inputs
@@ -836,66 +992,75 @@ impl Reporter {
 	/// string may be a literal, which is not recorded.
 	fn dropped(&mut self, string: &NixString, attribute: Option<&str>) -> Vec<Dropped> {
 		let kept = self.observer.context(string);
-		let start = (text_of(string), allocation(string, &kept), kept.clone());
+		let start = (text_of(string), identity(string, &kept), kept.clone());
 		let mut found: Vec<Dropped> = vec![];
 		let mut seen = FxHashSet::from_iter([(start.0, start.1)]);
-		let produced = |(text, allocation, context): &(Text, Option<bool>, Box<[Element]>)| {
-			self.observer
+		let produced = |(text, identity, context): &(Text, Identity, Box<[Element]>)| {
+			let found = self
+				.observer
 				.by_text
 				.get(text)
 				.into_iter()
 				.flatten()
 				.copied()
-				.filter(|&id| self.observer.events[id as usize].produced(*allocation, context))
-				.collect::<Vec<u32>>()
-		};
-		let elsewhere = {
-			let linked = produced(&start);
-			if !linked.is_empty() {
-				0
-			} else {
-				self.observer
-					.by_text
-					.get(&start.0)
-					.into_iter()
-					.flatten()
-					.filter(|id| !linked.contains(id))
-					.filter(|&&id| {
-						let event = &self.observer.events[id as usize];
-						matches!(event.operation, Operation::Builtin(name) if DROPPING.contains(&name))
-							&& event.inputs.iter().any(|input| {
-								input
-									.context
-									.iter()
-									.any(|element| event.context.binary_search(element).is_err())
-							})
-					})
-					.count()
+				.filter(|&id| self.observer.produced(id, *identity, context))
+				.collect::<Vec<u32>>();
+			if *identity == Identity::Context
+				&& found
+					.iter()
+					.any(|&id| self.observer.events[id as usize].length > SAMPLED_TEXT)
+			{
+				self.sampled.set(true);
 			}
+			found
 		};
-		let note = (elsewhere > 0).then(|| {
-			let subject = match attribute {
-				Some(attribute) => format!("the attribute `{attribute}`"),
-				None => "this string".into(),
-			};
-			let operations = match elsewhere {
+		// The operations that produced a string of this text without some
+		// dependencies of theirs, for one that none is known to have produced.
+		let elsewhere = |text: &Text| {
+			self.observer
+				.by_text
+				.get(text)
+				.into_iter()
+				.flatten()
+				.filter(|&&id| self.observer.events[id as usize].drops())
+				.count()
+		};
+		let subject = match attribute {
+			Some(attribute) => format!("the attribute `{attribute}`"),
+			None => "this string".into(),
+		};
+		let note = |number: usize, subject: &str, itself: &str| {
+			let operations = match number {
 				1 => "an operation".to_owned(),
 				number => format!("{number} operations"),
 			};
 			format!(
-				"{operations} that produced the same text as {subject} dropped store dependencies, but no recorded operation produced {subject} itself, so whether it lost any is not known; literals are not recorded"
+				"{operations} that produced the same text as {subject} dropped store dependencies, but no recorded operation produced {itself}, so whether it lost any is not known; literals are not recorded"
 			)
-		});
-		let mut queue = VecDeque::from([start]);
-		while let Some(node) = queue.pop_front() {
+		};
+		let mut notes: Vec<String> = vec![];
+		let mut parts = 0;
+		let mut queue = VecDeque::from([(start, true)]);
+		while let Some((node, whole)) = queue.pop_front() {
 			if seen.len() > MAX_HOPS * MAX_PLACES {
 				break;
 			}
-			for id in produced(&node) {
+			let ids = produced(&node);
+			if ids.is_empty() && node.2.is_empty() {
+				match elsewhere(&node.0) {
+					0 => {}
+					number if whole => {
+						notes.push(note(number, &subject, &format!("{subject} itself")));
+					}
+					number => parts += number,
+				}
+			}
+			for id in ids {
 				let event = &self.observer.events[id as usize];
 				for input in &event.inputs {
-					if seen.insert((input.text, input.allocation)) {
-						queue.push_back((input.text, input.allocation, input.context.clone()));
+					if seen.insert((input.text, input.identity)) {
+						let part = (input.text, input.identity, input.context.clone());
+						queue.push_back((part, false));
 					}
 					let Operation::Builtin(name) = event.operation else {
 						continue;
@@ -926,7 +1091,14 @@ impl Reporter {
 				}
 			}
 		}
-		self.unknown.extend(note);
+		if parts > 0 {
+			notes.push(note(
+				parts,
+				&format!("a part of {subject}"),
+				"that part itself",
+			));
+		}
+		self.unknown.extend(notes);
 		found
 	}
 
@@ -1038,6 +1210,7 @@ pub(super) fn report(
 		files: Files::new(source.clone(), loaded),
 		observer,
 		unknown: vec![],
+		sampled: std::cell::Cell::new(false),
 	};
 	let value = ready(value).unwrap_or(Value::Null);
 	let (kind, shown, dependencies, dropped) = match &value {
@@ -1047,7 +1220,7 @@ pub(super) fn report(
 			(
 				"string".to_owned(),
 				shorten(&string.to_str_lossy()),
-				dependencies,
+				Some(dependencies),
 				dropped,
 			)
 		}
@@ -1056,27 +1229,42 @@ pub(super) fn report(
 				Some(Value::String(path)) => Some(path.to_str_lossy().into_owned()),
 				_ => None,
 			};
-			let built = path
-				.as_ref()
-				.and_then(|path| reporter.observer.built.get(path))
-				.and_then(|built| Some((built.name.clone(), built.arguments.clone()?)));
+			let built = path.as_ref().and_then(|path| {
+				let built = reporter.observer.built.get(path)?;
+				let arguments = built.arguments.clone().or_else(|| {
+					let (latest, arguments) = reporter.observer.latest.as_ref()?;
+					(latest == path).then(|| arguments.clone())
+				})?;
+				Some((built.name.clone(), arguments))
+			});
 			match (path, built) {
 				(_, Some((name, arguments))) => {
 					let (dependencies, dropped) = reporter.derivation(&arguments);
-					("derivation".to_owned(), name, dependencies, dropped)
+					("derivation".to_owned(), name, Some(dependencies), dropped)
 				}
 				(Some(path), None) => {
 					reporter.unknown.push(
 						"this evaluation did not create the derivation, so the origins of its dependencies are not known"
 							.into(),
 					);
-					("derivation".to_owned(), path, vec![], vec![])
+					("derivation".to_owned(), path, None, vec![])
 				}
-				(None, None) => ("set".to_owned(), String::new(), vec![], vec![]),
+				(None, None) => ("set".to_owned(), String::new(), Some(vec![]), vec![]),
 			}
 		}
-		value => (value.type_of().to_owned(), String::new(), vec![], vec![]),
+		value => (
+			value.type_of().to_owned(),
+			String::new(),
+			Some(vec![]),
+			vec![],
+		),
 	};
+	if reporter.sampled.get() {
+		reporter.unknown.push(format!(
+			"strings with store dependencies longer than {SAMPLED_TEXT} bytes are recognised by their length, dependencies and {} of their bytes, so two that differ only elsewhere would be taken for one",
+			3 * SAMPLE
+		));
+	}
 	ContextReport {
 		kind,
 		value: shown,

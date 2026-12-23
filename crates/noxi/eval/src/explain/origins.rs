@@ -241,6 +241,15 @@ fn step<'t>(
 		// A binding whose path is longer than the one asked for.
 		_ if range(node) != at => Next::Written,
 		ast::Expr::Paren(paren) => inside(paren.expr(), path)?,
+		// Names, but of values that are written by using them.
+		ast::Expr::Ident(ident) if matches!(ident.text(), "null" | "true" | "false") => {
+			let mut full = vec![ident.text().to_owned()];
+			full.extend(path);
+			match lookup(node, full) {
+				Next::Unknown(_) => Next::Written,
+				bound => bound,
+			}
+		}
 		ast::Expr::Ident(ident) => {
 			let mut full = vec![ident.text().to_owned()];
 			full.extend(path);
@@ -490,7 +499,19 @@ impl Tracer<'_> {
 	}
 
 	fn trace(&self, file: Arc<File>, start: Range<u32>) -> Option<Operand> {
-		let mut operand = self.follow(file.clone(), start.clone())?;
+		self.trace_path(file, start, vec![], None)
+	}
+
+	/// The origin of the attribute at `path` of the value at `start`, shown
+	/// as the source at `shown`.
+	fn trace_path(
+		&self,
+		file: Arc<File>,
+		start: Range<u32>,
+		path: Vec<String>,
+		shown: Option<Range<u32>>,
+	) -> Option<Operand> {
+		let mut operand = self.follow(file.clone(), start.clone(), path, shown)?;
 		if operand.unknown.is_some() {
 			operand.set_at = self.set_at(&file, &start);
 			if operand.set_at.is_some() {
@@ -500,8 +521,17 @@ impl Tracer<'_> {
 		Some(operand)
 	}
 
-	fn follow(&self, mut file: Arc<File>, start: Range<u32>) -> Option<Operand> {
-		let expression = self.files.locate(Self::span(&file, &start))?.expression;
+	fn follow(
+		&self,
+		mut file: Arc<File>,
+		start: Range<u32>,
+		path: Vec<String>,
+		shown: Option<Range<u32>>,
+	) -> Option<Operand> {
+		let expression = self
+			.files
+			.locate(Self::span(&file, shown.as_ref().unwrap_or(&start)))?
+			.expression;
 		let mut operand = Operand {
 			expression,
 			through: vec![],
@@ -509,7 +539,7 @@ impl Tracer<'_> {
 			set_at: None,
 			unknown: None,
 		};
-		let mut target: Target = (start.clone(), vec![]);
+		let mut target: Target = (start.clone(), path);
 		let mut visited: Vec<(Span, Vec<String>)> = vec![];
 		for _ in 0..MAX_HOPS {
 			let loaded = |name: &str| self.files.loaded.iter().any(|file| file.name() == name);
@@ -639,10 +669,13 @@ impl Tracer<'_> {
 			if within(span, here) && operand.through.is_empty() {
 				continue;
 			}
-			if let Some(location) = self.files.locate(here)
-				&& operand.through.last() != Some(&location)
-			{
-				operand.through.push(location);
+			if let Some(mut location) = self.files.locate(here) {
+				// A set the value is an attribute of is not the value.
+				location.attribute =
+					(!target.1.is_empty()).then(|| super::failure::binding_name(&target.1));
+				if operand.through.last() != Some(&location) {
+					operand.through.push(location);
+				}
 			}
 		}
 		// A literal or call written right here has nothing to add.
@@ -707,6 +740,24 @@ pub(super) fn operands(
 	};
 	let missing = missing_name.is_some();
 	let not_callable = matches!(kind, ErrorKind::NotCallable(..));
+	let file = files.source.get_file(files.source.original_span(span));
+	// Selecting from a value that is not a set fails at the attribute's
+	// name. The value at fault is what was selected before it.
+	if matches!(kind, ErrorKind::TypeError { .. })
+		&& let Some((start, path, shown)) =
+			syntax::with_tree(&files.source, span, |tree, at| selected_before(tree, &at))
+	{
+		let tracer = Tracer {
+			files,
+			steps,
+			scope,
+			missing: None,
+		};
+		return tracer
+			.trace_path(file, start, path, Some(shown))
+			.into_iter()
+			.collect();
+	}
 	let found = syntax::with_tree(&files.source, span, |tree, at| {
 		let mut expr = syntax::expression_at(tree, &at)?;
 		// The position of a missing attribute is its name.
@@ -736,7 +787,6 @@ pub(super) fn operands(
 		scope,
 		missing: missing_name,
 	};
-	let file = files.source.get_file(files.source.original_span(span));
 	found
 		.into_iter()
 		.take(MAX_OPERANDS)
@@ -744,27 +794,134 @@ pub(super) fn operands(
 		.collect()
 }
 
-/// The name used at `span` and the expression its binding gives it, if the
-/// expression there is a name bound in the file.
-pub(super) fn binding_of(source: &crate::SourceCode, span: Span) -> Option<(String, Span)> {
-	let file = source.get_file(source.original_span(span));
-	let (name, value) = syntax::with_tree(source, span, |tree, at| {
-		let mut expr = syntax::expression_at(tree, &at)?;
-		// An interpolation is raised at `${…}`.
-		if let ast::Expr::Str(string) = expr {
-			expr = string.parts().find_map(|part| match part {
-				ast::InterpolPart::Interpolation(part) => part.expr(),
-				ast::InterpolPart::Literal(_) => None,
-			})?;
-		}
-		// An attribute name is raised at itself, not at its selection.
-		if let Some(path) = expr.any().parent()
-			&& path.kind() == rnix::SyntaxKind::NODE_ATTRPATH
-			&& let Some(select) = path.parent().and_then(|node| node.cast::<ast::Select>())
+/// For the name at `at` of an attribute selected in an expression `x.a.b`,
+/// the set expression `x`, the names selected before that one, and the
+/// source of what they select.
+fn selected_before(
+	tree: &crate::syntax::Tree<'_>,
+	at: &Range<u32>,
+) -> Option<(Range<u32>, Vec<String>, Range<u32>)> {
+	let name = syntax::expression_at(tree, at)?;
+	let attrpath = name
+		.any()
+		.parent()
+		.filter(|node| node.kind() == rnix::SyntaxKind::NODE_ATTRPATH)?;
+	let select = attrpath.parent()?.cast::<ast::Select>()?;
+	let path = select.attrpath()?;
+	let index = path.attrs().position(|attr| attr.id() == name.any().id())?;
+	let before: Vec<String> = names(path)?.into_iter().take(index).collect();
+	let set = range(select.expr()?.any());
+	let shown = match index
+		.checked_sub(1)
+		.and_then(|previous| path.attrs().nth(previous))
+	{
+		Some(attr) => set.start..range(attr.any()).end,
+		None => set.clone(),
+	};
+	Some((set, before, shown))
+}
+
+/// The set of the innermost `with` whose body holds `node`.
+fn with_namespace(node: ast::AnyNode<'_>) -> Option<ast::Expr<'_>> {
+	let mut child = node;
+	while let Some(parent) = child.parent() {
+		if let Some(with) = parent.cast::<ast::With>()
+			&& with.body().is_some_and(|body| body.id() == child.id())
 		{
-			expr = ast::Expr::Select(select);
+			return with.namespace();
 		}
-		let mut target: Target = (range(expr.any()), vec![]);
+		child = parent;
+	}
+	None
+}
+
+/// What a name stands for: the attribute at `path` of the value at `value`.
+pub(super) struct Bound {
+	pub(super) name: String,
+	pub(super) value: Span,
+	pub(super) path: Vec<String>,
+}
+
+/// The interpolated expressions of `string` that are within `at`.
+fn interpolated<'t>(string: ast::Str<'t>, at: &Range<u32>) -> Vec<ast::Expr<'t>> {
+	string
+		.parts()
+		.filter_map(|part| match part {
+			ast::InterpolPart::Interpolation(part) => part.expr(),
+			ast::InterpolPart::Literal(_) => None,
+		})
+		.filter(|expr| {
+			let part = range(expr.any());
+			at.start <= part.start && part.end <= at.end
+		})
+		.collect()
+}
+
+/// The expression whose value was needed at the position `at`.
+fn needed_at<'t>(tree: &'t crate::syntax::Tree<'t>, at: &Range<u32>) -> Option<ast::Expr<'t>> {
+	let mut expr = syntax::expression_at(tree, at)?;
+	// An interpolation is raised at `${…}`.
+	if let ast::Expr::Str(string) = expr {
+		let [part] = interpolated(string, at)[..] else {
+			return None;
+		};
+		expr = part;
+	}
+	// An attribute name is raised at itself, not at its selection.
+	if let Some(path) = expr.any().parent()
+		&& path.kind() == rnix::SyntaxKind::NODE_ATTRPATH
+		&& let Some(select) = path.parent().and_then(|node| node.cast::<ast::Select>())
+	{
+		expr = ast::Expr::Select(select);
+	}
+	Some(expr)
+}
+
+/// The expressions whose values the one at `span` can have needed: any of
+/// those interpolated in a string, or itself.
+pub(super) fn needed_parts(source: &crate::SourceCode, span: Span) -> Vec<Span> {
+	let file = source.get_file(source.original_span(span));
+	syntax::with_tree(source, span, |tree, at| {
+		let ast::Expr::Str(string) = syntax::expression_at(tree, &at)? else {
+			return None;
+		};
+		Some(
+			interpolated(string, &at)
+				.into_iter()
+				.map(|part| {
+					let part = range(part.any());
+					file.span.subspan(part.start.into(), part.end.into())
+				})
+				.collect(),
+		)
+	})
+	.unwrap_or_else(|| vec![span])
+}
+
+/// The name that the expression at `span` consists of, or the last one of
+/// the selection it is.
+pub(super) fn name_at(source: &crate::SourceCode, span: Span) -> Option<String> {
+	syntax::with_tree(source, span, |tree, at| {
+		let mut expr = needed_at(tree, &at)?;
+		loop {
+			expr = match expr {
+				ast::Expr::Paren(paren) => paren.expr()?,
+				ast::Expr::With(with) => with.body()?,
+				ast::Expr::Ident(ident) => return Some(ident.text().to_owned()),
+				ast::Expr::Select(select) => return names(select.attrpath()?)?.pop(),
+				_ => return None,
+			};
+		}
+	})
+}
+
+/// What the attribute at `path` of the expression at `span` is bound to, if
+/// that expression only names a value of the file.
+pub(super) fn binding_of(source: &crate::SourceCode, span: Span, path: &[String]) -> Option<Bound> {
+	let file = source.get_file(source.original_span(span));
+	let (name, (value, path)) = syntax::with_tree(source, span, |tree, at| {
+		let expr = needed_at(tree, &at)?;
+		let mut target: Target = (range(expr.any()), path.to_vec());
 		let mut name = None;
 		for _ in 0..MAX_HOPS {
 			let expr = syntax::expression_at(tree, &target.0)?;
@@ -774,17 +931,32 @@ pub(super) fn binding_of(source: &crate::SourceCode, span: Span) -> Option<(Stri
 					let mut full = vec![ident.text().to_owned()];
 					full.extend(target.1.clone());
 					name = full.last().cloned();
-					named = Some(full.clone());
-					lookup(ident.any(), full)
+					match lookup(ident.any(), full.clone()) {
+						// A name no scope binds comes from the innermost
+						// `with` around it.
+						Next::Unknown(_) => {
+							Next::Follow((range(with_namespace(ident.any())?.any()), full))
+						}
+						next => {
+							named = Some(full);
+							next
+						}
+					}
+				}
+				// The same value, not one that a name is bound to.
+				ast::Expr::With(with) => {
+					target.0 = range(with.body()?.any());
+					continue;
+				}
+				ast::Expr::Paren(paren) => {
+					target.0 = range(paren.expr()?.any());
+					continue;
 				}
 				ast::Expr::Select(select) => {
 					let mut full = names(select.attrpath()?)?;
 					full.extend(target.1.clone());
 					name = full.last().cloned();
 					Next::Follow((range(select.expr()?.any()), full))
-				}
-				ast::Expr::Paren(paren) => {
-					Next::Follow((range(paren.expr()?.any()), target.1.clone()))
 				}
 				ast::Expr::AttrSet(set) if !target.1.is_empty() => match entry(set, &target.1) {
 					Lookup::Found(found) => Next::Follow(found),
@@ -798,14 +970,82 @@ pub(super) fn binding_of(source: &crate::SourceCode, span: Span) -> Option<(Stri
 			// The value of a binding, or the set `inherit (set) name;` takes
 			// it from, which keeps the whole path.
 			if next.1.is_empty() || named.as_ref() == Some(&next.1) && next.1.len() == 1 {
-				return Some((name?, next.0));
+				return Some((name?, next));
 			}
 			target = next;
 		}
 		None
 	})?;
-	Some((
+	Some(Bound {
 		name,
-		file.span.subspan(value.start.into(), value.end.into()),
-	))
+		value: file.span.subspan(value.start.into(), value.end.into()),
+		path,
+	})
+}
+
+/// The whole selection whose attribute name is at `span`, where the evaluator
+/// raises that what it selects from is not a set.
+pub(super) fn selection_of(source: &crate::SourceCode, span: Span) -> Option<Span> {
+	let file = source.get_file(source.original_span(span));
+	let whole = syntax::with_tree(source, span, |tree, at| {
+		let path = syntax::expression_at(tree, &at)?.any().parent()?;
+		(path.kind() == rnix::SyntaxKind::NODE_ATTRPATH).then_some(())?;
+		Some(range(path.parent()?.cast::<ast::Select>()?.any()))
+	})?;
+	Some(file.span.subspan(whole.start.into(), whole.end.into()))
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	/// What the text `at` in `code` is bound to, and the attribute of it.
+	fn bound(code: &str, at: &str) -> Option<(String, String)> {
+		let source = crate::SourceCode::default();
+		let file = source.add_file("test.nix".into(), code.into());
+		let start = code.rfind(at).expect("the text is in the code");
+		let span = file.span.subspan(start as u64, (start + at.len()) as u64);
+		let bound = binding_of(&source, span, &[])?;
+		Some((
+			source.source_slice(bound.value).to_owned(),
+			bound.path.join("."),
+		))
+	}
+
+	#[test]
+	fn follows_a_name_to_its_binding() {
+		let to = |value: &str, path: &str| Some((value.to_owned(), path.to_owned()));
+		assert_eq!(bound("rec { a = b; c = \"x${a}\"; }", "${a}"), to("b", ""));
+		assert_eq!(
+			bound("rec { a = with s; b; s = { b = 1; }; }", "with s; b"),
+			to("1", "")
+		);
+		assert_eq!(
+			bound("let s = { t.b = 1; }; in s.t.b", "s.t.b"),
+			to("1", "")
+		);
+		// The attribute of the set it is inherited from.
+		assert_eq!(
+			bound("rec { inherit (q) z; q = { z = 1; }; y = z + 1; }", "z + 1"),
+			None
+		);
+		assert_eq!(
+			bound("rec { inherit (q) z; q = { z = 1; }; y = [ z ]; }", "z ]"),
+			None
+		);
+		assert_eq!(
+			bound("rec { inherit (q) z; q = { z = 1; }; y = (z); }", "(z)"),
+			to("q", "z")
+		);
+		// The interpolation at the position, not the first one.
+		let code = "rec { a = 1; b = 2; c = \"${a}-${b}\"; }";
+		assert_eq!(bound(code, "${b}"), to("2", ""));
+		assert_eq!(bound(code, "\"${a}-${b}\""), None);
+		// Not known from the source.
+		assert_eq!(bound("let f = x: { b = x; }; in (f 1).b", "(f 1).b"), None);
+		assert_eq!(
+			bound("with import ./s.nix; b", "with import ./s.nix; b"),
+			None
+		);
+	}
 }

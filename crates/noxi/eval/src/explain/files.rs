@@ -38,6 +38,10 @@ pub struct Location {
 	pub origin: Origin,
 	/// The expression at the position, on one line and shortened.
 	pub expression: String,
+	/// For a value followed into the expression at the position, the path of
+	/// the attribute of it that the value is.
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub attribute: Option<String>,
 	/// The source line, to show the expression in.
 	#[serde(skip)]
 	pub source_line: String,
@@ -176,6 +180,7 @@ impl Files {
 			line: position.line,
 			column: position.column,
 			expression: shorten(&text),
+			attribute: None,
 			source_line: line,
 			width: covered.max(1),
 			span: SpanKey(span),

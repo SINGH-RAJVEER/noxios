@@ -806,6 +806,12 @@ impl NixString {
 		INTERNER.with(|interner| interner.order(self.as_bytes()).is_some())
 	}
 
+	/// The address of the allocation. A string without context is shared
+	/// rather than copied, so while it is alive this identifies it.
+	pub(crate) fn address(&self) -> usize {
+		self.0.as_ptr() as usize
+	}
+
 	pub fn as_bytes(&self) -> &[u8] {
 		// SAFETY: There's no way to construct an uninitialized NixString (see the SAFETY comment in
 		// `new`)

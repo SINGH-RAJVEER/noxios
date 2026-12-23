@@ -539,14 +539,9 @@ fn follows_a_parameter_to_its_default() {
 fn shows_a_cycle_through_names(expression: &str, steps: &[&str]) {
 	let project = project(&[]);
 	let text = failure(project.path(), &["--expr", expression]);
-	let mut parts = vec!["Cycle ("];
-	parts.extend_from_slice(steps);
-	parts.extend([
-		"back to 1.",
-		"Not determined:",
-		"can pass through more of them than are shown",
-	]);
-	contains_in_order(&text, &parts);
+	contains_in_order(&text, steps);
+	contains_in_order(&text, &["Cycle (", "back to 1."]);
+	assert!(!text.contains("Not determined"), "{text}");
 	assert!(!text.contains("not in a source file"), "{text}");
 }
 
@@ -555,8 +550,10 @@ fn shows_a_cycle_through_a_name_from_with() {
 	shows_a_cycle_through_names(
 		"let env = rec { a = with extra; b; extra = { b = c; }; c = a + 1; }; in env.a",
 		&[
-			"1. `env.a` = `with extra; b`  «string»:1:21",
-			"2. `env.c` = `a + 1`  «string»:1:60",
+			"Cycle (3 steps",
+			"`env.a` = `with extra; b`  «string»:1:21",
+			"`env.extra.b` = `c`  «string»:1:50",
+			"`env.c` = `a + 1`  «string»:1:60",
 		],
 	);
 }
@@ -566,8 +563,10 @@ fn shows_a_cycle_through_an_inherited_name() {
 	shows_a_cycle_through_names(
 		"let p = rec { inherit (q) z; q = { z = p.y; }; y = \"s${z}\"; }; in p.z",
 		&[
-			"1. `z` = `q`  «string»:1:24",
-			"3. `p.y` = `\"s${z}\"`  «string»:1:52",
+			"Cycle (3 steps",
+			"`z` = `q.z`  «string»:1:24",
+			"`p.q.z` = `p.y`  «string»:1:40",
+			"`p.y` = `\"s${z}\"`  «string»:1:52",
 		],
 	);
 }
@@ -666,58 +665,106 @@ fn prints_no_terminal_escapes_from_values() {
 	}
 }
 
-/// `noxi why` on a file whose value changes, through a flag file written
-/// once the first evaluation has run, before the repeated one.
-fn repeat_differently(fail: &str, expected: &str) {
-	let project = project(&[(
-		"default.nix",
-		&format!(
-			"{{ flag, fail }}:\nlet\n\ttool = {TOOL};\n\thas = builtins.pathExists flag;\n\tr = if has then (if fail then throw \"gone the second time\" else \"second ${{tool}}\") else \"first\";\nin builtins.seq has (builtins.trace \"MARK\" r)\n"
-		),
-	)]);
+/// `noxi why` on `default.nix`, which takes the path of a flag file. The file
+/// is written once the first evaluation has printed the trace `MARK`, before
+/// the repeated one.
+fn repeat_differently(code: &str, args: &[&str]) -> String {
+	let project = project(&[("default.nix", code)]);
 	let root = project.path();
 	let flag = root.join("flag");
-	{
-		let mut child = noxi(root)
-			.args(["why", "--impure", "--file", "default.nix", "--arg", "flag"])
-			.arg(&flag)
-			.args(["--arg", "fail", fail])
-			.stdout(std::process::Stdio::piped())
-			.stderr(std::process::Stdio::piped())
-			.spawn()
-			.expect("run noxi");
-		// The flag appears once the first evaluation has looked for it.
-		let stderr = child.stderr.take().expect("piped");
-		let watcher = {
-			let flag = flag.clone();
-			std::thread::spawn(move || {
-				use std::io::BufRead;
-				for line in std::io::BufReader::new(stderr).lines() {
-					if line.is_ok_and(|line| line.contains("MARK")) {
-						std::fs::write(&flag, "").unwrap();
-					}
-				}
-			})
-		};
-		let output = child.wait_with_output().expect("wait for noxi");
-		watcher.join().unwrap();
-		let text = String::from_utf8_lossy(&output.stdout);
-		assert!(output.status.success(), "{text}");
-		contains_in_order(&text, &["Not determined:", expected]);
-	}
+	let mut child = noxi(root)
+		.args(["why", "--impure", "--file", "default.nix", "--arg", "flag"])
+		.arg(&flag)
+		.args(args)
+		.stdout(std::process::Stdio::piped())
+		.stderr(std::process::Stdio::piped())
+		.spawn()
+		.expect("run noxi");
+	// The flag appears once the first evaluation has looked for it.
+	let stderr = child.stderr.take().expect("piped");
+	let watcher = std::thread::spawn(move || {
+		use std::io::BufRead;
+		for line in std::io::BufReader::new(stderr).lines() {
+			if line.is_ok_and(|line| line.contains("MARK")) {
+				std::fs::write(&flag, "").unwrap();
+			}
+		}
+	});
+	let output = child.wait_with_output().expect("wait for noxi");
+	watcher.join().unwrap();
+	let text = String::from_utf8_lossy(&output.stdout).into_owned();
+	assert!(output.status.success(), "{text}");
+	text
+}
+
+/// A file whose value is `first`, and then `second`.
+fn changing(first: &str, second: &str) -> String {
+	format!(
+		"{{ flag }}:\nlet\n\ttool = {TOOL};\n\thas = builtins.pathExists flag;\n\tr = if has then {second} else {first};\nin builtins.seq has (builtins.trace \"MARK\" r)\n"
+	)
 }
 
 #[test]
 fn says_when_the_repeated_evaluation_gives_another_value() {
-	repeat_differently("false", "gave another value when it was repeated");
+	contains_in_order(
+		&repeat_differently(&changing("\"first\"", "\"second ${tool}\""), &[]),
+		&[
+			"The string `second ",
+			"has 1 store dependency:",
+			"Not determined:",
+			"gave another value when it was repeated",
+		],
+	);
 }
 
 #[test]
 fn says_when_the_repeated_evaluation_fails() {
-	repeat_differently(
-		"true",
-		"but failed with `gone the second time` at default.nix:5:32 when it was repeated",
+	let code = changing("\"first ${tool}\"", "throw \"gone the second time\"");
+	let text = repeat_differently(&code, &[]);
+	contains_in_order(
+		&text,
+		&[
+			"The store dependencies of the string `first ",
+			"could not be followed.",
+			"Not determined:",
+			"but failed with `gone the second time` at default.nix:5:18 when it was repeated",
+		],
 	);
+	assert!(!text.contains("has no store dependencies"), "{text}");
+	let json = repeat_differently(&code, &["--json"]);
+	assert!(json.contains("\"dependencies\": null"), "{json}");
+}
+
+#[test]
+fn says_when_the_repeated_evaluation_gives_a_value_of_another_type() {
+	contains_in_order(
+		&repeat_differently(&changing("\"first ${tool}\"", "{ a = 1; }"), &[]),
+		&[
+			"value of type set",
+			"Not determined:",
+			"gave another value when it was repeated",
+		],
+	);
+}
+
+#[test]
+fn explains_another_derivation_of_the_repeated_evaluation() {
+	let text = repeat_differently(
+		&changing(
+			"tool",
+			"derivation { name = \"other\"; system = \"x\"; builder = \"${tool}/bin/sh\"; }",
+		),
+		&[],
+	);
+	contains_in_order(
+		&text,
+		&[
+			"The derivation `other` has 1 store dependency:",
+			"from the derivation `tool`",
+			"gave another value when it was repeated",
+		],
+	);
+	assert!(!text.contains("did not create the derivation"), "{text}");
 }
 
 #[test]
@@ -733,6 +780,339 @@ fn names_the_value_too_deep_to_compute() {
 			"max-call-depth exceeded",
 			"Raised at default.nix:1:47, in `next`",
 		],
+	);
+}
+
+/// The cycle of an evaluation of `code`, up to its last step.
+fn cycle(code: &str) -> String {
+	let project = project(&[("default.nix", code)]);
+	let text = failure(project.path(), &["--file", "default.nix"]);
+	assert!(text.starts_with("error: infinite recursion"), "{text}");
+	text
+}
+
+#[test]
+fn starts_a_cycle_at_the_step_the_names_lead_back_to() {
+	let text = cycle(
+		"let\n\tcfg = rec {\n\t\tuser = with settings; owner;\n\t\tsettings = { owner = \"u-${group}\"; };\n\t\tgroup = user;\n\t};\nin cfg.user\n",
+	);
+	contains_in_order(
+		&text,
+		&[
+			"Cycle (3 steps",
+			"`cfg.group` = `user`  default.nix:5:11",
+			"`cfg.user` = `with settings; owner`  default.nix:3:10",
+			"`cfg.settings.owner` = `\"u-${group}\"`  default.nix:4:24",
+			"back to 1.",
+			"How the cycle was reached",
+			"the value of the file",
+		],
+	);
+	assert_eq!(text.matches("`cfg.settings.owner` =").count(), 1, "{text}");
+	assert!(!text.contains("Not determined"), "{text}");
+}
+
+#[test]
+fn completes_a_cycle_with_the_values_that_only_name_another() {
+	let text = cycle("rec { a = b; b = \"x${a}\"; }.b\n");
+	contains_in_order(
+		&text,
+		&[
+			"Cycle (2 steps",
+			"`b` = `\"x${a}\"`  default.nix:1:18",
+			"`a` = `b`  default.nix:1:11",
+			"back to 1.",
+		],
+	);
+	assert!(!text.contains("Not determined"), "{text}");
+}
+
+#[test]
+fn completes_a_cycle_between_recorded_values() {
+	let text = cycle(
+		"rec {\n\tname = \"app-${version}\";\n\tversion = meta.version;\n\tmeta = { version = pname; };\n\tpname = name;\n}.name\n",
+	);
+	contains_in_order(
+		&text,
+		&[
+			"Cycle (4 steps",
+			"`name` = `\"app-${version}\"`  default.nix:2:9",
+			"`version` = `meta.version`  default.nix:3:12",
+			"`meta.version` = `pname`  default.nix:4:21",
+			"`pname` = `name`  default.nix:5:10",
+			"back to 1.",
+		],
+	);
+}
+
+#[test]
+fn completes_a_cycle_at_its_last_step() {
+	contains_in_order(
+		&cycle(
+			"let\n\tpkgs = rec {\n\t\tpython = pythonFor;\n\t\tpythonFor = \"py-${toolchain.cc}\";\n\t\ttoolchain = { cc = \"gcc-${python}\"; };\n\t};\nin pkgs.pythonFor\n",
+		),
+		&[
+			"Cycle (3 steps",
+			"`pkgs.pythonFor` = `\"py-${toolchain.cc}\"`  default.nix:4:15",
+			"`pkgs.toolchain.cc` = `\"gcc-${python}\"`  default.nix:5:22",
+			"`pkgs.python` = `pythonFor`  default.nix:3:12",
+			"back to 1.",
+		],
+	);
+}
+
+#[test]
+fn hedges_a_cycle_whose_names_cannot_be_followed() {
+	// What `self` is cannot be read from the source, and `b` has no record.
+	let text = cycle(
+		"let\n\tfix = f: let x = f x; in x;\nin (fix (self: rec {\n\ta = \"x${self.b}\";\n\tb = c;\n\tc = \"y${a}\";\n})).a\n",
+	);
+	contains_in_order(
+		&text,
+		&[
+			"Cycle (",
+			"`a` = `\"x${self.b}\"`  default.nix:4:6",
+			"back to 1.",
+			"Not determined:",
+			"it can have more steps than are shown",
+		],
+	);
+	// Without such a name in between, the cycle is complete.
+	let text = cycle(
+		"let\n\tfix = f: let x = f x; in x;\nin (fix (self: {\n\ta = \"x${self.c}\";\n\tc = \"y${self.a}\";\n})).a\n",
+	);
+	contains_in_order(&text, &["Cycle (2 steps", "back to 1."]);
+	assert!(!text.contains("Not determined"), "{text}");
+}
+
+#[test]
+fn completes_a_cycle_through_the_interpolation_that_leads_on() {
+	let text = cycle("rec { ok = \"o\"; a = \"${ok}-${b}\"; b = c; c = \"z${ok}${a}\"; }.a\n");
+	contains_in_order(
+		&text,
+		&[
+			"Cycle (3 steps",
+			"`a` = `\"${ok}-${b}\"`  default.nix:1:21",
+			"`b` = `c`  default.nix:1:39",
+			"`c` = `\"z${ok}${a}\"`  default.nix:1:46",
+			"back to 1.",
+		],
+	);
+	assert!(!text.contains("Not determined"), "{text}");
+}
+
+#[test]
+fn traces_the_value_an_attribute_is_selected_from() {
+	let project = project(&[(
+		"default.nix",
+		"let\n\tcfg = { foo = null; port = 8080; };\n\tname = \"abc\";\n\tf = c: c.foo.bar;\nin {\n\tplain = name.y;\n\tnested = f cfg;\n}\n",
+	)]);
+	let root = project.path();
+	let text = failure(root, &["--file", "default.nix", "plain"]);
+	contains_in_order(
+		&text,
+		&[
+			"error: expected a set but found a string: \"abc\"",
+			"Raised at default.nix:6:10",
+			"^^^^^^",
+			"Values it used:",
+			"`name` is `\"abc\"`  default.nix:3:9",
+		],
+	);
+	assert!(!text.contains("`y`"), "{text}");
+	let text = failure(root, &["--file", "default.nix", "nested"]);
+	contains_in_order(
+		&text,
+		&[
+			"error: expected a set but found null: null",
+			"Raised at default.nix:4:9, in `f`",
+			"Values it used:",
+			"`c.foo` is the attribute `foo` of `cfg`  default.nix:7:13",
+			"from the attribute `foo` of `{ foo = null; port = 8080; }`  default.nix:2:8",
+			"from `null`  default.nix:2:16",
+		],
+	);
+	assert!(!text.contains("is not bound"), "{text}");
+	assert!(!text.contains("not determined"), "{text}");
+}
+
+#[test]
+fn names_the_attribute_of_an_argument() {
+	let project = project(&[(
+		"default.nix",
+		"let\n\tmk = { name, port }: \"${name}:${toString port.nmu}\";\nin mk { name = \"web\"; port = { num = 8080; }; }\n",
+	)]);
+	contains_in_order(
+		&failure(project.path(), &["--file", "default.nix"]),
+		&[
+			"error: attribute 'nmu' missing",
+			"`port` is the attribute `port` of `{ name = \"web\"; port = { num = 8080; }; }`  default.nix:3:7",
+			"from `{ num = 8080; }`  default.nix:3:30",
+		],
+	);
+}
+
+#[test]
+fn keeps_the_position_of_an_error_whose_chain_was_not_kept() {
+	let project = project(&[(
+		"default.nix",
+		"let\n\tbad = throw \"the real failure\";\n\tcaught = builtins.tryEval bad;\n\ttry = n: (builtins.tryEval (throw \"e${toString n}\")).success;\n\tmany = builtins.foldl' (a: n: if try n then a + 1 else a) 0 (builtins.genList (n: n) 5000);\nin builtins.seq caught (builtins.seq many bad)\n",
+	)]);
+	contains_in_order(
+		&failure(project.path(), &["--file", "default.nix"]),
+		&[
+			"error: the real failure",
+			"Raised at default.nix:2:8",
+			"Not determined:",
+			"the chain of this error was not kept",
+		],
+	);
+}
+
+#[test]
+fn does_not_take_an_equal_text_for_the_string_that_lost_dependencies() {
+	let project = project(&[(
+		"default.nix",
+		&format!(
+			"let\n\ttool = {TOOL};\n\tbare = builtins.unsafeDiscardStringContext \"${{tool}}/bin/run\";\n\tread = builtins.readFile ./path.txt;\nin {{\n\tlost = \"exec \" + bare;\n\tequal = builtins.seq bare read;\n\tfolded = builtins.foldl' (a: _: builtins.seq a read) bare [ 1 ];\n\tpath = bare;\n}}\n"
+		),
+	)]);
+	let root = project.path();
+	let path = success(root, &["--file", "default.nix", "--json", "path"]);
+	let path = read_json(root, &path, "report: report.value + \"\"");
+	let path = path.trim_matches('"');
+	std::fs::write(root.join("path.txt"), path).unwrap();
+	let text = success(root, &["--file", "default.nix", "lost"]);
+	contains_in_order(
+		&text,
+		&[
+			"Dropped on the way",
+			"dropped by `builtins.unsafeDiscardStringContext` at default.nix:3:9",
+		],
+	);
+	// Another string, read from a file, with the text of the one above. A
+	// function that a builtin calls with the one above can read it as well.
+	for attribute in ["equal", "folded"] {
+		let text = success(root, &["--file", "default.nix", attribute]);
+		assert!(!text.contains("Dropped on the way"), "{text}");
+		contains_in_order(
+			&text,
+			&[
+				"has no store dependencies.",
+				"Not determined:",
+				"an operation that produced the same text as this string dropped store dependencies, but no recorded operation produced this string itself",
+			],
+		);
+	}
+}
+
+#[test]
+fn does_not_suspect_common_short_texts() {
+	// `match` gives `-` without the dependencies of what it matched. The
+	// literal `-` is not that string.
+	let project = project(&[(
+		"default.nix",
+		&format!(
+			"let\n\ttool = {TOOL};\n\tdash = builtins.elemAt (builtins.match \".*(-)tool\" \"${{tool}}\") 0;\nin builtins.seq dash (\"/etc/some/directory/of/this/system\" + \"-\" + \"unit\")\n"
+		),
+	)]);
+	let text = success(project.path(), &["--file", "default.nix"]);
+	assert_eq!(
+		text,
+		"The string `/etc/some/directory/of/this/system-unit` has no store dependencies.\n"
+	);
+}
+
+#[test]
+fn follows_a_string_that_lost_dependencies_through_copies() {
+	let project = project(&[
+		(
+			"default.nix",
+			&format!(
+				"let\n\ttool = {TOOL};\n\tbare = builtins.unsafeDiscardStringContext \"${{tool}}/bin/run\";\n\tdata = ./data.txt;\nin {{\n\tinterpolated = \"exec ${{bare}}\";\n\tconverted = \"exec \" + toString bare;\n\tcopied = \"see ${{data}}\";\n\tpart = \"exec \" + builtins.readFile (builtins.seq bare ./path.txt);\n}}\n"
+			),
+		),
+		("data.txt", "data\n"),
+	]);
+	let root = project.path();
+	for attribute in ["interpolated", "converted"] {
+		contains_in_order(
+			&success(root, &["--file", "default.nix", attribute]),
+			&[
+				"has no store dependencies.",
+				"Dropped on the way",
+				"dropped by `builtins.unsafeDiscardStringContext` at default.nix:3:9",
+			],
+		);
+	}
+	// A path that is bound to a name is copied the same way.
+	contains_in_order(
+		&success(root, &["--file", "default.nix", "copied"]),
+		&[
+			"has 1 store dependency:",
+			"through the interpolation `data` at default.nix:8:18",
+			"copied",
+		],
+	);
+	// A part that only has the text of the one that lost them.
+	let output = noxi(root)
+		.args(["eval", "--raw", "--expr"])
+		.arg(format!(
+			"let tool = {TOOL}; in builtins.unsafeDiscardStringContext \"${{tool}}/bin/run\""
+		))
+		.output()
+		.expect("run noxi");
+	assert!(output.status.success());
+	std::fs::write(root.join("path.txt"), output.stdout).unwrap();
+	let text = success(root, &["--file", "default.nix", "part"]);
+	assert!(!text.contains("Dropped on the way"), "{text}");
+	contains_in_order(
+		&text,
+		&[
+			"Not determined:",
+			"an operation that produced the same text as a part of this string dropped store dependencies",
+		],
+	);
+}
+
+#[test]
+fn follows_long_strings_by_a_sample() {
+	let project = project(&[(
+		"default.nix",
+		&format!(
+			"let\n\ttool = {TOOL};\nin builtins.foldl' (a: b: a + b) \"${{tool}}\" (builtins.genList (n: \"line ${{toString n}}\") 2000)\n"
+		),
+	)]);
+	contains_in_order(
+		&success(project.path(), &["--file", "default.nix"]),
+		&[
+			"has 1 store dependency:",
+			"through the concatenation `a` at default.nix:3:27",
+			"from the derivation `tool`",
+			"Not determined:",
+			"longer than 4096 bytes are recognised by their length, dependencies and 3072 of their bytes",
+		],
+	);
+}
+
+#[test]
+fn points_at_the_expression_after_an_escape_sequence_in_its_line() {
+	let project = project(&[("default.nix", "let x = \"\u{1b}]0;title\u{7}\"; in x.y\n")]);
+	contains_in_order(
+		&failure(project.path(), &["--file", "default.nix"]),
+		&[
+			"Raised at default.nix:1:",
+			"let x = \"\"; in x.y\n    |                ^^^\n",
+		],
+	);
+}
+
+#[test]
+fn documents_the_exit_status_of_a_failed_import() {
+	let text = success(Path::new("."), &["--help"]);
+	assert!(
+		text.contains("the exit status is that of `noxi eval`, such as 1, or 100"),
+		"{text}"
 	);
 }
 
@@ -919,4 +1299,75 @@ fn says_when_definitions_made_by_a_function_cannot_be_located() {
 	);
 	assert!(!text.contains("none of your files take part"), "{text}");
 	assert!(!text.contains("no expression in a source file"), "{text}");
+}
+
+#[test]
+#[ignore = "needs NOXI_NIXPKGS set to a Nixpkgs source tree"]
+fn finds_definitions_in_modules_written_inline() {
+	for extra in [
+		"{ lib, ... }: {\n\timports = [ { web.port = \"eighty\"; } ];\n}\n",
+		"{ lib, ... }: {\n\timports = [ { _file = ./extra.nix; web.port = \"eighty\"; } ];\n}\n",
+		"{ lib, ... }: {\n\timports = [ ] ++ [ ({ lib, ... }: { web.port = \"eighty\"; }) ];\n}\n",
+	] {
+		let text = module_failure(extra);
+		contains_in_order(
+			&text,
+			&[
+				"Definitions in your files that the message is about:",
+				"extra.nix:2:",
+				"web.port = \"eighty\";",
+			],
+		);
+		assert!(!text.contains("could not be located"), "{text}");
+	}
+}
+
+#[test]
+#[ignore = "needs NOXI_NIXPKGS set to a Nixpkgs source tree"]
+fn finds_definitions_in_the_modules_of_an_evaluation() {
+	let nixpkgs = std::env::var("NOXI_NIXPKGS").expect("NOXI_NIXPKGS");
+	let project = project(&[
+		(
+			"default.nix",
+			"{ nixpkgs }:\nlet lib = import (nixpkgs + \"/lib\"); in\n(lib.evalModules {\n\tmodules = [ ./options.nix { web.port = \"eighty\"; } ];\n}).config.web.port\n",
+		),
+		(
+			"options.nix",
+			"{ lib, ... }: { options.web.port = lib.mkOption { type = lib.types.port; }; }\n",
+		),
+	]);
+	contains_in_order(
+		&failure(
+			project.path(),
+			&["--file", "default.nix", "--arg", "nixpkgs", &nixpkgs],
+		),
+		&[
+			"In `<unknown-file>': \"eighty\"",
+			"Definitions in your files that the message is about:",
+			"default.nix:4:30",
+		],
+	);
+}
+
+#[test]
+#[ignore = "needs NOXI_NIXPKGS set to a Nixpkgs source tree"]
+fn ignores_sets_that_define_nothing() {
+	for other in [
+		"toString { web.port = 1; }.web.port",
+		"if { web.port = 1; } ? web then \"a\" else \"b\"",
+		"with { web.port = 1; }; \"n\"",
+		"assert { web.port = 1; } != null; \"n\"",
+	] {
+		let text = module_failure(&format!(
+			"{{ lib, ... }}: {{\n\tweb.host = {other};\n\tweb.port = \"eighty\";\n}}\n"
+		));
+		contains_in_order(
+			&text,
+			&[
+				"Definitions in your files that the message is about:",
+				"extra.nix:3:2",
+			],
+		);
+		assert_eq!(text.matches("extra.nix:").count(), 1, "{text}");
+	}
 }

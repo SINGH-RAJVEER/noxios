@@ -214,15 +214,46 @@ pub(super) fn place_of(node: ast::AnyNode<'_>) -> Place {
 	place_in(node, false)
 }
 
+/// Whether `list` is the value of `imports` or `modules`, maybe as an operand
+/// of `++`, so that each of its elements is a module.
+fn holds_modules(list: ast::AnyNode<'_>) -> bool {
+	let mut child = list;
+	while let Some(parent) = child.parent() {
+		let concatenated = parent
+			.cast::<ast::BinOp>()
+			.is_some_and(|op| op.operator() == Some(rnix::ast::BinOpKind::Concat));
+		if concatenated || parent.cast::<ast::Paren>().is_some() {
+			child = parent;
+			continue;
+		}
+		return parent.cast::<ast::AttrpathValue>().is_some_and(|binding| {
+			binding
+				.value()
+				.is_some_and(|value| value.id() == child.id())
+				&& binding
+					.attrpath()
+					.and_then(|path| attrpath_text(path).pop())
+					.is_some_and(|name| name == "imports" || name == "modules")
+		});
+	}
+	false
+}
+
 /// The place of `node` as in [`place_of`], except that if `module` is set, a
-/// binding is only one whose path reaches the top of the file, as the
-/// definitions of a module do: not a set passed to a function other than a
-/// module wrapper, an element of a list, or the body of an inner function.
+/// binding is only one whose path reaches the top of a module through the
+/// parts that keep it: sets, `//`, `let` and `with` bodies, branches and
+/// module wrappers. A module is a file, or an element of a list of `imports`
+/// or `modules`. A set passed to another function, an element of another
+/// list, the body of an inner function, or a set selected from, tested or
+/// used as a `with` or `assert` is not a definition.
 fn place_in(node: ast::AnyNode<'_>, module: bool) -> Place {
 	let mut path: Vec<String> = vec![];
 	let mut current = node;
 	// `inherit` binds names rather than a value expression.
-	let inherited = if current.kind() == rnix::SyntaxKind::NODE_INHERIT {
+	let inherited = if matches!(
+		current.kind(),
+		rnix::SyntaxKind::NODE_INHERIT | rnix::SyntaxKind::NODE_INHERIT_FROM
+	) {
 		return Place::Expression;
 	} else {
 		current
@@ -240,6 +271,14 @@ fn place_in(node: ast::AnyNode<'_>, module: bool) -> Place {
 			Place::Binding(path)
 		}
 	};
+	// Where the path is cut short: no definition in a module.
+	let cut = |path: Vec<String>, otherwise: Place| {
+		if module {
+			otherwise
+		} else {
+			done(path, otherwise)
+		}
+	};
 	loop {
 		let Some(parent) = current.parent() else {
 			return done(path, Place::File);
@@ -247,7 +286,7 @@ fn place_in(node: ast::AnyNode<'_>, module: bool) -> Place {
 		let id = current.id();
 		if let Some(binding) = parent.cast::<ast::AttrpathValue>() {
 			if binding.value().is_none_or(|value| value.id() != id) {
-				return done(path, Place::Expression);
+				return cut(path, Place::Expression);
 			}
 			if let Some(names) = binding.attrpath() {
 				path.splice(0..0, attrpath_text(names));
@@ -256,22 +295,22 @@ fn place_in(node: ast::AnyNode<'_>, module: bool) -> Place {
 			// Transparent: the parent's place is this one's.
 		} else if let Some(binding) = parent.cast::<ast::LetIn>() {
 			if binding.body().is_none_or(|body| body.id() != id) {
-				return done(path, Place::Expression);
+				return cut(path, Place::Expression);
 			}
 		} else if let Some(with) = parent.cast::<ast::With>() {
 			if with.body().is_none_or(|body| body.id() != id) {
-				return done(path, Place::Expression);
+				return cut(path, Place::Expression);
 			}
 		} else if let Some(branch) = parent.cast::<ast::IfElse>() {
 			if branch
 				.condition()
 				.is_some_and(|condition| condition.id() == id)
 			{
-				return done(path, Place::Expression);
+				return cut(path, Place::Expression);
 			}
 		} else if let Some(assert) = parent.cast::<ast::Assert>() {
 			if assert.body().is_none_or(|body| body.id() != id) {
-				return done(path, Place::Expression);
+				return cut(path, Place::Expression);
 			}
 		} else if let Some(apply) = parent.cast::<ast::Apply>() {
 			let is_argument = apply.argument().is_some_and(|argument| argument.id() == id);
@@ -288,7 +327,7 @@ fn place_in(node: ast::AnyNode<'_>, module: bool) -> Place {
 					return done(path, place);
 				}
 			} else {
-				return done(path, Place::Expression);
+				return cut(path, Place::Expression);
 			}
 		} else if parent.cast::<ast::List>().is_some() {
 			// `mkMerge [ { ... } ]` keeps the path of its definitions.
@@ -298,25 +337,43 @@ fn place_in(node: ast::AnyNode<'_>, module: bool) -> Place {
 				.and_then(function_name)
 				.is_some_and(|name| name == "mkMerge");
 			if !merged {
-				if module {
-					return Place::Element;
+				// An inline module starts a path of its own.
+				if module && holds_modules(parent) {
+					return done(path, Place::Element);
 				}
-				return done(path, Place::Element);
+				return cut(path, Place::Element);
 			}
+		} else if module
+			&& parent
+				.cast::<ast::BinOp>()
+				.is_some_and(|op| op.operator() == Some(rnix::ast::BinOpKind::Update))
+		{
+			// Both sides of `//` define what the whole defines.
 		} else if parent.cast::<ast::Lambda>().is_some() {
 			// The body of a file's outermost functions belongs to the file.
 			let mut outer = Some(parent);
 			while let Some(lambda) = outer.filter(|node| node.cast::<ast::Lambda>().is_some()) {
 				outer = lambda.parent();
 			}
-			if module && outer.is_some() {
+			if module && let Some(outer) = outer {
+				// A function in a list of modules is one.
+				let mut holder = outer;
+				while holder.cast::<ast::Paren>().is_some() {
+					match holder.parent() {
+						Some(up) => holder = up,
+						None => break,
+					}
+				}
+				if holder.cast::<ast::List>().is_some() && holds_modules(holder) {
+					return done(path, Place::Element);
+				}
 				return Place::Expression;
 			}
 			if !path.is_empty() || outer.is_some() {
 				return done(path, Place::Expression);
 			}
 		} else {
-			return done(path, Place::Expression);
+			return cut(path, Place::Expression);
 		}
 		current = parent;
 	}
@@ -431,6 +488,13 @@ mod tests {
 		);
 		assert_eq!(place_of_text("[ (1 + 2) ]", "1 + 2"), Place::Element);
 		assert_eq!(place_of_text("x: { a = 1; }", "{ a = 1; }"), Place::File);
+		let tree = crate::syntax::parse("{ inherit (a) b; }").expect("valid source");
+		let from = tree
+			.expr()
+			.descendants()
+			.find(|node| node.kind() == rnix::SyntaxKind::NODE_INHERIT_FROM)
+			.expect("the set to inherit from");
+		assert_eq!(place_of(from), Place::Expression);
 	}
 
 	#[test]

@@ -908,49 +908,90 @@ impl NixAttrs {
 			return Self::empty();
 		}
 		// Each binding keeps the position it has on the right, as in CppNix.
-		// A flat set gives it by offset, without a second lookup by name.
-		let rep = other.0.as_ref();
-		let flat = match rep {
-			AttrsRep::Map {
-				attrs: bindings,
-				pos: Some(_),
-				..
-			} => Some(bindings),
-			_ => None,
-		};
-		let positions = flat.is_some() || other.any_positions();
+		let positions = other.any_positions();
 		let mut attrs = Vec::with_capacity(self.len().min(other.len()));
 		let mut spans = Vec::with_capacity(if positions { attrs.capacity() } else { 0 });
 		if self.len() < other.len() {
 			for key in self.keys() {
-				if let Some(bindings) = flat {
-					if let Some(offset) = rep.offset(key.as_bstr()) {
-						attrs.push((key.clone(), bindings[offset].1.clone()));
-						spans.push(rep.position_at(offset));
-					}
-				} else if let Some(value) = other.select(key) {
+				if let Some((value, span)) = other.select_with_position(key.as_bstr()) {
 					attrs.push((key.clone(), value.clone()));
 					if positions {
-						spans.push(other.get_attr_pos(key));
+						spans.push(span);
 					}
 				}
 			}
 		} else {
-			for (offset, (key, value)) in other.iter().enumerate() {
+			other.each_with_position(|key, value, span| {
 				if self.contains(key.as_bstr()) {
 					attrs.push((key.clone(), value.clone()));
-					if flat.is_some() {
-						spans.push(rep.position_at(offset));
-					} else if positions {
-						spans.push(other.get_attr_pos(key));
+					if positions {
+						spans.push(span);
 					}
 				}
-			}
+			});
 		}
 		if attrs.is_empty() {
 			return Self::distinct_empty();
 		}
 		Self::from_sorted_spans(attrs, positions.then_some(spans))
+	}
+
+	/// Visit the bindings in lexical order with their positions, read by
+	/// offset rather than looked up again by name.
+	fn each_with_position(&self, mut visit: impl FnMut(&NixString, &Value, Option<Span>)) {
+		match self.0.as_ref() {
+			rep @ AttrsRep::Map { attrs, .. } => {
+				for (offset, (key, value)) in attrs.iter().enumerate() {
+					visit(key, value, rep.position_at(offset));
+				}
+			}
+			AttrsRep::Layered { base, top, .. } => {
+				let (low, high) = (base.0.as_ref(), top.0.as_ref());
+				let (lows, highs) = (low.bindings(), high.bindings());
+				let (mut i, mut j) = (0, 0);
+				while i < lows.len() || j < highs.len() {
+					let order = match (lows.get(i), highs.get(j)) {
+						(Some(lower), Some(higher)) => lower.0.cmp(&higher.0),
+						(Some(_), None) => std::cmp::Ordering::Less,
+						_ => std::cmp::Ordering::Greater,
+					};
+					// A name in `top` has its position there.
+					match order {
+						std::cmp::Ordering::Less => {
+							visit(&lows[i].0, &lows[i].1, low.position_at(i));
+							i += 1;
+						}
+						std::cmp::Ordering::Greater => {
+							visit(&highs[j].0, &highs[j].1, high.position_at(j));
+							j += 1;
+						}
+						std::cmp::Ordering::Equal => {
+							visit(&highs[j].0, &highs[j].1, high.position_at(j));
+							i += 1;
+							j += 1;
+						}
+					}
+				}
+			}
+			_ => {
+				for (key, value) in self.iter() {
+					visit(key, value, None);
+				}
+			}
+		}
+	}
+
+	/// The value of `key` and its position, read by offset.
+	fn select_with_position(&self, key: &BStr) -> Option<(&Value, Option<Span>)> {
+		match self.0.as_ref() {
+			rep @ AttrsRep::Map { attrs, .. } => rep
+				.offset(key)
+				.map(|offset| (&attrs[offset].1, rep.position_at(offset))),
+			AttrsRep::Layered { base, top, .. } => top
+				.select_with_position(key)
+				.or_else(|| base.select_with_position(key)),
+			_ => self.select(key).map(|value| (value, None)),
+		}
 	}
 
 	/// Whether any binding of this set may have a position.
@@ -1041,41 +1082,21 @@ impl NixAttrs {
 	/// positions. Like CppNix's `removeAttrs`, a nonempty set filtered to
 	/// nothing is a new empty set.
 	pub(crate) fn filter_names(&self, mut keep: impl FnMut(&NixString) -> bool) -> NixAttrs {
-		let mut attrs = Vec::new();
-		let spans = match self.0.as_ref() {
-			rep @ AttrsRep::Map {
-				attrs: bindings,
-				pos: Some(_),
-				..
-			} => {
-				let mut spans = Vec::with_capacity(bindings.len());
-				attrs.reserve(bindings.len());
-				for (offset, (key, value)) in bindings.iter().enumerate() {
-					if keep(key) {
-						attrs.push((key.clone(), value.clone()));
-						spans.push(rep.position_at(offset));
-					}
+		let positions = self.any_positions();
+		let mut attrs = Vec::with_capacity(self.len());
+		let mut spans = Vec::with_capacity(if positions { self.len() } else { 0 });
+		self.each_with_position(|key, value, span| {
+			if keep(key) {
+				attrs.push((key.clone(), value.clone()));
+				if positions {
+					spans.push(span);
 				}
-				Some(spans)
 			}
-			_ => {
-				attrs.extend(
-					self.iter()
-						.filter(|(key, _)| keep(key))
-						.map(|(key, value)| (key.clone(), value.clone())),
-				);
-				self.any_positions().then(|| {
-					attrs
-						.iter()
-						.map(|(key, _)| self.get_attr_pos(key))
-						.collect()
-				})
-			}
-		};
+		});
 		if attrs.is_empty() && !self.is_empty() {
 			return Self::distinct_empty();
 		}
-		Self::from_sorted_spans(attrs, spans)
+		Self::from_sorted_spans(attrs, positions.then_some(spans))
 	}
 
 	/// A set of `bindings` in any order where the first binding of a name
