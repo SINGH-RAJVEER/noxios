@@ -50,6 +50,9 @@ pub enum FailureKind {
 	Network,
 	/// The disk the store lives on is full.
 	DiskFull,
+	/// The staged copy and the configuration both changed these files, so
+	/// one version of each has to be chosen.
+	Conflict { files: Vec<String> },
 	/// The output did not identify a specific failure.
 	Other,
 }
@@ -82,6 +85,7 @@ impl FailureKind {
 			| Self::FileInTheWay { .. }
 			| Self::Network
 			| Self::DiskFull
+			| Self::Conflict { .. }
 			| Self::Other => None,
 		}
 	}

@@ -181,10 +181,12 @@ impl SettingsApp {
 		let app = cx.entity().downgrade();
 		let remedies = self.session.remedies();
 		let error = self.session.last_error.clone().unwrap_or_default();
-		window.open_dialog(cx, move |dialog, _, _| {
+		window.open_dialog(cx, move |dialog, _, cx| {
+			let muted = cx.theme().muted_foreground;
 			let actions = remedies.iter().cloned().enumerate().map(|(index, remedy)| {
 				let app = app.clone();
-				Button::new(("recovery-action", index))
+				let detail = remedy.detail();
+				let action = Button::new(("recovery-action", index))
 					.label(remedy.label())
 					.on_click(move |_, window, cx| {
 						window.close_dialog(cx);
@@ -193,7 +195,11 @@ impl SettingsApp {
 								this.apply_recovery(remedy.clone(), window, cx)
 							});
 						}
-					})
+					});
+				v_flex()
+					.gap_1()
+					.child(action)
+					.children(detail.map(|text| div().text_sm().text_color(muted).child(text)))
 			});
 			dialog.title("Rebuild recovery").child(
 				v_flex()

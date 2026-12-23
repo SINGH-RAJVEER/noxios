@@ -13,6 +13,7 @@ use noxios_settings_engine::failure::{FailureKind, RebuildFailure, pname, replac
 use noxios_settings_engine::preflight::LockedNixpkgs;
 use serde::{Deserialize, Serialize};
 
+use crate::draft::Side;
 use crate::engine::Engine;
 use crate::options::OptionChange;
 
@@ -136,6 +137,13 @@ pub enum Remedy {
 	Backup { scope: Target },
 	/// Delete old generations and unreferenced store paths, then rebuild.
 	CollectGarbage { scope: Target },
+	/// Take one side's version of `files`, which the staged copy and the
+	/// configuration both changed, and rebuild.
+	Settle {
+		scope: Target,
+		files: Vec<String>,
+		side: Side,
+	},
 	/// Put back the files the failed batch changed.
 	Undo { scope: Target },
 	/// Find which package of the failed batch breaks it, by checking
@@ -173,12 +181,52 @@ impl Remedy {
 				format!("Move the files aside (.{BACKUP_EXTENSION}) and rebuild")
 			}
 			Self::CollectGarbage { .. } => "Collect garbage and retry".into(),
+			Self::Settle { files, side, .. } => {
+				let files = named(files);
+				match side {
+					Side::Original => format!("Keep your version of {files} and rebuild"),
+					Side::Staged => format!("Use the edited copy's version of {files} and rebuild"),
+				}
+			}
 			Self::Undo { .. } => "Undo the changes that failed".into(),
 			Self::Bisect { packages, .. } => {
 				format!("Find which of {} packages breaks it", packages.len())
 			}
 		}
 	}
+
+	/// What it does, where the label alone does not tell.
+	#[must_use]
+	pub const fn detail(&self) -> Option<&'static str> {
+		match self {
+			Self::Settle { side, .. } => Some(side.effect()),
+			_ => None,
+		}
+	}
+}
+
+/// The first of `files`, and how many more there are. The failure names all.
+fn named(files: &[String]) -> String {
+	const NAMED: usize = 3;
+	let (first, more) = files.split_at(files.len().min(NAMED));
+	let mut text = first.join(", ");
+	if !more.is_empty() {
+		text.push_str(&format!(" and {} more", more.len()));
+	}
+	text
+}
+
+/// Why a rebuild that ended with `error` failed: the `conflict` it reported,
+/// or what its `messages` tell. `None` when nothing is recognised.
+#[must_use]
+pub fn classify(messages: &[String], conflict: Vec<String>, error: &str) -> Option<RebuildFailure> {
+	if conflict.is_empty() {
+		return noxios_settings_engine::failure::classify(messages);
+	}
+	Some(RebuildFailure {
+		kind: FailureKind::Conflict { files: conflict },
+		summary: error.to_owned(),
+	})
 }
 
 /// What the user can do about `failed`, best first. Empty when the failure
@@ -219,6 +267,13 @@ pub fn remedies(engine: &Engine, failed: &FailedRebuild, context: &RemedyContext
 		out.push(Remedy::HoldBack { scope, package });
 	}
 	match kind {
+		FailureKind::Conflict { files } => {
+			out.extend(Side::BOTH.map(|side| Remedy::Settle {
+				scope,
+				files: files.clone(),
+				side,
+			}));
+		}
 		FailureKind::Collision { owners, .. } => {
 			for owner in owners {
 				if let Some(package) = managed_entry(engine, scope, pname(owner)) {
@@ -279,6 +334,7 @@ const fn bisectable(kind: &FailureKind) -> bool {
 			| FailureKind::UnknownOption { .. }
 			| FailureKind::Network
 			| FailureKind::DiskFull
+			| FailureKind::Conflict { .. }
 			| FailureKind::FileInTheWay { .. }
 	)
 }

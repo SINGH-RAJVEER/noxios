@@ -127,6 +127,9 @@ pub struct Session {
 	pub held_back: Vec<HeldBack>,
 	/// Every error nix printed during the current rebuild, oldest first.
 	errors: Vec<String>,
+	/// The files that stop the running rebuild, because the staged copy and
+	/// the configuration both changed them.
+	conflict: Vec<String>,
 	/// The nixpkgs of the last successful configuration rebuild, which a
 	/// package can be pinned to.
 	pub last_good: Option<noxios_settings_engine::preflight::LockedNixpkgs>,
@@ -191,6 +194,7 @@ impl Session {
 		self.last_failure = None;
 		self.batch = None;
 		self.errors.clear();
+		self.conflict.clear();
 		self.last_good = None;
 		self.history.clear();
 		self.network_retried = false;
@@ -223,6 +227,7 @@ impl Session {
 			last_failure: None,
 			held_back: Vec::new(),
 			errors: Vec::new(),
+			conflict: Vec::new(),
 			last_good: None,
 			bisect: None,
 			history: Vec::new(),
@@ -541,6 +546,7 @@ impl Session {
 			Remedy::Retry { scope, fallback } => self.retry(scope, fallback),
 			Remedy::Backup { scope } => self.backup_and_rebuild(scope),
 			Remedy::CollectGarbage { scope } => self.collect_garbage_and_rebuild(scope),
+			Remedy::Settle { scope, files, side } => self.settle(scope, &files, side),
 			Remedy::Undo { scope } => self.undo(scope),
 			Remedy::Bisect { scope, packages } => self.start_bisect(scope, packages),
 		}
@@ -898,6 +904,7 @@ impl Session {
 		let (cancel_tx, cancel_rx) = oneshot::channel();
 		self.log.clear();
 		self.errors.clear();
+		self.conflict.clear();
 		self.progress.start(&label);
 		// A check-only run activates nothing, so it syncs nothing.
 		let syncs = if self.next_run.check.is_some() {
@@ -1022,6 +1029,10 @@ impl Session {
 				self.leave_draft();
 				None
 			}
+			BuildEvent::Conflict(files) => {
+				self.conflict = files;
+				None
+			}
 			BuildEvent::Finished(result) => {
 				if self.checking {
 					return Some(self.finish_check(result));
@@ -1093,17 +1104,22 @@ impl Session {
 						};
 						self.last_failure = failed.map(|(scope, activation)| FailedRebuild {
 							scope,
-							failure: noxios_settings_engine::failure::classify(&self.errors)
-								.unwrap_or_else(|| {
-									noxios_settings_engine::failure::RebuildFailure {
-										kind: noxios_settings_engine::failure::FailureKind::Other,
-										summary: error.clone(),
-									}
-								}),
+							failure: failure::classify(
+								&self.errors,
+								std::mem::take(&mut self.conflict),
+								&error,
+							)
+							.unwrap_or_else(|| {
+								noxios_settings_engine::failure::RebuildFailure {
+									kind: noxios_settings_engine::failure::FailureKind::Other,
+									summary: error.clone(),
+								}
+							}),
 							batch,
 							activation,
 						});
 						self.errors.clear();
+						self.conflict.clear();
 						self.sync_pending = false;
 						let retry = self.last_failure.clone().and_then(|failed| {
 							self.remember_failure(&failed);
@@ -1132,6 +1148,7 @@ impl Session {
 				let label = self.finish_build(telemetry::Outcome::Cancelled);
 				self.sync_pending = false;
 				self.errors.clear();
+				self.conflict.clear();
 				self.persist();
 				Some(BuildEnded::Cancelled {
 					label,

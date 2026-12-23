@@ -735,7 +735,7 @@ async fn run_check(
 					break Check::Cancelled;
 				}
 				Some(BuildEvent::Finished(Err(error))) => break Check::Failed(error),
-				Some(BuildEvent::Preview(_) | BuildEvent::Saved) => {}
+				Some(BuildEvent::Preview(_) | BuildEvent::Saved | BuildEvent::Conflict(_)) => {}
 				None => break Check::Failed("the configuration check ended without a verdict".into()),
 			}
 		}
@@ -933,7 +933,7 @@ async fn run_commands(
 					}
 				}
 				event = step_rx.recv() => match event {
-					Some(event @ (BuildEvent::Line(_) | BuildEvent::Nix(_) | BuildEvent::Preview(_) | BuildEvent::Saved)) => { let _ = tx.send(event).await; }
+					Some(event @ (BuildEvent::Line(_) | BuildEvent::Nix(_) | BuildEvent::Preview(_) | BuildEvent::Saved | BuildEvent::Conflict(_))) => { let _ = tx.send(event).await; }
 					Some(BuildEvent::Finished(Ok(()))) if stop_tx.is_some() => break true,
 					Some(BuildEvent::Finished(Ok(())) | BuildEvent::Cancelled) => {
 						let _ = tx.send(BuildEvent::Cancelled).await;

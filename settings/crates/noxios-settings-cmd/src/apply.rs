@@ -201,8 +201,8 @@ async fn preview(
 	};
 	let mut config = engine.config.clone();
 	config.run.preview = true;
-	let mut errors = Vec::new();
-	let outcome = watch(config, scope, activation, &mut errors, || Ok(())).await;
+	let mut seen = Seen::default();
+	let outcome = watch(config, scope, activation, &mut seen, || Ok(())).await;
 	if !keep {
 		draft::discard(draft)?;
 	}
@@ -212,11 +212,25 @@ async fn preview(
 			ExitCode::SUCCESS
 		}
 		Outcome::Cancelled => ExitCode::from(EXIT_FAILURE),
+		Outcome::Failed(error) if !seen.conflict.is_empty() => {
+			eprintln!("There is nothing to preview yet: {error}");
+			explain_conflict("");
+			ExitCode::from(EXIT_REBUILD_FAILED)
+		}
 		Outcome::Failed(error) => {
 			eprintln!("The configuration does not build: {error}");
 			ExitCode::from(EXIT_REBUILD_FAILED)
 		}
 	})
+}
+
+/// What a rebuild said about why it failed.
+#[derive(Default)]
+struct Seen {
+	/// The errors it printed.
+	errors: Vec<String>,
+	/// The files that the staged copy and the configuration both changed.
+	conflict: Vec<String>,
 }
 
 /// Runs a rebuild, printing what it does, and calls `saved` once the copy
@@ -225,9 +239,10 @@ async fn watch(
 	config: noxios_settings_config::Config,
 	scope: Target,
 	activation: Activation,
-	errors: &mut Vec<String>,
+	seen: &mut Seen,
 	mut saved: impl FnMut() -> Result<()>,
 ) -> Result<Outcome> {
+	let errors = &mut seen.errors;
 	let (build_tx, mut build_rx) = mpsc::channel::<BuildEvent>(64);
 	let (cancel_tx, cancel_rx) = oneshot::channel();
 	let task = tokio::spawn(rebuild::run_activation_for(
@@ -274,6 +289,7 @@ async fn watch(
 						}
 					}
 					Some(BuildEvent::Saved) => result = saved(),
+					Some(BuildEvent::Conflict(files)) => seen.conflict = files,
 					Some(BuildEvent::Finished(Ok(()))) => break Outcome::Succeeded,
 					Some(BuildEvent::Finished(Err(error))) => break Outcome::Failed(error),
 					Some(BuildEvent::Cancelled) => break Outcome::Cancelled,
@@ -413,10 +429,10 @@ pub(crate) async fn run_activation(
 	let syncs = quick::syncs(scope, activation);
 	let cleanup = QuickState::load().cleanup_for(&syncs);
 	mark_in_progress(&config, scope, label, activation);
-	let mut errors = Vec::<String>::new();
+	let mut seen = Seen::default();
 	let mut kept = config.draft.clone();
 	let staged = config.clone();
-	let outcome = watch(config, scope, activation, &mut errors, || {
+	let outcome = watch(config, scope, activation, &mut seen, || {
 		if let Some(draft) = kept.take() {
 			eprintln!("Saved the configuration in {}.", draft.live.display());
 			draft::adopt_journal(&staged, &draft)?;
@@ -473,7 +489,8 @@ pub(crate) async fn run_activation(
 		}
 		Outcome::Failed(error) => {
 			finish_in_progress(Some(error.clone()));
-			if let Some(failure) = noxios_settings_engine::failure::classify(&errors)
+			if let Some(failure) =
+				noxios_settings_core::failure::classify(&seen.errors, seen.conflict.clone(), error)
 				&& let Some(mut state) = PersistedState::load()
 			{
 				state.last_failure = Some(noxios_settings_core::failure::FailedRebuild {
@@ -495,12 +512,16 @@ pub(crate) async fn run_activation(
 			} else {
 				eprintln!("Activation failed: {error}");
 			}
-			if kept.is_some() && error.contains(draft::CONFLICT) {
+			if !seen.conflict.is_empty() {
 				// Fixing files by hand cannot settle this; the copy has to
 				// take one side.
-				let program = crate::program();
+				eprintln!("Your configuration was not changed.");
+				explain_conflict(&retry);
+			} else if error.contains(draft::NOT_AS_BUILT) {
+				// The error tells when it helps to repeat this.
 				eprintln!(
-					"Your configuration was not changed. Run `{program} resume --keep-original` to take your configuration's version of these files, or `{program} resume --keep-staged` to keep the edited copy's; the other edits in the copy stay either way. Then run `{program}{retry}`. `{program} resume --discard` drops the copy."
+					"{state_note} `{}{retry}` builds and activates it as it is now.",
+					crate::program()
 				);
 			} else {
 				eprintln!(
@@ -511,6 +532,21 @@ pub(crate) async fn run_activation(
 		}
 	}
 	Ok(ExitCode::from(exit_code_for(&outcome)))
+}
+
+/// Says how to settle files that both sides changed. `retry` rebuilds.
+fn explain_conflict(retry: &str) {
+	let program = crate::program();
+	for (flag, side) in [
+		("--keep-original", draft::Side::Original),
+		("--keep-staged", draft::Side::Staged),
+	] {
+		eprintln!("  {program} resume {flag}: {}", side.effect());
+	}
+	if !retry.is_empty() {
+		eprintln!("Then run `{program}{retry}`.");
+	}
+	eprintln!("`{program} resume --discard` drops the copy.");
 }
 
 /// The subcommand that repeats `activation` from the files on disk.

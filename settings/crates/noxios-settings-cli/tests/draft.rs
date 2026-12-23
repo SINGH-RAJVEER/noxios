@@ -12,9 +12,11 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use noxios_settings_config::Target;
+use noxios_settings_core::draft::Side;
 use noxios_settings_core::failure::Remedy;
 use noxios_settings_core::progress::{StepKind, StepState};
 use noxios_settings_core::{BuildEnded, Engine, Enqueued, Op, Session};
+use noxios_settings_engine::preflight::LockedNixpkgs;
 
 const LIBRARY: &str = include_str!("../../../../crates/noxi-cli/tests/machine/lib.nix");
 
@@ -101,15 +103,7 @@ impl Machine {
 			"{}",
 			String::from_utf8_lossy(&copied.stderr)
 		);
-		// Runs noxi as root would, with an activation that is only noted down.
-		machine.program(
-			"sudo",
-			&format!(
-				"echo \"$*\" >> '{}'\nshift\nexec '{}' \"$@\"",
-				machine.path("sudo.log").display(),
-				machine.engine.join("noxi").display()
-			),
-		);
+		machine.sudo("");
 		// Moves the running system as `switch-to-configuration` does.
 		machine.program(
 			"activate",
@@ -159,6 +153,20 @@ impl Machine {
 		fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
 	}
 
+	/// Runs noxi as root would: with a home and channels of its own, after
+	/// `first`, and with an activation that is only noted down.
+	fn sudo(&self, first: &str) {
+		self.program(
+			"sudo",
+			&format!(
+				"echo \"$*\" >> '{}'\n{first}\nunset NIX_PATH\nexport HOME='{}'\nshift\nexec '{}' \"$@\"",
+				self.path("sudo.log").display(),
+				self.path("root").display(),
+				self.engine.join("noxi").display()
+			),
+		);
+	}
+
 	fn git(&self, args: &[&str]) -> String {
 		let output = self
 			.isolated("git")
@@ -191,8 +199,7 @@ impl Machine {
 			.env(
 				"NIX_PATH",
 				format!(
-					"nixpkgs={}:nixos-config={}",
-					self.path("nixpkgs").display(),
+					"nixos-config={}",
 					self.path("etc/nixos/configuration.nix").display()
 				),
 			)
@@ -349,12 +356,35 @@ fn a_file_changed_on_both_sides_is_settled_without_dropping_the_copy() {
 		.settings(&["-t", "nixos", "apply", "--yes"])
 		.code(3)
 		.says("both the edited copy and your configuration changed: configuration.nix")
-		.says("resume --keep-original")
-		.says("resume --keep-staged");
+		.says("resume --keep-original: Your files stay as they are.")
+		.says("resume --keep-staged: The copy's version replaces your files");
+	machine
+		.settings(&["-t", "nixos", "resume", "--recovery"])
+		.code(0)
+		.says("1  Keep your version of configuration.nix and rebuild")
+		.says("2  Use the edited copy's version of configuration.nix and rebuild");
+
+	// What was not seen yet is not given up.
+	let unseen = format!("{CONFIGURATION}# first note\n# unseen\n");
+	machine.write("etc/nixos/configuration.nix", &unseen);
 	machine
 		.settings(&["-t", "nixos", "resume", "--keep-staged"])
+		.code(1)
+		.says("changed again and still need a choice: configuration.nix");
+	let settled = machine
+		.settings(&["-t", "nixos", "resume", "--keep-staged"])
 		.code(0)
-		.says("Kept the edited copy's version");
+		.says(
+			"Kept the edited copy's version of the files that both sides changed: configuration.nix.",
+		);
+	let (_, kept) = settled
+		.text
+		.split_once("configuration.nix is kept in ")
+		.unwrap();
+	assert_eq!(
+		fs::read_to_string(kept.lines().next().unwrap()).unwrap(),
+		unseen
+	);
 	machine
 		.settings(&["-t", "nixos", "apply", "--yes"])
 		.code(3)
@@ -412,8 +442,9 @@ fn a_noxi_without_candidates_has_the_configuration_edited_in_place() {
 fn a_configuration_that_is_not_a_flake_is_changed_the_same_way() {
 	let machine = Machine::new();
 	let system = machine.path("etc/nixos/system.nix");
+	// A channel of the user, which root does not have.
 	machine.write(
-		"nixpkgs/nixos/default.nix",
+		"home/.nix-defexpr/channels/nixpkgs/nixos/default.nix",
 		&format!(
 			"{{ config.system.build.toplevel = import {} <nixos-config>; }}",
 			system.display()
@@ -465,6 +496,27 @@ fn an_update_that_breaks_the_system_leaves_the_lock_file() {
 	assert_eq!(machine.read("activation.log"), "switch\nswitch\n");
 }
 
+#[test]
+fn an_edit_right_before_the_activation_is_not_activated() {
+	let machine = Machine::flake();
+	machine.sudo(&format!(
+		"sed -i 's/jq-1.8/jq-1.9/' '{}'",
+		machine.path("etc/nixos/system.nix").display()
+	));
+	let run = machine
+		.settings(&["-t", "nixos", "apply", "--yes"])
+		.code(3)
+		.says("nothing was activated, because the saved configuration is not what was built")
+		.says("what differs: ")
+		.says("jq")
+		.says("Your configuration is saved.")
+		.says("builds and activates it as it is now");
+	assert!(!run.text.contains("Fix the error"), "{}", run.text);
+	assert_eq!(machine.read("activation.log"), "");
+	machine.settings(&["-t", "nixos", "apply", "--yes"]).code(0);
+	assert_eq!(machine.read("activation.log"), "switch\n");
+}
+
 /// Runs a test again in a process of its own, with the machine's
 /// environment.
 fn inside(machine: &Machine, name: &str) {
@@ -497,6 +549,52 @@ async fn finish(
 			return ended;
 		}
 	}
+}
+
+#[test]
+fn a_file_that_is_new_does_not_change_what_was_built() {
+	if std::env::var_os("NOXIOS_SETTINGS_DRAFT_TEST").is_none() {
+		let machine = Machine::flake();
+		// The system has the path of its own source in it.
+		machine.write(
+			"etc/nixos/flake.nix",
+			"{ outputs = { self }: { nixosConfigurations.host.config.system.build.toplevel = let lib = import ./lib.nix; in lib.system { packages = [ (lib.package \"self-1.0\" { src = \"${self}\"; }) ]; }; }; }\n",
+		);
+		machine.git(&["commit", "--quiet", "--all", "--message", "self"]);
+		inside(
+			&machine,
+			"a_file_that_is_new_does_not_change_what_was_built",
+		);
+		assert_eq!(machine.read("activation.log"), "switch\n");
+		let status = machine.git(&["status", "--porcelain"]);
+		assert!(status.contains(" A ") && !status.contains("??"), "{status}");
+		return;
+	}
+	tokio::runtime::Builder::new_current_thread()
+		.enable_all()
+		.build()
+		.unwrap()
+		.block_on(async {
+			let (mut session, mut events) = Session::new(Engine::load().unwrap());
+			// Pins are written to a file of their own.
+			let set = Op::Pin {
+				package: "jq".into(),
+				scope: Target::NixosSystem,
+				locked: LockedNixpkgs {
+					owner: "NixOS".into(),
+					repo: "nixpkgs".into(),
+					rev: "0".repeat(40),
+					nar_hash: "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".into(),
+				},
+			};
+			assert!(matches!(session.enqueue(set), Enqueued::Started(_)));
+			let ended = finish(&mut session, &mut events).await;
+			assert!(
+				matches!(ended, BuildEnded::Succeeded { .. }),
+				"{ended:?}: {:#?}",
+				session.log
+			);
+		});
 }
 
 /// What the TUI and the GUI drive.
@@ -559,6 +657,33 @@ fn a_session_keeps_failed_edits_in_the_copy_until_they_are_undone() {
 			};
 			assert!(error.contains("configuration.nix"), "{error}");
 			assert_eq!(read(), edited);
+
+			// Either version can be taken, also after a restart.
+			let (mut session, mut events) = Session::new(Engine::load().unwrap());
+			session.restore();
+			let settle = |side| Remedy::Settle {
+				scope: Target::NixosSystem,
+				files: vec!["configuration.nix".into()],
+				side,
+			};
+			let remedies = session.remedies();
+			assert_eq!(remedies[..2], Side::BOTH.map(settle));
+			session.apply_remedy(settle(Side::Original)).unwrap();
+			assert!(session.engine.is_tracked("jq", Target::NixosSystem));
+			let ended = finish(&mut session, &mut events).await;
+			assert!(matches!(ended, BuildEnded::Succeeded { .. }), "{ended:?}");
+			assert_eq!(read(), edited);
+			assert!(session.log.iter().any(|line| line.contains(" is kept in ")));
+
+			assert!(matches!(
+				session.enqueue(remove("jq")),
+				Enqueued::Started(_)
+			));
+			let edited = format!("# edited again\n{CONFIGURATION}");
+			fs::write(&live, &edited).unwrap();
+			let ended = finish(&mut session, &mut events).await;
+			assert!(matches!(ended, BuildEnded::Failed { .. }), "{ended:?}");
+			assert_eq!(read(), edited);
 			session
 				.apply_remedy(Remedy::Undo {
 					scope: Target::NixosSystem,
@@ -576,7 +701,7 @@ fn a_session_keeps_failed_edits_in_the_copy_until_they_are_undone() {
 				"{ended:?}: {:#?}",
 				session.log
 			);
-			assert!(read().starts_with("# edited\n") && !read().contains("jq"));
+			assert!(read().starts_with("# edited again\n") && !read().contains("jq"));
 			assert!(session.engine.config.draft.is_none());
 			let review = session.progress.step(StepKind::Review).unwrap();
 			assert_eq!(review.state, StepState::Succeeded);

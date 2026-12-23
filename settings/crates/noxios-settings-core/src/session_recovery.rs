@@ -11,6 +11,7 @@ use noxios_settings_engine::preflight::read_locked_nixpkgs;
 use noxios_settings_engine::search::SearchHit;
 
 use super::{BuildEnded, Enqueued, Session};
+use crate::draft::{self, Side};
 use crate::failure::{BACKUP_EXTENSION, Bisect, FailedRebuild, FailureRecord, RemedyContext};
 use crate::op::Op;
 use crate::progress::Outcome;
@@ -242,6 +243,30 @@ impl Session {
 			scope,
 			format!("rebuild {} with {package} first", scope.label()),
 		)
+	}
+
+	/// Takes `side`'s version of `files`, which stopped the rebuild of the
+	/// staged copy, and rebuilds.
+	pub(super) fn settle(
+		&mut self,
+		scope: Target,
+		files: &[String],
+		side: Side,
+	) -> Result<Enqueued, String> {
+		self.ready_to_rebuild()?;
+		let Some(draft) = self.engine.config.draft.clone() else {
+			return Err("There is no edited copy to settle.".into());
+		};
+		let settled = draft::settle(&draft, side, files).map_err(|error| format!("{error:#}"))?;
+		// The copy may have the configuration's version now.
+		self.engine
+			.reload()
+			.map_err(|error| format!("Could not read the edited copy: {error:#}"))?;
+		// Files that changed again are reported by the rebuild.
+		let started = self.rebuild_now(scope, format!("rebuild {}", scope.label()));
+		// Starting clears the log, so the notes follow it.
+		self.log.extend(settled.kept);
+		started
 	}
 
 	/// Puts back every file the failed batch changed and forgets its journal

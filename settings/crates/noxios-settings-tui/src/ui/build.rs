@@ -21,7 +21,12 @@ pub(super) fn draw_build_body(f: &mut Frame, area: Rect, app: &App) {
 		.iter()
 		.take(9)
 		.enumerate()
-		.map(|(index, remedy)| Line::from(format!("{}  {}", index + 1, remedy.label())))
+		.flat_map(|(index, remedy)| {
+			let detail = remedy
+				.detail()
+				.map(|detail| Line::from(Span::styled(format!("   {detail}"), t.version_style())));
+			std::iter::once(Line::from(format!("{}  {}", index + 1, remedy.label()))).chain(detail)
+		})
 		.collect();
 	let available = usize::from(inner.height);
 	let log_height = available.saturating_sub(actions.len());

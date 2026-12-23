@@ -30,7 +30,13 @@ pub const KEPT_NOTE: &str = "Your configuration was not changed. The edited copy
 
 /// Begins the error of a rebuild that stopped because the copy and the
 /// configuration both changed the files it names; [`settle`] resolves it.
-pub const CONFLICT: &str = "both the edited copy and your configuration changed";
+const CONFLICT: &str = "both the edited copy and your configuration changed";
+
+/// Begins the error of an activation that found another configuration than
+/// the one that was built and saved. Repeating it helps only when something
+/// edited the configuration meanwhile.
+pub const NOT_AS_BUILT: &str =
+	"nothing was activated, because the saved configuration is not what was built";
 
 /// Where edits go.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -63,12 +69,20 @@ impl std::error::Error for Unsupported {}
 
 /// Runs a `noxi system candidate` command that takes no time.
 fn candidate(args: &[&str]) -> Result<Value> {
+	let report = candidate_report(args)?;
+	if report["outcome"]["status"] == "success" {
+		return Ok(report);
+	}
+	bail!("{}", failure(&report["outcome"]))
+}
+
+/// The report of a `noxi system candidate` command, also if it failed.
+fn candidate_report(args: &[&str]) -> Result<Value> {
 	let program = engine_program("noxi");
-	let output = match Command::new(&program)
-		.args(candidate_args(args))
-		.arg("--json")
-		.output()
-	{
+	let mut args = candidate_args(args);
+	// Ahead of the names of files, which can begin with a dash.
+	args.insert(3, "--json".into());
+	let output = match Command::new(&program).args(&args).output() {
 		Ok(output) => output,
 		Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
 			return Err(Unsupported(format!("{program} is not installed")).into());
@@ -82,35 +96,56 @@ fn candidate(args: &[&str]) -> Result<Value> {
 		))
 		.into());
 	}
-	let report: Value = serde_json::from_slice(&output.stdout).with_context(|| {
+	serde_json::from_slice(&output.stdout).with_context(|| {
 		format!(
-			"`noxi system candidate {}`: {}",
+			"`noxi {}`: {}",
 			args.join(" "),
 			String::from_utf8_lossy(&output.stderr).trim()
 		)
-	})?;
-	if output.status.success() {
-		return Ok(report);
-	}
-	bail!("{}", failure(&report["outcome"]))
+	})
 }
 
-/// A failed outcome in words, with the files and the advice it has.
+fn strings(value: &Value) -> Vec<String> {
+	value
+		.as_array()
+		.into_iter()
+		.flatten()
+		.filter_map(Value::as_str)
+		.map(str::to_string)
+		.collect()
+}
+
+/// A failed outcome in words, with the files it names and where versions of
+/// them were put aside.
 fn failure(outcome: &Value) -> String {
 	let mut text = outcome["message"]
 		.as_str()
 		.unwrap_or("the operation did not complete")
 		.to_string();
-	let files: Vec<&str> = outcome["files"]
-		.as_array()
-		.into_iter()
-		.flatten()
-		.filter_map(Value::as_str)
-		.collect();
+	let files = strings(&outcome["files"]);
 	if !files.is_empty() {
 		text.push_str(&format!(": {}", files.join(", ")));
 	}
+	for kept in kept(outcome) {
+		text.push_str(&format!("; {kept}"));
+	}
 	text
+}
+
+/// Which versions of files an outcome put aside, and where they are.
+fn kept(outcome: &Value) -> Vec<String> {
+	outcome["kept"]
+		.as_array()
+		.into_iter()
+		.flatten()
+		.filter_map(|kept| {
+			Some(format!(
+				"{} is kept in {}",
+				kept["path"].as_str()?,
+				kept["file"].as_str()?
+			))
+		})
+		.collect()
 }
 
 /// Whether the configuration is a flake. Otherwise it is one that
@@ -204,16 +239,72 @@ pub fn discard(draft: &Draft) -> Result<()> {
 	candidate(&["discard", &draft.id]).map(drop)
 }
 
-/// Settles the files that both the copy and the configuration changed since
-/// it was made: with the configuration's version when `keep_original`,
-/// otherwise with the copy's. The other edits in the copy stay.
-pub fn settle(draft: &Draft, keep_original: bool) -> Result<()> {
-	let side = if keep_original {
-		"--keep-original"
-	} else {
-		"--keep-staged"
+/// Which version of a file stays when both the copy and the configuration
+/// changed it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Side {
+	/// The configuration's.
+	Original,
+	/// The edited copy's.
+	Staged,
+}
+
+impl Side {
+	pub const BOTH: [Self; 2] = [Self::Original, Self::Staged];
+
+	/// What choosing it does to the files of a conflict.
+	#[must_use]
+	pub const fn effect(self) -> &'static str {
+		match self {
+			Self::Original => {
+				"Your files stay as they are. The copy's version of them is put aside; its other edits stay."
+			}
+			Self::Staged => {
+				"The copy's version replaces your files once it builds. Your version is put aside."
+			}
+		}
+	}
+}
+
+/// What [`settle`] did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Settled {
+	/// Files that still need a choice: they were not among those named, or
+	/// were edited again since they were reported.
+	pub open: Vec<String>,
+	/// Where the versions that were given up are, a line for each.
+	pub kept: Vec<String>,
+}
+
+/// Settles `files`, which both the copy and the configuration changed since
+/// it was made, with the version of `side`; all that were reported if
+/// `files` is empty. The other edits in the copy stay.
+pub fn settle(draft: &Draft, side: Side, files: &[String]) -> Result<Settled> {
+	let side = match side {
+		Side::Original => "--keep-original",
+		Side::Staged => "--keep-staged",
 	};
-	candidate(&["refresh", &draft.id, side]).map(drop)
+	let mut args = vec!["refresh", &draft.id, side, "--"];
+	args.extend(files.iter().map(String::as_str));
+	let report = candidate_report(&args)?;
+	let outcome = &report["outcome"];
+	let open = conflict(outcome);
+	if outcome["status"] != "success" && open.is_empty() {
+		bail!("{}", failure(outcome));
+	}
+	Ok(Settled {
+		open,
+		kept: kept(outcome),
+	})
+}
+
+/// The files that a refresh could not carry over.
+fn conflict(outcome: &Value) -> Vec<String> {
+	if outcome["code"] == "R0003" {
+		strings(&outcome["files"])
+	} else {
+		Vec::new()
+	}
 }
 
 /// Whether the copy still exists.
@@ -284,6 +375,9 @@ struct Runner<'a> {
 	tx: &'a mpsc::Sender<BuildEvent>,
 	cancel: &'a mut oneshot::Receiver<()>,
 	log: NoxiLog,
+	/// How the running command said that the configuration is not the one
+	/// that was built. An activation prints its report as text.
+	mismatch: Option<String>,
 }
 
 impl Runner<'_> {
@@ -317,6 +411,7 @@ impl Runner<'_> {
 					.await;
 			}
 		});
+		self.mismatch = None;
 		let mut report = Value::Null;
 		let ended = loop {
 			tokio::select! {
@@ -327,6 +422,9 @@ impl Runner<'_> {
 				}
 				event = step_rx.recv() => match event {
 					Some(BuildEvent::Line(line)) => {
+						if let Some(message) = read_mismatch(&line) {
+							self.mismatch = Some(message);
+						}
 						if let Some(events) = self.log.read(&line) {
 							for event in events {
 								let _ = self.tx.send(event).await;
@@ -394,6 +492,15 @@ fn read_report(line: &str) -> Option<Value> {
 	(value.get("outcome").is_some()).then_some(value)
 }
 
+/// The message of an event that says that the configuration evaluates to
+/// something else than what was built.
+fn read_mismatch(line: &str) -> Option<String> {
+	line.contains("\"E0002\"").then_some(())?;
+	let event: Value = serde_json::from_str(line).ok()?;
+	(event["kind"] == "diagnostic" && event["code"] == "E0002").then_some(())?;
+	event["title"].as_str().map(str::to_string)
+}
+
 /// One thing to build and then activate.
 struct Step {
 	/// The flake output to build; `None` for the system.
@@ -416,13 +523,11 @@ fn step(command: RebuildCommand, draft: &Draft, activation: Activation) -> Resul
 			.filter(|target| target.kind == ConfigKind::Home)
 			.map(|target| target.toplevel_attr())
 	};
+	// It stays a `path:` flake, so that files are seen that Git does not
+	// know yet, as they were in the copy.
 	let mut activate = command;
-	let staged = format!("path:{}#", draft.staged.display());
 	for arg in &mut activate.args {
-		*arg = match (arg.strip_prefix(&staged), &attribute) {
-			(Some(output), Some(_)) => format!("{}#{output}", draft.live.display()),
-			_ => draft.live_text(arg),
-		};
+		*arg = draft.live_text(arg);
 	}
 	Ok(Step {
 		attribute,
@@ -434,6 +539,8 @@ fn step(command: RebuildCommand, draft: &Draft, activation: Activation) -> Resul
 struct Built {
 	closure: String,
 	derivation: String,
+	/// What `<nixpkgs>` and the like stood for, when it is not a flake.
+	lookup_path: Vec<String>,
 }
 
 /// Adds what was built to the command that activates it.
@@ -460,6 +567,10 @@ fn with_closure(mut step: Step, activation: Activation, built: &Built) -> Rebuil
 				built.derivation.clone(),
 				"--events".into(),
 			]);
+			// Another user, such as root, can have other channels.
+			for entry in &built.lookup_path {
+				step.activate.args.extend(["-I".into(), entry.clone()]);
+			}
 		}
 		(Some(_), Activation::Packages) => {
 			if let Some(installable) = step.activate.args.last_mut() {
@@ -489,6 +600,7 @@ pub(crate) async fn run(
 		tx,
 		cancel,
 		log: NoxiLog::default(),
+		mismatch: None,
 	};
 	let verdict = match perform(config, draft, scope, activation, escalation, &mut runner).await {
 		Ok(true) => BuildEvent::Finished(Ok(())),
@@ -512,7 +624,9 @@ async fn perform(
 		Ended::Done(_) => {}
 		Ended::Cancelled => return Ok(false),
 		Ended::Failed(report, error) if report.is_null() => bail!(error),
-		Ended::Failed(report, _) if report["outcome"]["code"] == "R0003" => {
+		Ended::Failed(report, _) if !conflict(&report["outcome"]).is_empty() => {
+			let files = conflict(&report["outcome"]);
+			let _ = runner.tx.send(BuildEvent::Conflict(files)).await;
 			let mut outcome = report["outcome"].clone();
 			outcome["message"] = CONFLICT.into();
 			bail!(failure(&outcome))
@@ -611,6 +725,7 @@ async fn perform(
 		let built = Built {
 			closure: field("closure")?,
 			derivation: field("derivation")?,
+			lookup_path: strings(&candidate["lookup_path"]),
 		};
 		let root = candidate["root"].as_str().map(PathBuf::from);
 		added = candidate["changes"]
@@ -646,9 +761,6 @@ async fn perform(
 		Ended::Failed(report, error) if report.is_null() => bail!(error),
 		Ended::Failed(report, _) => bail!(failure(&report["outcome"])),
 	}
-	for path in &added {
-		crate::engine::git_track(path, &mut crate::SilentReporter);
-	}
 	let _ = runner.tx.send(BuildEvent::Saved).await;
 	for event in runner.log.end_builds() {
 		let _ = runner.tx.send(event).await;
@@ -661,12 +773,26 @@ async fn perform(
 		match runner.run(command, true).await {
 			Ended::Done(_) => {}
 			Ended::Cancelled => result = Ok(false),
-			Ended::Failed(report, error) if report.is_null() => result = Err(error),
-			Ended::Failed(report, _) => result = Err(failure(&report["outcome"])),
+			Ended::Failed(report, error) => {
+				result = Err(if let Some(message) = runner.mismatch.take() {
+					format!(
+						"{NOT_AS_BUILT}: {message}. If it was edited meanwhile, rebuild to build it as it is now; if not, it reads something that differs between users or places, and repeating the rebuild does not help"
+					)
+				} else if report.is_null() {
+					error
+				} else {
+					failure(&report["outcome"])
+				});
+			}
 		}
 		if !matches!(result, Ok(true)) {
 			break;
 		}
+	}
+	// Only now, since the index of the repository is part of a `path:` flake
+	// and so of what was built.
+	for path in &added {
+		crate::engine::git_track(path, &mut crate::SilentReporter);
 	}
 	if let Err(error) = candidate(&["discard", &draft.id]) {
 		runner

@@ -10,7 +10,9 @@ use std::process::ExitCode;
 use anyhow::Result;
 use clap::Args;
 use noxios_settings_config::Target;
+use noxios_settings_core::draft::Side;
 use noxios_settings_core::{Op, PersistedState};
+use noxios_settings_engine::failure::FailureKind;
 
 use crate::apply::{ApplyOpts, Plan, execute, run_activation};
 use crate::cli::GlobalArgs;
@@ -102,8 +104,11 @@ pub async fn run(args: &ResumeArgs, global: &GlobalArgs) -> Result<ExitCode> {
 		eprintln!("Discarded the saved work.");
 		return Ok(ExitCode::SUCCESS);
 	}
-	if args.keep_original || args.keep_staged {
-		return settle(&saved, args.keep_original, global);
+	if args.keep_original {
+		return settle(&saved, Side::Original, global);
+	}
+	if args.keep_staged {
+		return settle(&saved, Side::Staged, global);
 	}
 	let selected = global.engine()?;
 	saved.ensure_context(&selected.config)?;
@@ -196,7 +201,7 @@ pub async fn run(args: &ResumeArgs, global: &GlobalArgs) -> Result<ExitCode> {
 
 /// Settles the files that stopped a rebuild of the edited copy, so that the
 /// rebuild can run again.
-fn settle(saved: &PersistedState, keep_original: bool, global: &GlobalArgs) -> Result<ExitCode> {
+fn settle(saved: &PersistedState, side: Side, global: &GlobalArgs) -> Result<ExitCode> {
 	let Some(draft) = saved
 		.draft
 		.as_ref()
@@ -206,16 +211,47 @@ fn settle(saved: &PersistedState, keep_original: bool, global: &GlobalArgs) -> R
 	};
 	let selected = global.engine()?;
 	saved.ensure_context(&selected.config)?;
-	noxios_settings_core::draft::settle(draft, keep_original)?;
+	// Those the last rebuild named, or all when it was not saved.
+	let files = match saved
+		.last_failure
+		.as_ref()
+		.map(|failed| &failed.failure.kind)
+	{
+		Some(FailureKind::Conflict { files }) => files.as_slice(),
+		_ => &[],
+	};
+	let settled = noxios_settings_core::draft::settle(draft, side, files)?;
+	for line in &settled.kept {
+		eprintln!("{line}");
+	}
 	let mut state = PersistedState::load().unwrap_or_default();
+	if !settled.open.is_empty() {
+		// Choosing again is about the files that are named now.
+		if let Some(failed) = &mut state.last_failure {
+			failed.failure.kind = FailureKind::Conflict {
+				files: settled.open.clone(),
+			};
+			state.save()?;
+		}
+		anyhow::bail!(
+			"these files changed again and still need a choice: {}; look at them, then run the command again",
+			settled.open.join(", ")
+		);
+	}
 	state.last_error = None;
+	state.last_failure = None;
 	state.save()?;
 	eprintln!(
-		"{} The other edits in the copy stay; run the rebuild again to save them.",
-		if keep_original {
-			"Took your configuration's version of the files that both sides changed."
+		"{}{} The other edits in the copy stay; run the rebuild again to save them.",
+		match side {
+			Side::Original =>
+				"Took your configuration's version of the files that both sides changed",
+			Side::Staged => "Kept the edited copy's version of the files that both sides changed",
+		},
+		if files.is_empty() {
+			".".to_owned()
 		} else {
-			"Kept the edited copy's version of the files that both sides changed."
+			format!(": {}.", files.join(", "))
 		}
 	);
 	Ok(ExitCode::SUCCESS)
@@ -266,6 +302,9 @@ async fn recover(
 		}
 		for (index, remedy) in remedies.iter().enumerate() {
 			eprintln!("{}  {}", index + 1, remedy.label());
+			if let Some(detail) = remedy.detail() {
+				eprintln!("   {detail}");
+			}
 		}
 		return Ok(ExitCode::SUCCESS);
 	}
