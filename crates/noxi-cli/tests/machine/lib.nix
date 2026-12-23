@@ -22,7 +22,8 @@ in rec {
 		$b mkdir -p $out
 		echo "$text" > "$out/$unitName"
 	'' { inherit text; unitName = name; };
-	system = { units ? { }, packages ? [ ], extra ? { } }: let
+	# `files` are texts by their path below the toplevel.
+	system = { units ? { }, packages ? [ ], files ? { }, extra ? { } }: let
 		path = run "system-path" ''
 			$b mkdir -p $out/bin
 			for p in $pkgs; do $b ln -s $p $out/bin/; done
@@ -37,5 +38,9 @@ in rec {
 		$b ln -s $systemUnits $out/etc/systemd/system
 		echo "#!/bin/sh" > $out/bin/switch-to-configuration
 		$b chmod +x $out/bin/switch-to-configuration
+		${builtins.concatStringsSep "\n" (map (name: ''
+			$b mkdir -p $out/${builtins.dirOf name}
+			echo '${files.${name}}' > $out/${name}
+		'') (builtins.attrNames files))}
 	'' ({ inherit path systemUnits; } // extra);
 }

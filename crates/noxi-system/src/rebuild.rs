@@ -30,19 +30,24 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use crate::activation;
+use crate::boot_space::{self, Assessment};
 use crate::changes::Changes;
+use crate::data::{self, Backup, BeforeSwitch, Policy};
 use crate::engine::{self, RealiseOptions, Realised};
 use crate::flake;
 use crate::origin::Trace;
 use crate::preview::{self, Preview, PreviewOptions};
 use crate::progress::{Console, FailedActivity, Format};
+use crate::recovery::{self, Planned, Services, Watch};
+use crate::rollback::{self, Aftermath, Asked};
 use crate::snapshot::{
 	self, Action, CURRENT_SYSTEM, DEFAULT_PROFILE, Observed, Outcome, Pending, Phase, Request,
 	SnapshotStore, SourceKind, Status,
 };
-use crate::units::ActiveUnits;
+use crate::source;
+use crate::units::{ActiveUnits, Tree};
 
-pub const USAGE: &str = "usage: noxi system {build|test|boot|switch|dry-activate} [--flake PATH[#HOST] | --file PATH [--attr ATTR] [-I PATH] [--nixos-config PATH]] [--update [INPUT...]] [--profile-name NAME | --profile PATH] [--install-bootloader] [--no-snapshot] [--json] [--events] [--print-build-logs] [--out-link PATH] [--store-path PATH] [--expect-derivation DRV]\n       noxi system preview [--flake PATH[#HOST] | --file PATH [--attr ATTR] [-I PATH] [--nixos-config PATH]] [--no-build] [--baseline-lock PATH] [--trace-inputs] [--json] [--events] [--print-build-logs] [--store-path PATH] [--expect-derivation DRV]\n       noxi system candidate new|build|publish|refresh|show|list|discard ...\n       noxi system rollback [--to GENERATION] [--profile-name NAME | --profile PATH] [--no-snapshot] [--json] [--events]\n       noxi system deploy --target-host [USER@]HOST ...";
+pub const USAGE: &str = "usage: noxi system {build|test|boot|switch|dry-activate} [--flake PATH[#HOST] | --file PATH [--attr ATTR] [-I PATH] [--nixos-config PATH]] [--update [INPUT...]] [--profile-name NAME | --profile PATH] [--install-bootloader] [--ignore-boot-space] [--no-data-backup] [--no-snapshot] [--json] [--events] [--print-build-logs] [--out-link PATH] [--store-path PATH] [--expect-derivation DRV]\n       noxi system preview [--flake PATH[#HOST] | --file PATH [--attr ATTR] [-I PATH] [--nixos-config PATH]] [--no-build] [--baseline-lock PATH] [--trace-inputs] [--json] [--events] [--print-build-logs] [--store-path PATH] [--expect-derivation DRV]\n       noxi system candidate new|build|publish|refresh|show|list|discard ...\n       noxi system boot-space ...\n       noxi system fallback list|add|remove ...\n       noxi system recover [--retry | --previous] ...\n       noxi system source show|restore ...\n       noxi system data check|backup|list|restore|undo|delete ...\n       noxi system rollback [--to GENERATION] [--restore-source] [--keep-data | --restore-data] [--profile-name NAME | --profile PATH] [--no-snapshot] [--json] [--events]\n       noxi system deploy --target-host [USER@]HOST ...";
 
 /// Environment variable naming an explicit system profile path.
 pub const PROFILE_ENV: &str = "NOXI_SYSTEM_PROFILE";
@@ -181,6 +186,11 @@ pub trait Builder {
 		link_generation(profile, closure)
 	}
 
+	/// Where the files of the store are.
+	fn tree(&self) -> Tree {
+		Tree::default()
+	}
+
 	/// Compare the running system with a built one. `None` when this
 	/// builder has no store to read them from.
 	fn changes(
@@ -217,6 +227,10 @@ pub struct RebuildOptions {
 	/// Run this instead of `<toplevel>/bin/switch-to-configuration`.
 	pub activation_program: Option<PathBuf>,
 	pub install_bootloader: bool,
+	/// `--ignore-boot-space`: go on when the boot partition is too small.
+	pub ignore_boot_space: bool,
+	/// `--no-data-backup`: do not make the backups the systems declare.
+	pub no_data_backup: bool,
 	pub journal: Journal,
 	pub json: bool,
 	/// The out-link for `build`; `./result` when `None`.
@@ -292,6 +306,10 @@ pub struct RollbackRequest {
 	pub json: bool,
 	pub euid: u32,
 	pub display: Display,
+	/// `--restore-source`: put the generation's configuration back, too.
+	pub restore_source: bool,
+	/// What to do about data the generation cannot read.
+	pub data: Policy,
 }
 
 /// A parsed command line.
@@ -340,6 +358,10 @@ pub fn parse(
 	let mut profile_name = None;
 	let mut profile = None;
 	let mut install_bootloader = false;
+	let mut ignore_boot_space = false;
+	let mut no_data_backup = false;
+	let mut restore_source = false;
+	let mut data = Policy::default();
 	let mut no_snapshot = false;
 	let mut json = false;
 	let mut out_link = None;
@@ -387,6 +409,10 @@ pub fn parse(
 			"--include" | "-I" if !rollback => include.push(value(&arg, &mut args)?),
 			"--nixos-config" if !rollback => nixos_config = Some(value(&arg, &mut args)?),
 			"--install-bootloader" if !rollback && !previewing => install_bootloader = true,
+			"--no-data-backup" if !rollback && !previewing => no_data_backup = true,
+			"--restore-source" if rollback => restore_source = true,
+			flag if rollback && data.flag(flag)? => {}
+			"--ignore-boot-space" if !rollback && !previewing => ignore_boot_space = true,
 			"--out-link" | "-o" if action == Action::Build && !previewing => {
 				out_link = Some(PathBuf::from(value(&arg, &mut args)?))
 			}
@@ -441,6 +467,8 @@ pub fn parse(
 			json,
 			euid: effective_uid(),
 			display,
+			restore_source,
+			data,
 		}));
 	}
 	let source = match (flake, file, attribute) {
@@ -491,6 +519,8 @@ pub fn parse(
 		current_system,
 		activation_program,
 		install_bootloader,
+		ignore_boot_space,
+		no_data_backup,
 		journal,
 		json,
 		out_link,
@@ -501,6 +531,16 @@ pub fn parse(
 		expect_derivation,
 		display,
 	})))
+}
+
+/// The machine `args` and the environment name, for a command that is not a
+/// rebuild. `args` are the options every command takes.
+pub(crate) fn machine_options(mut args: Vec<String>) -> Result<Box<RebuildOptions>, String> {
+	args.insert(0, "preview".to_owned());
+	match parse(args, &|name| std::env::var(name).ok())? {
+		Invocation::Rebuild(options) => Ok(options),
+		_ => Err("the options could not be read".to_owned()),
+	}
 }
 
 /// The options of `noxi system build --no-snapshot` for `source`.
@@ -590,6 +630,16 @@ impl Builder for CompatBuilder {
 		}
 	}
 
+	fn tree(&self) -> Tree {
+		open_store()
+			.ok()
+			.and_then(|(store, _)| {
+				let real = store.local_store()?.config().real_store_dir.clone();
+				Some(Tree::new(nix_compat::store_path::store_dir(), real))
+			})
+			.unwrap_or_default()
+	}
+
 	fn changes(
 		&self,
 		running: &Path,
@@ -618,13 +668,13 @@ impl Builder for CompatBuilder {
 }
 
 /// The link of generation `number` of `profile`.
-fn generation_link(profile: &Path, number: u64) -> PathBuf {
+pub(crate) fn generation_link(profile: &Path, number: u64) -> PathBuf {
 	PathBuf::from(format!("{}-{number}-link", profile.display()))
 }
 
 /// The generation number [`link_generation`] would use for `closure`, and
 /// whether it already exists.
-fn proposed_generation(profile: &Path, closure: &Path) -> (u64, bool) {
+pub(crate) fn proposed_generation(profile: &Path, closure: &Path) -> (u64, bool) {
 	let generations = profiles::find_generations(profile)
 		.map(|(generations, _)| generations)
 		.unwrap_or_default();
@@ -666,7 +716,7 @@ fn read_link(path: &Path) -> Option<PathBuf> {
 
 /// The target of a profile link: the generation link's own target, so that
 /// the boot default compares with closures.
-fn profile_target(profile: &Path) -> Option<PathBuf> {
+pub(crate) fn profile_target(profile: &Path) -> Option<PathBuf> {
 	let link = read_link(profile)?;
 	let link = if link.is_relative() {
 		profile.parent().unwrap_or(Path::new("/")).join(link)
@@ -687,7 +737,7 @@ fn observe(profile: &Path, current_system: &Path) -> State {
 }
 
 /// The generation of `profile` whose link points at `closure`.
-fn generation_of(profile: &Path, closure: &Path) -> Option<u64> {
+pub(crate) fn generation_of(profile: &Path, closure: &Path) -> Option<u64> {
 	let (generations, _) = profiles::find_generations(profile).ok()?;
 	generations
 		.iter()
@@ -741,6 +791,14 @@ pub(crate) struct Report {
 	/// How the built system differs from the running one.
 	changes: Option<Result<Changes, String>>,
 	preview: Option<Preview>,
+	/// What installing the system does to the boot partition.
+	boot_space: Option<Assessment>,
+	/// The backup of declared data, and what a rollback found about it.
+	backup: Option<Backup>,
+	/// How the units are after the activation.
+	services: Option<Services>,
+	/// What a rollback did about the data and the source.
+	aftermath: Option<Aftermath>,
 	/// What the engine or the activation reported about a failure.
 	failure: Failed,
 	/// How a failure left the profile and running system, also appended
@@ -758,6 +816,10 @@ impl Report {
 			previewing: false,
 			changes: None,
 			preview: None,
+			boot_space: None,
+			backup: None,
+			services: None,
+			aftermath: None,
 			failure: Failed::default(),
 			impact: None,
 			started: std::time::Instant::now(),
@@ -800,6 +862,10 @@ impl Report {
 
 	pub(crate) fn status(&self) -> Status {
 		self.outcome.status
+	}
+
+	pub(crate) fn snapshot_id(&self) -> Option<&str> {
+		self.snapshot.as_deref()
 	}
 
 	pub(crate) fn derivation(&self) -> Option<&str> {
@@ -866,6 +932,11 @@ impl Report {
 			"plan": self.plan,
 			"changes": self.changes.as_ref().and_then(|changes| changes.as_ref().ok()).map(Changes::json),
 			"preview": self.preview.as_ref().map(Preview::json),
+			"boot_space": self.boot_space.as_ref().map(Assessment::json),
+			"services": self.services.as_ref().map(Services::json),
+			"data": self.aftermath.as_ref().map(|after| &after.data),
+			"data_backup": self.backup.as_ref().map(Backup::json),
+			"generation_source": self.aftermath.as_ref().map(|after| &after.source),
 			"out_link": path(&self.out_link),
 			"profile": self.profile.to_string_lossy(),
 			"current_system": self.current_system.to_string_lossy(),
@@ -896,7 +967,9 @@ impl Report {
 
 	/// What a preview has to say, as lines of text.
 	pub(crate) fn preview_lines(&self) -> Vec<String> {
-		self.preview.as_ref().map_or_else(Vec::new, Preview::lines)
+		let mut lines = self.preview.as_ref().map_or_else(Vec::new, Preview::lines);
+		lines.extend(self.boot_space.iter().flat_map(Assessment::lines));
+		lines
 	}
 
 	/// The action as the user asked for it.
@@ -908,7 +981,7 @@ impl Report {
 		}
 	}
 
-	fn write_preview(&self, preview: &Preview, out: &mut dyn Write) -> io::Result<()> {
+	fn write_preview(&self, out: &mut dyn Write) -> io::Result<()> {
 		let show = |path: Option<&PathBuf>, none: &str| {
 			path.map_or_else(|| none.to_owned(), |path| path.display().to_string())
 		};
@@ -925,7 +998,7 @@ impl Report {
 		if let Some(derivation) = &self.derivation {
 			writeln!(out, "Derivation: {derivation}")?;
 		}
-		for line in preview.lines() {
+		for line in self.preview_lines() {
 			writeln!(out, "{line}")?;
 		}
 		Ok(())
@@ -936,8 +1009,8 @@ impl Report {
 			path.as_ref()
 				.map_or_else(|| "none".to_owned(), |path| path.display().to_string())
 		};
-		if let (Some(preview), Status::Success) = (&self.preview, self.outcome.status) {
-			return self.write_preview(preview, out);
+		if self.preview.is_some() && self.outcome.status == Status::Success {
+			return self.write_preview(out);
 		}
 		writeln!(out, "action: {}", self.name())?;
 		let status = self.outcome.status.as_str();
@@ -1002,6 +1075,18 @@ impl Report {
 			(Some(id), _) => writeln!(out, "snapshot: {id}")?,
 			(None, Some(note)) => writeln!(out, "snapshot: none ({note})")?,
 			(None, None) => writeln!(out, "snapshot: none")?,
+		}
+		if let Some(services) = self.services.as_ref().filter(|it| it.unknown.is_none()) {
+			let lines = services.lines();
+			if lines.is_empty() {
+				writeln!(out, "services: as the system wants them")?;
+			}
+			for line in lines {
+				writeln!(out, "service {line}")?;
+			}
+		}
+		if let Some(backup) = &self.backup {
+			writeln!(out, "data backup: {}", backup.line())?;
 		}
 		if let Some(rollback) = &self.rollback {
 			writeln!(out, "rollback: {rollback}")?;
@@ -1143,7 +1228,7 @@ fn mutates(action: Action) -> bool {
 /// Why an unprivileged run must stop before touching anything, if it must.
 /// A run is diverted when everything it would mutate is overridden: the
 /// activation program for `test`, and also the profile for the others.
-fn refusal(
+pub(crate) fn refusal(
 	action: Action,
 	euid: u32,
 	profile_diverted: bool,
@@ -1163,7 +1248,7 @@ fn refusal(
 	})
 }
 
-fn open_journal(journal: &Journal) -> Option<Result<SnapshotStore, snapshot::Error>> {
+pub(crate) fn open_journal(journal: &Journal) -> Option<Result<SnapshotStore, snapshot::Error>> {
 	match journal {
 		Journal::Disabled => None,
 		Journal::Default => Some(SnapshotStore::default_location()),
@@ -1572,6 +1657,7 @@ pub(crate) fn perform(options: &RebuildOptions, console: &mut Console<'_>) -> Re
 		&mut report,
 		journal.as_ref(),
 		journal_error.as_deref(),
+		pending.as_ref().map(Pending::id),
 		console,
 	);
 	report.outcome = outcome;
@@ -1649,11 +1735,13 @@ fn run_phases(
 	report: &mut Report,
 	journal: Option<&SnapshotStore>,
 	journal_error: Option<&str>,
+	snapshot: Option<&str>,
 	console: &mut Console<'_>,
 ) -> Outcome {
 	let action = options.action;
 
 	// Update.
+	let mut captured = None;
 	if let (Some(inputs), Some(dir)) = (&options.update, &resolved.flake_dir) {
 		let result = flake::update(flake::UpdateOptions {
 			flake: Some(dir.clone()),
@@ -1695,6 +1783,19 @@ fn run_phases(
 				report.hint = Some("fix the input reference or rebuild without --update; nothing was built or activated".to_owned());
 				return Outcome::failed(Phase::Update, e.to_string());
 			}
+		}
+	}
+
+	// Keep the files that are about to be built. A system that is given is
+	// only known to be built from them when its derivation is checked.
+	let known = options.store_path.is_none() || options.expect_derivation.is_some();
+	if let (true, true, Some(journal), Some(id)) = (known, mutates(action), journal, snapshot) {
+		match source::capture(options, journal, id) {
+			Ok(capture) => captured = Some(capture),
+			Err(reason) => console.notice(
+				false,
+				&format!("the configuration's files are not kept for a rollback: {reason}"),
+			),
 		}
 	}
 
@@ -1853,6 +1954,14 @@ fn run_phases(
 		}
 	};
 	report.closure = closure.clone();
+	if let Some(capture) = captured
+		&& let Err(reason) = capture.confirm(resolved.lock.as_deref())
+	{
+		console.notice(
+			true,
+			&format!("cannot tell whether the configuration was edited meanwhile: {reason}"),
+		);
+	}
 	if let Some(closure) = &closure {
 		console.end("build", "Built", closure.display().to_string());
 		// Only a system can be compared with the running one.
@@ -1861,6 +1970,14 @@ fn run_phases(
 			let active = ActiveUnits::read(&options.current_system);
 			options.builder.changes(running, closure, &active, started)
 		});
+	}
+	// A preview says it too, and `boot` and `switch` refuse because of it.
+	let installs = matches!(action, Action::Switch | Action::Boot) || options.preview.is_some();
+	if let Some(closure) = closure
+		.as_ref()
+		.filter(|_| installs && options.attribute.is_none())
+	{
+		report.boot_space = Some(boot_space::of_rebuild(options, journal, closure));
 	}
 	if let Some(baseline) = baseline {
 		let changes = report.changes.clone().unwrap_or_else(|| {
@@ -1948,6 +2065,40 @@ fn run_phases(
 			),
 		);
 	}
+	if let Some(outcome) = check_boot_space(options, report, console) {
+		return outcome;
+	}
+	if let Some(outcome) = back_up_data(options, report, &closure, console) {
+		return outcome;
+	}
+	let tree = options.builder.tree();
+	let watch = if mutates(action) {
+		let planned = Planned {
+			profile: &options.profile,
+			current_system: &options.current_system,
+			action,
+			to: &closure,
+			program: &program,
+			install_bootloader: options.install_bootloader,
+			tree: &tree,
+		};
+		match Watch::begin(journal, &planned) {
+			Ok((watch, notice)) => {
+				if let Some(notice) = notice {
+					console.notice(true, &notice);
+				}
+				Some(watch)
+			}
+			Err(message) => {
+				return Outcome::not_applied(
+					Some(Phase::PrepareActivation),
+					format!("cannot record the activation: {message}; nothing was activated"),
+				);
+			}
+		}
+	} else {
+		None
+	};
 	let before = report.before.clone().unwrap_or_default();
 	let current = before
 		.generation
@@ -1969,6 +2120,9 @@ fn run_phases(
 			),
 		);
 		if let Err(message) = set_profile(options, &closure) {
+			if let Some(watch) = watch {
+				watch.cancel();
+			}
 			report.hint = Some("check permissions on the profile directory".to_owned());
 			return Outcome::failed(Phase::PrepareActivation, message);
 		}
@@ -1990,9 +2144,16 @@ fn run_phases(
 		format!("running {} {action}", program.display()),
 	);
 	let activation = activation::run(&program, action, options.install_bootloader, console);
+	if let Some(watch) = watch {
+		let code = (!activation.succeeded()).then(|| activation.code());
+		match watch.finish(code) {
+			Ok(services) => check_services(services, report, &options.current_system, console),
+			Err(e) => console.notice(true, &format!("the activation could not be recorded: {e}")),
+		}
+	}
 	if !activation.succeeded() {
 		let rollback = if registers {
-			"; `noxi system rollback` returns the profile to the previous generation"
+			"; `noxi system recover --retry` tries again, and `noxi system rollback` returns the profile to the previous generation"
 		} else {
 			""
 		};
@@ -2052,6 +2213,112 @@ fn run_phases(
 	Outcome::success(None)
 }
 
+/// Report what installing the system does to the boot partition, and refuse
+/// it when that cannot succeed. Nothing has been changed yet.
+fn check_boot_space(
+	options: &RebuildOptions,
+	report: &mut Report,
+	console: &mut Console<'_>,
+) -> Option<Outcome> {
+	let assessment = report.boot_space.as_ref()?;
+	if let Some((reason, named)) = &assessment.reason {
+		if *named {
+			console.notice(
+				true,
+				&format!("cannot tell whether the boot partition has room: {reason}"),
+			);
+		}
+		return None;
+	}
+	for warning in &assessment.warnings {
+		console.notice(true, warning);
+	}
+	if !assessment.refuses() {
+		return None;
+	}
+	let (message, help) = assessment.refusal();
+	if options.ignore_boot_space {
+		console.notice(true, &format!("{message}; --ignore-boot-space goes on"));
+		return None;
+	}
+	report.hint = Some(help);
+	report.code = Some(codes::BOOT_SPACE);
+	Some(Outcome::not_applied(
+		Some(Phase::PrepareActivation),
+		format!("{message}; nothing was activated"),
+	))
+}
+
+/// Make the backups of data that the systems declare. Nothing else has been
+/// changed yet, and nothing is when it fails.
+fn back_up_data(
+	options: &RebuildOptions,
+	report: &mut Report,
+	closure: &Path,
+	console: &mut Console<'_>,
+) -> Option<Outcome> {
+	let action = options.action;
+	if !mutates(action) || options.no_data_backup {
+		return None;
+	}
+	let running = report
+		.before
+		.as_ref()
+		.and_then(|state| state.running.clone());
+	let made = BeforeSwitch::plan(running.as_deref(), closure, &options.builder.tree()).and_then(
+		|plan| {
+			if plan.is_empty() {
+				return Ok(None);
+			}
+			if action == Action::Boot {
+				console.notice(
+					true,
+					&format!(
+						"the data of {} is not backed up, because the services go on writing until the reboot; `noxi system data backup` makes a backup just before it",
+						plan.names()
+					),
+				);
+				return Ok(None);
+			}
+			console.begin("prepare-activation", "Backing up", format!("the data of {}", plan.names()));
+			plan.back_up(&options.current_system).map(Some)
+		},
+	);
+	match made {
+		Ok(backup) => {
+			if let Some(backup) = &backup {
+				console.notice(false, &format!("data backup {}", backup.line()));
+			}
+			report.backup = backup;
+			None
+		}
+		Err(message) => {
+			report.code = Some(codes::DATA_BACKUP);
+			report.hint = Some("--no-data-backup goes on without the backup".to_owned());
+			Some(Outcome::not_applied(
+				Some(Phase::PrepareActivation),
+				format!("the data could not be backed up: {message}; nothing was activated"),
+			))
+		}
+	}
+}
+
+/// Say how the units are after an activation.
+fn check_services(
+	services: Services,
+	report: &mut Report,
+	current_system: &Path,
+	console: &mut Console<'_>,
+) {
+	if recovery::tell(&services, current_system, console) {
+		report.notes.push(
+			"`noxi system recover --retry` puts the units above right, and `noxi system recover --previous` returns to the system before"
+				.to_owned(),
+		);
+	}
+	report.services = Some(services);
+}
+
 /// Record what a failed activation did in the report.
 fn activation_failure(
 	report: &mut Report,
@@ -2098,7 +2365,7 @@ fn activation_failure(
 }
 
 /// `nix-env -p PROFILE --set CLOSURE` under the profile lock.
-fn set_profile(options: &RebuildOptions, closure: &Path) -> Result<(), String> {
+pub(crate) fn set_profile(options: &RebuildOptions, closure: &Path) -> Result<(), String> {
 	let profile = &options.profile;
 	if let Some(parent) = profile.parent()
 		&& !parent.exists()
@@ -2120,11 +2387,17 @@ fn set_profile(options: &RebuildOptions, closure: &Path) -> Result<(), String> {
 
 /// Run `noxi system rollback`.
 pub fn rollback(request: RollbackRequest, out: &mut dyn Write, err: &mut dyn Write) -> ExitCode {
+	let console = &mut request.display.console(err);
+	let report = perform_rollback(&request, console);
+	conclude(&report, out, console, request.json)
+}
+
+/// Roll back and report it, without printing the report.
+pub(crate) fn perform_rollback(request: &RollbackRequest, console: &mut Console<'_>) -> Report {
 	let action = Action::Rollback;
 	let profile = request.profile.clone();
 	let default_profile = profile == Path::new(DEFAULT_PROFILE);
 	let mut report = Report::new(action, &profile, &request.current_system);
-	let console = &mut request.display.console(err);
 	if let Some(message) = refusal(
 		action,
 		request.euid,
@@ -2135,7 +2408,7 @@ pub fn rollback(request: RollbackRequest, out: &mut dyn Write, err: &mut dyn Wri
 		report.hint = Some("run 'noxi system rollback' as root".to_owned());
 		report.code = Some(codes::ACTIVATION_REFUSED);
 		report.snapshot_note = Some("refused before recording".to_owned());
-		return conclude(&report, out, console, request.json);
+		return report;
 	}
 
 	// Resolve: the target generation.
@@ -2152,7 +2425,7 @@ pub fn rollback(request: RollbackRequest, out: &mut dyn Write, err: &mut dyn Wri
 				format!("cannot read profile \"{}\": {e}", profile.display()),
 				"check the --profile argument",
 			);
-			return conclude(&report, out, console, request.json);
+			return report;
 		}
 	};
 	let target = match request.to {
@@ -2182,7 +2455,7 @@ pub fn rollback(request: RollbackRequest, out: &mut dyn Write, err: &mut dyn Wri
 			message,
 			"list the generations with `nix-env -p PROFILE --list-generations`; nothing was changed",
 		);
-		return conclude(&report, out, console, request.json);
+		return report;
 	};
 	if Some(target.number) == current {
 		fail_resolve(
@@ -2193,7 +2466,7 @@ pub fn rollback(request: RollbackRequest, out: &mut dyn Write, err: &mut dyn Wri
 			),
 			"choose another generation with --to",
 		);
-		return conclude(&report, out, console, request.json);
+		return report;
 	}
 	let number = target.number;
 	let link = target.path.clone();
@@ -2203,7 +2476,7 @@ pub fn rollback(request: RollbackRequest, out: &mut dyn Write, err: &mut dyn Wri
 			format!("cannot read generation link \"{}\"", link.display()),
 			"choose another generation with --to",
 		);
-		return conclude(&report, out, console, request.json);
+		return report;
 	};
 	report.closure = Some(closure.clone());
 
@@ -2224,15 +2497,7 @@ pub fn rollback(request: RollbackRequest, out: &mut dyn Write, err: &mut dyn Wri
 	};
 	let recorded = journal
 		.as_ref()
-		.and_then(|journal| journal.list().ok())
-		.and_then(|records| {
-			records.into_iter().rev().find(|record| {
-				record.profile == profile
-					&& record.generation.after == Some(number)
-					&& record.closure.as_deref() == Some(closure.as_path())
-					&& record.outcome.status == Status::Success
-			})
-		});
+		.and_then(|journal| journal.source_of(&profile, number, &closure));
 	report.source = recorded.as_ref().map(|record| {
 		json!({
 			"kind": record.source.kind.as_str(),
@@ -2259,19 +2524,13 @@ pub fn rollback(request: RollbackRequest, out: &mut dyn Write, err: &mut dyn Wri
 
 	let mut pending = None;
 	if let Some(journal) = &journal {
-		let (kind, path, attribute) = match &recorded {
-			Some(record) => (
-				record.source.kind,
-				record.source.path.clone(),
-				record.source.attribute.clone(),
-			),
-			None => (SourceKind::File, link.to_string_lossy().into_owned(), None),
-		};
-		let mut snapshot_request = Request::new(action, kind, path);
-		snapshot_request.attribute = attribute;
-		snapshot_request.profile = profile.clone();
-		snapshot_request.current_system = request.current_system.clone();
-		match journal.begin(snapshot_request) {
+		match journal.begin_from(
+			action,
+			recorded.as_ref(),
+			&closure,
+			&profile,
+			&request.current_system,
+		) {
 			Ok(record) => pending = Some(record),
 			Err(e) => journal_error = Some(e.to_string()),
 		}
@@ -2282,10 +2541,14 @@ pub fn rollback(request: RollbackRequest, out: &mut dyn Write, err: &mut dyn Wri
 
 	report.before = Some(observe(&profile, &request.current_system));
 	let outcome = rollback_phases(
-		&request,
-		number,
-		&closure,
-		&link,
+		request,
+		&Target {
+			number,
+			closure: &closure,
+			link: &link,
+			recorded: recorded.as_ref(),
+		},
+		journal.as_ref(),
 		journal_error.as_deref(),
 		&mut report,
 		console,
@@ -2326,18 +2589,31 @@ pub fn rollback(request: RollbackRequest, out: &mut dyn Write, err: &mut dyn Wri
 		}
 	}
 	report.rollback = rollback_hint(&report, journal.as_ref(), default_profile);
-	conclude(&report, out, console, request.json)
+	report
+}
+
+/// The generation a rollback selects.
+struct Target<'a> {
+	number: u64,
+	closure: &'a Path,
+	link: &'a Path,
+	recorded: Option<&'a snapshot::Snapshot>,
 }
 
 fn rollback_phases(
 	request: &RollbackRequest,
-	number: u64,
-	closure: &Path,
-	link: &Path,
+	target: &Target<'_>,
+	journal: Option<&SnapshotStore>,
 	journal_error: Option<&str>,
 	report: &mut Report,
 	console: &mut Console<'_>,
 ) -> Outcome {
+	let &Target {
+		number,
+		closure,
+		link,
+		recorded,
+	} = target;
 	if let Some(message) = journal_error {
 		report.hint = Some(
 			"set NOXI_SNAPSHOT_DIR to a writable directory, run as root, or pass --no-snapshot"
@@ -2365,6 +2641,44 @@ fn rollback_phases(
 			),
 		);
 	}
+	let tree = CompatBuilder.tree();
+	let planned = Planned {
+		profile: &request.profile,
+		current_system: &request.current_system,
+		action: Action::Rollback,
+		to: closure,
+		program: &program,
+		install_bootloader: false,
+		tree: &tree,
+	};
+	let asked = Asked {
+		generation: number,
+		recorded,
+		restore_source: request.restore_source,
+		data: request.data,
+		activate: true,
+		profile_flag: &rollback::profile_flag(&request.profile),
+	};
+	let begun = rollback::prepare(journal, &planned, &asked).and_then(|ready| {
+		for (warning, note) in ready.notes() {
+			console.notice(warning, &note);
+		}
+		ready.begin(journal, &planned)
+	});
+	let going = match begun {
+		Ok(going) => going,
+		Err(stop) => {
+			report.code = Some(stop.code);
+			report.hint = stop.help;
+			return Outcome::not_applied(
+				Some(Phase::PrepareActivation),
+				format!("{}; generation {number} was not activated", stop.message),
+			);
+		}
+	};
+	if let Some(notice) = &going.notice {
+		console.notice(true, notice);
+	}
 	console.begin(
 		"prepare-activation",
 		"Preparing",
@@ -2375,6 +2689,9 @@ fn rollback_phases(
 	);
 	let mut log = |_: &str| {};
 	if let Err(e) = profiles::switch_generation(&request.profile, Some(number), false, &mut log) {
+		for problem in going.abort() {
+			console.notice(true, &problem);
+		}
 		report.hint = Some("check permissions on the profile directory".to_owned());
 		return Outcome::failed(
 			Phase::PrepareActivation,
@@ -2387,6 +2704,17 @@ fn rollback_phases(
 		format!("running {} switch", program.display()),
 	);
 	let activation = activation::run(&program, Action::Rollback, false, console);
+	let after = going.finish((!activation.succeeded()).then(|| activation.code()));
+	for (warning, note) in &after.notes {
+		console.notice(*warning, note);
+	}
+	check_services(
+		after.services.clone(),
+		report,
+		&request.current_system,
+		console,
+	);
+	report.aftermath = Some(after);
 	if !activation.succeeded() {
 		return activation_failure(report, console, &program, Action::Switch, &activation, "");
 	}
@@ -2477,6 +2805,11 @@ fn tool(
 		Some("enter") => Ok(crate::enter::main(rest(), out, err)),
 		Some("option") => Ok(crate::option::main(rest(), out, err)),
 		Some("init") => Ok(crate::init::main(rest(), out, err)),
+		Some("boot-space") => Ok(boot_space::main(rest(), out, err)),
+		Some("fallback") => Ok(boot_space::fallback_main(rest(), out, err)),
+		Some("recover") => Ok(recovery::main(rest(), terminal, out, err)),
+		Some("source") => Ok(source::main(rest(), out, err)),
+		Some("data") => Ok(data::main(rest(), out, err)),
 		Some("candidate") => Ok(crate::candidate::run_command(rest(), terminal, out, err)),
 		Some(
 			command @ ("deploy" | "deploy-activate" | "deploy-reset" | "deploy-wait"

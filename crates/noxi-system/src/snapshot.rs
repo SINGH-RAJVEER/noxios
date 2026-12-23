@@ -39,11 +39,17 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use noxi_events::codes;
 use noxi_store::lock::PathLocks;
 use noxi_store::profiles;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+
+use crate::data::Policy;
+use crate::recovery::Planned;
+use crate::rollback::{self, Asked, Going, Stop};
+use crate::units::Tree;
 
 /// The record format this version writes.
 pub const SCHEMA_VERSION: u32 = 1;
@@ -54,7 +60,7 @@ pub const DEFAULT_PROFILE: &str = "/nix/var/nix/profiles/system";
 /// The link to the running NixOS system.
 pub const CURRENT_SYSTEM: &str = "/run/current-system";
 
-pub const USAGE: &str = "usage: noxi snapshot list [--json]\n       noxi snapshot show ID [--json]\n       noxi snapshot diff A B [--json]\n       noxi snapshot rollback ID [--no-activate] [--restore-lock] [--force] [--dry-run] [--profile PATH]";
+pub const USAGE: &str = "usage: noxi snapshot list [--json]\n       noxi snapshot show ID [--json]\n       noxi snapshot diff A B [--json]\n       noxi snapshot rollback ID [--no-activate] [--restore-lock] [--restore-source] [--keep-data | --restore-data] [--force] [--dry-run] [--profile PATH]";
 
 /// Result of snapshot operations.
 pub type Result<T, E = Error> = std::result::Result<T, E>;
@@ -444,6 +450,10 @@ pub struct RollbackOptions {
 	/// Check everything and report the plan without changing anything or
 	/// recording a snapshot.
 	pub dry_run: bool,
+	/// Put the files of the configuration back that the snapshot kept.
+	pub restore_source: bool,
+	/// What to do about data the generation cannot read.
+	pub data: Policy,
 	/// The profile the snapshot's generation belongs to.
 	pub profile: PathBuf,
 	/// Defaults to `<generation link>/bin/switch-to-configuration`.
@@ -459,6 +469,8 @@ impl Default for RollbackOptions {
 			restore_lock: false,
 			force: false,
 			dry_run: false,
+			restore_source: false,
+			data: Policy::default(),
 			profile: PathBuf::from(DEFAULT_PROFILE),
 			activation_program: None,
 			current_system: PathBuf::from(CURRENT_SYSTEM),
@@ -490,6 +502,8 @@ pub struct RollbackReport {
 	pub boot_after: Option<PathBuf>,
 	/// The `rollback` snapshot recording this operation; `None` on a dry run.
 	pub record: Option<Snapshot>,
+	/// What there is to say about the source, the data and the services.
+	pub notes: Vec<String>,
 }
 
 impl RollbackReport {
@@ -560,6 +574,12 @@ pub enum Error {
 		path.display()
 	)]
 	LockEdited { path: PathBuf, recorded_by: String },
+	/// The data or the source does not allow the rollback.
+	#[error("{message}")]
+	Stopped {
+		message: String,
+		help: Option<String>,
+	},
 }
 
 impl Error {
@@ -577,6 +597,7 @@ impl Error {
 			| Error::GenerationMismatch { .. }
 			| Error::ClosureMissing { .. }
 			| Error::LockEdited { .. }
+			| Error::Stopped { .. }
 			| Error::Store(_) => Phase::PrepareActivation,
 			_ => Phase::Resolve,
 		}
@@ -610,6 +631,7 @@ impl Error {
 				"inspect the edit; pass --force to overwrite it with this snapshot's lock, or roll back without --restore-lock (the lock recorded by snapshot {recorded_by} differs from the file now)"
 			),
 			Error::Store(_) => "check permissions on the profile; the system profile needs root".to_owned(),
+			Error::Stopped { help, .. } => return help.clone(),
 			Error::Io { .. } | Error::Record { .. } | Error::LockFormat { .. } => return None,
 		})
 	}
@@ -703,6 +725,38 @@ impl SnapshotStore {
 		&self.dir
 	}
 
+	/// Run `work` with the journal locked, creating its directory.
+	pub(crate) fn locked<T>(&self, work: impl FnOnce() -> T) -> Result<T> {
+		let _lock = self.lock()?;
+		Ok(work())
+	}
+
+	fn lock(&self) -> Result<PathLocks> {
+		fs::create_dir_all(&self.dir).map_err(|e| {
+			Error::io(
+				format!("creating snapshot directory \"{}\"", self.dir.display()),
+				e,
+			)
+		})?;
+		PathLocks::lock([self.dir.join("journal")]).map_err(|e| {
+			Error::io(
+				format!("locking snapshot directory \"{}\"", self.dir.display()),
+				e,
+			)
+		})
+	}
+
+	/// Write a file next to the records, whose name must not be a number.
+	pub(crate) fn write_json<T: Serialize>(&self, name: &str, value: &T) -> Result<()> {
+		let path = self.dir.join(name);
+		let mut json = serde_json::to_vec_pretty(value).map_err(|source| Error::Record {
+			path: path.clone(),
+			source,
+		})?;
+		json.push(b'\n');
+		write_atomic(&path, &json)
+	}
+
 	/// Where the lock copy of snapshot `id` is kept.
 	pub fn lock_copy(&self, id: &str) -> PathBuf {
 		lock_copy_path(&self.dir, id)
@@ -743,18 +797,7 @@ impl SnapshotStore {
 		current_system: PathBuf,
 		refresh_lock: Option<PathBuf>,
 	) -> Result<Pending> {
-		fs::create_dir_all(&self.dir).map_err(|e| {
-			Error::io(
-				format!("creating snapshot directory \"{}\"", self.dir.display()),
-				e,
-			)
-		})?;
-		let _lock = PathLocks::lock([self.dir.join("journal")]).map_err(|e| {
-			Error::io(
-				format!("locking snapshot directory \"{}\"", self.dir.display()),
-				e,
-			)
-		})?;
+		let _lock = self.lock()?;
 		let id = format_id(self.max_id()? + 1);
 		let lock = match lock {
 			Some((path, bytes)) => Some(store_lock_copy(&self.dir, &id, &path, &bytes)?),
@@ -789,6 +832,59 @@ impl SnapshotStore {
 			current_system,
 			refresh_lock,
 		})
+	}
+
+	/// The record of what `closure`, generation `generation` of `profile`,
+	/// was built from. A rollback builds nothing, so its record is not one,
+	/// and an activation that failed was built all the same.
+	pub fn source_of(&self, profile: &Path, generation: u64, closure: &Path) -> Option<Snapshot> {
+		let mut records: Vec<Snapshot> = self
+			.list()
+			.ok()?
+			.into_iter()
+			.filter(|record| {
+				record.action != Action::Rollback
+					&& record.profile == profile
+					&& record.closure.as_deref() == Some(closure)
+					// `--store-path` alone names no source.
+					&& Path::new(&record.source.path) != closure
+			})
+			.collect();
+		let at = records
+			.iter()
+			.rposition(|record| record.generation.after == Some(generation))
+			.or_else(|| records.len().checked_sub(1))?;
+		Some(records.swap_remove(at))
+	}
+
+	/// Begin the record of an operation on a system that is built already:
+	/// it has the source that `recorded` has, as it was then.
+	pub(crate) fn begin_from(
+		&self,
+		action: Action,
+		recorded: Option<&Snapshot>,
+		closure: &Path,
+		profile: &Path,
+		current_system: &Path,
+	) -> Result<Pending> {
+		let source = recorded.map_or_else(
+			|| Source {
+				kind: SourceKind::File,
+				path: closure.to_string_lossy().into_owned(),
+				attribute: None,
+				revision: None,
+				dirty: None,
+			},
+			|record| record.source.clone(),
+		);
+		self.begin_with(
+			action,
+			source,
+			None,
+			profile.to_owned(),
+			current_system.to_owned(),
+			None,
+		)
 	}
 
 	/// The highest id with a record or lock copy, or 0.
@@ -963,6 +1059,37 @@ impl SnapshotStore {
 			.activation_program
 			.clone()
 			.unwrap_or_else(|| link.join("bin/switch-to-configuration"));
+		let stopped = |stop: Stop| Error::Stopped {
+			message: stop.message,
+			help: stop.help,
+		};
+		let tree = Tree::default();
+		let planned = Planned {
+			profile: &profile,
+			current_system: &options.current_system,
+			action: Action::Rollback,
+			to: &closure,
+			program: &program,
+			install_bootloader: false,
+			tree: &tree,
+		};
+		let ready = rollback::prepare(
+			Some(self),
+			&planned,
+			&Asked {
+				generation,
+				recorded: Some(&target),
+				restore_source: options.restore_source,
+				// Data only matters to a system that runs.
+				data: Policy {
+					keep: options.data.keep || !options.activate,
+					restore: options.data.restore && options.activate,
+				},
+				activate: options.activate,
+				profile_flag: &rollback::profile_flag(&profile),
+			},
+		)
+		.map_err(stopped)?;
 		if options.dry_run {
 			let (_, boot) = profile_state(&profile);
 			return Ok(RollbackReport {
@@ -979,6 +1106,7 @@ impl SnapshotStore {
 				running_after: read_link(&options.current_system),
 				boot_after: boot,
 				record: None,
+				notes: ready.plan().map_err(stopped)?,
 			});
 		}
 
@@ -995,8 +1123,9 @@ impl SnapshotStore {
 			lock_path,
 		)?;
 		let observed = Observed {
-			closure: Some(closure),
+			closure: Some(closure.clone()),
 		};
+		let notes = ready.notes().into_iter().map(|(_, note)| note).collect();
 		let mut report = RollbackReport {
 			target,
 			generation,
@@ -1011,8 +1140,18 @@ impl SnapshotStore {
 			running_after: None,
 			boot_after: None,
 			record: None,
+			notes,
 		};
-		let outcome = self.apply_rollback(&mut report, &options, restore);
+		let outcome = match ready.begin(options.activate.then_some(self), &planned) {
+			Ok(going) => self.apply_rollback(&mut report, &options, restore, going),
+			Err(stop) => {
+				report.notes.extend(stop.help);
+				Outcome::not_applied(
+					Some(Phase::PrepareActivation),
+					format!("{}; the generation was not selected", stop.message),
+				)
+			}
+		};
 		let record = pending.finish(observed, outcome)?;
 		report.generation_after = record.generation.after;
 		report.running_after = record.running_after.clone();
@@ -1048,12 +1187,15 @@ impl SnapshotStore {
 		report: &mut RollbackReport,
 		options: &RollbackOptions,
 		restore: Option<(PathBuf, Vec<u8>)>,
+		going: Going<'_>,
 	) -> Outcome {
 		let generation = report.generation;
+		report.notes.extend(going.notice.clone());
 		let mut log = |_: &str| {};
 		if let Err(e) =
 			profiles::switch_generation(&options.profile, Some(generation), false, &mut log)
 		{
+			report.notes.extend(going.abort());
 			return Outcome::failed(
 				Phase::PrepareActivation,
 				format!("could not switch the profile to generation {generation}: {e}"),
@@ -1061,6 +1203,7 @@ impl SnapshotStore {
 		}
 		if let Some((path, bytes)) = restore {
 			if let Err(e) = write_atomic(&path, &bytes) {
+				report.notes.extend(going.abort());
 				return Outcome::failed(
 					Phase::PrepareActivation,
 					format!(
@@ -1072,8 +1215,40 @@ impl SnapshotStore {
 		}
 		if options.activate {
 			report.activated = true;
+			let status = Command::new(&report.activation_program)
+				.arg("switch")
+				.status();
+			let failed = !status.as_ref().is_ok_and(std::process::ExitStatus::success);
+			let code = match status
+				.as_ref()
+				.ok()
+				.and_then(std::process::ExitStatus::code)
+			{
+				Some(4) => codes::SERVICE_ACTIVATION,
+				Some(100) => codes::REBOOT_REQUIRED,
+				_ => codes::ACTIVATION_FAILED,
+			};
+			let after = going.finish(failed.then_some(code));
+			report
+				.notes
+				.extend(after.notes.into_iter().map(|(_, note)| note));
+			if options.current_system == Path::new(CURRENT_SYSTEM) {
+				report.notes.extend(
+					after
+						.services
+						.unknown
+						.iter()
+						.map(|reason| format!("the services were not checked: {reason}")),
+				);
+			}
+			report.notes.extend(after.services.lines());
+			if !after.services.problems.is_empty() {
+				report.notes.push(
+					"`noxi system recover --retry` puts these units right, and `noxi system recover --previous` goes back".to_owned(),
+				);
+			}
 			let program = &report.activation_program;
-			match Command::new(program).arg("switch").status() {
+			match status {
 				Ok(status) if status.success() => {}
 				Ok(status) => {
 					return Outcome::failed(
@@ -1155,7 +1330,7 @@ fn write_record(dir: &Path, snapshot: &Snapshot) -> Result<()> {
 }
 
 /// Write `path` by renaming a synced temporary file in the same directory.
-fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
 	let dir = path.parent().unwrap_or(Path::new("."));
 	let name = path.file_name().unwrap_or_default().to_string_lossy();
 	let tmp = dir.join(format!(".{name}.tmp-{}", std::process::id()));
@@ -1300,7 +1475,7 @@ pub(crate) fn host_name() -> Option<String> {
 }
 
 /// `time` as an RFC 3339 UTC timestamp with second precision.
-fn rfc3339(time: SystemTime) -> String {
+pub(crate) fn rfc3339(time: SystemTime) -> String {
 	let secs = time
 		.duration_since(UNIX_EPOCH)
 		.map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX));
@@ -1321,6 +1496,21 @@ fn rfc3339(time: SystemTime) -> String {
 		rem % 3600 / 60,
 		rem % 60
 	)
+}
+
+/// The time [`rfc3339`] wrote.
+pub(crate) fn parse_rfc3339(text: &str) -> Option<SystemTime> {
+	let number = |range: std::ops::Range<usize>| text.get(range)?.parse::<i64>().ok();
+	let (year, month, day) = (number(0..4)?, number(5..7)?, number(8..10)?);
+	let (hour, minute, second) = (number(11..13)?, number(14..16)?, number(17..19)?);
+	// Days since the epoch, counting years from March.
+	let year = if month <= 2 { year - 1 } else { year };
+	let era = year.div_euclid(400);
+	let of_era = year.rem_euclid(400);
+	let of_year = (153 * ((month + 9) % 12) + 2) / 5 + day - 1;
+	let days = era * 146_097 + of_era * 365 + of_era / 4 - of_era / 100 + of_year - 719_468;
+	let seconds = days * 86_400 + hour * 3600 + minute * 60 + second;
+	UNIX_EPOCH.checked_add(std::time::Duration::from_secs(seconds.try_into().ok()?))
 }
 
 // Command line.
@@ -1388,6 +1578,8 @@ fn parse(args: Vec<String>) -> Result<Invocation, String> {
 			"--restore-lock" if rollback => options.restore_lock = true,
 			"--force" if rollback => options.force = true,
 			"--dry-run" if rollback => options.dry_run = true,
+			"--restore-source" if rollback => options.restore_source = true,
+			flag if rollback && options.data.flag(flag)? => {}
 			"--profile" if rollback => {
 				let path = args
 					.next()
@@ -1426,6 +1618,12 @@ fn parse(args: Vec<String>) -> Result<Invocation, String> {
 		}
 		"rollback" => {
 			expect(1, "one snapshot id")?;
+			if options.data.restore && !options.activate {
+				return Err(
+					"'--restore-data' puts data back for the system that is activated; it excludes '--no-activate'"
+						.to_owned(),
+				);
+			}
 			Ok(Invocation::Rollback {
 				id: positional.remove(0),
 				options,
@@ -1747,6 +1945,9 @@ fn render_rollback(
 				report.target.id
 			)?;
 		}
+		for note in &report.notes {
+			writeln!(out, "dry run: {note}")?;
+		}
 		writeln!(
 			out,
 			"nothing was changed and no snapshot was recorded; running {}, boot {}",
@@ -1754,6 +1955,9 @@ fn render_rollback(
 			path_or_dash(&report.boot_after)
 		)?;
 		return Ok(ExitCode::SUCCESS);
+	}
+	for note in &report.notes {
+		writeln!(err, "note: {note}")?;
 	}
 	let state = format!(
 		"generation: {} (was {})\nrunning:    {}\nboot:       {}",

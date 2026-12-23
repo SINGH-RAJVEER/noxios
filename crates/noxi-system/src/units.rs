@@ -20,10 +20,10 @@ use std::process::Command;
 use serde_json::{Value, json};
 
 /// Where unit files are, below a system's toplevel.
-const SYSTEM_UNITS: &str = "etc/systemd/system";
+pub(crate) const SYSTEM_UNITS: &str = "etc/systemd/system";
 const USER_UNITS: &str = "etc/systemd/user";
 /// The directory the units NixOS manages are loaded from.
-const FRAGMENTS: &str = "/etc/systemd/system";
+pub(crate) const FRAGMENTS: &str = "/etc/systemd/system";
 
 /// Resolves the symbolic links of systems whose store is not at its own
 /// path, as with `local?root=DIR`.
@@ -52,6 +52,14 @@ impl Tree {
 	pub fn physical(&self, path: &Path) -> PathBuf {
 		match path.strip_prefix(&self.store) {
 			Ok(rest) => self.real.join(rest),
+			Err(_) => path.to_owned(),
+		}
+	}
+
+	/// The path a physical one stands for.
+	pub fn logical(&self, path: &Path) -> PathBuf {
+		match path.strip_prefix(&self.real) {
+			Ok(rest) => self.store.join(rest),
 			Err(_) => path.to_owned(),
 		}
 	}
@@ -148,19 +156,27 @@ pub enum ActiveUnits {
 	Unknown(String),
 }
 
+/// The program that knows the units of the machine whose running system is
+/// `current`: `systemctl`, or the one in `NOXI_SYSTEMCTL`. The units are
+/// those of this machine, so for a system it does not run there is none.
+pub(crate) fn service_manager(current: &Path) -> Result<OsString, String> {
+	match std::env::var_os("NOXI_SYSTEMCTL").filter(|program| !program.is_empty()) {
+		Some(program) => Ok(program),
+		None if current == Path::new("/run/current-system") => Ok("systemctl".into()),
+		None => Err(format!(
+			"{} is not this machine's running system",
+			current.display()
+		)),
+	}
+}
+
 impl ActiveUnits {
-	/// Ask the service manager, with `systemctl` or the program in
-	/// `NOXI_SYSTEMCTL`. The units are those of this machine, so for a
-	/// `current` system it does not run they are unknown.
+	/// Ask the service manager.
 	pub fn read(current: &Path) -> Self {
-		let program = std::env::var_os("NOXI_SYSTEMCTL").filter(|program| !program.is_empty());
-		if program.is_none() && current != Path::new("/run/current-system") {
-			return ActiveUnits::Unknown(format!(
-				"{} is not this machine's running system",
-				current.display()
-			));
+		match service_manager(current) {
+			Ok(program) => ActiveUnits::ask(&program),
+			Err(reason) => ActiveUnits::Unknown(reason),
 		}
-		ActiveUnits::ask(&program.unwrap_or_else(|| "systemctl".into()))
 	}
 
 	fn ask(program: &OsString) -> Self {
@@ -277,7 +293,7 @@ impl UnitFile {
 
 	/// The unit file at `base` with its drop-ins, and those of `unit` when
 	/// that is an instance of the template `base`.
-	fn read(tree: &Tree, unit: &Path, base: &Path) -> io::Result<Self> {
+	pub(crate) fn read(tree: &Tree, unit: &Path, base: &Path) -> io::Result<Self> {
 		let mut file = UnitFile::default();
 		file.parse(&tree.read(base)?);
 		let mut dirs = vec![base];
@@ -302,7 +318,7 @@ impl UnitFile {
 	}
 
 	/// The words of a list-valued key.
-	fn words(&self, section: &str, key: &str) -> Vec<String> {
+	pub(crate) fn words(&self, section: &str, key: &str) -> Vec<String> {
 		self.sections
 			.get(section)
 			.and_then(|section| section.get(key))

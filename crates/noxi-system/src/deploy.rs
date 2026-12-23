@@ -350,7 +350,14 @@ fn activate(args: &[String]) -> Result<Status, String> {
 				"activation",
 			)
 		},
-		|| check(system_command(&["rollback", "--to", &previous]), "rollback"),
+		|| {
+			// Nobody is there to decide about data the previous system cannot
+			// read, and a machine out of reach is worse.
+			check(
+				system_command(&["rollback", "--to", &previous, "--keep-data"]),
+				"rollback",
+			)
+		},
 	)
 	.map_err(|error| error.to_string())
 }

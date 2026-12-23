@@ -35,6 +35,11 @@ pub const BOOTLOADER: &str = "A0006";
 pub const ACTIVATION_SCRIPT: &str = "A0007";
 pub const SERVICE_ACTIVATION: &str = "A0008";
 pub const REBOOT_REQUIRED: &str = "A0009";
+pub const BOOT_SPACE: &str = "A0010";
+pub const ACTIVATION_INCOMPLETE: &str = "A0011";
+pub const DATA_INCOMPATIBLE: &str = "A0012";
+pub const DATA_BACKUP: &str = "A0013";
+pub const SOURCE_RESTORE: &str = "R0006";
 
 pub const CODES: &[Code] = &[
 	Code {
@@ -136,6 +141,31 @@ pub const CODES: &[Code] = &[
 		id: REBOOT_REQUIRED,
 		summary: "the new system only takes effect after a reboot",
 		explanation: "The new system's init is incompatible with the running one, so the activation program refused to switch units in place. After `switch`, the boot loader already starts the new generation.\n\nReboot to use it, or run `noxi system rollback` to keep the previous generation.",
+	},
+	Code {
+		id: BOOT_SPACE,
+		summary: "the boot partition has no room for the new generation",
+		explanation: "Before the profile moves, noxi reads from the new system which files its boot loader installer copies to the boot partition, leaves out the ones that are there, and follows the installer's order of copying and removing. The files need more space than is free at some point, or the boot menu would lose a generation chosen with `noxi system fallback add`.\n\nDelete the generations the message names. The running, booted and current generations and the chosen fallbacks are never among them. `noxi system boot-space` shows the estimate, and --ignore-boot-space installs anyway.",
+	},
+	Code {
+		id: ACTIVATION_INCOMPLETE,
+		summary: "the last activation is not complete",
+		explanation: "The activation was interrupted, failed, or left units that are not as the system wants them: failed, still running their old version, still running although they are gone, or not running. Running the activation program again does not notice those, because /etc is the new system's already.\n\n`noxi system recover` shows the state. With --retry it runs the program again and then puts the remaining units right. With --previous it returns to the system before the activation.",
+	},
+	Code {
+		id: DATA_INCOMPATIBLE,
+		summary: "the target cannot read the data of a service",
+		explanation: "A generation does not include the data of its services. The target generation declares in /etc/noxi/data.d which versions of the data it reads, and the data has another version now. Nothing was changed.\n\n--restore-data puts the backup back that was made when the target was replaced, and keeps the current data next to it. --keep-data goes on with the data as it is. `noxi system data check` shows what is known.",
+	},
+	Code {
+		id: DATA_BACKUP,
+		summary: "the data of a service could not be backed up or restored",
+		explanation: "The system declares in /etc/noxi/data.d that the data of a service is backed up before a switch. The units are stopped for that, the paths are copied and compared, and the units are started again. One of these steps failed, so the switch did not begin and the data is as it was.\n\nFix the reason in the message, such as the space in the backup directory. --no-data-backup switches without a backup.",
+	},
+	Code {
+		id: SOURCE_RESTORE,
+		summary: "the source of a generation cannot be restored",
+		explanation: "An activation keeps the files of the configuration it was built from. For this generation they were not kept, are not readable, or belong to another directory than the configuration is in now. An older snapshot can only be restored when the configuration was a clean Git commit.\n\n`noxi system source show` says what is known. The generation itself can be activated without its source.",
 	},
 ];
 

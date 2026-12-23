@@ -7,9 +7,11 @@
 //! the arguments after the subcommand name.
 
 pub mod activation;
+pub mod boot_space;
 pub mod candidate;
 pub mod changes;
 pub mod confirm;
+pub mod data;
 pub mod deploy;
 pub mod engine;
 pub mod enter;
@@ -22,7 +24,10 @@ pub mod origin;
 pub mod preview;
 pub mod progress;
 pub mod rebuild;
+pub mod recovery;
+mod rollback;
 pub mod snapshot;
+pub mod source;
 pub mod units;
 pub mod version;
 

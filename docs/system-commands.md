@@ -7,8 +7,10 @@ The implementation is `crates/noxi-system/src/rebuild.rs`, and the `noxi` binary
 ```
 noxi system build|test|boot|switch|dry-activate [--flake PATH[#HOST] | --file PATH [--attr ATTR]] [--update [INPUT...]] [--profile-name NAME | --profile PATH] [--install-bootloader] [--no-snapshot] [--json] [--events] [--print-build-logs] [--out-link PATH] [--store-path PATH] [--expect-derivation DRV]
 noxi system preview [--flake PATH[#HOST] | --file PATH [--attr ATTR]] [--no-build] [--baseline-lock PATH] [--trace-inputs] [--json] [--events] [--print-build-logs] [--store-path PATH] [--expect-derivation DRV]
-noxi system rollback [--to GENERATION] [--profile-name NAME | --profile PATH] [--no-snapshot] [--json] [--events]
+noxi system rollback [--to GENERATION] [--profile-name NAME | --profile PATH] [--restore-source] [--keep-data | --restore-data] [--no-snapshot] [--json] [--events]
 ```
+
+The checks around a switch and a rollback, and `noxi system boot-space`, `fallback`, `recover`, `source` and `data`, are described in [Switching and going back safely](system-recovery.md).
 
 ## Mapping to nixos-rebuild
 
@@ -58,6 +60,10 @@ These are the exact differences:
 | `--expect-derivation DRV` | Fail in the evaluate phase with `E0002` unless the configuration evaluates to this derivation. The message names what differs when the store still has the expected derivation. |
 | `--out-link PATH` | `build` only. The result link; `./result` by default. |
 | `--to GENERATION` | `rollback` only. The generation to select; by default, the newest one older than the current. |
+| `--ignore-boot-space` | `switch` and `boot` only. Go on although the [boot partition](system-recovery.md#boot-partition-space) has no room. |
+| `--no-data-backup` | `switch` and `test` only. Make no [backup of declared data](system-recovery.md#backups). |
+| `--restore-source` | `rollback` only. Put back the [configuration of the generation](system-recovery.md#the-configuration-of-a-generation). |
+| `--restore-data`, `--keep-data` | `rollback` only. What to do with [data of services](system-recovery.md#before-a-rollback) the target cannot read. |
 
 ## Phases and the final report
 
@@ -187,6 +193,11 @@ The JSON report repeats these facts in `outcome`: `code`, `step`, `units`, `requ
 | `A0007` | `activate` | The activation script failed |
 | `A0008` | `activate` | Units failed to stop, start, restart or reload |
 | `A0009` | `activate` | The new init needs a reboot; no unit changed |
+| `A0010` | `prepare activation` | The [boot partition](system-recovery.md#boot-partition-space) has no room for the new generation, or a chosen fallback would leave the boot menu |
+| `A0011` | | `noxi system recover`: the last activation is not complete |
+| `A0012` | `prepare activation` | The target declares that it cannot read the [data of a service](system-recovery.md#data-of-services) |
+| `A0013` | `prepare activation` | The declared backup of a service's data could not be made or restored |
+| `R0006` | `prepare activation` | The source of a generation cannot be restored |
 | `A0004` | `verify` | A verification check failed, or a mutating run's snapshot record could not be finished |
 
 The steps inside `activate` come from the lines `switch-to-configuration` prints, such as `stopping the following units:`, and from its exit status: 2 when the activation script failed, 4 when units failed, 100 when a reboot is needed. A system with a changed `switch-to-configuration` that prints other lines is still activated, and its failure is then reported as `A0003` without a step.
@@ -352,6 +363,11 @@ Limits:
 	"running": { "before": "/nix/store/...", "after": "/nix/store/..." },
 	"boot": { "before": "/nix/store/...", "after": "/nix/store/..." },
 	"snapshot": "0007",
+	"boot_space": { "status": "fits", "partitions": [] },
+	"services": { "problems": [], "failed_before": [] },
+	"data_backup": null,
+	"data": null,
+	"generation_source": null,
 	"outcome": { "status": "success", "phase": "verify", "message": null },
 	"rollback": "noxi system rollback --to 41"
 }
@@ -363,6 +379,7 @@ Field notes:
 - `plan` is null when nothing was evaluated. `changes` is null without a running system or a built one. `preview` holds the lock comparison of `noxi system preview`, whose `action` is `preview`.
 - `update` is the [`noxi flake update --json` report](flakes.md#report), or null.
 - `status` is `success`, `failed`, or `not-applied`. As in the snapshot journal, a success records `verify` as its phase.
+- `boot_space`, `services`, `data_backup`, `data` and `generation_source` are described in [Switching and going back safely](system-recovery.md#json).
 - For a refused or unresolved run, the state pairs are null.
 - For `rollback`, `source` is the source recorded by the snapshot that created the selected generation, or null when no snapshot did.
 

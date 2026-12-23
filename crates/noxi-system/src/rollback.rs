@@ -1,0 +1,291 @@
+//! What `noxi system rollback` and `noxi snapshot rollback` do besides
+//! selecting and activating a generation: decide about the data of services
+//! and the configuration source before anything changes, and look at the
+//! services afterwards.
+
+use std::path::Path;
+
+use noxi_events::codes;
+use serde_json::{Value, json};
+
+use crate::boot_space;
+use crate::data::{self, Policy, Prepared, Restoration};
+use crate::recovery::{Planned, Services, Watch};
+use crate::snapshot::{Snapshot, SnapshotStore};
+use crate::source::{self, Found, Restored};
+
+/// Why a rollback stops before it changes anything.
+#[derive(Debug)]
+pub(crate) struct Stop {
+	pub code: &'static str,
+	pub message: String,
+	pub help: Option<String>,
+}
+
+/// What was asked for.
+pub(crate) struct Asked<'a> {
+	pub generation: u64,
+	/// The snapshot with the source of the generation.
+	pub recorded: Option<&'a Snapshot>,
+	pub restore_source: bool,
+	pub data: Policy,
+	/// The activation program runs, which installs the boot loader too.
+	pub activate: bool,
+	/// How the profile is named in a command; empty for the system's.
+	pub profile_flag: &'a str,
+}
+
+/// A rollback that can begin.
+pub(crate) struct Ready {
+	data: Prepared,
+	source: Result<Found, String>,
+	/// The boot partition has no room for it.
+	boot: Option<String>,
+	restore_source: bool,
+	generation: u64,
+	profile_flag: String,
+}
+
+/// Look at everything. Nothing is changed.
+pub(crate) fn prepare(
+	journal: Option<&SnapshotStore>,
+	planned: &Planned<'_>,
+	asked: &Asked<'_>,
+) -> Result<Ready, Stop> {
+	let data = data::prepare(
+		&data::Question {
+			target: planned.to,
+			current_system: planned.current_system,
+			journal,
+			tree: planned.tree,
+		},
+		asked.data,
+	)
+	.map_err(|refusal| Stop {
+		code: codes::DATA_INCOMPATIBLE,
+		message: refusal.message,
+		help: Some(refusal.help),
+	})?;
+	let source = match (journal, asked.recorded) {
+		(Some(journal), Some(recorded)) => source::find(journal, recorded),
+		_ => Err(format!(
+			"no snapshot recorded what generation {} was built from",
+			asked.generation
+		)),
+	};
+	if asked.restore_source
+		&& let Err(reason) = &source
+	{
+		return Err(Stop {
+			code: codes::SOURCE_RESTORE,
+			message: format!("the source cannot be restored: {reason}"),
+			help: Some("leave out --restore-source to roll back without it".to_owned()),
+		});
+	}
+	let boot = asked
+		.activate
+		.then(|| {
+			boot_space::assess(
+				&boot_space::Machine {
+					profile: planned.profile,
+					current_system: planned.current_system,
+					booted_system: &boot_space::booted_system(),
+					tree: planned.tree,
+					fallbacks: journal.map_or_else(|| Ok(Vec::new()), boot_space::fallbacks),
+				},
+				planned.to,
+			)
+			.warning()
+		})
+		.flatten();
+	Ok(Ready {
+		data,
+		source,
+		boot,
+		restore_source: asked.restore_source,
+		generation: asked.generation,
+		profile_flag: asked.profile_flag.to_owned(),
+	})
+}
+
+impl Ready {
+	/// What the user should know before, as warnings and notes.
+	pub fn notes(&self) -> Vec<(bool, String)> {
+		let mut notes: Vec<(bool, String)> = self
+			.data
+			.check
+			.warnings()
+			.into_iter()
+			.chain(self.boot.clone())
+			.map(|line| (true, line))
+			.collect();
+		if let Some(what) = self.data.restores() {
+			notes.push((false, format!("restoring the data of {what}")));
+		}
+		if !self.restore_source {
+			notes.push((
+				false,
+				match &self.source {
+					Ok(found) => found.advice(self.generation, &self.profile_flag),
+					Err(reason) => format!("the configuration is not changed: {reason}"),
+				},
+			));
+		}
+		notes
+	}
+
+	/// What a dry run shows about the source.
+	pub fn plan(&self) -> Result<Vec<String>, Stop> {
+		let mut lines: Vec<String> = self.notes().into_iter().map(|(_, line)| line).collect();
+		if let (true, Ok(found)) = (self.restore_source, &self.source) {
+			let restored = source::restore(found, false, true).map_err(stop)?;
+			lines.extend(restored.lines());
+		}
+		Ok(lines)
+	}
+
+	/// Restore the source and the data, and record the activation. When it
+	/// fails, nothing but the source is different, and the message says so.
+	pub fn begin<'a>(
+		self,
+		journal: Option<&'a SnapshotStore>,
+		planned: &Planned<'_>,
+	) -> Result<Going<'a>, Stop> {
+		let restored = match &self.source {
+			Ok(found) if self.restore_source => {
+				Some(source::restore(found, false, false).map_err(stop)?)
+			}
+			_ => None,
+		};
+		let after = |message: String| match &restored {
+			Some(restored) if !restored.changes.is_empty() => {
+				format!("{message}; {}", restored.lines().join("; "))
+			}
+			_ => message,
+		};
+		let (watch, notice) = Watch::begin(journal, planned).map_err(|message| Stop {
+			code: codes::PREPARE_ACTIVATION,
+			message: after(message),
+			help: None,
+		})?;
+		let data = match self.data.apply(planned.current_system, planned.to) {
+			Ok(data) => data,
+			Err(message) => {
+				watch.cancel();
+				return Err(Stop {
+					code: codes::DATA_BACKUP,
+					message: after(message),
+					help: None,
+				});
+			}
+		};
+		Ok(Going {
+			watch,
+			data,
+			check: self.data,
+			source: self.source,
+			restored,
+			notice,
+			current_system: planned.current_system.to_owned(),
+			to: planned.to.to_owned(),
+		})
+	}
+}
+
+fn stop(error: crate::candidate::Error) -> Stop {
+	let mut message = error.message.clone();
+	if !error.files.is_empty() {
+		message.push_str(&format!(": {}", error.files.join(", ")));
+	}
+	for kept in &error.kept {
+		message.push_str(&format!(
+			"; a version of {} is in {}",
+			kept.path,
+			kept.file.display()
+		));
+	}
+	Stop {
+		code: error.code,
+		message,
+		help: error.help,
+	}
+}
+
+/// A rollback whose generation is about to be activated.
+pub(crate) struct Going<'a> {
+	watch: Watch<'a>,
+	data: Option<Restoration>,
+	check: Prepared,
+	source: Result<Found, String>,
+	restored: Option<Restored>,
+	/// About an earlier activation.
+	pub notice: Option<String>,
+	current_system: std::path::PathBuf,
+	to: std::path::PathBuf,
+}
+
+/// What a rollback left.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Aftermath {
+	pub(crate) services: Services,
+	pub(crate) data: Value,
+	pub(crate) source: Value,
+	/// What to print, and whether it is a warning.
+	pub(crate) notes: Vec<(bool, String)>,
+}
+
+impl Going<'_> {
+	/// The profile could not be switched. Returns what is wrong besides.
+	pub fn abort(mut self) -> Vec<String> {
+		self.watch.cancel();
+		let Some(data) = &mut self.data else {
+			return Vec::new();
+		};
+		match data.back(&self.current_system) {
+			Ok(_) => Vec::new(),
+			Err(e) => vec![format!(
+				"the data could not be put back: {e}; `noxi system data undo` tries again"
+			)],
+		}
+	}
+
+	/// The activation program is done; `code` is that of its failure.
+	pub fn finish(mut self, code: Option<&str>) -> Aftermath {
+		let mut notes = Vec::new();
+		let mut data = self.check.check.json();
+		if let Some(restoration) = &mut self.data {
+			let runs = code.is_none()
+				|| std::fs::read_link(&self.current_system).ok().as_ref() == Some(&self.to);
+			notes.extend(restoration.conclude(runs, &self.current_system));
+			if runs {
+				data["restored"] = restoration.json();
+			}
+		}
+		if let Some(restored) = &self.restored {
+			notes.extend(restored.lines().into_iter().map(|line| (false, line)));
+		}
+		let services = self.watch.finish(code).unwrap_or_else(|e| {
+			notes.push((true, format!("the activation could not be recorded: {e}")));
+			Services::default()
+		});
+		Aftermath {
+			services,
+			data,
+			source: json!({
+				"found": self.source.as_ref().ok().map(Found::json),
+				"unknown": self.source.as_ref().err(),
+				"restored": self.restored.as_ref().map(Restored::json),
+			}),
+			notes,
+		}
+	}
+}
+
+/// `--profile PATH` for a command, unless it is the system's.
+pub(crate) fn profile_flag(profile: &Path) -> String {
+	if profile == Path::new(crate::snapshot::DEFAULT_PROFILE) {
+		String::new()
+	} else {
+		format!(" --profile {}", profile.display())
+	}
+}

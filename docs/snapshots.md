@@ -42,6 +42,7 @@ The directory holds:
 - `<id>.json`: one record per snapshot.
 - `<id>.flake.lock`: a verbatim copy of the lock file, present when the record has a lock.
 - `journal.lock`: the lock file that serializes id allocation.
+- `sources/`: the files of the configurations systems were built from, `activation.json` and `fallbacks.json`, described in [Switching and going back safely](system-recovery.md#files-and-variables).
 
 Every file is written atomically: the bytes go to a temporary file in the same directory, the file is synced, it is renamed over the target, and the directory is synced. A lock copy is written before the record that refers to it. Ids are allocated while holding an exclusive `flock` on `journal.lock`; the next id is one more than the highest id among existing records and lock copies, and the initial record is written before the lock is released, so concurrent writers cannot receive the same id. The directory is created by the first write, not by reading.
 
@@ -63,12 +64,14 @@ Prints every field of one record. `ID` may be written with or without leading ze
 
 Compares the stored lock copies of snapshots `A` and `B` input by input. Nodes are matched by name, excluding the root node. An input is reported as added, removed, or changed; a change lists which of `rev`, `narHash`, and `lastModified` differ, with the before and after values. It fails if either snapshot has no stored lock.
 
-### `noxi snapshot rollback ID [--no-activate] [--restore-lock] [--force] [--dry-run] [--profile PATH]`
+### `noxi snapshot rollback ID [--no-activate] [--restore-lock] [--restore-source] [--keep-data | --restore-data] [--force] [--dry-run] [--profile PATH]`
 
 Selects the generation snapshot `ID` recorded and, by default, activates it.
 
 - `--no-activate` switches the profile without running `switch-to-configuration`, so the running system and boot loader entries are unchanged.
 - `--restore-lock` writes the snapshot's stored lock copy back to the recorded lock path.
+- `--restore-source` puts back all files of the [configuration the generation was built from](system-recovery.md#the-configuration-of-a-generation).
+- `--restore-data` and `--keep-data` decide about [data of services](system-recovery.md#before-a-rollback) that the target declares not to read. `--restore-data` cannot be combined with `--no-activate`.
 - `--force` overwrites a lock that was edited since the most recent snapshot, and allows a target whose outcome was not `success`.
 - `--dry-run` performs every check and prints what would happen (the generation switch, whether `switch-to-configuration switch` would run, and which lock would be restored), without switching, activating, writing the lock, or recording a snapshot.
 - `--profile PATH` names the profile; the default is `/nix/var/nix/profiles/system`.
@@ -86,11 +89,13 @@ Rollback first checks, without changing anything, and refuses with an error when
 - the generation link now points at a different store path than the recorded closure, meaning the number was reused;
 - the generation's closure no longer exists;
 - `--restore-lock` is given but the snapshot has no stored lock;
+- the target declares that it cannot read the data of a service, and neither `--restore-data` nor `--keep-data` is given;
+- `--restore-source` or `--restore-data` is given and there is nothing to restore from;
 - `--restore-lock` is given, `--force` is not, and the current lock file differs from the lock recorded by the most recent snapshot that recorded a lock at the same path. A missing lock file counts as different. The error names `--force`.
 
 It then records a new snapshot with action `rollback`, copying the target's source record, and in order: switches the profile to the generation with `noxi_store::profiles::switch_generation`, writes the lock back atomically when `--restore-lock` is given, runs `<generation link>/bin/switch-to-configuration switch` unless activation is disabled, and verifies that the profile points at the selected generation. The rollback record's lock is the lock on disk when it finishes, which is the restored copy or the untouched current file, so the next edit check compares against it. A failure in any of these steps is recorded as a `failed` outcome with phase `prepare-activation`, `activate`, or `verify`, and the steps after it are not run; the profile switch is not undone.
 
-Rollback does not touch the source files other than the lock, does not undo changes to mutable application data, and does not check out the recorded source revision.
+The rollback record names the source the generation was built from, not the revision the checkout has now. Without `--restore-source` and `--restore-data`, rollback does not touch the source files other than the lock, nor the data of services. It never checks out a revision.
 
 ## Library API
 
@@ -116,5 +121,4 @@ The integration tests in `crates/noxi-system/tests/snapshot.rs` and `crates/noxi
 - No automatic pruning or retention policy for snapshots.
 - This change does not wire `noxi system` to the journal; here records are written by rollback and by library callers.
 - No VM qualification; rollback has not been run against a real NixOS system profile, boot loader, or `switch-to-configuration`.
-- Rollback does not check out the recorded source revision, and it does not check that the target is compatible with migrated persistent data.
 - No structured event stream or JSON output for `rollback`.

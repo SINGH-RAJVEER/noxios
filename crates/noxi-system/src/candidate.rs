@@ -21,7 +21,7 @@ use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{MetadataExt, PermissionsExt, chown, symlink};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt, chown, symlink};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -470,7 +470,7 @@ fn changes(before: &Manifest, after: &Manifest) -> Vec<Change> {
 }
 
 /// `changes` without directories, which come and go with their files.
-fn file_changes(before: &Manifest, after: &Manifest) -> Vec<Change> {
+pub(crate) fn file_changes(before: &Manifest, after: &Manifest) -> Vec<Change> {
 	let files = |manifest: &Manifest| -> Manifest {
 		manifest
 			.iter()
@@ -483,7 +483,7 @@ fn file_changes(before: &Manifest, after: &Manifest) -> Vec<Change> {
 
 /// A build's result link, which building in the configuration's directory
 /// leaves behind and which says nothing about the configuration.
-fn is_result(manifest: &Manifest, name: &str) -> bool {
+pub(crate) fn is_result(manifest: &Manifest, name: &str) -> bool {
 	(name == "result" || name.starts_with("result-"))
 		&& manifest
 			.get(name)
@@ -538,7 +538,7 @@ fn copy_entry(from: &Path, to: &Path) -> io::Result<()> {
 /// `renameat2`: with `RENAME_EXCHANGE` both paths trade places, and with
 /// `RENAME_NOREPLACE` nothing may be at `to`. `None` when the file system
 /// cannot do that.
-fn rename_with(from: &Path, to: &Path, flags: libc::c_uint) -> io::Result<Option<()>> {
+pub(crate) fn rename_with(from: &Path, to: &Path, flags: libc::c_uint) -> io::Result<Option<()>> {
 	let path = |path: &Path| std::ffi::CString::new(path.as_os_str().as_bytes());
 	let (from, to) = (path(from)?, path(to)?);
 	// SAFETY: both are NUL-terminated strings that outlive the call.
@@ -1514,8 +1514,8 @@ impl Candidates {
 		Ok(self.having(RECORD)?.iter().map(|id| self.get(id)).collect())
 	}
 
-	/// Copy the configuration `choice` names.
-	pub fn stage(
+	/// The configuration `choice` names, as a candidate that is not copied.
+	pub(crate) fn draft(
 		&self,
 		choice: &SourceChoice,
 		nixos_config: Option<&Path>,
@@ -1607,17 +1607,12 @@ impl Candidates {
 			)));
 		}
 
-		fs::create_dir_all(&self.dir).map_err(during("create", &self.dir))?;
-		// Configurations can hold secrets.
-		let _ = fs::set_permissions(&self.dir, fs::Permissions::from_mode(0o700));
 		let now = SystemTime::now()
 			.duration_since(UNIX_EPOCH)
 			.unwrap_or_default();
 		let id = format!("{:x}-{:x}", now.as_millis(), std::process::id());
-		let dir = self.dir.join(&id);
-		fs::create_dir(&dir).map_err(during("create", &dir))?;
-		let mut candidate = Candidate {
-			dir,
+		Ok(Candidate {
+			dir: self.dir.join(&id),
 			record: Record {
 				version: VERSION,
 				id,
@@ -1638,7 +1633,21 @@ impl Candidates {
 				built: Vec::new(),
 				published: false,
 			},
-		};
+		})
+	}
+
+	/// Copy the configuration `choice` names.
+	pub fn stage(
+		&self,
+		choice: &SourceChoice,
+		nixos_config: Option<&Path>,
+		hostname: Option<&str>,
+	) -> Result<Candidate> {
+		let mut candidate = self.draft(choice, nixos_config, hostname)?;
+		fs::create_dir_all(&self.dir).map_err(during("create", &self.dir))?;
+		// Configurations can hold secrets.
+		let _ = fs::set_permissions(&self.dir, fs::Permissions::from_mode(0o700));
+		fs::create_dir(&candidate.dir).map_err(during("create", &candidate.dir))?;
 		let copied = candidate
 			.with_lock(|candidate| {
 				candidate.recover()?;
@@ -3101,6 +3110,200 @@ fn publish(candidate: &mut Candidate, display: Display, err: &mut dyn Write) -> 
 		);
 		Ok(())
 	})
+}
+
+// Restoring an earlier source.
+
+/// Which configuration a candidate is of, for staging it again.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Origin {
+	pub root: PathBuf,
+	pub kind: String,
+	pub reference: String,
+	pub attribute: Option<String>,
+	pub nixos_config: Option<PathBuf>,
+}
+
+impl Origin {
+	pub fn choice(&self) -> SourceChoice {
+		if self.kind == "flake" {
+			let host = self.attribute.as_ref();
+			let fragment = host.map_or(String::new(), |host| format!("#{host}"));
+			SourceChoice::Flake(format!("{}{fragment}", self.reference))
+		} else {
+			SourceChoice::File {
+				path: self.reference.clone(),
+				attribute: self.attribute.clone(),
+			}
+		}
+	}
+}
+
+/// What replacing the original did.
+pub(crate) struct Overwritten {
+	pub changed: Vec<Change>,
+	/// Where every version that was replaced or removed is.
+	pub kept: Vec<Kept>,
+}
+
+impl Candidate {
+	pub(crate) fn origin(&self) -> Origin {
+		Origin {
+			root: self.record.root.clone(),
+			kind: self.record.kind.clone(),
+			reference: self.record.reference.clone(),
+			attribute: self.record.attribute.clone(),
+			nixos_config: self.record.given_config.clone(),
+		}
+	}
+
+	/// The files of the original as they are now, without a copy of them.
+	pub(crate) fn look(&mut self) -> Result<Manifest> {
+		self.record.followed = self.outside()?;
+		let mut manifest = self.manifest(&self.record.root, false)?;
+		let results: Vec<String> = manifest
+			.keys()
+			.filter(|name| is_result(&manifest, name))
+			.cloned()
+			.collect();
+		for name in results {
+			manifest.remove(&name);
+		}
+		Ok(manifest)
+	}
+
+	/// Make the staged copy have the files of `wanted`, whose content
+	/// `content` gives by digest. Files that `wanted` does not have stay,
+	/// unless `exact`, and are returned. `modes` has those of files that
+	/// are not the usual ones; a file that is still there keeps its own.
+	pub(crate) fn substitute(
+		&mut self,
+		wanted: &Manifest,
+		modes: &BTreeMap<String, u32>,
+		content: &dyn Fn(&str) -> std::result::Result<Vec<u8>, String>,
+		exact: bool,
+	) -> Result<Vec<String>> {
+		let source = self.source();
+		let staged = self.manifest(&source, true)?;
+		let clear = |path: &Path| match path.symlink_metadata() {
+			Ok(metadata) if metadata.is_dir() => fs::remove_dir_all(path),
+			Ok(_) => fs::remove_file(path),
+			Err(e) if is_missing(&e) => Ok(()),
+			Err(e) => Err(e),
+		};
+		let mut others = Vec::new();
+		for (name, entry) in &staged {
+			if entry == "d" || wanted.contains_key(name) || is_result(&staged, name) {
+				continue;
+			}
+			// What is wanted may need its place.
+			let in_the_way = wanted.keys().any(|other| {
+				is_below(other, name) || is_below(name, other) && wanted[other] != "d"
+			});
+			if exact || in_the_way {
+				let path = source.join(name);
+				clear(&path).map_err(during("remove", &path))?;
+			} else {
+				others.push(name.clone());
+			}
+		}
+		for (name, entry) in wanted {
+			if staged.get(name) == Some(entry) {
+				continue;
+			}
+			let to = source.join(name);
+			if entry == "d" {
+				fs::create_dir_all(&to).map_err(during("create", &to))?;
+				continue;
+			}
+			clear(&to).map_err(during("replace", &to))?;
+			if let Some(parent) = to.parent() {
+				fs::create_dir_all(parent).map_err(during("create", parent))?;
+			}
+			self.record.relinked.remove(name);
+			if let Some(target) = entry.strip_prefix("l:") {
+				self.link(name, PathBuf::from(target))
+					.and_then(|link| symlink(link, &to))
+					.map_err(during("write", &to))?;
+				continue;
+			}
+			let (kind, digest) = entry.split_at(2);
+			let bytes = content(digest).map_err(Error::unusable)?;
+			let usual = if kind == "x:" { 0o755 } else { 0o644 };
+			let mode = modes.get(name).copied().unwrap_or(usual);
+			// Nobody else may read a private file while it is written.
+			fs::OpenOptions::new()
+				.write(true)
+				.create_new(true)
+				.mode(0o600)
+				.open(&to)
+				.and_then(|mut file| {
+					file.write_all(&bytes)?;
+					file.set_permissions(fs::Permissions::from_mode(mode))
+				})
+				.map_err(during("write", &to))?;
+		}
+		self.track()?;
+		let staged = self.manifest(&source, true)?;
+		if let Some((name, _)) = wanted
+			.iter()
+			.find(|(name, entry)| *entry != "d" && staged.get(*name) != Some(entry))
+		{
+			return Err(Error::unusable(format!(
+				"the staged copy did not get the recorded version of {name}"
+			)));
+		}
+		Ok(others)
+	}
+
+	/// Replace the original's files with those of the staged copy, without a
+	/// build, as a publish does. Every version that is replaced is put aside
+	/// first, and stays there.
+	pub(crate) fn overwrite(&mut self) -> Result<Overwritten> {
+		self.with_lock(|candidate| {
+			candidate.recover()?;
+			let conflicts = candidate.conflicts()?;
+			if !conflicts.is_empty() {
+				return Err(Error::new(
+					codes::SOURCE_CHANGED,
+					format!(
+						"{} was edited just now; nothing was written",
+						candidate.root().display()
+					),
+				)
+				.files(conflicts.into_iter().map(|change| change.path).collect())
+				.help("run the command again"));
+			}
+			let staged = candidate.manifest(&candidate.source(), true)?;
+			let changed = candidate.changes()?;
+			let mut aside = Aside::new(&candidate.dir);
+			let root = candidate.record.root.clone();
+			for change in &changed {
+				if let Some(entry) = candidate.record.base.get(&change.path) {
+					aside.keep(&change.path, &root.join(&change.path), entry)?;
+				}
+			}
+			let publish = candidate.begin(&changed, &staged)?;
+			let written = (|| {
+				publish.apply(&candidate.source())?;
+				let journal = candidate.dir.join(JOURNAL);
+				fs::remove_file(&journal).map_err(during("remove", &journal))
+			})();
+			written.map_err(|e| publish.undo(e))?;
+			Ok(Overwritten {
+				changed,
+				kept: std::mem::take(&mut aside.kept),
+			})
+		})
+	}
+
+	/// Remove the staged copy. What was put aside stays, and so does a copy
+	/// with a journal, which still has to be undone.
+	pub(crate) fn discard(self) {
+		if !self.dir.join(JOURNAL).exists() {
+			let _ = fs::remove_dir_all(&self.dir);
+		}
+	}
 }
 
 /// Remove a directory that has only directories in it.
