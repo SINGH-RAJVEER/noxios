@@ -113,6 +113,20 @@ pub trait LogSink: Send + Sync {
 	fn stop_activity(&self, id: u64);
 	/// `Logger::result`.
 	fn result(&self, id: u64, kind: ResultType, fields: &[LogField]);
+	/// The build of activity `id` ended in this way. The logger protocol does
+	/// not have this, so it is only called for builds of this process, before
+	/// the counters that include the build are reported and before the
+	/// activity stops.
+	fn build_ended(&self, _id: u64, _end: BuildEnd) {}
+}
+
+/// How a build ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BuildEnd {
+	Succeeded,
+	Failed,
+	/// It was stopped, because of another failure or an interruption.
+	Stopped,
 }
 
 static SINK: std::sync::RwLock<Option<std::sync::Arc<dyn LogSink>>> = std::sync::RwLock::new(None);
@@ -125,6 +139,13 @@ pub fn set_sink(sink: Option<std::sync::Arc<dyn LogSink>>) {
 
 fn sink() -> Option<std::sync::Arc<dyn LogSink>> {
 	SINK.read().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+/// Tell the sink, if there is one, how the build of activity `id` ended.
+pub fn build_ended(id: u64, end: BuildEnd) {
+	if let Some(sink) = sink() {
+		sink.build_ended(id, end);
+	}
 }
 
 /// The selected logger.

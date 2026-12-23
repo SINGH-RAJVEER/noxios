@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use nix_compat::derivation::UnverifiedDerivation;
+use nix_compat::log::logger::BuildEnd;
 use nix_compat::nixhash::HashAlgo;
 use nix_compat::store_path::StorePath;
 use noxi_store::binary_cache::BinaryCache;
@@ -1397,6 +1398,20 @@ pub struct BuildLogs {
 	current: Option<StorePath>,
 }
 
+/// How a build with this result counts. A goal that is stopped because
+/// another one failed stays busy in CppNix, which does not count it as
+/// failed, nor one whose dependency failed.
+fn build_end(error: Option<&BuildError>) -> BuildEnd {
+	match error {
+		None => BuildEnd::Succeeded,
+		Some(BuildError::Cancelled) => BuildEnd::Stopped,
+		Some(error) if error.status() == crate::FailureStatus::DependencyFailed => {
+			BuildEnd::Stopped
+		}
+		Some(_) => BuildEnd::Failed,
+	}
+}
+
 impl BuildLogs {
 	fn started(&mut self, drv_path: &StorePath, mode: BuildMode, machine: Option<&str>) {
 		use nix_compat::log::logger::{Activity, BuildLog, worker_update};
@@ -1446,25 +1461,21 @@ impl BuildLogs {
 			BuildEvent::Finished { drv_path, error } => {
 				let Some(mut log) = self.logs.remove(drv_path) else {
 					// It failed, or was found valid, before it started.
-					if let Some(error) = error {
-						worker_update(|c| {
-							if error.status() != crate::FailureStatus::DependencyFailed {
-								c.failed_builds += 1;
-							}
-						});
+					if build_end(error) == BuildEnd::Failed {
+						worker_update(|c| c.failed_builds += 1);
 					}
 					worker_change(|c| c.expected_builds = c.expected_builds.saturating_sub(1));
 					return;
 				};
 				log.flush();
+				let end = build_end(error);
+				nix_compat::log::logger::build_ended(log.activity().id(), end);
 				worker_update(|c| {
 					c.running_builds = c.running_builds.saturating_sub(1);
-					match error {
-						None => c.done_builds += 1,
-						Some(error) if error.status() != crate::FailureStatus::DependencyFailed => {
-							c.failed_builds += 1
-						}
-						Some(_) => {}
+					match end {
+						BuildEnd::Succeeded => c.done_builds += 1,
+						BuildEnd::Failed => c.failed_builds += 1,
+						BuildEnd::Stopped => {}
 					}
 				});
 				// The activity stops after the progress update.

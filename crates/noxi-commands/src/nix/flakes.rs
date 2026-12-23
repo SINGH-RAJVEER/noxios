@@ -40,6 +40,8 @@ pub struct Request {
 	pub inputs_from: Vec<String>,
 	pub registry_overrides: Vec<(String, String)>,
 	pub output_lock_file: Option<PathBuf>,
+	/// Only say whether the lock file has what the flake asks for.
+	pub compare_lock: bool,
 	/// `warn-dirty`: report lock files left unwritten because of unlocked inputs.
 	pub warn_dirty: bool,
 	/// `nix search`: the patterns and output format of the search builtin.
@@ -298,6 +300,9 @@ mod operations {
 				.original_lock_file
 				.render()
 				.map_err(|e| ErrorKind::EvalError(e.to_string()))?;
+		if request.compare_lock {
+			return Ok(Value::Bool(!changed));
+		}
 		// `lockFlake` decides in this order whether it may write, and reports each
 		// refusal under the lock-file trace frame.
 		let lock_error = |message: String| {
@@ -837,6 +842,7 @@ pub(super) fn request(parsed: &Parsed, operation: &str) -> Result<Request, Failu
 			.map(str::to_owned)
 			.unwrap_or_else(|| format!("{}-linux", std::env::consts::ARCH)),
 		output_lock_file: parsed.value("output-lock-file").map(PathBuf::from),
+		compare_lock: false,
 		warn_dirty: parsed.settings.get_bool("warn-dirty", true),
 		search: None,
 	})

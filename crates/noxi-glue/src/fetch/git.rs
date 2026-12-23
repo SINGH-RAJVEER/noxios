@@ -149,7 +149,14 @@ fn remote_repo(
 				.is_some_and(|head| ref_fresh(&repo.join(head), ttl))
 		{
 			refreshing_head = true;
-			match text(&repo, &["ls-remote", "--symref", "--", url, "HEAD"]) {
+			let ask = || text(&repo, &["ls-remote", "--symref", "--", url, "HEAD"]);
+			// Without a cached branch, nothing makes up for a failure.
+			let asked = if cached_head.is_none() {
+				super::observe::observed(url, |_: &String| Ok(None), ask)
+			} else {
+				ask()
+			};
+			match asked {
 				Ok(head) => {
 					if let Some(target) = head.lines().find_map(|line| {
 						line.strip_prefix("ref: ")

@@ -55,12 +55,12 @@ pub const CODES: &[Code] = &[
 	Code {
 		id: SOURCE_CHANGED,
 		summary: "the configuration was edited after the candidate was staged",
-		explanation: "A candidate records the content digest of every source file when it is staged. Before publishing, noxi reads the files again, and at least one of them no longer has the recorded content, or appeared or disappeared.\n\nNothing was written and nothing was activated. Your edit is kept as it is. Run `noxi system candidate refresh` to carry the edited files over, or stage a new candidate, then build it again.",
+		explanation: "A candidate records the content digest of every source file when it is staged. Before publishing, noxi reads the files again, and at least one of them no longer has the recorded content, or appeared or disappeared.\n\nNothing was activated, and your edit is kept as it is. If the edit was noticed while files were being replaced, those are put back, and the diagnostic names any that are not. Run `noxi system candidate refresh` to carry the edited files over, or stage a new candidate, then build it again.",
 	},
 	Code {
 		id: PUBLISH,
 		summary: "the candidate could not be published",
-		explanation: "Writing the candidate's files over the configuration failed part way, or a file could not be replaced. The replacement is journaled: noxi restores the files it had already written, except those someone else has edited since.\n\nThe diagnostic lists any file it could not restore. Nothing was activated.",
+		explanation: "Writing the candidate's files over the configuration failed part way, or a file could not be replaced. The replacement is journaled: noxi restores the files it had already written, except those someone else has edited since.\n\nThe diagnostic lists any file it could not restore and where its earlier version is. The next command for a candidate of the same configuration tries again. Nothing was activated.",
 	},
 	Code {
 		id: CANDIDATE,
@@ -70,7 +70,7 @@ pub const CODES: &[Code] = &[
 	Code {
 		id: DERIVATION_MISMATCH,
 		summary: "the configuration evaluates to another system than the one that was built",
-		explanation: "The configuration was evaluated a second time, after it was published or with --expect-derivation, and it produced a different system derivation. The usual cause is an expression that depends on where the source is, such as `toString ./.`, or on something outside it, such as an unlocked input, the current time or an environment variable.\n\nThe system that was built is therefore not the one the saved source describes, so noxi does not activate it. After a publish it also restores the files it had replaced.",
+		explanation: "The configuration was evaluated a second time, after it was published or with --expect-derivation, and it produced a different system derivation, or with --store-path, one that does not build that system. The usual cause is an expression that depends on where the source is, such as `toString ./.`, or on something outside it, such as an unlocked input, the current time or an environment variable.\n\nThe system that was built is therefore not the one the saved source describes, so noxi does not activate it. After a publish it also restores the files it had replaced.",
 	},
 	Code {
 		id: FETCH_SOURCE,

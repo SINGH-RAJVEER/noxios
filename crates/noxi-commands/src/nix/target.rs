@@ -113,6 +113,40 @@ pub fn evaluate(
 	expression::targets(&parsed("build", settings, source, overrides)?)
 }
 
+/// Whether the lock file `overrides` names, or the flake's own, has what the
+/// flake `reference` asks for, so that evaluating the flake uses it as it is.
+/// Nothing but the inputs is evaluated, and no lock file is written.
+pub fn uses_lock_file(
+	settings: Settings,
+	reference: &str,
+	overrides: &Overrides,
+) -> Result<bool, Failure> {
+	let source = Source::Flake(reference.to_owned());
+	let parsed = parsed("flake lock", settings, &source, overrides)?;
+	let mut request = super::flakes::request(&parsed, "lock")?;
+	request.compare_lock = true;
+	let mut options = crate::instantiate::Options {
+		eval: true,
+		strict: true,
+		read_write_mode: true,
+		from_args: true,
+		settings: parsed.settings.clone(),
+		flake: Some(request),
+		..Default::default()
+	};
+	options
+		.settings
+		.set("pure-eval", "true")
+		.map_err(|e| e.to_string())?;
+	options.inputs.push(format!(
+		"__noxi_flake {}",
+		crate::instantiate::nix_string_literal(reference)
+	));
+	let evaluated = crate::instantiate::evaluate(&options, &parsed.eval_dir()?)
+		.map_err(|_| Failure::Error(format!("cannot lock '{reference}'")))?;
+	Ok(matches!(evaluated.results.first(), Some(Value::Bool(true))))
+}
+
 /// Evaluate `apply` on `source` and return the value as JSON text, as
 /// `nix eval --json --apply` prints it. Evaluation errors are printed; the
 /// exit code is returned.
