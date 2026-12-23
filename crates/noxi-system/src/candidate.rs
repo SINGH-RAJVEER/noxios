@@ -3380,59 +3380,95 @@ mod tests {
 
 	#[test]
 	fn a_publish_that_stops_anywhere_is_undone() {
-		for (git, killed) in [(false, false), (false, true), (true, false), (true, true)] {
-			// Once while it writes, and once while it is being undone.
-			for undoing in [false, true] {
-				for stop in 0.. {
-					let (fixture, mut candidate) = changed_in_every_way(git);
-					let before = fixture.tree();
-					let what =
-						format!("git {git}, killed {killed}, undoing {undoing}, step {stop}");
-					let published = undoing.then(|| candidate.publish_all().unwrap());
-					STOP.set(Some((stop, killed)));
-					let ended = catch_unwind(AssertUnwindSafe(|| match &published {
-						Some(publish) => {
-							publish.restore();
-						}
-						None => {
-							let staged = candidate.manifest(&candidate.source(), true).unwrap();
-							let _ = candidate.write(&candidate.changes().unwrap(), &staged);
-						}
-					}));
-					if STOP.take().is_some() {
-						// It ran to its end.
-						ended.unwrap();
-						assert!(stop > 5, "{what}");
-						if undoing {
-							assert_eq!(fixture.tree(), before, "{what}");
-						} else {
-							assert_eq!(fixture.read("etc/swap/below.nix").unwrap(), "new");
-							assert_eq!(fixture.read("etc/dir").unwrap(), "new");
-							assert_eq!(fixture.read("etc/gone.nix"), None);
-							if !git {
-								assert!(fixture.path("etc/mod.nix").is_symlink());
-								assert_eq!(fixture.read("out/mod.nix").unwrap(), "new");
-								assert!(!fixture.path("etc/unused.nix").is_symlink());
-								assert_eq!(fixture.read("out/unused.nix").unwrap(), "old");
-							}
-						}
-						break;
-					}
-					// A process that was killed leaves its temporary file.
-					let left = format!("etc/.noxi-{}-xyz", candidate.id());
-					if killed {
-						fixture.write(&left, "");
-					}
-					let journal = candidate.dir.join(JOURNAL).exists();
-					assert!(journal || !killed, "{what}");
-					candidate.with_lock(Candidate::recover).unwrap();
-					let _ = fs::remove_file(fixture.path(&left)).map(|()| {
-						assert!(!journal, "{what}: a temporary file is left");
-					});
-					assert_eq!(fixture.tree(), before, "{what}");
-					assert!(!candidate.dir.join(JOURNAL).exists(), "{what}");
+		stopped_at_every_step(false, false, false);
+	}
+
+	#[test]
+	fn an_undoing_that_stops_anywhere_is_undone() {
+		stopped_at_every_step(false, false, true);
+	}
+
+	#[test]
+	fn a_publish_that_is_killed_anywhere_is_undone() {
+		stopped_at_every_step(false, true, false);
+	}
+
+	#[test]
+	fn an_undoing_that_is_killed_anywhere_is_undone() {
+		stopped_at_every_step(false, true, true);
+	}
+
+	#[test]
+	fn a_publish_that_stops_anywhere_is_undone_with_git() {
+		stopped_at_every_step(true, false, false);
+	}
+
+	#[test]
+	fn an_undoing_that_stops_anywhere_is_undone_with_git() {
+		stopped_at_every_step(true, false, true);
+	}
+
+	#[test]
+	fn a_publish_that_is_killed_anywhere_is_undone_with_git() {
+		stopped_at_every_step(true, true, false);
+	}
+
+	#[test]
+	fn an_undoing_that_is_killed_anywhere_is_undone_with_git() {
+		stopped_at_every_step(true, true, true);
+	}
+
+	/// Stop with an error, or as if killed, at each step of publishing or, with
+	/// `undoing`, of undoing it, and expect every file as it was. A test for each
+	/// combination, because together they take minutes.
+	fn stopped_at_every_step(git: bool, killed: bool, undoing: bool) {
+		for stop in 0.. {
+			let (fixture, mut candidate) = changed_in_every_way(git);
+			let before = fixture.tree();
+			let what = format!("git {git}, killed {killed}, undoing {undoing}, step {stop}");
+			let published = undoing.then(|| candidate.publish_all().unwrap());
+			STOP.set(Some((stop, killed)));
+			let ended = catch_unwind(AssertUnwindSafe(|| match &published {
+				Some(publish) => {
+					publish.restore();
 				}
+				None => {
+					let staged = candidate.manifest(&candidate.source(), true).unwrap();
+					let _ = candidate.write(&candidate.changes().unwrap(), &staged);
+				}
+			}));
+			if STOP.take().is_some() {
+				// It ran to its end.
+				ended.unwrap();
+				assert!(stop > 5, "{what}");
+				if undoing {
+					assert_eq!(fixture.tree(), before, "{what}");
+				} else {
+					assert_eq!(fixture.read("etc/swap/below.nix").unwrap(), "new");
+					assert_eq!(fixture.read("etc/dir").unwrap(), "new");
+					assert_eq!(fixture.read("etc/gone.nix"), None);
+					if !git {
+						assert!(fixture.path("etc/mod.nix").is_symlink());
+						assert_eq!(fixture.read("out/mod.nix").unwrap(), "new");
+						assert!(!fixture.path("etc/unused.nix").is_symlink());
+						assert_eq!(fixture.read("out/unused.nix").unwrap(), "old");
+					}
+				}
+				break;
 			}
+			// A process that was killed leaves its temporary file.
+			let left = format!("etc/.noxi-{}-xyz", candidate.id());
+			if killed {
+				fixture.write(&left, "");
+			}
+			let journal = candidate.dir.join(JOURNAL).exists();
+			assert!(journal || !killed, "{what}");
+			candidate.with_lock(Candidate::recover).unwrap();
+			let _ = fs::remove_file(fixture.path(&left)).map(|()| {
+				assert!(!journal, "{what}: a temporary file is left");
+			});
+			assert_eq!(fixture.tree(), before, "{what}");
+			assert!(!candidate.dir.join(JOURNAL).exists(), "{what}");
 		}
 	}
 
