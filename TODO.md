@@ -353,6 +353,73 @@ Qualification:
 - [ ] Test concurrent builds for stream isolation: no interleaved lines, correct per-build log files, correct lane transitions on success, failure and cancellation, and `noxi logs -f` following one build while others run.
 - [ ] Offer the native renderer to compatibility commands only through an explicit opt-in setting, and verify that their default output stays identical to the reference.
 
+## After the package-manager MVP: Nix pain points
+
+These items close the partial and missing rows of [the comparison](NIX-PAIN-POINTS.md) and [the gap list](NIX-GAPS.md), which keep the baseline of 21 December 2026. An item is checked when its work is merged, its tests pass and an independent review accepts the whole row. Merged work with open review findings stays unchecked, with its state in brackets.
+
+### Nix language
+
+- [ ] L01 Learning the language: say which layer owns a name, with examples that run. (not started)
+- [ ] L02 Laziness: explain why a value was forced, with `noxi why`. (merged, in review)
+- [ ] L03 Static checks: `noxi lint` reports wrong argument and attribute shapes before they run. (merged, fixing review findings)
+- [ ] L04 Recursion: `noxi why` shows the steps of a cycle, also through modules. (merged, in review)
+- [ ] L05 Name resolution: `noxi names` shows which binding or `with` supplied a name. (merged, fixing review findings)
+- [ ] L06 Long traces: lead with the line that failed. (merged, in review)
+- [ ] L07 Editor support: `noxi lsp` with navigation and completion from the pinned inputs. (merged, fixing review findings)
+- [ ] L08 Shell code in Nix strings: find wrong escapes and show the right ones. (merged, fixing review findings)
+- [ ] L09 String context: show where a dependency of a string came from. (merged, in review)
+- [ ] L10 Import from derivation: show what evaluation waits for and plan it in parallel. (not started)
+- [ ] L11 Evaluation time and memory on real configurations, with unchanged results. (not started)
+
+### Package manager and Nixpkgs
+
+- [ ] P01 Overlapping command families: guide from the old commands to the matching new ones. (not started)
+- [ ] P04 Project services: start, order, check and stop them. (not started)
+- [ ] P05 Ambient inputs: `noxi inputs ambient` and `compare`. (merged, fixing review findings)
+- [ ] P07 Duplicated flake inputs: `noxi inputs duplicates`, tested before anything is written. (merged, fixing review findings)
+- [ ] P09 Large source trees: do not pay for files that evaluation never reads. (not started)
+- [ ] P10 Package search: fast, and from the revision that is pinned. (merged, waiting for review)
+- [ ] P11 Command index: which package provides a program. (merged, waiting for review)
+- [ ] P12 Installed programs: why a package is still there after its removal. (merged, waiting for review)
+- [ ] P13 Updating one application: pin and unpin it, in every file or in none. (merged, waiting for review)
+- [ ] P14 Cache misses: say why something is built locally. (merged, fixing review findings)
+- [x] P15 Comparing upgrades: which packages and versions change beyond the lock.
+- [ ] P16 Working offline: `noxi offline check` proves that a command can run without a network. (merged, fixing review findings)
+- [ ] P17 Reclaiming space: `noxi store why-alive` and `noxi store reclaim`. (merged, fixing review findings)
+- [ ] P19 Fixed-output hashes: `noxi fod check` finds reused and wrong hashes. (merged, fixing review findings)
+- [ ] P20 Package authoring: name the builder, and explain missing dependencies and hooks. (not started)
+- [ ] P21 Reproducibility: `noxi build-diff` explains why two builds differ. (merged, fixing review findings)
+- [ ] P22 Overloaded machines: hold back local builds under memory pressure. (merged, fixing review findings)
+- [ ] P23 Remote builders: drain them, and choose them by availability and measured cost. (merged, fixing review findings)
+- [ ] P24 Ignored settings: show which setting and which configuration controls a cache. (not started)
+- [ ] P25 Private repositories: the same access in the shell, fetcher, daemon and builder, or the reason why not. (not started)
+- [ ] P26 macOS: install, upgrade, recover and uninstall. (not started, needs Apple hardware to finish)
+- [ ] P27 Missing or stale packages: show their status and alternatives. (merged, waiting for review; upkeep of Nixpkgs is outside noxi)
+- [ ] P28 Security advisories: which installed packages need a fix. (not started)
+- [ ] P29 Documentation: finish a task without changing manuals, versions or tools. (not started)
+- [ ] P30 Custom flake outputs: `noxi outputs show` and `check` with the schemas of a flake. (merged, fixing review findings)
+- [ ] P31 Sandbox failures: `noxi build-replay` opens the sandbox of a failed build. (merged, fixing review findings)
+
+### NixOS
+
+- [ ] O02 One application without a system rebuild, for a user, a machine or a project. (user and machine scope merged, waiting for review; project scope not started)
+- [ ] O03 Graphical edits next to handwritten Nix. (not started)
+- [ ] O04 Winning definitions of merged options, also inside submodules. (not started)
+- [ ] O05 Generated files: from a line back to the module and option that wrote it. (not started)
+- [ ] O06 Writable application state: separate it from the configuration. (not started)
+- [ ] O07 Downloaded programs: find the missing loader and libraries. (not started)
+- [ ] O08 Home Manager and Nixpkgs releases: `noxi inputs releases` finds a mismatch and tries a migration. (merged, fixing review findings)
+- [ ] O09 Secrets: deliver and rotate them without plaintext in the store or in logs. (not started)
+- [ ] O10 Installation from scratch: storage, hardware configuration and a system that boots. (not started)
+- [ ] O11 Secure Boot: signing, enrolment, verification and recovery. (not started)
+- [ ] O12 Boot partition: estimate the space before a switch and say what can go. (in progress)
+- [ ] O15 Previews: `noxi system candidate` leaves the configuration as it was when a build fails. (merged, fixing review findings)
+- [x] O16 Progress and failures: tell evaluation, builds and activation apart.
+- [ ] O19 Rollback of the configuration files together with the generation. (in progress)
+- [ ] O20 Rollback of services with data: find migrations that cannot go back. (in progress)
+- [ ] O21 Failed activation: say what is active and how to recover. (in progress)
+- [ ] O22 Remote activation with recovery: `noxi system deploy`. (separate work, not reviewed here)
+
 ## After the package-manager MVP: NixBox and user interfaces
 
 - [ ] Decide how to version the separate NixBox crates with this repository, record their exact revision and license, and migrate existing CLI/TUI settings and queued operations.
