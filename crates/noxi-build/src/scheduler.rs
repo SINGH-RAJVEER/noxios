@@ -215,6 +215,12 @@ impl LocalBuilder<'_> {
 			Some(_) => 256,
 			None => usize::try_from(self.settings.max_build_jobs.max(1)).unwrap_or(usize::MAX),
 		};
+		// noxi's adaptive policy holds back local builds while the machine
+		// is busy; `limit` stays the bound. Builds that may go to other
+		// machines are not held.
+		let mut gate = (hooks.is_none() && limit > 1)
+			.then(|| crate::adaptive::Gate::from_env(&self.store.config().state_dir))
+			.flatten();
 		std::thread::scope(|scope| {
 			let _stop_on_drop = StopOnDrop(&stop);
 			let (tx, rx) = mpsc::sync_channel(64);
@@ -225,6 +231,12 @@ impl LocalBuilder<'_> {
 					stop.store(true, Ordering::Relaxed);
 				}
 				while active.len() < limit && !stop.load(Ordering::Relaxed) {
+					if let Some(gate) = &mut gate
+						&& let Some((_, next)) = ready.first()
+						&& !gate.admit(next, &active.keys().collect::<Vec<_>>())
+					{
+						break;
+					}
 					let Some((_, path)) = ready.pop_first() else {
 						break;
 					};

@@ -108,6 +108,10 @@ in rec {
 	leafD = mk { name = "leaf-d"; script = "echo d > $out"; };
 	leafB = mk { name = "leaf-b"; script = "echo b > $out"; };
 	leaves = mk { name = "leaves"; script = "cat ${leafE} ${leafC} ${leafA} ${leafD} ${leafB} > $out"; };
+	slow = mk { name = "slow"; script = "${busybox} sleep 5; echo slow > $out"; };
+	timedA = mk { name = "timed"; script = "echo a > $out"; };
+	timedB = mk { name = "timed"; script = "${busybox} sleep 2; echo b > $out"; };
+	timedC = mk { name = "timed"; script = "echo c > $out"; };
 }
 "#;
 
@@ -762,4 +766,167 @@ fn interrupted_remote_builds_stop() {
 	];
 	let steps: Vec<&str> = steps.iter().map(String::as_str).collect();
 	same(&steps);
+}
+
+/// noxi's builder pool, which the reference does not have: run `steps`
+/// with noxi alone, with `noxi` among its commands. `None` without busybox.
+fn pool_session(steps: &[&str]) -> Option<(PathBuf, Vec<String>, noxi_test_support::TempDir)> {
+	busybox()?;
+	let scratch = noxi_test_support::tempdir().unwrap();
+	let root = scratch.path().join("s");
+	let candidate = candidate_dir(scratch.path());
+	std::os::unix::fs::symlink(Path::new(env!("CARGO_BIN_EXE_nix")), candidate.join("noxi"))
+		.unwrap();
+	let outputs = session(&candidate, &root, "nix-command", steps);
+	Some((root, outputs, scratch))
+}
+
+/// The status (`Some(0)`) and output of a step of [`session`].
+fn split(output: &str) -> (&str, &str) {
+	let mut lines = output.splitn(3, '\n');
+	lines.next();
+	(
+		lines.next().unwrap_or_default(),
+		lines.next().unwrap_or_default(),
+	)
+}
+
+/// A drained machine gets no new builds; those it runs finish, and it
+/// gets builds again once undrained. Without machines left, the hook
+/// says which are drained.
+#[test]
+fn drained_machines_get_no_new_builds() {
+	const MACHINES: &str = "B=\"$ROOT/a - - 1 1; $ROOT/b - - 1 2\";";
+	let steps = [
+		"noxi builders policy static --store $ROOT/m0".to_owned(),
+		format!("{MACHINES} noxi builders drain $ROOT/b --store $ROOT/m0 --option builders \"$B\""),
+		format!("{MACHINES} nix-build x.nix -A one --no-out-link --store $ROOT/m0 -j0 --builders \"$B\" 2>&1 | grep ' on '"),
+		format!("{MACHINES} noxi builders status --json --store $ROOT/m0 --option builders \"$B\""),
+		format!("{MACHINES} noxi builders drain $ROOT/a --store $ROOT/m0 --option builders \"$B\" > /dev/null; nix-build x.nix -A two --no-out-link --store $ROOT/m0 -j0 --builders \"$B\""),
+		format!("{MACHINES} noxi builders undrain $ROOT/b --store $ROOT/m0 --option builders \"$B\"; nix-build x.nix -A two --no-out-link --store $ROOT/m0 -j0 --builders \"$B\" 2>&1 | grep ' on '"),
+		// Draining waits for the build that runs there.
+		"S=\"$ROOT/b - - 1 2\"; nix-build x.nix -A slow --no-out-link --store $ROOT/m0 -j0 --builders \"$S\" > slow.log 2>&1 & p=$!; i=0; until noxi builders status --json --store $ROOT/m0 --option builders \"$S\" | grep -q '\"runningBuilds\": 1' || [ $i -gt 150 ]; do sleep 0.2; i=$((i+1)); done; noxi builders drain --wait $ROOT/b --store $ROOT/m0 --option builders \"$S\"; wait $p; grep -c -- '-slow$' slow.log".to_owned(),
+		"noxi builders drain nowhere --store $ROOT/m0 --option builders \"$ROOT/b\"".to_owned(),
+	];
+	let steps: Vec<&str> = steps.iter().map(String::as_str).collect();
+	let Some((root, outputs, _scratch)) = pool_session(&steps) else {
+		return;
+	};
+	let (a, b) = (
+		format!("{}/a'", root.display()),
+		format!("{}/b'", root.display()),
+	);
+	let all = outputs.join("\n");
+	let out: Vec<&str> = outputs.iter().map(|output| split(output).1).collect();
+	assert_eq!(split(&outputs[0]).0, "Some(0)", "{all}");
+	assert!(out[1].contains("drained, no build runs there"), "{all}");
+	// `b` is faster, but drained.
+	assert!(out[2].contains(&a) && !out[2].contains(&b), "{all}");
+	let status: serde_json::Value = serde_json::from_str(split(&outputs[3]).1).expect(&all);
+	let machines = status["machines"].as_array().unwrap();
+	assert_eq!(status["policy"], "static");
+	assert_eq!(machines[0]["drained"], false, "{status}");
+	assert_eq!(machines[1]["drained"], true, "{status}");
+	assert_eq!(machines[0]["history"][0]["name"], "one", "{status}");
+	assert_eq!(machines[0]["history"][0]["succeeded"], 1, "{status}");
+	assert_eq!(machines[0]["runningBuilds"], 0, "{status}");
+	// Both drained and no local builds: the build fails and says why.
+	assert_ne!(split(&outputs[4]).0, "Some(0)", "{all}");
+	assert!(
+		out[4].contains("Failed to find a machine for remote build!"),
+		"{all}"
+	);
+	assert!(
+		out[4].contains("is drained; 'noxi builders undrain"),
+		"{all}"
+	);
+	assert!(out[5].contains("gets builds again"), "{all}");
+	assert!(out[5].contains(&b), "{all}");
+	let wait = out[6];
+	assert!(
+		wait.contains("drained, 1 running builds finish there"),
+		"{all}"
+	);
+	assert!(wait.contains("waiting for 1 builds"), "{all}");
+	assert!(
+		wait.contains("no build runs on the drained machines"),
+		"{all}"
+	);
+	// The running build finished, and its output path is in the log.
+	assert!(wait.trim_end().ends_with("\n1"), "{all}");
+	assert_eq!(split(&outputs[7]).0, "Some(1)", "{all}");
+	assert!(out[7].contains("no machine 'nowhere'"), "{all}");
+}
+
+/// Under the cost policy a machine that could not be reached is skipped
+/// until it is probed again, and builds go where earlier builds of the
+/// derivation finished soonest, not to the fastest free machine.
+#[test]
+fn the_cost_policy_skips_unreachable_machines_and_uses_measured_times() {
+	const MACHINES: &str = "C=\"ssh-ng://down - - 1 4; $ROOT/a - - 1 1\";";
+	const TWO: &str = "D=\"$ROOT/a - - 1 1; $ROOT/b - - 1 2\";";
+	let steps = [
+		"noxi builders policy cost --store $ROOT/m0".to_owned(),
+		format!(
+			"{MACHINES} touch ssh.broken; nix-build x.nix -A one --no-out-link --store $ROOT/m0 -j0 --builders \"$C\" 2>&1 | grep -E 'cannot build on| on '"
+		),
+		format!("{MACHINES} noxi builders status --json --store $ROOT/m0 --option builders \"$C\""),
+		format!(
+			"{MACHINES} nix-build x.nix -A outputs --no-out-link --store $ROOT/m0 -j0 --builders \"$C\" 2>&1 | grep -E 'cannot build on| on '"
+		),
+		format!("{MACHINES} noxi builders probe --store $ROOT/m0 --option builders \"$C\""),
+		format!(
+			"{MACHINES} rm ssh.broken; noxi builders probe --store $ROOT/m0 --option builders \"$C\""
+		),
+		format!(
+			"{MACHINES} nix-build x.nix -A leafA --no-out-link --store $ROOT/m0 -j0 --builders \"$C\" 2>&1 | grep ' on '"
+		),
+		// The same derivation name took longer on the faster machine.
+		format!(
+			"nix-build x.nix -A timedA --no-out-link --store $ROOT/m0 -j0 --builders \"$ROOT/a\" > /dev/null 2>&1; nix-build x.nix -A timedB --no-out-link --store $ROOT/m0 -j0 --builders \"$ROOT/b - - 1 2\" > /dev/null 2>&1; {TWO} nix-build x.nix -A timedC --no-out-link --store $ROOT/m0 -j0 --builders \"$D\" 2>&1 | grep ' on '"
+		),
+		format!(
+			"{TWO} noxi builders policy static --store $ROOT/m0; nix-build x.nix -A leafB --no-out-link --store $ROOT/m0 -j0 --builders \"$D\" 2>&1 | grep ' on '"
+		),
+	];
+	let steps: Vec<&str> = steps.iter().map(String::as_str).collect();
+	let Some((root, outputs, _scratch)) = pool_session(&steps) else {
+		return;
+	};
+	let (a, b) = (
+		format!("{}/a'", root.display()),
+		format!("{}/b'", root.display()),
+	);
+	let all = outputs.join("\n");
+	let out: Vec<&str> = outputs.iter().map(|output| split(output).1).collect();
+	assert!(out[0].contains("cost"), "{all}");
+	// The first build tries the fast machine, which fails.
+	assert!(out[1].contains("cannot build on 'ssh-ng://down'"), "{all}");
+	assert!(out[1].contains(&a), "{all}");
+	let status: serde_json::Value = serde_json::from_str(split(&outputs[2]).1).expect(&all);
+	let down = &status["machines"][0];
+	assert_eq!(down["available"], false, "{status}");
+	assert!(
+		down["retryInSeconds"].as_u64().is_some_and(|left| left > 0),
+		"{status}"
+	);
+	assert!(
+		down["error"]
+			.as_str()
+			.is_some_and(|error| !error.is_empty()),
+		"{status}"
+	);
+	// The next build does not try it again.
+	assert!(!out[3].contains("cannot build on"), "{all}");
+	assert!(out[3].contains(&a), "{all}");
+	assert_eq!(split(&outputs[4]).0, "Some(1)", "{all}");
+	assert!(out[4].contains("ssh-ng://down: unreachable"), "{all}");
+	assert_eq!(split(&outputs[5]).0, "Some(0)", "{all}");
+	assert!(out[5].contains("ssh-ng://down: reachable"), "{all}");
+	// Reachable again, and fastest for an unmeasured derivation.
+	assert!(out[6].contains("'ssh-ng://down'"), "{all}");
+	// `timed` took about 2 s on `b` and less on `a`: the cost policy
+	// chooses `a`, where CppNix's choice is the faster `b`.
+	assert!(out[7].contains(&a) && !out[7].contains(&b), "{all}");
+	assert!(out[8].contains(&b), "{all}");
 }

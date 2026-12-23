@@ -3699,10 +3699,15 @@ impl<'b> Build<'b> {
 				&|| too_long() || self.builder.tick(),
 			)
 		};
+		let meter =
+			crate::adaptive::Meter::begin(&self.drv_path, &self.builder.store.config().state_dir);
 		let status = match recursive {
 			Some((listener, context)) => serve_recursive(listener, &context, run),
 			None => run(),
 		};
+		if let Some(meter) = meter {
+			meter.finish(matches!(&status, Ok(status) if status.success()));
+		}
 		let status = status.map_err(|e| self.builder.auto_gc_error(e));
 		// `killSandbox`: nothing the builder started may outlive it.
 		if let Some(user) = &self.build_user {

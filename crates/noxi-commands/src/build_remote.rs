@@ -93,6 +93,8 @@ struct Hook {
 	build: BuildSettings,
 	store: Primary,
 	current_load: PathBuf,
+	/// The state directory of the store, which holds noxi's builder pool.
+	state_dir: PathBuf,
 	machines: Vec<(Machine, bool)>,
 }
 
@@ -186,6 +188,7 @@ pub fn main(mut settings: Settings, args: Vec<String>) -> Result<ExitCode, Failu
 		build,
 		store,
 		current_load: state_dir.join("current-load"),
+		state_dir,
 		machines: machines.into_iter().map(|m| (m, true)).collect(),
 	};
 	loop {
@@ -205,7 +208,16 @@ pub fn main(mut settings: Settings, args: Vec<String>) -> Result<ExitCode, Failu
 				.collect(),
 		};
 		if let Some((index, peer, _slot)) = hook.find_machine(&request)? {
-			return hook.build_on(index, peer.as_ref(), &request.drv_path, &mut source);
+			let started = Instant::now();
+			let result = hook.build_on(index, peer.as_ref(), &request.drv_path, &mut source);
+			crate::builder_pool::record_build(
+				&hook.state_dir,
+				&hook.machines[index].0.store_uri.render(true),
+				&noxi_build::adaptive::derivation_name(&request.drv_path),
+				started.elapsed().as_secs_f64(),
+				result.is_ok(),
+			);
+			return result;
 		}
 	}
 }
@@ -258,15 +270,32 @@ impl Hook {
 		loop {
 			let main_lock = open_lock(&self.current_load.join("main-lock"))?;
 			lock_file(&main_lock, LockType::Write, true)?;
+			// noxi's pool, if `noxi builders` set one up: drained machines,
+			// and under the cost policy unreachable machines, are left out.
+			let pool = crate::builder_pool::Pool::load(&self.state_dir);
+			let cost = pool
+				.as_ref()
+				.filter(|pool| pool.policy == crate::builder_pool::Policy::Cost)
+				.map(|pool| {
+					let machines: Vec<(String, f32)> = self
+						.machines
+						.iter()
+						.map(|(m, _)| (m.store_uri.render(true), m.speed_factor))
+						.collect();
+					pool.estimates(
+						&machines,
+						&noxi_build::adaptive::derivation_name(&request.drv_path),
+					)
+					.0
+				});
+			let mut skipped = Vec::new();
 			let mut right_type = false;
 			let mut best: Option<(usize, f32, File)> = None;
 			for (index, (machine, enabled)) in self.machines.iter().enumerate() {
+				let uri = machine.store_uri.render(true);
 				print(
 					VerbosityLevel::Debug,
-					&format!(
-						"considering building on remote machine '{}'",
-						machine.store_uri.render(true)
-					),
+					&format!("considering building on remote machine '{uri}'"),
 				);
 				if !*enabled
 					|| !machine.system_supported(&request.system)
@@ -274,6 +303,24 @@ impl Hook {
 					|| !machine.mandatory_met(&request.features)
 				{
 					continue;
+				}
+				if let Some(pool) = &pool {
+					let state = pool.machine(&uri);
+					if state.drained {
+						skipped.push(format!(
+							"noxi: '{uri}' is drained; 'noxi builders undrain {uri}' gives it builds again"
+						));
+						continue;
+					}
+					if cost.is_some()
+						&& let Some(left) = state.backoff(crate::builder_pool::now())
+					{
+						skipped.push(format!(
+							"noxi: '{uri}' could not be reached ({}); it is tried again in {left} s or after 'noxi builders probe'",
+							state.error.as_deref().unwrap_or("unknown error")
+						));
+						continue;
+					}
 				}
 				right_type = true;
 				let mut free = None;
@@ -294,6 +341,16 @@ impl Hook {
 				};
 				let load = load as f32;
 				let better = best.as_ref().is_none_or(|(best, best_load, _)| {
+					// The cost policy: the estimated duration, longer while
+					// the machine's other slots are busy.
+					if let Some(estimates) = &cost {
+						let finish = |index: usize, load: f32| {
+							let slots = f64::from(self.machines[index].0.max_jobs.max(1));
+							estimates[index] * (1.0 + f64::from(load) / slots)
+						};
+						let (mine, theirs) = (finish(index, load), finish(*best, *best_load));
+						return mine < theirs || mine == theirs && load < *best_load;
+					}
 					let speed = machine.speed_factor;
 					let best_speed = self.machines[*best].0.speed_factor;
 					let (relative, best_relative) = (load / speed, best_load / best_speed);
@@ -317,6 +374,16 @@ impl Hook {
 						},
 						&self.no_machine(request),
 					);
+					for note in &skipped {
+						print(
+							if could_build_locally {
+								VerbosityLevel::Chatty
+							} else {
+								VerbosityLevel::Warn
+							},
+							note,
+						);
+					}
 					reply("# decline");
 				}
 				return Ok(None);
@@ -325,13 +392,21 @@ impl Hook {
 			drop(main_lock);
 			let machine = &self.machines[index].0;
 			let uri = machine.store_uri.render(true);
+			let connecting = Instant::now();
 			let connected = {
 				let _act = activity(format!("connecting to '{uri}'"));
 				machine::open(&machine::complete_reference(machine), &self.settings)
 					.and_then(|peer| peer.connect().map(|()| peer).map_err(|e| e.to_string()))
 			};
 			match connected {
-				Ok(peer) => return Ok(Some((index, peer, slot))),
+				Ok(peer) => {
+					crate::builder_pool::record_connection(
+						&self.state_dir,
+						&uri,
+						Ok(connecting.elapsed()),
+					);
+					return Ok(Some((index, peer, slot)));
+				}
 				Err(error) => {
 					let said = drain_available(BUILDER_OUT_READ);
 					let said = if said.is_empty() {
@@ -342,6 +417,11 @@ impl Hook {
 					print(
 						VerbosityLevel::Error,
 						&format!("cannot build on '{uri}': error: {error}{said}"),
+					);
+					crate::builder_pool::record_connection(
+						&self.state_dir,
+						&uri,
+						Err(&format!("{error}{said}")),
 					);
 					self.machines[index].1 = false;
 				}

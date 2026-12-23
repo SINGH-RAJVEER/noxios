@@ -375,6 +375,7 @@ pub fn run_cancellable(
 	// Forward the builder's output until it closes the terminal.
 	drop(startup);
 	started();
+	crate::adaptive::builder_started(pid);
 	let start = Instant::now();
 	let mut last_output = Instant::now();
 	let mut timed_out = None;
@@ -432,7 +433,8 @@ pub fn run_cancellable(
 		libc::kill(-pid, libc::SIGKILL);
 		libc::kill(pid, libc::SIGKILL);
 	}
-	let (status, _) = wait_pid_usage(pid)?;
+	let (status, max_rss) = wait_pid_usage(pid)?;
+	crate::adaptive::builder_exited(max_rss);
 	Ok(ExitStatus(status))
 }
 

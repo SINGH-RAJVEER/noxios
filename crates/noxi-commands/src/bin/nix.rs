@@ -26,6 +26,9 @@ fn main() -> ExitCode {
 		name
 	};
 	match name {
+		// The native commands of this package, which tests reach through a
+		// link named `noxi`; the `noxi` executable adds the system commands.
+		"noxi" => cli::main_native(nix::main),
 		"nix-hash" => cli::main("nix-hash", nix::hash::legacy),
 		"nix-build" => cli::main("nix-build", nix_build::main),
 		"nix-store" => cli::main("nix-store", nix_store::main),

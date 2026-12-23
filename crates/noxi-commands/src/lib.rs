@@ -8,6 +8,7 @@ mod allocation_diagnostics;
 
 pub mod build;
 pub mod build_remote;
+mod builder_pool;
 pub mod channel;
 pub mod cli;
 pub mod collect_garbage;

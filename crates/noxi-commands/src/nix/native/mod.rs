@@ -1,6 +1,8 @@
 //! Commands of `noxi` that CppNix does not have. They are recognised before
 //! the `nix` command line is parsed, so the tables taken from the reference
 //! and the output of the commands in them stay as they are.
+mod build_load;
+mod builders;
 mod diff;
 mod fod;
 mod liveness;
@@ -104,6 +106,48 @@ const COMMANDS: &[Native] = &[
 		],
 		installables: true,
 		run: replay::run,
+	},
+	Native {
+		words: &["build-load"],
+		usage: build_load::USAGE,
+		flags: &[("json", Takes::Nothing), ("history", Takes::Nothing)],
+		installables: false,
+		run: build_load::run,
+	},
+	Native {
+		words: &["builders", "status"],
+		usage: builders::STATUS_USAGE,
+		flags: &[("json", Takes::Nothing)],
+		installables: false,
+		run: builders::status,
+	},
+	Native {
+		words: &["builders", "drain"],
+		usage: builders::DRAIN_USAGE,
+		flags: &[("wait", Takes::Nothing)],
+		installables: false,
+		run: builders::drain,
+	},
+	Native {
+		words: &["builders", "undrain"],
+		usage: builders::UNDRAIN_USAGE,
+		flags: &[],
+		installables: false,
+		run: builders::undrain,
+	},
+	Native {
+		words: &["builders", "probe"],
+		usage: builders::PROBE_USAGE,
+		flags: &[("json", Takes::Nothing)],
+		installables: false,
+		run: builders::probe,
+	},
+	Native {
+		words: &["builders", "policy"],
+		usage: builders::POLICY_USAGE,
+		flags: &[],
+		installables: false,
+		run: builders::policy,
 	},
 ];
 
