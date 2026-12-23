@@ -529,4 +529,24 @@ fn a_failure_no_request_explains_is_not_put_on_the_network() {
 	);
 	assert!(shown.contains("broken anyway"), "{shown}");
 	assert!(!text(&output.stderr).contains("Internet access"));
+
+	// A builder that fails by itself, with everything it needs there.
+	let input = fixture.derivation("input", "echo input > $out", "");
+	let broken = fixture.derivation(
+		"broken",
+		"echo \"no good\" >&2; exit 3",
+		&format!("input = {input};"),
+	);
+	let build = ["build", "--impure", "--expr", &broken];
+	let (code, report) = check(&fixture, &[], &build);
+	assert_eq!(code, Some(1), "{report}");
+	assert_eq!(report["result"], "not-ready", "{report}");
+	assert_eq!(report["missing"], json!([]), "{report}");
+	assert_eq!(report["failedBuilding"], true, "{report}");
+	let output = fixture.noxi(&[&["offline", "check", "--"][..], &build].concat());
+	let shown = text(&output.stdout);
+	assert!(
+		shown.contains("failed without a network while it built locally"),
+		"{shown}"
+	);
 }

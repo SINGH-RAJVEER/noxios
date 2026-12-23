@@ -149,6 +149,31 @@ impl Run {
 			.filter(move |event| event["event"] == name)
 	}
 
+	/// Whether it ended while it built something that needed no download. A
+	/// builder's own failure says nothing about the network.
+	fn failed_building(&self) -> bool {
+		!self.succeeded
+			&& self.events.last().is_some_and(|event| {
+				event["event"] == "realise"
+					&& event["refused"] != true
+					&& !strings(&event["build"]).is_empty()
+			})
+	}
+
+	/// Whether its last error is `error`, as far as the output shows. A source
+	/// it went on without is only in a warning before that.
+	fn ended_with(&self, error: &str) -> bool {
+		let mut ending = Vec::new();
+		for line in self.errors.lines().rev() {
+			ending.push(line.trim());
+			if line.trim_start().starts_with("error:") {
+				break;
+			}
+		}
+		// With `--execute` the output went to the terminal.
+		self.errors.is_empty() || ending.iter().any(|line| line.contains(&last_line(error)))
+	}
+
 	/// Distinct strings in the field `field` of the requests that were met.
 	fn realised(&self, field: &str) -> BTreeSet<String> {
 		self.events("realise")
@@ -350,7 +375,7 @@ fn failed_sources(run: &Run) -> Vec<Missing> {
 			},
 			name: name.to_owned(),
 			detail: last_line(error),
-			needed: *last && !run.succeeded,
+			needed: *last && !run.succeeded && run.ended_with(error),
 		};
 		if !missing.contains(&entry) {
 			missing.push(entry);
@@ -368,9 +393,17 @@ fn missing(store: &dyn Store, run: &Run) -> Result<Vec<Missing>, Failure> {
 			continue;
 		}
 		let needed = index + 1 == run.events.len() && !run.succeeded;
-		let lacks = ["build", "substitute", "unknown"]
-			.iter()
-			.any(|field| !strings(&event[field]).is_empty());
+		// What was to be downloaded and is not there. Without a refusal the
+		// rest was built here, and a failure of that is not for want of it.
+		let mut lacks = event["refused"] == true || !strings(&event["unknown"]).is_empty();
+		if !lacks {
+			for path in strings(&event["substitute"]) {
+				lacks |= match store_path(&path) {
+					Some(path) => !store.is_valid_path(&path)?,
+					None => false,
+				};
+			}
+		}
 		if !lacks {
 			continue;
 		}
@@ -902,6 +935,10 @@ fn show(args: &Arguments, shown: &str, report: &Report, staged: Option<&Staged>)
 	}
 	if report.missing.iter().any(|entry| entry.needed) {
 		println!("not ready: `{shown}` does not work without a network");
+	} else if report.run.failed_building() {
+		println!(
+			"not ready: `{shown}` failed without a network while it built locally, where everything to download was there, so it may fail with a network too"
+		);
 	} else {
 		println!(
 			"not ready: `{shown}` failed without a network, but nothing it asked for needed one, so it may fail with a network too"
@@ -1009,6 +1046,7 @@ fn to_json(
 		}
 	} else {
 		value["missing"] = json!(missing(&report.missing));
+		value["failedBuilding"] = json!(report.run.failed_building());
 		value["error"] = json!(report.run.errors);
 	}
 	if let Some(staged) = staged {
