@@ -29,6 +29,7 @@
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
+use std::os::fd::AsRawFd as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
@@ -114,11 +115,9 @@ struct Journal {
 	boundary: Option<String>,
 }
 
-struct JournalLock(PathBuf);
-impl Drop for JournalLock {
-	fn drop(&mut self) {
-		let _ = fs::remove_file(&self.0);
-	}
+/// Held for as long as the file is open, so a killed process releases it.
+struct JournalLock {
+	_file: fs::File,
 }
 
 #[derive(Debug, Clone)]
@@ -665,12 +664,22 @@ impl Vcs {
 		let directory = self.journal_path.parent().context("journal directory")?;
 		fs::create_dir_all(directory)?;
 		let path = self.journal_path.with_extension("lock");
-		OpenOptions::new()
+		let file = OpenOptions::new()
 			.write(true)
-			.create_new(true)
+			.create(true)
+			.truncate(false)
 			.open(&path)
-			.context("VCS journal is busy, or has a stale lock")?;
-		Ok(JournalLock(path))
+			.with_context(|| format!("opening {}", path.display()))?;
+		// SAFETY: `file` owns a valid descriptor for the whole call.
+		let locked = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+		if locked != 0 {
+			let error = std::io::Error::last_os_error();
+			if error.kind() == std::io::ErrorKind::WouldBlock {
+				bail!("another change to this configuration is running");
+			}
+			return Err(error).with_context(|| format!("locking {}", path.display()));
+		}
+		Ok(JournalLock { _file: file })
 	}
 
 	fn read_journal(&self) -> Result<Journal> {
@@ -1781,6 +1790,9 @@ mod tests {
 		let dir = crate::tests::temp_dir("vcs-journal-failure");
 		let config = dir.config();
 		let vcs = Vcs::new(&config).unwrap();
+		// The file a killed process left does not count as its lock.
+		fs::create_dir_all(vcs.journal_path.parent().unwrap()).unwrap();
+		fs::write(vcs.journal_path.with_extension("lock"), "").unwrap();
 		let lock = vcs.lock().unwrap();
 		let mut engine =
 			Engine::from_parts(config, Manifest::default(), Manifest::default(), Vec::new());
@@ -1795,7 +1807,7 @@ mod tests {
 				&mut reporter,
 			)
 			.unwrap_err();
-		assert!(error.to_string().contains("busy"));
+		assert!(error.to_string().contains("another change"), "{error:#}");
 		assert_eq!(operation_files(&engine.config), before);
 		assert!(!engine.is_tracked("fd", Target::HomeManager));
 		assert!(vcs.journal().unwrap().is_empty());

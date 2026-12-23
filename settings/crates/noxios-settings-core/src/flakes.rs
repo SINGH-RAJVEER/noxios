@@ -274,7 +274,7 @@ impl Engine {
 		));
 
 		if crate::configurations::selected_layout(&self.config)?.is_none() {
-			note_import(&main_file, managed.path(), reporter);
+			let _ = note_import(&main_file, managed.path(), reporter);
 		}
 		for path in [flake_file.as_path(), managed.path(), main_file.as_path()]
 			.into_iter()

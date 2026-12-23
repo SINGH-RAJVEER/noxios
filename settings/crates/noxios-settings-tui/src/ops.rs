@@ -3,6 +3,7 @@ use std::time::Duration;
 use noxios_settings_config::Target;
 use noxios_settings_core::{
 	Enqueued, InstalledFlake, flake_choices,
+	report_view::Question,
 	search::{SourceChoice, load_catalog, search_packages},
 };
 use noxios_settings_engine::{
@@ -86,7 +87,9 @@ fn report_enqueue(app: &mut App, outcome: Enqueued, queued: String, duplicate: S
 pub(crate) fn install_selected(app: &mut App, tx: &mpsc::Sender<AppEvent>) {
 	if catalog_is_stale(app) {
 		prepare_package_catalog(app, tx.clone());
-		app.status = "The nixpkgs lock changed; refreshing the package catalog first.".into();
+		app.status =
+			"The nixpkgs of your configuration changed; refreshing the package catalog first."
+				.into();
 		return;
 	}
 
@@ -95,11 +98,14 @@ pub(crate) fn install_selected(app: &mut App, tx: &mpsc::Sender<AppEvent>) {
 		return;
 	};
 	// `pkgs.NAME` would build the lock's version, not the one shown.
+	let config = &app.session.engine.config;
 	if let Some(catalog) = &app.package_catalog
-		&& !noxios_settings_core::inquiry::installs_as_shown(catalog.source())
+		&& !noxios_settings_core::inquiry::installs_as_shown(config, catalog.source())
 	{
-		let view = noxios_settings_core::inquiry::install_from_other_source(&hit, catalog.source());
+		let source = catalog.source().clone();
+		let view = noxios_settings_core::inquiry::install_from_other_source(config, &hit, &source);
 		crate::report::show(app, view);
+		crate::report::ask(app, tx, Question::Install { hit, source });
 		return;
 	}
 
@@ -505,7 +511,8 @@ pub(crate) fn schedule_search(app: &mut App, tx: mpsc::Sender<AppEvent>) {
 
 	if catalog_is_stale(app) {
 		prepare_package_catalog(app, tx);
-		app.status = "The nixpkgs lock changed; refreshing the package catalog...".into();
+		app.status =
+			"The nixpkgs of your configuration changed; refreshing the package catalog...".into();
 		return;
 	}
 

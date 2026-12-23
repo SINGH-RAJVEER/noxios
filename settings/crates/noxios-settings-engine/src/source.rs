@@ -7,7 +7,8 @@
 //! the first two into the third.
 
 use std::fmt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
@@ -44,6 +45,30 @@ pub struct PackageSource {
 	pub system: String,
 	/// The locked attributes, as `builtins.fetchTree` takes them.
 	locked: Value,
+	/// What `<nixpkgs>` named when this was read.
+	#[serde(skip)]
+	named: Named,
+}
+
+/// How to notice cheaply that `<nixpkgs>` moved. Not part of what a source
+/// is, so two sources are equal without it.
+#[derive(Debug, Clone, Default)]
+struct Named(Option<(PathBuf, Vec<Option<SystemTime>>)>);
+
+impl PartialEq for Named {
+	fn eq(&self, _: &Self) -> bool {
+		true
+	}
+}
+
+impl Eq for Named {}
+
+/// Files that change when a channel or checkout is updated in place.
+fn stamps(tree: &Path) -> Vec<Option<SystemTime>> {
+	["", ".git-revision", ".git/HEAD", ".git/index"]
+		.iter()
+		.map(|name| std::fs::metadata(tree.join(name)).ok()?.modified().ok())
+		.collect()
 }
 
 impl fmt::Display for PackageSource {
@@ -57,9 +82,9 @@ impl fmt::Display for PackageSource {
 			Origin::Locked { input } => write!(formatter, " locked by input {input}")?,
 			// A flake reference names itself; anything else is a channel.
 			Origin::Channel { name } if name.contains(':') => {
-				write!(formatter, ", not the one in your lock")?;
+				formatter.write_str(", which you named")?;
 			}
-			Origin::Channel { name } => write!(formatter, " from channel {name}, not your lock")?,
+			Origin::Channel { name } => write!(formatter, " from channel {name}")?,
 			Origin::SearchPath { path } => write!(formatter, " from <nixpkgs> ({path})")?,
 		}
 		write!(formatter, ", for {}", self.system)
@@ -116,6 +141,27 @@ impl PackageSource {
 			.to_str()
 			.context("<nixpkgs> is not a UTF-8 path")?
 			.to_owned();
+		let stamps = stamps(Path::new(&path));
+		let shown = path.clone();
+		// Git's own files are not packages. A checkout is read through a copy
+		// without them, so fetching or committing neither copies hundreds of
+		// megabytes nor evaluates everything again.
+		let path = if Path::new(&path).join(".git").exists() {
+			let mut args = flake_args(&["eval", "--impure", "--raw", "--expr"]);
+			args.push(format!(
+				"\"${{builtins.path {{ path = /. + {}; name = \"source\"; filter = path: type: baseNameOf path != \".git\"; }}}}\"",
+				nix_string(&path)
+			));
+			let output = nix_cli::run(&args, MAX_OUTPUT_BYTES).await?;
+			anyhow::ensure!(
+				output.success,
+				"copying {path} to the store failed: {}",
+				nix_cli::error_line(&output.stderr)
+			);
+			String::from_utf8_lossy(&output.stdout).trim().to_owned()
+		} else {
+			path
+		};
 		let output = nix_cli::run(&flake_args(&["hash", "path", &path]), MAX_OUTPUT_BYTES).await?;
 		anyhow::ensure!(
 			output.success,
@@ -124,11 +170,14 @@ impl PackageSource {
 		);
 		let hash = String::from_utf8_lossy(&output.stdout).trim().to_owned();
 		let mut source = Self::from_locked_attrs(
-			Origin::SearchPath { path: path.clone() },
+			Origin::SearchPath {
+				path: shown.clone(),
+			},
 			&serde_json::json!({ "type": "path", "path": path, "narHash": hash }),
 			system,
 		)?;
-		source.revision = std::fs::read_to_string(Path::new(&path).join(".git-revision"))
+		source.named = Named(Some((named.into(), stamps)));
+		source.revision = std::fs::read_to_string(Path::new(&shown).join(".git-revision"))
 			.ok()
 			.map(|revision| revision.trim().to_owned())
 			.filter(|revision| {
@@ -176,6 +225,7 @@ impl PackageSource {
 			nar_hash: Some(pin.nar_hash.clone()),
 			system: system.into(),
 			locked,
+			named: Named::default(),
 		}
 	}
 
@@ -258,16 +308,43 @@ impl PackageSource {
 			nar_hash,
 			system: system.into(),
 			locked: attrs,
+			named: Named::default(),
 		})
 	}
 
-	/// The revision, or the hash that stands in for it.
+	/// What tells these packages from others: the revision, or the hash that
+	/// stands in for it. `<nixpkgs>` is always known by its hash, because its
+	/// `.git-revision` stays the same when the directory is patched.
 	#[must_use]
 	pub fn identity(&self) -> &str {
+		let revision = match self.origin {
+			Origin::SearchPath { .. } => None,
+			_ => self.revision.as_deref(),
+		};
+		revision
+			.or(self.nar_hash.as_deref())
+			.unwrap_or_else(|| self.label())
+	}
+
+	/// The revision to show, or the hash when none is recorded.
+	#[must_use]
+	pub fn label(&self) -> &str {
 		self.revision
 			.as_deref()
 			.or(self.nar_hash.as_deref())
 			.unwrap_or_default()
+	}
+
+	/// Whether `<nixpkgs>` still is what this was read from, as far as that
+	/// shows without running nix.
+	#[must_use]
+	pub fn search_path_is_current(&self) -> bool {
+		let (Origin::SearchPath { path }, Named(Some((named, seen)))) = (&self.origin, &self.named)
+		else {
+			return true;
+		};
+		std::fs::canonicalize(named).is_ok_and(|now| now == Path::new(path))
+			&& stamps(Path::new(path)) == *seen
 	}
 
 	/// A file name part that is unique per revision and platform.
@@ -549,6 +626,35 @@ mod tests {
 		assert_eq!(path.revision, None);
 		assert_eq!(path.identity(), "sha256-example");
 		assert!(path.to_string().contains("unknown revision"));
+	}
+
+	#[test]
+	fn a_search_path_is_known_by_its_hash_and_goes_stale_when_it_moves() {
+		let dir = tempfile::tempdir().unwrap();
+		let tree = |name: &str| {
+			let path = dir.path().canonicalize().unwrap().join(name);
+			std::fs::create_dir(&path).unwrap();
+			path
+		};
+		let (first, second) = (tree("first"), tree("second"));
+		let channel = dir.path().join("nixpkgs");
+		std::os::unix::fs::symlink(&first, &channel).unwrap();
+		let source = |hash: &str| PackageSource {
+			origin: Origin::SearchPath {
+				path: first.display().to_string(),
+			},
+			revision: Some("0123456789abcdef".into()),
+			named: Named(Some((channel.clone(), stamps(&first)))),
+			..PackageSource::from_path_for_test(&first, hash, "x86_64-linux")
+		};
+		// A patched channel keeps its `.git-revision`.
+		assert!(!source("sha256-one").same_packages(&source("sha256-two")));
+		assert_eq!(source("sha256-one").label(), "0123456789abcdef");
+		let source = source("sha256-one");
+		assert!(source.search_path_is_current());
+		std::fs::remove_file(&channel).unwrap();
+		std::os::unix::fs::symlink(&second, &channel).unwrap();
+		assert!(!source.search_path_is_current());
 	}
 
 	#[test]

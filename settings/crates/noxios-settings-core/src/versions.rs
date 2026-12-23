@@ -15,7 +15,7 @@ use noxios_settings_engine::overrides::OverridesFile;
 use noxios_settings_engine::package_status::{package_status, select_expr};
 use noxios_settings_engine::preflight::{ConfigRef, LockedNixpkgs};
 use noxios_settings_engine::search::PackageCatalog;
-use noxios_settings_engine::source::{PackageSource, short};
+use noxios_settings_engine::source::{Origin, PackageSource, short};
 use serde::Serialize;
 
 use crate::file_index::Listings;
@@ -586,7 +586,15 @@ impl Versions {
 					let revision = candidate.revision.as_deref().map_or("no revision", short);
 					let version = candidate.version.as_deref().unwrap_or("unknown version");
 					let supply = match &candidate.supply {
-						Supply::Current => format!("{} in your lock", candidate.attr),
+						Supply::Current => format!(
+							"{} in {}",
+							candidate.attr,
+							match &self.source.origin {
+								Origin::Locked { .. } => "your lock",
+								Origin::SearchPath { .. } => "<nixpkgs>",
+								Origin::Channel { name } => name,
+							}
+						),
 						Supply::SameRevision => {
 							format!("install {} instead; no pin needed", candidate.attr)
 						}

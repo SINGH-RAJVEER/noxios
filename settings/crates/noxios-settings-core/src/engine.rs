@@ -3,7 +3,7 @@
 use std::path::Path;
 use std::process::{Command, Stdio};
 
-use anyhow::Result;
+use anyhow::{Context as _, Result};
 use noxios_settings_config::{Config, Target};
 use noxios_settings_engine::{
 	Manifest, PackageMode, SettingsManifest,
@@ -239,6 +239,31 @@ impl Engine {
 			}
 		}
 		out
+	}
+
+	/// Overrides modules that cannot be read, with the reason. What they pin
+	/// is missing from [`Self::managed_packages`].
+	#[must_use]
+	pub fn unreadable_overrides(&self) -> Vec<(Target, String)> {
+		[Target::HomeManager, Target::NixosSystem]
+			.into_iter()
+			.filter_map(|scope| {
+				noxios_settings_engine::overrides::OverridesFile::new(
+					self.config.overrides_file_for(scope),
+				)
+				.load()
+				.err()
+				.map(|error| {
+					(
+						scope,
+						format!(
+							"packages pinned for {} are not known: {error:#}",
+							scope.label()
+						),
+					)
+				})
+			})
+			.collect()
 	}
 
 	/// True if `name` is already tracked in `scope`'s manifest.
@@ -483,6 +508,9 @@ impl Engine {
 			{
 				return Ok(());
 			}
+			if dendritic.is_none() {
+				self.replace_deleted_overrides(op.scope(), reporter)?;
+			}
 			self.apply_inner(op, reporter)
 		})();
 		if let Err(error) = result {
@@ -540,6 +568,11 @@ impl Engine {
 					}
 				}
 				self.refresh_externals();
+			} else if self.reload().is_err() {
+				self.home_manifest = home;
+				self.nixos_manifest = system;
+				self.home_settings = home_settings;
+				self.nixos_settings = system_settings;
 			}
 			return Err(error);
 		}
@@ -588,25 +621,25 @@ impl Engine {
 				return self.remove_flake_output(input, output, scope, reporter);
 			}
 			Op::Uninstall { name, .. } => {
-				let file = noxios_settings_engine::overrides::OverridesFile::new(
-					self.config.overrides_file_for(scope),
-				);
-				let home = scope == Target::HomeManager;
 				// Only a package the module lists needs it rewritten, so a
 				// module edited by hand blocks removing that package alone. An
 				// unreadable module could list any package.
-				let listed = file.load()?;
+				let listed = noxios_settings_engine::overrides::OverridesFile::new(
+					self.config.overrides_file_for(scope),
+				)
+				.load()?;
 				if listed.pins.contains_key(name) || listed.priorities.contains(name) {
-					let (mut overrides, previous) =
-						file.load_for_edit(home, &self.config.nix_format)?;
-					overrides.pins.remove(name);
-					overrides.priorities.remove(name);
-					file.write_over(
-						previous.as_deref(),
-						&overrides,
-						home,
-						&self.config.nix_format,
-					)?;
+					return self.edit_overrides(
+						scope,
+						&op.label(),
+						reporter,
+						|overrides, manifest| {
+							overrides.pins.remove(name);
+							overrides.priorities.remove(name);
+							manifest.remove(name);
+							Ok(())
+						},
+					);
 				}
 				self.manifest_for_mut(scope).remove(name);
 			}
@@ -653,14 +686,14 @@ impl Engine {
 			Op::Pin {
 				package, locked, ..
 			} => {
-				self.edit_overrides(scope, reporter, |overrides, manifest| {
+				return self.edit_overrides(scope, &op.label(), reporter, |overrides, manifest| {
 					manifest.remove(package);
 					overrides.pins.insert(package.clone(), locked.clone());
 					Ok(())
-				})?;
+				});
 			}
 			Op::Unpin { package, .. } => {
-				self.edit_overrides(scope, reporter, |overrides, manifest| {
+				return self.edit_overrides(scope, &op.label(), reporter, |overrides, manifest| {
 					anyhow::ensure!(
 						overrides.pins.remove(package).is_some(),
 						"{package} is not pinned for {}",
@@ -668,7 +701,7 @@ impl Engine {
 					);
 					manifest.add(package);
 					Ok(())
-				})?;
+				});
 			}
 			Op::SetOptions { changes, .. } => {
 				return self.apply_settings(changes, scope, reporter);
@@ -684,7 +717,7 @@ impl Engine {
 		));
 		let main_file = self.config.main_file_for(scope);
 		if !managed.is_inline() {
-			note_import(&main_file, managed.path(), reporter);
+			let _ = note_import(&main_file, managed.path(), reporter);
 		}
 		// Flakes ignore untracked files — make sure git sees the managed file
 		// (and the main config if we just touched it).
@@ -697,12 +730,39 @@ impl Engine {
 }
 
 impl Engine {
-	/// Changes `scope`'s overrides module and its package manifest together,
-	/// and makes sure the main file imports the module. The caller writes the
-	/// manifest.
+	/// Writes an empty overrides module where the main file imports one that
+	/// was deleted, because the configuration cannot be evaluated without it.
+	fn replace_deleted_overrides(&self, scope: Target, reporter: &mut dyn Reporter) -> Result<()> {
+		let path = self.config.overrides_file_for(scope);
+		if path.exists() {
+			return Ok(());
+		}
+		let main_file = self.config.main_file_for(scope);
+		let name = path.file_name().unwrap_or_default().to_string_lossy();
+		if !std::fs::read_to_string(&main_file).is_ok_and(|source| source.contains(&*name)) {
+			return Ok(());
+		}
+		noxios_settings_engine::overrides::OverridesFile::new(&path).write(
+			&noxios_settings_engine::overrides::Overrides::default(),
+			scope == Target::HomeManager,
+			&self.config.nix_format,
+		)?;
+		git_track(&path, reporter);
+		reporter.warn(format!(
+			"{} was deleted, but {} imports it. An empty one was written; pin the packages it held again.",
+			path.display(),
+			main_file.display()
+		));
+		Ok(())
+	}
+
+	/// Changes `scope`'s overrides module and its package list as one change:
+	/// both are written and the module is imported, or every file and the
+	/// manifest in memory are as they were.
 	pub(crate) fn edit_overrides(
 		&mut self,
 		scope: Target,
+		label: &str,
 		reporter: &mut dyn Reporter,
 		edit: impl FnOnce(
 			&mut noxios_settings_engine::overrides::Overrides,
@@ -713,18 +773,87 @@ impl Engine {
 			self.config.overrides_file_for(scope),
 		);
 		let home = scope == Target::HomeManager;
-		let (mut overrides, previous) = file.load_for_edit(home, &self.config.nix_format)?;
-		let mut manifest = self.manifest_for(scope).clone();
-		edit(&mut overrides, &mut manifest)?;
-		file.write_over(
-			previous.as_deref(),
-			&overrides,
-			home,
-			&self.config.nix_format,
-		)?;
-		*self.manifest_for_mut(scope) = manifest;
-		note_import(&self.config.main_file_for(scope), file.path(), reporter);
+		let (before, previous) = file.load_for_edit(home, &self.config.nix_format)?;
+		let old = self.manifest_for(scope).clone();
+		let (mut overrides, mut new) = (before.clone(), old.clone());
+		edit(&mut overrides, &mut new)?;
+		if self.require_editable_dendritic(scope)?.is_none() {
+			crate::config_migration::ensure_adopted(&self.config, scope)?;
+		}
+
+		let main_file = self.config.main_file_for(scope);
+		let package_file = crate::configurations::package_file(&self.config, scope)?
+			.path()
+			.to_path_buf();
+		let paths = [
+			file.path().to_path_buf(),
+			package_file,
+			main_file.clone(),
+			self.config.flake_file(),
+		];
+		// Being killed between two writes must leave a package in both files
+		// rather than in neither, so additions come before removals.
+		let mut both = new.clone();
+		both.packages.extend(old.packages.iter().cloned());
+		let adds = overrides
+			.pins
+			.keys()
+			.any(|name| !before.pins.contains_key(name))
+			|| !overrides.priorities.is_subset(&before.priorities);
+		let mut edits = crate::edits::FileEdits::default();
+		let mut told = crate::LogReporter::new();
+		let written = (|| -> Result<()> {
+			if both.packages != old.packages {
+				*self.manifest_for_mut(scope) = both.clone();
+				edits.step(&paths, || self.write_manifest(scope).map(|_| ()))?;
+			}
+			edits.step(&paths, || {
+				file.write_over(
+					previous.as_deref(),
+					&overrides,
+					home,
+					&self.config.nix_format,
+				)?;
+				let imported = note_import(&main_file, file.path(), &mut told);
+				// Without its import a new pin or priority does nothing.
+				if adds {
+					imported.with_context(|| {
+						format!(
+							"{} has to import {}; add that import by hand and run this again",
+							main_file.display(),
+							file.path().display()
+						)
+					})?;
+				}
+				Ok(())
+			})?;
+			if new.packages != both.packages {
+				*self.manifest_for_mut(scope) = new.clone();
+				edits.step(&paths, || self.write_manifest(scope).map(|_| ()))?;
+			}
+			Ok(())
+		})();
+		if let Err(error) = written {
+			*self.manifest_for_mut(scope) = old;
+			return Err(edits.undo(error));
+		}
+		*self.manifest_for_mut(scope) = new;
+		for line in told.into_lines() {
+			match line.strip_prefix("Warning: ") {
+				Some(warning) => reporter.warn(warning.to_owned()),
+				None => reporter.info(line),
+			}
+		}
+		reporter.info(format!(
+			"Wrote {} ({}). {label}...",
+			file.path().display(),
+			scope.label(),
+		));
+		// Flakes ignore untracked files.
 		git_track(file.path(), reporter);
+		if main_file.exists() {
+			git_track(&main_file, reporter);
+		}
 		Ok(())
 	}
 }
@@ -799,8 +928,13 @@ pub fn scan_externals(
 }
 
 /// Reports whatever `ensure_imported` had to change, and stays quiet when the
-/// managed file was already imported.
-pub(crate) fn note_import(main_file: &Path, managed_file: &Path, reporter: &mut dyn Reporter) {
+/// managed file was already imported. A file that is not imported afterwards
+/// is a warning, and the error for a caller that cannot do without.
+pub(crate) fn note_import(
+	main_file: &Path,
+	managed_file: &Path,
+	reporter: &mut dyn Reporter,
+) -> Result<()> {
 	match ensure_imported(main_file, managed_file) {
 		Ok(ImportStatus::AlreadyImported) => {}
 		Ok(ImportStatus::InsertedIntoList) => reporter.info(format!(
@@ -813,18 +947,25 @@ pub(crate) fn note_import(main_file: &Path, managed_file: &Path, reporter: &mut 
 			main_file.display(),
 			managed_file.display(),
 		)),
-		Ok(ImportStatus::MainFileMissing) => reporter.warn(format!(
-			"{} not found; you must import {} manually.",
-			main_file.display(),
-			managed_file.display(),
-		)),
-		Err(e) => reporter.warn(format!(
-			"could not auto-import {} into {}: {}",
-			managed_file.display(),
-			main_file.display(),
-			e,
-		)),
+		Ok(ImportStatus::MainFileMissing) => {
+			reporter.warn(format!(
+				"{} not found; you must import {} manually.",
+				main_file.display(),
+				managed_file.display(),
+			));
+			anyhow::bail!("{} does not exist", main_file.display());
+		}
+		Err(e) => {
+			reporter.warn(format!(
+				"could not auto-import {} into {}: {}",
+				managed_file.display(),
+				main_file.display(),
+				e,
+			));
+			return Err(e);
+		}
 	}
+	Ok(())
 }
 
 /// Runs `git add --intent-to-add` if `path` lives inside a git work tree.

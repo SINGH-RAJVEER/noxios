@@ -117,6 +117,21 @@ let
 			pname = "consumer";
 			extra.dependency = builtins.warn "'oldviewer' has been renamed to 'viewer'" packages.viewer;
 		};
+		# Named with ordinary words, which other packages' warnings use.
+		file = tool {
+			pname = "file";
+			extra.dependency = builtins.warn "the 'src' file of oldviewer has been renamed to 'viewer'" packages.viewer;
+		};
+		# Its own warning does not spell its name.
+		node_18 = builtins.warn "Node.js 18 reached its end of life:\nuse 'finder' instead" (tool {
+			pname = "node";
+		});
+		asserted = throw "asserted needs a newer kernel here";
+		# It has a file of that name, which cannot be run.
+		husk = tool {
+			pname = "husk";
+			script = "$bb mkdir -p $out/bin; echo finder > $out/bin/finder; $bb ln -s $out/absent $out/bin/dangling";
+		};
 		elsewhere = tool {
 			pname = "elsewhere";
 			meta.platforms = [ "riscv64-linux" ];

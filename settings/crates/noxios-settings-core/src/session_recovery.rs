@@ -180,31 +180,25 @@ impl Session {
 		)
 	}
 
-	/// Changes `scope`'s overrides module with `edit`, writes it and the
-	/// manifest, and makes sure the main file imports it.
+	/// Changes `scope`'s overrides module and package list with `edit`.
 	fn edit_overrides(
 		&mut self,
 		scope: Target,
+		label: &str,
 		edit: impl FnOnce(
 			&mut noxios_settings_engine::overrides::Overrides,
 			&mut noxios_settings_engine::Manifest,
 		),
 	) -> Result<(), String> {
-		let before = self.engine.manifest_for(scope).clone();
 		let mut reporter = LogReporter::new();
-		let written = self
-			.engine
-			.edit_overrides(scope, &mut reporter, |overrides, manifest| {
-				edit(overrides, manifest);
-				Ok(())
-			})
-			.and_then(|()| self.engine.write_manifest(scope).map(|_| ()));
+		let written =
+			self.engine
+				.edit_overrides(scope, label, &mut reporter, |overrides, manifest| {
+					edit(overrides, manifest);
+					Ok(())
+				});
 		self.log.extend(reporter.into_lines());
-		if let Err(error) = written {
-			*self.engine.manifest_for_mut(scope) = before;
-			return Err(format!("{error:#}"));
-		}
-		Ok(())
+		written.map_err(|error| format!("{error:#}"))
 	}
 
 	pub(super) fn pin(
@@ -217,14 +211,14 @@ impl Session {
 		self.begin_draft()?;
 		let rev = locked.rev.get(..7).unwrap_or(&locked.rev).to_string();
 		let name = package.clone();
-		self.edit_overrides(scope, move |overrides, manifest| {
-			manifest.remove(&name);
-			overrides.pins.insert(name, locked);
-		})?;
 		let label = format!(
 			"rebuild {} with {package} from nixpkgs {rev}",
 			scope.label()
 		);
+		self.edit_overrides(scope, &label, move |overrides, manifest| {
+			manifest.remove(&name);
+			overrides.pins.insert(name, locked);
+		})?;
 		self.rebuild_now(scope, label)
 	}
 
@@ -235,14 +229,11 @@ impl Session {
 	) -> Result<Enqueued, String> {
 		self.ready_to_rebuild()?;
 		self.begin_draft()?;
-		let name = package.clone();
-		self.edit_overrides(scope, move |overrides, _| {
-			overrides.priorities.insert(name);
+		let label = format!("rebuild {} with {package} first", scope.label());
+		self.edit_overrides(scope, &label, move |overrides, _| {
+			overrides.priorities.insert(package);
 		})?;
-		self.rebuild_now(
-			scope,
-			format!("rebuild {} with {package} first", scope.label()),
-		)
+		self.rebuild_now(scope, label)
 	}
 
 	/// Takes `side`'s version of `files`, which stopped the rebuild of the

@@ -12,6 +12,7 @@ pub mod config_migration;
 pub mod configurations;
 mod dendritic_ops;
 pub mod draft;
+mod edits;
 pub mod engine;
 pub mod failure;
 pub mod file_index;

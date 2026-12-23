@@ -7,64 +7,180 @@
 use std::sync::Arc;
 
 use anyhow::Result;
-use noxios_settings_config::Config;
+use noxios_settings_config::{Config, Target};
+use noxios_settings_engine::package_status::{PackageStatus, package_status};
 use noxios_settings_engine::search::{PackageCatalog, SearchHit};
 use noxios_settings_engine::source::{Origin, PackageSource, short};
 
-use crate::Engine;
 use crate::applications::{Applications, Change};
 use crate::file_index::{FileIndex, ReleaseHosts};
 use crate::package_info::package_info;
 use crate::providers::{Environment, explain};
 use crate::report_view::{Question, ReportView, Step};
-use crate::search::{SourceChoice, cache_dir, load_catalog};
+use crate::search::{SourceChoice, cache_dir, load_catalog, resolve_source};
 use crate::versions::{Lookup, PinChoice, check_pin, versions};
+use crate::{Engine, Op};
 
-/// Whether installing from `source` writes what was shown. The configuration
-/// takes `pkgs.NAME` from its own nixpkgs, so only the lock's results do.
+/// Whether installing from `source` builds what was shown. The configuration
+/// takes `pkgs.NAME` from its own nixpkgs, so only results from the same
+/// packages do. A configuration without a flake is asked about with
+/// [`Question::Install`], because naming its nixpkgs takes a nix run.
 #[must_use]
-pub fn installs_as_shown(source: &PackageSource) -> bool {
-	matches!(
-		source.origin,
-		Origin::Locked { .. } | Origin::SearchPath { .. }
-	)
+pub fn installs_as_shown(config: &Config, source: &PackageSource) -> bool {
+	!matches!(source.origin, Origin::Channel { .. })
+		|| PackageSource::locked(&config.config_root(), &source.system)
+			.is_ok_and(|locked| locked.same_packages(source))
 }
 
-/// Why `hit`, found in a nixpkgs other than the lock, is not installed as
-/// shown, and the pin that would install that version.
+/// What the configuration would build for a package found elsewhere.
+enum Here {
+	/// Not looked at yet.
+	Unknown,
+	Same,
+	Differs {
+		source: Box<PackageSource>,
+		status: Box<PackageStatus>,
+	},
+	Failed(String),
+}
+
+/// Why `hit`, found in a nixpkgs other than the configuration's, is not
+/// installed as shown, and the pin that would install that version. The
+/// answer to [`Question::Install`] adds what installing would build.
 #[must_use]
-pub fn install_from_other_source(hit: &SearchHit, source: &PackageSource) -> ReportView {
-	let mut view = ReportView::new(format!("{} {} from {source}", hit.attr, hit.version));
+pub fn install_from_other_source(
+	config: &Config,
+	hit: &SearchHit,
+	source: &PackageSource,
+) -> ReportView {
+	other_source_view(config, hit, source, &Here::Unknown)
+}
+
+/// [`install_from_other_source`] with what the configuration would build, or
+/// `None` when that is what `hit` shows.
+pub async fn check_install(
+	config: &Config,
+	hit: &SearchHit,
+	source: &PackageSource,
+) -> Option<ReportView> {
+	match what_is_here(config, hit, source).await {
+		Here::Same => None,
+		here => Some(other_source_view(config, hit, source, &here)),
+	}
+}
+
+async fn what_is_here(config: &Config, hit: &SearchHit, source: &PackageSource) -> Here {
+	let found = async {
+		let here = resolve_source(
+			&config.config_root(),
+			&SourceChoice::Locked,
+			Some(&source.system),
+		)
+		.await?;
+		if here.same_packages(source) {
+			return Ok(Here::Same);
+		}
+		let status = Box::new(package_status(&here, &hit.attr).await?);
+		anyhow::Ok(Here::Differs {
+			source: Box::new(here),
+			status,
+		})
+	};
+	found
+		.await
+		.unwrap_or_else(|error| Here::Failed(format!("{error:#}")))
+}
+
+fn other_source_view(
+	config: &Config,
+	hit: &SearchHit,
+	source: &PackageSource,
+	here: &Here,
+) -> ReportView {
+	let attr = &hit.attr;
+	let target = match config.target {
+		Target::HomeManager => "home-manager",
+		Target::NixosSystem => "nixos",
+	};
+	let own = if config.flake_file().is_file() {
+		"the nixpkgs in its lock"
+	} else {
+		"<nixpkgs>"
+	};
+	let mut view = ReportView::new(format!("{attr} {} from {source}", hit.version));
+	if matches!(here, Here::Same) {
+		view.section(
+			"Same packages",
+			vec![format!(
+				"Your configuration takes pkgs.{attr} from {own}, which is this nixpkgs, so installing it builds {}.",
+				hit.version
+			)],
+		);
+		view.action(
+			format!(
+				"Install {attr} {} for {}",
+				hit.version,
+				config.target.label()
+			),
+			Step::Queue(Op::Install {
+				hit: hit.clone(),
+				scope: config.target,
+			}),
+		);
+		return view;
+	}
 	let mut lines = vec![format!(
-		"Your configuration takes pkgs.{} from the nixpkgs in its lock, so installing it here would build that version, not {}.",
-		hit.attr, hit.version
+		"Your configuration takes pkgs.{attr} from {own}, not from the nixpkgs this was found in."
 	)];
+	match here {
+		Here::Unknown | Here::Same => {}
+		Here::Differs { source, status } if !status.exists => lines.push(format!(
+			"There, nixpkgs {}, is no {attr}, so installing it would break the next rebuild.",
+			short(source.label())
+		)),
+		Here::Differs { source, status } if !status.usable() => lines.push(format!(
+			"There, nixpkgs {}, {attr} is not usable: {}.",
+			short(source.label()),
+			status.concerns().join("; ")
+		)),
+		Here::Differs { source, status } => {
+			let version = status.version.as_deref().unwrap_or("an unnamed version");
+			lines.push(format!(
+				"Installing it would build {version} from nixpkgs {}{}. `noxi settings --target {target} install {attr}` does that.",
+				short(source.label()),
+				if version == hit.version {
+					String::new()
+				} else {
+					format!(", not {}", hit.version)
+				}
+			));
+		}
+		Here::Failed(error) => {
+			lines.push(format!(
+				"What installing it would build is not known: {error}"
+			));
+		}
+	}
 	match source.as_locked_nixpkgs() {
 		Some(locked) => {
 			lines.push(format!(
-				"Pinning it to nixpkgs {} installs {} after a check: `noxi settings pin {} --revision {}`.",
+				"Pinning it to nixpkgs {} installs {} after a check: `noxi settings --target {target} pin {attr} --revision {}`.",
 				short(&locked.rev),
 				hit.version,
-				hit.attr,
 				locked.rev
 			));
 			view.section("Not installed", lines);
 			view.action(
-				format!(
-					"Check pinning {} to nixpkgs {}",
-					hit.attr,
-					short(&locked.rev)
-				),
+				format!("Check pinning {attr} to nixpkgs {}", short(&locked.rev)),
 				Step::Ask(Question::Pin {
-					attr: hit.attr.clone(),
+					attr: attr.clone(),
 					revision: locked.rev,
 				}),
 			);
 		}
 		None => {
 			lines.push(
-				"This source records no GitHub nixpkgs revision, so it cannot be pinned. Search your lock to install it."
-					.into(),
+				"This source records no GitHub nixpkgs revision, so it cannot be pinned.".into(),
 			);
 			view.section("Not installed", lines);
 		}
@@ -234,6 +350,10 @@ impl Inquiry {
 				}
 				Ok(view)
 			}
+			Question::Install { hit, source } => {
+				let here = what_is_here(&self.config, hit, source).await;
+				Ok(other_source_view(&self.config, hit, source, &here))
+			}
 			Question::Pin { attr, revision } => {
 				let engine = Engine::with_config(self.config.clone())?;
 				let system = noxios_settings_engine::source::host_system()?;
@@ -272,7 +392,11 @@ impl Inquiry {
 			let applications = Applications::from_process()?;
 			let environment = Environment::from_process()?;
 			let applied = match step {
-				Step::Apply(plan) => applications.apply(plan, &environment).await?,
+				Step::Apply(plan) => {
+					Applications::owned_by(plan.owner)?
+						.apply(plan, &environment)
+						.await?
+				}
 				_ => applications.rollback(None, true, &environment).await?,
 			};
 			Ok(applied.view())

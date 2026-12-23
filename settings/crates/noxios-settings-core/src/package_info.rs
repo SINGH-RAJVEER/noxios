@@ -64,7 +64,7 @@ pub async fn package_info(
 		notes: Vec::new(),
 		status,
 	};
-	if info.usable && !info.status.alias && info.status.message.is_none() {
+	if info.usable && !info.status.alias && info.status.warnings.is_empty() {
 		return Ok(info);
 	}
 	let mut checked = BTreeSet::new();
@@ -229,7 +229,7 @@ impl PackageInfo {
 				.collect(),
 		);
 		view.section(
-			"Warnings while evaluating it, not about it",
+			"Other warnings printed while evaluating it",
 			status.other_warnings.clone(),
 		);
 		view.section("Notes", self.notes.clone());

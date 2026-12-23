@@ -40,10 +40,12 @@ pub struct PackageStatus {
 	pub alias: bool,
 	/// Reading the attribute is an error, as for removed packages.
 	pub throws: bool,
-	/// nixpkgs' own words, when it refuses the attribute or warns about it.
+	/// nixpkgs' own words, when it refuses the attribute.
 	pub message: Option<String>,
-	/// Warnings printed while evaluating the package that do not name it,
-	/// such as one from a dependency.
+	/// Warnings from reading the attribute itself.
+	pub warnings: Vec<String>,
+	/// Warnings that only building the package's inputs prints. They can be
+	/// about a dependency or about the package.
 	pub other_warnings: Vec<String>,
 	pub name: Option<String>,
 	pub pname: Option<String>,
@@ -88,13 +90,23 @@ impl PackageStatus {
 		self.exists && !self.throws && self.evaluation_error.is_none() && !self.outputs.is_empty()
 	}
 
-	/// The attribute nixpkgs names as the replacement, in its message or in a
-	/// recorded problem.
+	/// The attribute nixpkgs names as the replacement, in its message, a
+	/// warning, or a recorded problem.
 	#[must_use]
 	pub fn named_replacement(&self) -> Option<String> {
+		let last = self.attr.rsplit('.').next().unwrap_or(&self.attr);
 		self.message
 			.iter()
+			.chain(&self.warnings)
 			.chain(self.problems.iter().map(|problem| &problem.message))
+			// `'other' has been renamed to 'x'` replaces the other one.
+			.filter(|message| {
+				quoted_subject(message).is_none_or(|subject| {
+					subject == self.attr
+						|| subject == last
+						|| self.pname.as_deref() == Some(subject)
+				})
+			})
 			.find_map(|message| replacement(message))
 			.filter(|name| *name != self.attr)
 	}
@@ -109,7 +121,8 @@ impl PackageStatus {
 		}
 		if self.throws {
 			out.push(match &self.message {
-				Some(message) => format!("removed: {message}"),
+				Some(message) if says_removed(message) => format!("removed: {message}"),
+				Some(message) => format!("refused by nixpkgs: {message}"),
 				None => "reading this attribute is an error".into(),
 			});
 			return out;
@@ -117,9 +130,11 @@ impl PackageStatus {
 		if self.alias {
 			out.push("deprecated name: nixpkgs keeps this attribute only as an alias".into());
 		}
-		if let Some(message) = &self.message {
-			out.push(format!("nixpkgs warns: {message}"));
-		}
+		out.extend(
+			self.warnings
+				.iter()
+				.map(|warning| format!("nixpkgs warns: {warning}")),
+		);
 		if self.broken {
 			out.push("broken: marked as not building".into());
 		}
@@ -181,9 +196,17 @@ pub async fn package_status(source: &PackageSource, attr: &str) -> Result<Packag
 			status.message = Some(nix_cli::error_line(&output.stderr));
 		}
 	} else {
-		let (own, others) = warnings(&output.stderr, attr, status.pname.as_deref());
-		status.message = own;
-		status.other_warnings = others;
+		status.other_warnings = printed_warnings(&output.stderr);
+		if !status.other_warnings.is_empty() {
+			let own = nix_cli::eval_output(&own_warnings_expr(source, attr)).await?;
+			if let Some((_, after)) = own.stderr.split_once(OWN_WARNINGS) {
+				status.warnings = printed_warnings(after);
+				let own = &status.warnings;
+				status
+					.other_warnings
+					.retain(|warning| !own.contains(warning));
+			}
+		}
 		if status.exists && status.outputs.iter().any(|output| output.path.is_none()) {
 			let expr = format!(
 				"let pkgs = {}; in ({}).drvPath",
@@ -236,49 +259,77 @@ pub fn select_expr(set: &str, attr: &str) -> String {
 	})
 }
 
-/// The first warning nix printed that names the package, and the others.
-///
-/// A dependency can warn while the package is evaluated, so a warning
-/// belongs to the package only when it names the attribute or the `pname`.
-fn warnings(stderr: &str, attr: &str, pname: Option<&str>) -> (Option<String>, Vec<String>) {
-	let last = attr.rsplit('.').next().unwrap_or(attr);
-	let names: Vec<&str> = [Some(attr), Some(last), pname]
-		.into_iter()
-		.flatten()
-		.collect();
-	let mut own = None;
-	let mut others = Vec::new();
-	for line in stderr
-		.lines()
-		.filter_map(|line| line.trim().strip_prefix("evaluation warning:"))
-		.map(str::trim)
-	{
-		if own.is_none() && names.iter().any(|name| names_word(line, name)) {
-			own = Some(line.to_owned());
-		} else if !others.iter().any(|other| other == line) {
-			others.push(line.to_owned());
-		}
-	}
-	(own, others)
+/// Whether nixpkgs says that the attribute is gone, not that something about
+/// this machine or configuration rules it out.
+fn says_removed(message: &str) -> bool {
+	let message = message.to_ascii_lowercase();
+	[
+		"removed",
+		"renamed",
+		"replaced",
+		"dropped",
+		"deprecated",
+		"moved to",
+		"merged into",
+		"end of life",
+		"end-of-life",
+		"no longer",
+		"unmaintained",
+		"superseded",
+		"in favor of",
+		"in favour of",
+	]
+	.iter()
+	.any(|word| message.contains(word))
 }
 
-/// Whether `text` has `word` with no name character on either side.
-fn names_word(text: &str, word: &str) -> bool {
-	let part_of_name = |c: char| c.is_alphanumeric() || matches!(c, '-' | '_' | '.');
-	!word.is_empty()
-		&& text.match_indices(word).any(|(at, _)| {
-			let before = text[..at].chars().next_back();
-			let after = text[at + word.len()..].chars().next();
-			// A name may end a sentence.
-			let after = after.filter(|c| {
-				!(*c == '.'
-					&& text[at + word.len() + 1..]
-						.chars()
-						.next()
-						.is_none_or(char::is_whitespace))
-			});
-			!before.is_some_and(part_of_name) && !after.is_some_and(part_of_name)
-		})
+/// The quoted name a message starts with.
+fn quoted_subject(message: &str) -> Option<&str> {
+	let quote = message.chars().next().filter(|c| "'`\"".contains(*c))?;
+	message[1..].split_once(quote).map(|(name, _)| name)
+}
+
+/// Every warning nix printed, once, with its continuation lines.
+fn printed_warnings(stderr: &str) -> Vec<String> {
+	const START: &str = "evaluation warning: ";
+	let mut found: Vec<String> = Vec::new();
+	let mut open = false;
+	for line in stderr.lines() {
+		if let Some(first) = line.strip_prefix(START) {
+			found.push(first.trim().to_owned());
+			open = true;
+		} else if open && line.starts_with(&" ".repeat(START.len() - 1)) {
+			if let Some(last) = found.last_mut() {
+				last.push('\n');
+				last.push_str(line.trim());
+			}
+		} else if !line.is_empty() {
+			open = false;
+		}
+	}
+	let mut seen = std::collections::BTreeSet::new();
+	found.retain(|warning| seen.insert(warning.clone()));
+	found
+}
+
+/// Traced before the attribute itself is read.
+const OWN_WARNINGS: &str = "noxi-settings: reading the attribute itself";
+
+/// Reads `attr` without its inputs: the attribute, and the name and version
+/// that `lib.warnOnInstantiate` also guards. The set that holds it is read
+/// first, so its warnings come before the marker.
+fn own_warnings_expr(source: &PackageSource, attr: &str) -> String {
+	let mut path = split_attr(attr);
+	let last = path.pop().unwrap_or_default();
+	let parent = path.iter().fold("pkgs".to_owned(), |set, name| {
+		format!("{set}.{}", nix_string(name))
+	});
+	format!(
+		"let pkgs = {pkgs}; parent = {parent}; read = value: (builtins.tryEval value).success; package = parent.{last}; in builtins.seq parent (builtins.trace {marker} (builtins.seq (read package) (builtins.isAttrs package && read (package.pname or null) && read (package.version or null))))",
+		pkgs = source.permissive_expr(),
+		last = nix_string(&last),
+		marker = nix_string(OWN_WARNINGS),
+	)
 }
 
 /// Only builtins, so a package set that is not nixpkgs can be read too.
@@ -392,45 +443,36 @@ mod tests {
 	}
 
 	#[test]
-	fn warnings_belong_to_the_package_only_when_they_name_it() {
+	fn a_replacement_belongs_to_the_package_the_message_is_about() {
+		let warned = |warning: &str| PackageStatus {
+			warnings: vec![warning.into()],
+			..package()
+		};
 		assert_eq!(
-			warnings(
-				"evaluation warning: 'tool' was renamed to 'x'\nother",
-				"tool",
-				None
-			),
-			(Some("'tool' was renamed to 'x'".into()), Vec::new())
-		);
-		// A lone warning from a dependency is not the package's.
-		assert_eq!(
-			warnings(
-				"evaluation warning: 'oldviewer' has been renamed to 'viewer'",
-				"consumer",
-				Some("consumer")
-			),
-			(
-				None,
-				vec!["'oldviewer' has been renamed to 'viewer'".into()]
-			)
-		);
-		// Part of a longer name is not the name, but the end of a sentence is.
-		assert_eq!(
-			warnings("evaluation warning: toolkit is old", "tool", None).0,
+			warned("'oldtool' has been renamed to 'other'").named_replacement(),
 			None
 		);
-		assert!(
-			warnings(
-				"evaluation warning: use python3Packages.tool.",
-				"python3Packages.tool",
-				None
-			)
-			.0
-			.is_some()
+		let status = warned("tool is deprecated:\nuse 'other' instead");
+		assert_eq!(status.named_replacement().as_deref(), Some("other"));
+		assert!(status.usable());
+		assert_eq!(
+			PackageStatus {
+				throws: true,
+				message: Some("tool needs a newer kernel".into()),
+				..package()
+			}
+			.concerns(),
+			["refused by nixpkgs: tool needs a newer kernel"]
 		);
-		assert!(
-			warnings("evaluation warning: the-tool is old", "x", Some("the-tool"))
-				.0
-				.is_some()
+	}
+
+	#[test]
+	fn printed_warnings_keep_their_later_lines() {
+		assert_eq!(
+			printed_warnings(
+				"evaluation warning: tool is old:\n                      use x instead\n\n                    soon\ntrace: y\n                    z\nevaluation warning: b\nevaluation warning: b"
+			),
+			["tool is old:\nuse x instead\nsoon", "b"]
 		);
 	}
 

@@ -19,7 +19,7 @@ use noxios_settings_engine::preflight::{ConfigKind, ConfigRef};
 use noxios_settings_engine::wiring::attr_name;
 use serde::Serialize;
 
-use crate::applications::Change;
+use crate::applications::{Change, Owner};
 use crate::report_view::{Question, ReportView, Step};
 use crate::{Engine, Op};
 
@@ -46,6 +46,8 @@ pub enum ProfileKind {
 	Settings,
 	/// The user application scope.
 	Applications,
+	/// The machine application scope.
+	MachineApplications,
 	/// A directory on PATH that is in the store itself, such as from
 	/// `nix shell` or a development shell.
 	Shell,
@@ -143,6 +145,11 @@ impl Environment {
 			ProfileKind::Applications,
 			"noxios Settings user applications",
 			state.join("nix/profiles/noxios-applications"),
+		);
+		add(
+			ProfileKind::MachineApplications,
+			"noxios Settings machine applications",
+			root.join("nix/var/nix/profiles/noxios-applications"),
 		);
 		add(
 			ProfileKind::Settings,
@@ -257,11 +264,30 @@ impl Environment {
 				}
 			},
 			directory: dir.into(),
+			wraps: self.wrapped(&target),
 			file,
 			target,
 			package,
 			through,
 		}
+	}
+
+	/// Follows the wrappers nixpkgs makes from `file` to the program that does
+	/// the work.
+	fn wrapped(&self, file: &Path) -> Vec<PathBuf> {
+		let mut found: Vec<PathBuf> = Vec::new();
+		// A wrapped program is rarely wrapped more than twice.
+		while found.len() < 8 {
+			let current = found.last().map_or(file, PathBuf::as_path);
+			let Some(next) = wrapped_program(current)
+				.filter(|next| next != current && !found.contains(next))
+				.filter(|next| self.store_path(next).is_some() && is_executable(next))
+			else {
+				break;
+			};
+			found.push(next);
+		}
+		found
 	}
 
 	/// Profiles that hold a package called `name`.
@@ -294,7 +320,7 @@ impl Environment {
 					label: profile.label.clone(),
 					profile: profile.path.clone(),
 					element: match profile.kind {
-						ProfileKind::Applications => {
+						ProfileKind::Applications | ProfileKind::MachineApplications => {
 							crate::applications::declared_as(&profile.path, &package)
 						}
 						_ => requested
@@ -380,6 +406,8 @@ pub struct PathEntry {
 	pub package: Option<PathBuf>,
 	/// Store paths the links pass through, outermost first.
 	pub through: Vec<PathBuf>,
+	/// The programs a nixpkgs wrapper at `target` starts, outermost first.
+	pub wraps: Vec<PathBuf>,
 }
 
 /// One profile holding a matching package.
@@ -425,6 +453,9 @@ pub struct Explanation {
 	pub providers: Vec<Provider>,
 	pub declarations: Vec<Declaration>,
 	pub unknowns: Vec<String>,
+	/// Part of the configuration could not be read, so finding nothing does
+	/// not mean that there is nothing.
+	pub incomplete: bool,
 }
 
 /// Explains why `name`, a package or an executable, is present.
@@ -459,10 +490,23 @@ pub async fn explain(
 		)
 	});
 	let mut declarations = declarations(engine, &names);
-	let mut unknowns = vec![
+	let unreadable: Vec<String> = engine
+		.unreadable_overrides()
+		.into_iter()
+		.map(|(_, problem)| {
+			let mut problem = problem;
+			if let Some(first) = problem.get_mut(..1) {
+				first.make_ascii_uppercase();
+			}
+			problem
+		})
+		.collect();
+	let incomplete = !unreadable.is_empty();
+	let mut unknowns = unreadable;
+	unknowns.extend([
 		"Shell aliases, functions, and the shell's cached command locations; `type -a` in that shell shows them.".to_owned(),
 		"PATH in other sessions. This is the PATH of the process that ran the check.".to_owned(),
-	];
+	]);
 	match evaluate {
 		Some(config) => match module_declarations(config, &names).await {
 			Ok(found) => {
@@ -492,6 +536,7 @@ pub async fn explain(
 		providers,
 		declarations,
 		unknowns,
+		incomplete,
 	}
 }
 
@@ -504,7 +549,12 @@ impl Explanation {
 	/// The answer as every front-end shows it.
 	#[must_use]
 	pub fn view(&self) -> ReportView {
-		let mut view = ReportView::new(if self.is_empty() {
+		let mut view = ReportView::new(if self.is_empty() && self.incomplete {
+			format!(
+				"{} was not found, but part of your configuration could not be read",
+				self.name
+			)
+		} else if self.is_empty() {
 			format!(
 				"{} was not found in any profile, on PATH, or in your configuration",
 				self.name
@@ -530,8 +580,13 @@ impl Explanation {
 					} else {
 						format!(", through {}", through.join(", "))
 					};
+					let wraps: String = entry
+						.wraps
+						.iter()
+						.map(|program| format!(", a wrapper that starts {}", program.display()))
+						.collect();
 					format!(
-						"{state}: {} ({}) -> {package}{through}",
+						"{state}: {} ({}) -> {package}{through}{wraps}",
 						entry.file.display(),
 						entry.label
 					)
@@ -625,12 +680,21 @@ impl Provider {
 				"take it out of the Home Manager or user packages below and rebuild".into()
 			}
 			ProfileKind::Settings => "noxi settings remove, then apply".into(),
-			ProfileKind::Applications => match &self.element {
-				Some(element) => format!("noxi settings apps remove {element}"),
-				None => {
-					"it came with another user application; `noxi settings apps` lists them".into()
+			ProfileKind::Applications | ProfileKind::MachineApplications => {
+				let command = if self.kind == ProfileKind::Applications {
+					Owner::User.command()
+				} else {
+					Owner::Machine.command()
+				};
+				match &self.element {
+					Some(element) => format!("{command} remove {element}"),
+					None => {
+						format!(
+							"it came with another application there; `{command} list` lists them"
+						)
+					}
 				}
-			},
+			}
 			ProfileKind::User | ProfileKind::Default => {
 				let profile = self.profile.display();
 				match (self.managed_by, &self.element) {
@@ -976,7 +1040,12 @@ async fn module_declarations(
 					name,
 					place: place.clone(),
 					removal: match &file {
-						Some(file) => format!("change the module at {}", file.display()),
+						Some(file) => match file.to_string_lossy().split_once("/nixos/modules/") {
+							Some((_, module)) => format!(
+								"turn off the option of the NixOS module {module} that your configuration turns on"
+							),
+							None => format!("change the module at {}", file.display()),
+						},
 						None => "change the module that adds it; its file is not recorded".into(),
 					},
 					file: file.clone(),
@@ -1059,7 +1128,40 @@ fn link_chain(path: &Path) -> Vec<PathBuf> {
 	chain
 }
 
-fn is_executable(path: &Path) -> bool {
+/// What a wrapper from `makeWrapper` or `makeBinaryWrapper` starts. The first
+/// is a shell script that ends with `exec`, and the second a small program
+/// that carries the `makeCWrapper` command it was made with.
+fn wrapped_program(file: &Path) -> Option<PathBuf> {
+	/// Far above either kind of wrapper.
+	const MAX_WRAPPER: u64 = 1024 * 1024;
+	if fs::metadata(file).ok()?.len() > MAX_WRAPPER {
+		return None;
+	}
+	let raw = fs::read(file).ok()?;
+	let text = String::from_utf8_lossy(&raw);
+	let words = if text.starts_with("#!") {
+		text.lines()
+			.rev()
+			.map(str::trim)
+			.find_map(|line| line.strip_prefix("exec "))?
+	} else {
+		text.split_once("makeCWrapper ")?.1
+	};
+	// `exec -a "$0" "/nix/store/...`, or the path as the first word.
+	let words = words
+		.trim_start()
+		.strip_prefix("-a \"$0\"")
+		.unwrap_or(words)
+		.trim_start();
+	let quote = words.chars().next().filter(|c| "'\"".contains(*c));
+	let path = match quote {
+		Some(quote) => words[1..].split(quote).next()?,
+		None => words.split_whitespace().next()?,
+	};
+	path.starts_with('/').then(|| path.into())
+}
+
+pub(crate) fn is_executable(path: &Path) -> bool {
 	use std::os::unix::fs::PermissionsExt as _;
 	fs::metadata(path)
 		.is_ok_and(|metadata| metadata.is_file() && metadata.permissions().mode() & 0o111 != 0)

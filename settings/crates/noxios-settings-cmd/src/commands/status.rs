@@ -32,6 +32,14 @@ pub fn run(global: &GlobalArgs) -> Result<ExitCode> {
 	let quick = noxios_settings_core::QuickState::load();
 	let unsynced = quick.unsynced_for(&engine.config.identity());
 
+	let unreadable = engine.unreadable_overrides();
+	let problem = |target: Target| {
+		unreadable
+			.iter()
+			.find(|(scope, _)| *scope == target)
+			.map(|(_, problem)| problem.as_str())
+	};
+
 	if global.json {
 		let targets: Vec<_> = TARGETS
 			.iter()
@@ -47,6 +55,7 @@ pub fn run(global: &GlobalArgs) -> Result<ExitCode> {
 					"main_file": main,
 					"main_file_exists": main.exists(),
 					"imported": import_label(engine.import_state(target)),
+					"pins_problem": problem(target),
 					"package_mode": engine.manifest_for(target).mode,
 					"package_profile": noxios_settings_core::profile::profile_path(target).ok(),
 					"profile_setup": noxios_settings_core::profile::setup_status(&engine, target).name(),
@@ -86,13 +95,18 @@ pub fn run(global: &GlobalArgs) -> Result<ExitCode> {
 	for target in TARGETS {
 		print!(
 			"{}",
-			target_block(&engine, target, unsynced.contains(&target))
+			target_block(&engine, target, unsynced.contains(&target), problem(target))
 		);
 	}
 	Ok(ExitCode::SUCCESS)
 }
 
-fn target_block(engine: &Engine, target: Target, needs_sync: bool) -> String {
+fn target_block(
+	engine: &Engine,
+	target: Target,
+	needs_sync: bool,
+	pins_problem: Option<&str>,
+) -> String {
 	let main = engine.integration_file_for(target);
 	let managed = &main;
 	let active = if target == engine.config.target {
@@ -100,7 +114,7 @@ fn target_block(engine: &Engine, target: Target, needs_sync: bool) -> String {
 	} else {
 		""
 	};
-	let body = render::fields(&[
+	let mut fields = vec![
 		(
 			"  packages",
 			engine.manifest_for(target).packages.len().to_string(),
@@ -134,6 +148,10 @@ fn target_block(engine: &Engine, target: Target, needs_sync: bool) -> String {
 				"up to date".into()
 			},
 		),
-	]);
+	];
+	if let Some(problem) = pins_problem {
+		fields.push(("  pins", problem.to_owned()));
+	}
+	let body = render::fields(&fields);
 	format!("\n{}{}\n{}", target_name(target), active, body)
 }

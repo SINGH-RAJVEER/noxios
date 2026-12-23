@@ -201,8 +201,14 @@ pub enum Command {
 	#[command(flatten)]
 	Package(commands::package::PackageCommand),
 
-	/// Manage applications of your own, without rebuilding any configuration.
+	/// Manage applications of your own, or shared by every user of this
+	/// machine, without rebuilding any configuration.
 	Apps {
+		/// Work on the applications every user of this machine shares.
+		/// Switching their profile runs one `nix-env` command with sudo.
+		#[arg(long, global = true)]
+		machine: bool,
+
 		#[command(subcommand)]
 		action: commands::apps::Action,
 	},
@@ -262,7 +268,9 @@ impl Cli {
 			Some(Command::Telemetry { action }) => commands::telemetry::run(&action, &self.global),
 			Some(Command::Commit(args)) => commands::commit::run(&args, &self.global),
 			Some(Command::Package(command)) => commands::package::run(&command, &self.global).await,
-			Some(Command::Apps { action }) => commands::apps::run(&action, &self.global).await,
+			Some(Command::Apps { machine, action }) => {
+				commands::apps::run(&action, machine, &self.global).await
+			}
 			Some(Command::Completions { shell }) => {
 				commands::completions::run(shell);
 				Ok(ExitCode::SUCCESS)

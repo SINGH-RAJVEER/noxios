@@ -50,6 +50,7 @@ pub async fn run(global: &GlobalArgs) -> Result<ExitCode> {
 		flake_file(&engine),
 		main_file(&engine, scope),
 		imported(&engine, scope),
+		overrides(&engine, scope),
 		profile_setup(&engine, scope),
 	];
 	if scope == Target::HomeManager {
@@ -258,6 +259,22 @@ fn imported(engine: &Engine, scope: Target) -> Check {
 			level: Level::Warn,
 			detail: "no main configuration file for this target".into(),
 		},
+	}
+}
+
+fn overrides(engine: &Engine, scope: Target) -> Check {
+	let problem = engine
+		.unreadable_overrides()
+		.into_iter()
+		.find(|(target, _)| *target == scope);
+	Check {
+		name: "pins",
+		level: if problem.is_some() {
+			Level::Warn
+		} else {
+			Level::Ok
+		},
+		detail: problem.map_or_else(|| "readable".into(), |(_, problem)| problem),
 	}
 }
 

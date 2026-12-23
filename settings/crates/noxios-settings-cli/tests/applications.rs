@@ -162,11 +162,64 @@ fn a_refused_or_failed_change_leaves_the_declaration_and_profile_alone() {
 	fixture.ok(&["apps", "add", "leaky", "--allow-insecure", "--yes"]);
 
 	fs::write(fixture.path(DECLARATION), "{ }\n").unwrap();
-	fixture.fails(&["apps", "remove", "finder", "--yes"]);
+	let said = fixture.fails(&["apps", "remove", "finder", "--yes"]);
+	assert!(
+		said.contains("which has closed 1.0, finder 1.0, leaky 1.0"),
+		"{said}"
+	);
 	assert_eq!(
 		fs::read_to_string(fixture.path(DECLARATION)).unwrap(),
 		"{ }\n"
 	);
+}
+
+#[test]
+fn following_the_refusal_of_an_edited_declaration_keeps_every_application() {
+	let fixture = Fixture::new();
+	let declaration = fixture.path(DECLARATION);
+	fixture.ok(&["apps", "add", "finder", "--yes"]);
+	let generated = fs::read_to_string(&declaration).unwrap();
+	// A formatter is welcome to it.
+	fs::write(&declaration, generated.replace('\t', "  ")).unwrap();
+	fixture.ok(&["apps", "add", "viewer", "--yes"]);
+	fixture.ok(&["apps", "rollback", "1", "--keep-declaration", "--yes"]);
+
+	let generated = fs::read_to_string(&declaration).unwrap();
+	let edited = format!("{generated}# mine\n");
+	fs::write(&declaration, &edited).unwrap();
+	let add = ["apps", "add", "resolver", "--yes"];
+	let said = fixture.fails(&add);
+	assert!(said.contains("It has:\n  # mine\n"), "{said}");
+	assert!(
+		said.contains(
+			"active generation, which has finder 1.0. It differs from the file in viewer."
+		),
+		"{said}"
+	);
+	assert_eq!(fs::read_to_string(&declaration).unwrap(), edited);
+
+	fs::rename(&declaration, fixture.path("mine.nix")).unwrap();
+	let status = fixture.json(&["apps", "list", "--json"]);
+	assert_eq!(status["missing"], true, "{status}");
+	assert!(status["applications"]["finder"].is_object(), "{status}");
+	let plan = fixture.ok(&["apps", "add", "resolver", "--dry-run"]);
+	assert!(
+		plan.contains("starts from the active generation: finder 1.0"),
+		"{plan}"
+	);
+	fixture.ok(&add);
+	assert_eq!(output_of(&fixture, "finder"), "finder 1.0");
+
+	// Other applications that a change brings back or drops are named.
+	fs::write(&declaration, &generated).unwrap();
+	let plan = fixture.ok(&["apps", "remove", "finder", "--dry-run"]);
+	for line in [
+		"remove finder 1.0\n",
+		"add viewer 1.0, because",
+		"remove resolver 1.0, because",
+	] {
+		assert!(plan.contains(line), "{plan}");
+	}
 }
 
 #[test]
@@ -202,6 +255,174 @@ fn a_change_that_died_before_switching_is_undone() {
 		declaration
 	);
 	fixture.ok(&["apps", "add", "viewer", "--yes"]);
+}
+
+#[test]
+fn machine_applications_are_shared_and_only_their_profile_needs_an_administrator() {
+	const SHARED: &str = "root/nix/var/nix/profiles/noxios-applications";
+	let mut fixture = Fixture::new();
+	fixture.script(
+		"bin/sudo",
+		&format!(
+			"if [ -e {dir}/deny-sudo ]; then echo 'sudo: a password is required' >&2; exit 1; fi\nif [ -s {dir}/race ]; then read other < {dir}/race; : > {dir}/race; \"$1\" \"$2\" \"$3\" --set \"$other\"; fi\nprintf '%s\\n' \"$*\" >> {dir}/sudo.log\nexec \"$@\"\n",
+			dir = fixture.path("").display()
+		),
+	);
+	let sudo = fixture.path("bin/sudo").display().to_string();
+	fixture.set("NOXIOS_SETTINGS_SUDO", sudo);
+	fixture.ok(&["apps", "add", "viewer", "--yes"]);
+	fixture.link("system-7-link", "root/nix/var/nix/profiles/system");
+
+	let plan = fixture.ok(&["apps", "--machine", "add", "finder", "--dry-run"]);
+	assert!(plan.contains("every user of this machine"), "{plan}");
+	fixture.ok(&["apps", "--machine", "add", "finder", "--build-only"]);
+	assert!(!fixture.path("sudo.log").exists());
+	fixture.write("deny-sudo", "");
+	let said = fixture.fails(&["apps", "--machine", "add", "finder", "--yes"]);
+	assert!(said.contains("nothing was changed"), "{said}");
+	assert!(said.contains("a password is required"), "{said}");
+	assert!(!fixture.path(SHARED).exists());
+	fs::remove_file(fixture.path("deny-sudo")).unwrap();
+
+	let applied = fixture.json(&["apps", "--machine", "add", "finder", "--yes", "--json"]);
+	assert_eq!(applied["owner"], "machine", "{applied}");
+	assert_eq!(applied["generation"], 1, "{applied}");
+	assert_eq!(applied["systemUnchanged"], true, "{applied}");
+	let run = |executable: &str| {
+		let output = Command::new(fixture.path(SHARED).join("bin").join(executable))
+			.output()
+			.expect("shared application");
+		String::from_utf8(output.stdout).unwrap().trim().to_owned()
+	};
+	assert_eq!(run("finder"), "finder 1.0");
+	let said = fixture.ok(&["why", "finder"]);
+	assert!(
+		said.contains("noxi settings apps --machine remove finder"),
+		"{said}"
+	);
+	// The scopes do not know each other's applications.
+	let own = fixture.json(&["apps", "list", "--json"]);
+	assert!(own["applications"]["finder"].is_null(), "{own}");
+	fixture.fails(&["apps", "--machine", "remove", "viewer", "--yes"]);
+
+	// Another administrator works on the same applications.
+	let mut other = fixture;
+	for (name, dir) in [
+		("HOME", "other"),
+		("XDG_CACHE_HOME", "other/.cache"),
+		("XDG_CONFIG_HOME", "other/.config"),
+		("XDG_STATE_HOME", "other/.local/state"),
+	] {
+		let dir = other.path(dir).display().to_string();
+		other.set(name, dir);
+	}
+	other.package_set("newer", "2.0");
+	other.lock("newer");
+	other.ok(&["apps", "--machine", "add", "viewer", "--yes"]);
+	other.ok(&["apps", "--machine", "update", "--yes"]);
+	let run = |executable: &str| {
+		let output = Command::new(other.path(SHARED).join("bin").join(executable))
+			.output()
+			.expect("shared application");
+		String::from_utf8(output.stdout).unwrap().trim().to_owned()
+	};
+	assert_eq!(
+		(run("finder"), run("viewer")),
+		("finder 2.0".into(), "viewer 2.0".into())
+	);
+	other.ok(&["apps", "--machine", "rollback", "--yes"]);
+	assert_eq!(
+		(run("finder"), run("viewer")),
+		("finder 1.0".into(), "viewer 1.0".into())
+	);
+	assert_eq!(output_of(&other, "viewer"), "viewer 1.0");
+
+	let store = other.nix(&["eval", "--impure", "--raw", "--expr", "builtins.storeDir"]);
+	assert_eq!(PathBuf::from(store), other.path("store"));
+	other.nix(&["store", "gc"]);
+	other.ok(&["apps", "--machine", "rollback", "3", "--yes"]);
+	assert_eq!(run("finder"), "finder 2.0");
+	other.ok(&["apps", "--machine", "remove", "viewer", "--yes"]);
+	assert!(!other.path(SHARED).join("bin/viewer").exists());
+
+	// Somebody else switches while sudo asks for the password.
+	let theirs = other.json(&[
+		"apps",
+		"--machine",
+		"add",
+		"resolver",
+		"--build-only",
+		"--json",
+	]);
+	other.write(
+		"race",
+		&format!("{}\n", theirs["environment"].as_str().unwrap()),
+	);
+	let said = other.ok(&["apps", "--machine", "add", "viewer", "--yes"]);
+	assert!(
+		said.contains(
+			"Generation 5 is theirs, and it has resolver 2.0, which generation 6 does not"
+		),
+		"{said}"
+	);
+	assert!(
+		said.contains("`noxi settings apps --machine rollback 5`"),
+		"{said}"
+	);
+
+	let profile = other.path(SHARED).display().to_string();
+	let allowed = format!(
+		"{}/nix-env --profile {profile} --",
+		other.path("engine").display()
+	);
+	let log = fs::read_to_string(other.path("sudo.log")).unwrap();
+	assert_eq!(log.lines().count(), 7, "{log}");
+	for line in log.lines() {
+		let rest = line.strip_prefix(&allowed).unwrap_or_default();
+		assert!(
+			rest.starts_with("set ") || rest.starts_with("switch-generation "),
+			"{line}"
+		);
+	}
+
+	other.ok(&[
+		"--target",
+		"nixos",
+		"apps",
+		"--machine",
+		"connect",
+		"--yes",
+		"--no-rebuild",
+	]);
+	let system = fs::read_to_string(other.path("config/configuration.nix")).unwrap();
+	assert!(system.contains(&profile), "{system}");
+}
+
+#[test]
+fn applications_and_their_generations_survive_garbage_collection() {
+	let fixture = Fixture::new();
+	fixture.ok(&["apps", "add", "finder", "--yes"]);
+	fixture.package_set("newer", "2.0");
+	fixture.lock("newer");
+	fixture.ok(&["apps", "update", "--yes"]);
+	fixture.write("garbage", "no root holds this\n");
+	let garbage = fixture.nix(&[
+		"store",
+		"add-path",
+		&fixture.path("garbage").display().to_string(),
+	]);
+	assert!(fs::exists(&garbage).unwrap());
+
+	// Only ever this fixture's own store.
+	let store = fixture.nix(&["eval", "--impure", "--raw", "--expr", "builtins.storeDir"]);
+	assert_eq!(PathBuf::from(&store), fixture.path("store"));
+	assert!(garbage.starts_with(&store), "{garbage}");
+	fixture.nix(&["store", "gc"]);
+
+	assert!(!fs::exists(&garbage).unwrap());
+	assert_eq!(output_of(&fixture, "finder"), "finder 2.0");
+	fixture.ok(&["apps", "rollback", "1", "--yes"]);
+	assert_eq!(output_of(&fixture, "finder"), "finder 1.0");
 }
 
 #[test]

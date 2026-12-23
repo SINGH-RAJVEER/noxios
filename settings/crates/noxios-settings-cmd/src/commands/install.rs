@@ -4,6 +4,7 @@ use std::process::ExitCode;
 
 use anyhow::{Result, bail};
 use clap::Args;
+use noxios_settings_core::inquiry::{check_install, installs_as_shown};
 use noxios_settings_core::{Op, scope_matches};
 use noxios_settings_engine::search::{PackageCatalog, SearchHit};
 
@@ -36,9 +37,9 @@ pub async fn run(args: &InstallArgs, global: &GlobalArgs) -> Result<ExitCode> {
 	eprintln!("Resolving against {}.", catalog.source());
 	for name in &args.packages {
 		let hit = resolve(&catalog, name)?;
-		if !noxios_settings_core::inquiry::installs_as_shown(catalog.source()) {
-			let view =
-				noxios_settings_core::inquiry::install_from_other_source(&hit, catalog.source());
+		if !installs_as_shown(&engine.config, catalog.source())
+			&& let Some(view) = check_install(&engine.config, &hit, catalog.source()).await
+		{
 			eprint!("{}", view.to_text());
 			return Ok(ExitCode::FAILURE);
 		}

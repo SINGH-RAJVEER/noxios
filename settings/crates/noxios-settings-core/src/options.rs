@@ -336,7 +336,7 @@ impl Engine {
 		));
 		let main_file = self.config.main_file_for(scope);
 		if crate::configurations::selected_layout(&self.config)?.is_none() {
-			note_import(&main_file, file.path(), reporter);
+			let _ = note_import(&main_file, file.path(), reporter);
 		}
 		git_track(file.path(), reporter);
 		if main_file.exists() {

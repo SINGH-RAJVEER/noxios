@@ -18,6 +18,7 @@ use gpui_kit::{
 };
 use noxios_settings_config::{IndentStyle, NixFormat, TabLabels, Target, config_dir_from_env};
 use noxios_settings_core::progress::{StepKind, StepState};
+use noxios_settings_core::report_view::Question;
 use noxios_settings_core::search::{SourceChoice, load_catalog, search_packages};
 use noxios_settings_core::{
 	BuildEnded, Engine, Enqueued, InstalledFlake, Op, Restored, Session, flake_choices,
@@ -556,7 +557,7 @@ impl SettingsApp {
 		{
 			self.prepare_catalog(cx);
 			self.set_status(
-				"The nixpkgs lock changed; refreshing the package catalog...",
+				"The nixpkgs of your configuration changed; refreshing the package catalog...",
 				cx,
 			);
 			return;
@@ -621,13 +622,24 @@ impl SettingsApp {
 		let Some(hit) = self.results.get(index).cloned() else {
 			return;
 		};
-		// `pkgs.NAME` would build the lock's version, not the one shown.
-		if let Some(catalog) = &self.catalog
-			&& !noxios_settings_core::inquiry::installs_as_shown(catalog.source())
+		if self
+			.catalog
+			.as_ref()
+			.is_some_and(|catalog| !catalog.is_current_for(&self.session.config_dir()))
 		{
+			self.schedule_search(cx);
+			return;
+		}
+		// `pkgs.NAME` would build the lock's version, not the one shown.
+		let config = &self.session.engine.config;
+		if let Some(catalog) = &self.catalog
+			&& !noxios_settings_core::inquiry::installs_as_shown(config, catalog.source())
+		{
+			let source = catalog.source().clone();
 			let view =
-				noxios_settings_core::inquiry::install_from_other_source(&hit, catalog.source());
+				noxios_settings_core::inquiry::install_from_other_source(config, &hit, &source);
 			self.show_report(view, window, cx);
+			self.ask_in_report(Question::Install { hit, source }, window, cx);
 			return;
 		}
 		let scope = self.session.engine.config.target;

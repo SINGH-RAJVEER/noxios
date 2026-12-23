@@ -109,6 +109,8 @@ pub struct Match {
 	pub outputs: Vec<ProvidingOutput>,
 	/// Outputs whose files could not be read, so the answer stays open.
 	pub unchecked: Vec<String>,
+	/// Whether the files of at least one output were read.
+	pub examined: bool,
 	/// Whether the locked nixpkgs has the attribute the index names.
 	pub exists: bool,
 	/// Set when the package is not in the locked nixpkgs or cannot be used.
@@ -173,7 +175,7 @@ impl FileIndex {
 			.await?
 			.map(|raw| String::from_utf8_lossy(&raw).trim().to_owned())
 			.filter(|raw| !raw.is_empty())
-			.or_else(|| (release == "bundled").then(|| source.identity().to_owned()))
+			.or_else(|| (release == "bundled").then(|| source.label().to_owned()))
 			.with_context(|| format!("release {release} does not record its revision"))?;
 		if channel.is_none() && release != "bundled" {
 			anyhow::ensure!(
@@ -211,7 +213,7 @@ impl FileIndex {
 	/// Whether this index describes the packages of `source`.
 	#[must_use]
 	pub fn matches(&self, source: &PackageSource) -> bool {
-		self.info.revision == source.identity()
+		self.info.revision == source.label()
 	}
 
 	/// Whether the index has any executable for `system`.
@@ -383,12 +385,18 @@ impl Answer {
 					item.attr
 				));
 				": not in this nixpkgs"
-			} else if item.unchecked.is_empty() {
+			} else if item.unchecked.is_empty() && item.examined {
 				lines.push(format!(
-					"the index lists it, but no output has bin/{} at this revision",
+					"the index lists it, but no output has an executable bin/{} at this revision",
 					self.executable
 				));
 				": does not provide it"
+			} else if item.unchecked.is_empty() {
+				lines.push(
+					"the index lists it, but it has no output here whose files could be read"
+						.into(),
+				);
+				": not confirmed"
 			} else {
 				lines.push(format!(
 					"the files of {} are neither here nor in a binary cache",
@@ -453,15 +461,19 @@ async fn confirm(
 	let status = package_status(source, attr).await?;
 	let mut outputs = Vec::new();
 	let mut unchecked = Vec::new();
+	let mut examined = false;
 	for output in &status.outputs {
 		match listings.has_executable(output, executable).await? {
-			Some((true, evidence)) => outputs.push(ProvidingOutput {
-				name: output.name.clone(),
-				path: output.path.clone().unwrap_or_default(),
-				installed: output.installed,
-				evidence,
-			}),
-			Some((false, _)) => {}
+			Some((true, evidence)) => {
+				examined = true;
+				outputs.push(ProvidingOutput {
+					name: output.name.clone(),
+					path: output.path.clone().unwrap_or_default(),
+					installed: output.installed,
+					evidence,
+				});
+			}
+			Some((false, _)) => examined = true,
 			None => unchecked.push(output.name.clone()),
 		}
 	}
@@ -470,6 +482,7 @@ async fn confirm(
 		version: status.version.clone(),
 		outputs,
 		unchecked,
+		examined,
 		exists: status.exists,
 		concerns: status.concerns(),
 	})
@@ -520,7 +533,8 @@ impl Listings {
 			return Ok(None);
 		};
 		if Path::new(path).exists() {
-			let found = fs::symlink_metadata(Path::new(path).join("bin").join(executable)).is_ok();
+			let file = Path::new(path).join("bin").join(executable);
+			let found = crate::providers::is_executable(&file);
 			return Ok(Some((found, Evidence::LocalStore)));
 		}
 		let Some(listing) = self.listing(path).await? else {
@@ -569,7 +583,12 @@ fn listed(listing: &serde_json::Value, executable: &str) -> Option<bool> {
 	let bin = &listing["root"]["entries"]["bin"];
 	match bin["type"].as_str() {
 		None => Some(false),
-		Some("directory") => Some(bin["entries"].get(executable).is_some()),
+		// A listing does not follow links, and nixpkgs links many executables.
+		Some("directory") => Some(
+			bin["entries"]
+				.get(executable)
+				.is_some_and(|entry| entry["type"] != "regular" || entry["executable"] == true),
+		),
 		Some(_) => None,
 	}
 }
@@ -600,10 +619,11 @@ fn rank(attr: &str, executable: &str) -> (u8, bool, usize, usize, String) {
 
 fn index_dir(cache_dir: &Path, source: &PackageSource) -> PathBuf {
 	// One database covers every platform of a release.
-	let key = source.cache_key();
-	let revision = key
-		.strip_suffix(&format!("-{}", source.system))
-		.unwrap_or(&key);
+	let revision: String = source
+		.label()
+		.chars()
+		.map(|ch| if ch.is_ascii_alphanumeric() { ch } else { '_' })
+		.collect();
 	cache_dir.join("executable-indexes").join(revision)
 }
 
@@ -872,10 +892,11 @@ mod tests {
 	fn a_linked_bin_in_a_file_listing_is_left_open() {
 		let listing = |bin: serde_json::Value| serde_json::json!({ "root": { "type": "directory", "entries": { "bin": bin } } });
 		let directory = listing(
-			serde_json::json!({ "type": "directory", "entries": { "dig": { "type": "regular" } } }),
+			serde_json::json!({ "type": "directory", "entries": { "dig": { "type": "regular", "executable": true }, "notes": { "type": "regular" } } }),
 		);
 		assert_eq!(listed(&directory, "dig"), Some(true));
 		assert_eq!(listed(&directory, "host"), Some(false));
+		assert_eq!(listed(&directory, "notes"), Some(false));
 		let link = listing(serde_json::json!({ "type": "symlink", "target": "../libexec" }));
 		assert_eq!(listed(&link, "dig"), None);
 		assert_eq!(

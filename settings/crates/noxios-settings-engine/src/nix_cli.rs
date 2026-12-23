@@ -29,7 +29,30 @@ pub async fn run(args: &[String], max_bytes: usize) -> Result<NixOutput> {
 
 /// Runs one of the engine's programs to the end.
 pub async fn run_program(program: &str, args: &[String], max_bytes: usize) -> Result<NixOutput> {
-	let mut child = Command::new(engine_program(program))
+	run_command(
+		program,
+		Command::new(engine_program(program)),
+		args,
+		max_bytes,
+	)
+	.await
+}
+
+/// Runs one of the engine's programs as root. sudo asks for a password on the
+/// controlling terminal.
+pub async fn run_as_root(program: &str, args: &[String], max_bytes: usize) -> Result<NixOutput> {
+	let mut command = Command::new(crate::build::sudo_program());
+	command.arg(engine_program(program));
+	run_command("sudo", command, args, max_bytes).await
+}
+
+async fn run_command(
+	program: &str,
+	mut command: Command,
+	args: &[String],
+	max_bytes: usize,
+) -> Result<NixOutput> {
+	let mut child = command
 		.args(args)
 		.stdin(Stdio::null())
 		.stdout(Stdio::piped())

@@ -43,6 +43,15 @@ pub fn engine_program(name: &str) -> String {
 /// as one that asks for the password its own way.
 pub const SUDO_ENV: &str = "NOXIOS_SETTINGS_SUDO";
 
+/// The program that runs a command as root.
+#[must_use]
+pub fn sudo_program() -> PathBuf {
+	std::env::var_os(SUDO_ENV)
+		.map(PathBuf::from)
+		.or_else(|| find_in_nix_profiles("sudo"))
+		.unwrap_or_else(|| "sudo".into())
+}
+
 pub fn system_host() -> String {
 	std::env::var("NOXIOS_SETTINGS_HOST").unwrap_or_else(|_| NIXOS_HOST.into())
 }
@@ -151,10 +160,7 @@ pub async fn rebuild(
 	mut cancel: oneshot::Receiver<()>,
 ) -> Result<()> {
 	let resolved = if command_name == "sudo" {
-		std::env::var_os(SUDO_ENV)
-			.map(PathBuf::from)
-			.or_else(|| find_in_nix_profiles(command_name))
-			.unwrap_or_else(|| PathBuf::from(command_name))
+		sudo_program()
 	} else {
 		PathBuf::from(command_name)
 	};

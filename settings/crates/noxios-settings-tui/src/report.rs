@@ -7,7 +7,7 @@
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use noxios_settings_core::applications::Applications;
 use noxios_settings_core::inquiry::{Inquiry, menu};
-use noxios_settings_core::report_view::{ReportView, Step};
+use noxios_settings_core::report_view::{Question, ReportView, Step};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Style};
@@ -87,6 +87,11 @@ fn inquiry(app: &App) -> Inquiry {
 		choice: app.source_choice.clone(),
 		config,
 	}
+}
+
+/// Works out `question` for the open panel.
+pub(crate) fn ask(app: &mut App, tx: &mpsc::Sender<AppEvent>, question: Question) {
+	start(app, tx, Step::Ask(question));
 }
 
 fn start(app: &mut App, tx: &mpsc::Sender<AppEvent>, step: Step) {
@@ -344,7 +349,6 @@ mod tests {
 	use super::*;
 	use crate::app::tests::{hit, test_app};
 	use noxios_settings_config::Target;
-	use noxios_settings_core::report_view::Question;
 	use ratatui::Terminal;
 	use ratatui::backend::TestBackend;
 

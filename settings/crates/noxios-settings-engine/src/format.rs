@@ -222,6 +222,12 @@ fn line_starts(source: &str) -> Vec<usize> {
 /// Every token but whitespace, with comments' trailing blanks dropped: what
 /// formatting must preserve.
 fn significant(source: &str) -> Option<Vec<String>> {
+	let tokens = tokens(source)?;
+	Some(tokens.into_iter().map(|(_, text)| text).collect())
+}
+
+/// The tokens of [`significant`] with where each one is.
+fn tokens(source: &str) -> Option<Vec<(std::ops::Range<usize>, String)>> {
 	let parsed = rnix::Root::parse(source);
 	if !parsed.errors().is_empty() {
 		return None;
@@ -232,12 +238,60 @@ fn significant(source: &str) -> Option<Vec<String>> {
 			.descendants_with_tokens()
 			.filter_map(|element| element.into_token())
 			.filter(|token| token.kind() != Kind::TOKEN_WHITESPACE)
-			.map(|token| match token.kind() {
-				Kind::TOKEN_COMMENT => token.text().trim_end().to_string(),
-				_ => token.text().to_string(),
+			.map(|token| {
+				let range = token.text_range();
+				let text = match token.kind() {
+					Kind::TOKEN_COMMENT => token.text().trim_end().to_string(),
+					_ => token.text().to_string(),
+				};
+				(range.start().into()..range.end().into(), text)
 			})
 			.collect(),
 	)
+}
+
+/// What a generated file has where Settings wrote something else, or `None`
+/// when only whitespace differs, which a formatter may change. Comments that
+/// start with `ignored` do not count.
+#[must_use]
+pub fn hand_edit(now: &str, generated: &str, ignored: Option<&str>) -> Option<String> {
+	let read = |text: &str| {
+		tokens(text).map(|mut tokens| {
+			tokens.retain(|(_, token)| {
+				ignored.is_none_or(|ignored| !token.starts_with(ignored.trim_end()))
+			});
+			tokens
+		})
+	};
+	let (Some(left), Some(right)) = (read(now), read(generated)) else {
+		return Some("It is not valid Nix.".into());
+	};
+	let same = |(left, right): &(&(_, String), &(_, String))| left.1 == right.1;
+	let start = left.iter().zip(&right).take_while(same).count();
+	if start == left.len() && start == right.len() {
+		return None;
+	}
+	let end = left[start..]
+		.iter()
+		.rev()
+		.zip(right[start..].iter().rev())
+		.take_while(same)
+		.count();
+	let part = |text: &str, tokens: &[(std::ops::Range<usize>, String)]| {
+		let ([first, .., last] | [first @ last]) = &tokens[start..tokens.len() - end] else {
+			return "  nothing".to_owned();
+		};
+		let lines: Vec<String> = text[first.0.start..last.0.end]
+			.lines()
+			.map(|line| format!("  {}", line.trim()))
+			.collect();
+		lines.join("\n")
+	};
+	Some(format!(
+		"It has:\n{}\nwhere Settings wrote:\n{}",
+		part(now, &left),
+		part(generated, &right)
+	))
 }
 
 #[cfg(test)]

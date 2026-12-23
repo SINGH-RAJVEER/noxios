@@ -682,6 +682,58 @@ fn dendritic_overrides_are_native_modules_that_read_back() {
 }
 
 #[test]
+fn a_failed_dendritic_pin_change_leaves_every_module() {
+	use std::os::unix::fs::PermissionsExt as _;
+
+	let dir = crate::tests::temp_dir("dendritic-unpin");
+	fixture(&dir);
+	let mut engine = Engine::with_config(dir.config()).unwrap();
+	let scope = Target::HomeManager;
+	let package = "git".to_string();
+	let pin = Op::Pin {
+		package: package.clone(),
+		scope,
+		locked: noxios_settings_engine::preflight::LockedNixpkgs {
+			owner: "NixOS".into(),
+			repo: "nixpkgs".into(),
+			rev: "ef34".into(),
+			nar_hash: "sha256-x=".into(),
+		},
+	};
+	engine.apply(&pin, &mut SilentReporter).unwrap();
+	let main = dir.config().config_root().join("modules/desktop.nix");
+	assert!(!std::fs::read_to_string(&main).unwrap().contains("pkgs.git"));
+	let pinned = crate::vcs::operation_files(&engine.config);
+
+	// The file is replaced by renaming, which the directory has to allow.
+	let modules = main.parent().unwrap();
+	std::fs::set_permissions(modules, std::fs::Permissions::from_mode(0o555)).unwrap();
+	let unpin = Op::Unpin { package, scope };
+	let error = engine.apply(&unpin, &mut SilentReporter).unwrap_err();
+	assert!(
+		format!("{error:#}").contains("nothing was changed"),
+		"{error:#}"
+	);
+	assert_eq!(crate::vcs::operation_files(&engine.config), pinned);
+	assert!(engine.is_tracked("git", scope));
+
+	std::fs::set_permissions(modules, std::fs::Permissions::from_mode(0o755)).unwrap();
+	engine.apply(&unpin, &mut SilentReporter).unwrap();
+	assert!(std::fs::read_to_string(&main).unwrap().contains("git"));
+
+	// Pinning writes the overrides module first, and only then fails.
+	let unpinned = crate::vcs::operation_files(&engine.config);
+	std::fs::set_permissions(modules, std::fs::Permissions::from_mode(0o555)).unwrap();
+	let error = engine.apply(&pin, &mut SilentReporter).unwrap_err();
+	std::fs::set_permissions(modules, std::fs::Permissions::from_mode(0o755)).unwrap();
+	assert!(
+		format!("{error:#}").contains("nothing was changed"),
+		"{error:#}"
+	);
+	assert_eq!(crate::vcs::operation_files(&engine.config), unpinned);
+}
+
+#[test]
 fn dendritic_ambiguous_hosts_and_failed_installs_preserve_inputs_and_manifests() {
 	let dir = crate::tests::temp_dir("dendritic-failure");
 	fixture(&dir);

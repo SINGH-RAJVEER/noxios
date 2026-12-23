@@ -22,7 +22,7 @@ const CATALOG_FORMAT_VERSION: u32 = 2;
 /// channel without evaluating nixpkgs again.
 const KEPT_CATALOGS: usize = 4;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SearchHit {
 	pub attr: String,
 	pub pname: String,
@@ -201,15 +201,16 @@ impl PackageCatalog {
 	}
 
 	/// Whether the catalog still answers for `config_dir`. A channel the user
-	/// chose stays valid; a locked catalog does until the lock moves.
+	/// chose stays valid; the lock's catalog does until the lock moves, and
+	/// that of `<nixpkgs>` until it names something else.
 	#[must_use]
 	pub fn is_current_for(&self, config_dir: &Path) -> bool {
-		// Both were resolved when the catalog was loaded.
-		matches!(
-			self.source.origin,
-			Origin::Channel { .. } | Origin::SearchPath { .. }
-		) || PackageSource::locked(config_dir, &self.source.system)
-			.is_ok_and(|source| source.same_packages(&self.source))
+		match self.source.origin {
+			Origin::Channel { .. } => true,
+			Origin::SearchPath { .. } => self.source.search_path_is_current(),
+			Origin::Locked { .. } => PackageSource::locked(config_dir, &self.source.system)
+				.is_ok_and(|source| source.same_packages(&self.source)),
+		}
 	}
 
 	fn from_snapshot(snapshot: CatalogSnapshot, source: PackageSource, load: CatalogLoad) -> Self {

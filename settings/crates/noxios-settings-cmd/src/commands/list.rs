@@ -26,6 +26,11 @@ struct Row {
 pub fn run(args: &ListArgs, global: &GlobalArgs) -> Result<ExitCode> {
 	let engine = global.engine()?;
 	let active = engine.config.target;
+	for (scope, problem) in engine.unreadable_overrides() {
+		if args.all || scope == active {
+			eprintln!("Warning: {problem}");
+		}
+	}
 
 	let rows: Vec<Row> = engine
 		.managed_packages()

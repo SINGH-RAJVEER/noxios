@@ -11,6 +11,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
+use rnix::{SyntaxKind as Kind, SyntaxNode};
 use serde::{Deserialize, Serialize};
 
 use crate::preflight::LockedNixpkgs;
@@ -87,6 +88,85 @@ pub fn parse(raw: &str) -> Result<Overrides> {
 		.with_context(|| format!("its `{}` line is not valid", MARKER.trim_end()))
 }
 
+/// Reads what the Nix code of a rendered module holds, for a module whose
+/// marker line is damaged. The caller has to check that the result renders
+/// to the same code.
+fn from_code(raw: &str) -> Overrides {
+	let root = rnix::Root::parse(raw).syntax();
+	let string = |binding: &SyntaxNode, wanted: &str| {
+		binding
+			.descendants()
+			.filter(|node| node.kind() == Kind::NODE_ATTRPATH_VALUE)
+			.find_map(|node| {
+				let mut parts = node.children();
+				(parts.next()?.to_string() == wanted)
+					.then(|| parts.next())?
+					.map(|value| value.to_string().trim_matches('"').to_owned())
+			})
+	};
+	let sources: BTreeMap<String, LockedNixpkgs> = root
+		.descendants()
+		.filter(|node| node.kind() == Kind::NODE_ATTRPATH_VALUE)
+		.filter_map(|node| {
+			let name = node.children().next()?.to_string();
+			name.starts_with("pinned").then_some(())?;
+			Some((
+				name,
+				LockedNixpkgs {
+					owner: string(&node, "owner")?,
+					repo: string(&node, "repo")?,
+					rev: string(&node, "rev")?,
+					nar_hash: string(&node, "narHash")?,
+				},
+			))
+		})
+		.collect();
+	let mut found = Overrides::default();
+	for entry in root
+		.descendants()
+		.filter(|node| node.kind() == Kind::NODE_LIST)
+		.flat_map(|list| list.children())
+	{
+		let entry = entry.to_string();
+		if let Some((source, attr)) = entry.split_once('.')
+			&& let Some(locked) = sources.get(source)
+		{
+			found.pins.insert(attr.to_owned(), locked.clone());
+		} else if let Some(attr) = entry
+			.strip_prefix("(lib.hiPrio pkgs.")
+			.and_then(|rest| rest.strip_suffix(')'))
+		{
+			found.priorities.insert(attr.to_owned());
+		}
+	}
+	found
+}
+
+/// Names every pin with its revision, so that none is lost with the file.
+fn held(overrides: &Overrides) -> String {
+	let mut held: Vec<String> = overrides
+		.pins
+		.iter()
+		.map(|(attr, locked)| {
+			format!(
+				"{attr} pinned to {}/{} {}",
+				locked.owner, locked.repo, locked.rev
+			)
+		})
+		.collect();
+	held.extend(
+		overrides
+			.priorities
+			.iter()
+			.map(|attr| format!("{attr} given priority")),
+	);
+	if held.is_empty() {
+		"your configuration imports it".into()
+	} else {
+		format!("your configuration imports it for {}", held.join(", "))
+	}
+}
+
 pub struct OverridesFile {
 	path: PathBuf,
 }
@@ -106,12 +186,32 @@ impl OverridesFile {
 		}
 		let raw = fs::read_to_string(&self.path)
 			.with_context(|| format!("reading {}", self.path.display()))?;
-		parse(&raw).with_context(|| format!("reading {}", self.path.display()))
+		self.read(&raw)
+			.with_context(|| format!("reading {}", self.path.display()))
+	}
+
+	/// What `raw` holds, from its marker line, or from its code when only
+	/// that line is damaged.
+	fn read(&self, raw: &str) -> Result<Overrides> {
+		parse(raw).or_else(|error| {
+			let found = from_code(raw);
+			let whole = [true, false].into_iter().any(|home| {
+				crate::dendritic::rendered(
+					&self.path,
+					render(&found, home),
+					&noxios_settings_config::NixFormat::default(),
+				)
+				.is_ok_and(|expected| {
+					crate::format::hand_edit(raw, &expected, Some(MARKER)).is_none()
+				})
+			});
+			if whole { Ok(found) } else { Err(error) }
+		})
 	}
 
 	/// Reads the module before changing it, with the bytes it had. Refuses a
-	/// module that would not be written back exactly as it is, because
-	/// rewriting it would lose whatever made it differ.
+	/// module whose code or comments would not be written back, because
+	/// rewriting it would lose them.
 	pub fn load_for_edit(
 		&self,
 		home: bool,
@@ -126,18 +226,23 @@ impl OverridesFile {
 				return Err(error).with_context(|| format!("reading {}", self.path.display()));
 			}
 		};
-		let overrides = parse(&String::from_utf8_lossy(&raw)).with_context(|| {
+		let text = String::from_utf8_lossy(&raw);
+		let overrides = self.read(&text).with_context(|| {
 			format!(
-				"{} cannot be read back, so changing it would lose its pins; fix or delete the file",
-				self.path.display()
+				"{} cannot be read back, and changing it would lose what it holds. Repair the line, or note what the file has and move it to another module; {}",
+				self.path.display(),
+				held(&from_code(&text))
 			)
 		})?;
 		let expected = crate::dendritic::rendered(&self.path, render(&overrides, home), style)?;
-		anyhow::ensure!(
-			expected.as_bytes() == raw,
-			"{} was edited by hand; move those edits to another module or delete the file, because this change would overwrite them",
-			self.path.display()
-		);
+		let damaged = parse(&text).is_err().then_some(MARKER);
+		if let Some(edit) = crate::format::hand_edit(&text, &expected, damaged) {
+			anyhow::bail!(
+				"{} was edited by hand, and this change would overwrite that. {edit}\nMove your edit to another module and put the rest back as it was. Keep the file itself: {}.",
+				self.path.display(),
+				held(&overrides)
+			);
+		}
 		Ok((overrides, Some(raw)))
 	}
 
@@ -231,6 +336,10 @@ mod tests {
 		std::fs::write(file.path(), &edited).unwrap();
 		let error = file.load_for_edit(false, &style).unwrap_err().to_string();
 		assert!(error.contains("edited by hand"), "{error}");
+		assert!(
+			error.contains("It has:\n  pkgs.viewer # mine\nwhere Settings wrote:\n  nothing\n"),
+			"{error}"
+		);
 		// Nor is a module that changed after it was read overwritten.
 		let error = file
 			.write_over(previous.as_deref(), &overrides, false, &style)
@@ -239,11 +348,34 @@ mod tests {
 		assert!(error.contains("changed while"), "{error}");
 		assert_eq!(std::fs::read_to_string(file.path()).unwrap(), edited);
 
-		let broken = written.replace("{\"priorities\"", "{\"priorities\"!");
-		assert_ne!(broken, written);
-		std::fs::write(file.path(), &broken).unwrap();
+		// The code still says what a damaged marker line said, unless that
+		// was edited too.
+		let damage = |text: &str| {
+			let broken = text.replace("{\"priorities\"", "{\"priorities\"!");
+			assert_ne!(broken, text);
+			std::fs::write(file.path(), broken).unwrap();
+		};
+		damage(&written);
+		assert_eq!(file.load().unwrap(), overrides);
+		assert_eq!(file.load_for_edit(false, &style).unwrap().0, overrides);
+		damage(&edited);
 		let error = format!("{:#}", file.load_for_edit(false, &style).unwrap_err());
 		assert!(error.contains("cannot be read back"), "{error}");
+		assert!(
+			error.contains("finder pinned to NixOS/nixpkgs ef34"),
+			"{error}"
+		);
 		assert!(file.load().is_err());
+
+		// Whitespace is a formatter's business, not an edit.
+		std::fs::write(
+			file.path(),
+			format!(
+				"{}\n",
+				written.replace('\t', "    ").replace(" = [\n", " =\n\n[\n")
+			),
+		)
+		.unwrap();
+		assert_eq!(file.load_for_edit(false, &style).unwrap().0, overrides);
 	}
 }

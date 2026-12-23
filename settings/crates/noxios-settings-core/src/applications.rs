@@ -1,16 +1,21 @@
-//! The user application scope: applications one user owns, with their own
-//! declaration, their own pinned nixpkgs, and their own profile.
+//! The application scopes: applications one user owns, or every user of the
+//! machine shares, with their own declaration, their own pinned nixpkgs, and
+//! their own profile.
 //!
 //! A change here evaluates only the application environment. It never reads
 //! the NixOS or Home Manager configuration, never builds a system, and never
-//! runs an activation script, so it needs no administrator and leaves the
-//! running system generation alone.
+//! runs an activation script, so it leaves the running system generation
+//! alone. Only switching the shared profile needs an administrator.
 //!
 //! A change is planned first. The plan records the declaration and the
 //! profile generation it was made against, and applying it is refused when
 //! either has moved. Applying builds the staged declaration, saves it,
 //! evaluates the saved file again, and only then switches the profile. A
 //! journal undoes the save when the process dies in between.
+//!
+//! The shared scope has no file beside its profile that one administrator
+//! would own: the declaration in the active generation is the only one. So
+//! switching the profile is the whole change, and the only step run as root.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
@@ -39,13 +44,46 @@ const HEADER: &str = "# Managed by noxi settings apps. Do not edit by hand.";
 const MARKER: &str = "# noxios-settings:applications ";
 /// Where each generation keeps the declaration that built it.
 const EMBEDDED: &str = "share/noxios-settings/applications.json";
+/// Starts the name of a declaration that is being built.
+const STAGED: &str = "applications-staged-";
 /// Collisions listed in a plan before the rest are counted.
 const MAX_LISTED: usize = 12;
+
+/// Whose applications a scope holds.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Owner {
+	#[default]
+	User,
+	Machine,
+}
+
+impl Owner {
+	/// The applications, in a sentence.
+	#[must_use]
+	pub fn applications(self) -> &'static str {
+		match self {
+			Self::User => "user applications",
+			Self::Machine => "machine applications",
+		}
+	}
+
+	/// The command that works on this scope.
+	#[must_use]
+	pub fn command(self) -> &'static str {
+		match self {
+			Self::User => "noxi settings apps",
+			Self::Machine => "noxi settings apps --machine",
+		}
+	}
+}
 
 /// Where the scope keeps its files.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Paths {
-	/// The declaration, beside the other Settings files.
+	pub owner: Owner,
+	/// The declaration: beside the user's other Settings files, or in the
+	/// machine's active generation.
 	pub declaration: PathBuf,
 	/// Lock, journal, and candidate root.
 	pub state: PathBuf,
@@ -56,7 +94,7 @@ pub struct Paths {
 }
 
 impl Paths {
-	pub fn from_process() -> Result<Self> {
+	pub fn from_process(owner: Owner) -> Result<Self> {
 		let home = directories::BaseDirs::new()
 			.context("locating the home directory")?
 			.home_dir()
@@ -65,7 +103,19 @@ impl Paths {
 			.map(PathBuf::from)
 			.filter(|path| path.is_absolute())
 			.unwrap_or_else(|| home.join(".local/state"));
+		if owner == Owner::Machine {
+			let profile =
+				crate::providers::profile_root().join("nix/var/nix/profiles/noxios-applications");
+			return Ok(Self {
+				owner,
+				declaration: profile.join(EMBEDDED),
+				state: state.join("noxios-settings/machine"),
+				profile,
+				home,
+			});
+		}
 		Ok(Self {
+			owner,
 			declaration: noxios_settings_config::settings_path()?
 				.with_file_name("applications.nix"),
 			state: state.join("noxios-settings"),
@@ -196,6 +246,7 @@ impl SystemState {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Plan {
+	pub owner: Owner,
 	pub summary: Vec<String>,
 	#[serde(skip)]
 	declaration: Declaration,
@@ -223,6 +274,7 @@ pub struct Plan {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Applied {
+	pub owner: Owner,
 	pub environment: PathBuf,
 	/// `None` for a build that saved nothing.
 	pub generation: Option<u32>,
@@ -249,6 +301,7 @@ pub struct Generation {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Status {
+	pub owner: Owner,
 	pub declaration: PathBuf,
 	pub profile: PathBuf,
 	pub source: Option<PackageSource>,
@@ -256,6 +309,9 @@ pub struct Status {
 	pub generations: Vec<Generation>,
 	/// The saved declaration is what the active generation was built from.
 	pub in_sync: bool,
+	/// There is no saved declaration, so the applications are those of the
+	/// active generation.
+	pub missing: bool,
 	pub on_path: bool,
 	/// An interrupted change was found and undone.
 	pub recovered: Option<String>,
@@ -280,19 +336,52 @@ struct Journal {
 }
 
 impl Applications {
+	/// The current user's applications.
 	pub fn from_process() -> Result<Self> {
+		Self::owned_by(Owner::User)
+	}
+
+	pub fn owned_by(owner: Owner) -> Result<Self> {
 		Ok(Self {
-			paths: Paths::from_process()?,
+			paths: Paths::from_process(owner)?,
 		})
 	}
 
-	/// The saved declaration, or `None` before the first application.
+	/// Whether the only declaration is the one in the active generation.
+	fn shared(&self) -> bool {
+		self.paths.owner == Owner::Machine
+	}
+
+	/// The declaration the next change starts from: the saved one, or what
+	/// built the active generation when the file is gone. `None` before the
+	/// first application.
 	pub fn declaration(&self) -> Result<Option<Declaration>> {
-		self.read_declaration()
-			.map(|read| read.map(|(_, declaration)| declaration))
+		match self.read_declaration()? {
+			Some((_, declaration)) => Ok(Some(declaration)),
+			None => self.active(),
+		}
+	}
+
+	/// What the active generation was built from, or `None` when there is no
+	/// generation.
+	fn active(&self) -> Result<Option<Declaration>> {
+		if self.paths.profile.symlink_metadata().is_err() {
+			return Ok(None);
+		}
+		read_embedded(&self.paths.profile).map(Some).with_context(|| {
+			format!(
+				"{} is missing, and the active generation of {} does not record its applications, so a change would drop them unseen. Activate one that does with `{} rollback`",
+				self.paths.declaration.display(),
+				self.paths.profile.display(),
+				self.paths.owner.command()
+			)
+		})
 	}
 
 	fn read_declaration(&self) -> Result<Option<(Vec<u8>, Declaration)>> {
+		if self.shared() {
+			return Ok(None);
+		}
 		let path = &self.paths.declaration;
 		let raw = match fs::read(path) {
 			Ok(raw) => raw,
@@ -301,14 +390,58 @@ impl Applications {
 				return Err(error).with_context(|| format!("reading {}", path.display()));
 			}
 		};
-		let declaration = parse(&String::from_utf8_lossy(&raw))
-			.with_context(|| format!("{} is not an application declaration", path.display()))?;
-		anyhow::ensure!(
-			render(&declaration)?.as_bytes() == raw,
-			"{} was edited by hand; move those edits elsewhere or delete the file, because a change here would overwrite them",
-			path.display()
-		);
+		let declaration = parse(&String::from_utf8_lossy(&raw)).with_context(|| {
+			format!(
+				"{} is not an application declaration. {}",
+				path.display(),
+				self.without_the_file(None)
+			)
+		})?;
+		if let Some(edit) = noxios_settings_engine::format::hand_edit(
+			&String::from_utf8_lossy(&raw),
+			&render(&declaration)?,
+			None,
+		) {
+			bail!(
+				"{} was edited by hand, and a change here would overwrite that. {edit}\nCopy your edit elsewhere and put the rest back as it was. {}",
+				path.display(),
+				self.without_the_file(Some(&declaration))
+			);
+		}
 		Ok(Some((raw, declaration)))
+	}
+
+	/// Reads the declaration after [`Self::recover`] returned `recovered`,
+	/// which a refusal has to mention too: the edit it is about may be why a
+	/// change stopped.
+	fn read_after(&self, recovered: Option<&String>) -> Result<Option<(Vec<u8>, Declaration)>> {
+		self.read_declaration().map_err(|error| match recovered {
+			Some(recovered) => error.context(recovered.clone()),
+			None => error,
+		})
+	}
+
+	/// What moving an unusable declaration away would mean. `saved` is what
+	/// it still says it holds.
+	fn without_the_file(&self, saved: Option<&Declaration>) -> String {
+		let Some(active) = read_embedded(&self.paths.profile) else {
+			return "Keep the file: no active generation records these applications.".into();
+		};
+		let lost: Vec<&str> = saved
+			.iter()
+			.flat_map(|saved| &saved.applications)
+			.filter(|(attr, application)| active.applications.get(*attr) != Some(application))
+			.map(|(attr, _)| attr.as_str())
+			.collect();
+		format!(
+			"Or move the file away: the next change then starts from the active generation, which has {}.{}",
+			names(&active.applications),
+			if lost.is_empty() {
+				String::new()
+			} else {
+				format!(" It differs from the file in {}.", lost.join(", "))
+			}
+		)
 	}
 
 	/// Works out what `changes` would do, without saving or building.
@@ -323,28 +456,38 @@ impl Applications {
 		changes: &[Change],
 	) -> Result<Plan> {
 		let _lock = self.lock()?;
-		self.recover()?;
-		let read = self.read_declaration()?;
-		let (base, current) = match read {
+		let mut notes: Vec<String> = self.recover()?.into_iter().collect();
+		let (base, current) = match self.read_after(notes.first())? {
 			Some((raw, declaration)) => (Some(raw), Some(declaration)),
-			None => (None, None),
+			None => (None, self.active()?),
 		};
-		let before = current
-			.clone()
-			.map_or_else(BTreeMap::new, |declared| declared.applications);
+		if base.is_none()
+			&& !self.shared()
+			&& let Some(active) = &current
+		{
+			notes.push(format!(
+				"{} is missing, so this starts from the active generation: {}.",
+				self.paths.declaration.display(),
+				names(&active.applications)
+			));
+		}
+		let before = current.clone();
 		let mut declaration = match (current, fallback) {
 			(Some(declaration), _) => declaration,
 			(None, Some(source)) => Declaration {
 				source: source.clone(),
 				applications: BTreeMap::new(),
 			},
-			(None, None) => bail!("no user application is declared yet"),
+			(None, None) => bail!("there are no {} yet", self.paths.owner.applications()),
 		};
 		let mut summary = Vec::new();
-		let mut notes = Vec::new();
 		for change in changes {
 			self.change(config, &mut declaration, change, &mut summary, &mut notes)
 				.await?;
+		}
+		let active = read_embedded(&self.paths.profile);
+		if let (Some(before), Some(active)) = (&before, &active) {
+			summary.extend(unrequested(before, active, &declaration));
 		}
 
 		let staged = tempfile::Builder::new()
@@ -357,8 +500,9 @@ impl Applications {
 		let on_path = environment.on_path(&self.paths.profile.join("bin"));
 		if !on_path {
 			notes.push(format!(
-				"{} is not on this process's PATH. `noxi settings apps connect` adds it to your configuration as a separate change.",
-				self.paths.profile.join("bin").display()
+				"{} is not on this process's PATH. `{} connect` adds it to your configuration as a separate change.",
+				self.paths.profile.join("bin").display(),
+				self.paths.owner.command()
 			));
 		}
 		let mut duplicates = Vec::new();
@@ -370,8 +514,10 @@ impl Applications {
 			}
 		}
 		Ok(Plan {
-			changed: before != declaration.applications
-				|| base.as_deref() != Some(render(&declaration)?.as_bytes()),
+			owner: self.paths.owner,
+			changed: base.is_none() && !self.shared()
+				|| before.as_ref() != Some(&declaration)
+				|| active.as_ref() != Some(&declaration),
 			summary,
 			source: declaration.source.clone(),
 			declaration,
@@ -429,7 +575,8 @@ impl Applications {
 			Change::Remove { attr } => {
 				let old = declaration.applications.remove(attr).with_context(|| {
 					format!(
-						"{attr} is not a user application, so removing it here would do nothing"
+						"{attr} is not one of the {}, so removing it here would do nothing",
+						self.paths.owner.applications()
 					)
 				})?;
 				summary.push(format!(
@@ -445,7 +592,8 @@ impl Applications {
 				for attr in attrs {
 					anyhow::ensure!(
 						declaration.applications.contains_key(attr),
-						"{attr} is not a user application"
+						"{attr} is not one of the {}",
+						self.paths.owner.applications()
 					);
 				}
 				let everything = attrs.is_empty();
@@ -478,7 +626,10 @@ impl Applications {
 					*application = next;
 				}
 				if everything && !newer.same_packages(&declaration.source) {
-					summary.push(format!("move user applications to {newer}"));
+					summary.push(format!(
+						"move {} to {newer}",
+						self.paths.owner.applications()
+					));
 				}
 				if everything {
 					declaration.source = newer;
@@ -496,6 +647,7 @@ impl Applications {
 		let (environment, _root) = self.realize(staged.path()).await?;
 		let system = SystemState::read();
 		Ok(Applied {
+			owner: self.paths.owner,
 			environment,
 			generation: None,
 			declaration: None,
@@ -510,7 +662,7 @@ impl Applications {
 	/// since it was made; a failure at any step leaves both as they were.
 	pub async fn apply(&self, plan: &Plan, environment: &Environment) -> Result<Applied> {
 		let _lock = self.lock()?;
-		self.recover()?;
+		let recovered = self.recover()?;
 		self.check_fresh(plan)?;
 		let before = SystemState::read();
 		let staged = self.stage(&plan.declaration)?;
@@ -519,14 +671,60 @@ impl Applications {
 		// checked again right before it is replaced.
 		self.check_fresh(plan)?;
 
-		let after = render(&plan.declaration)?;
-		self.save(&built, plan.base.as_deref(), &after)?;
-		if let Err(error) = self.switch(&built, "the saved declaration").await {
-			self.restore(plan.base.as_deref())?;
-			return Err(error.context("nothing was changed"));
+		let known = self.generations();
+		if self.shared() {
+			self.set(&built).await.context("nothing was changed")?;
+		} else {
+			let after = render(&plan.declaration)?;
+			self.save(&built, plan.base.as_deref(), &after)?;
+			if let Err(error) = self.switch(&built, "the saved declaration").await {
+				return Err(error.context(self.undo(plan.base.as_deref(), &after)));
+			}
+			self.finish_journal()?;
 		}
-		self.finish_journal()?;
-		Ok(self.applied(built, before, environment))
+		let mut applied = self.applied(built, before, environment);
+		applied.notes.extend(recovered);
+		applied.notes.extend(self.overtaken(&known));
+		Ok(applied)
+	}
+
+	/// What another administrator activated while this change was switched.
+	/// sudo can wait for a password in between, and the lock is only held
+	/// against changes of the same user.
+	fn overtaken(&self, known: &[Generation]) -> Option<String> {
+		if !self.shared() {
+			return None;
+		}
+		let now = self.generations();
+		let current = now.iter().find(|generation| generation.current)?;
+		let other = now.iter().rev().find(|generation| {
+			!generation.current && !known.iter().any(|old| old.number == generation.number)
+		})?;
+		let differs: Vec<String> = other
+			.applications
+			.iter()
+			.filter(|(attr, version)| current.applications.get(*attr) != Some(version))
+			.map(|(attr, version)| {
+				format!("{attr} {}", version.as_deref().unwrap_or_default())
+					.trim_end()
+					.to_owned()
+			})
+			.collect();
+		Some(format!(
+			"Somebody else changed the machine applications meanwhile, and this change replaced theirs. Generation {} is theirs{}. Repeat what is missing, or go back to it with `{} rollback {}`.",
+			other.number,
+			if differs.is_empty() {
+				String::new()
+			} else {
+				format!(
+					", and it has {}, which generation {} does not",
+					differs.join(", "),
+					current.number
+				)
+			},
+			self.paths.owner.command(),
+			other.number
+		))
 	}
 
 	/// Makes generation `number`, or the one before the current one, active.
@@ -539,12 +737,17 @@ impl Applications {
 		environment: &Environment,
 	) -> Result<Applied> {
 		let _lock = self.lock()?;
-		self.recover()?;
+		let recovered = self.recover()?;
 		let generations = self.generations();
 		let current = generations
 			.iter()
 			.find(|generation| generation.current)
-			.context("the user application profile has no generation yet")?
+			.with_context(|| {
+				format!(
+					"the profile of the {} has no generation yet",
+					self.paths.owner.applications()
+				)
+			})?
 			.number;
 		let target = match number {
 			Some(number) => generations
@@ -562,8 +765,8 @@ impl Applications {
 		let built = fs::canonicalize(self.generation_link(target))
 			.with_context(|| format!("generation {target} is no longer in the store"))?;
 		let before = SystemState::read();
-		let read = self.read_declaration()?;
-		if restore {
+		if restore && !self.shared() {
+			let read = self.read_declaration()?;
 			let raw = fs::read_to_string(built.join(EMBEDDED))
 				.with_context(|| format!("generation {target} does not record its declaration"))?;
 			let declaration: Declaration =
@@ -578,17 +781,19 @@ impl Applications {
 				);
 			}
 			let base = read.map(|(raw, _)| raw);
-			self.save(&built, base.as_deref(), &render(&declaration)?)?;
+			let after = render(&declaration)?;
+			self.save(&built, base.as_deref(), &after)?;
 			if let Err(error) = self.switch_generation(target).await {
-				self.restore(base.as_deref())?;
-				return Err(error.context("nothing was changed"));
+				return Err(error.context(self.undo(base.as_deref(), &after)));
 			}
 			self.finish_journal()?;
 		} else {
 			self.switch_generation(target).await?;
 		}
 		let mut applied = self.applied(built, before, environment);
-		if !restore {
+		applied.notes.extend(recovered);
+		applied.notes.extend(self.overtaken(&generations));
+		if !restore && !self.shared() {
 			applied.declaration = None;
 			applied.notes.push(
 				"The saved declaration still lists the newer applications; the next change builds from it."
@@ -604,15 +809,16 @@ impl Applications {
 			let _lock = self.lock()?;
 			self.recover()?
 		};
-		let declaration = self.declaration()?;
+		let saved = self.read_after(recovered.as_ref())?.map(|(_, saved)| saved);
 		let generations = self.generations();
 		let active = read_embedded(&self.paths.profile);
+		let missing = !self.shared() && saved.is_none() && active.is_some();
+		let in_sync = self.shared() || saved == active;
+		let declaration = saved.or(active);
 		Ok(Status {
-			in_sync: match (&declaration, &active) {
-				(Some(saved), Some(active)) => saved == active,
-				(None, None) => true,
-				_ => false,
-			},
+			owner: self.paths.owner,
+			in_sync,
+			missing,
 			on_path: environment.on_path(&self.paths.profile.join("bin")),
 			duplicates: self.executable_duplicates(environment, &self.paths.profile),
 			declaration: self.paths.declaration.clone(),
@@ -719,8 +925,9 @@ impl Applications {
 		let mut notes = Vec::new();
 		if !environment.on_path(&self.paths.profile.join("bin")) {
 			notes.push(format!(
-				"Not on this process's PATH. Run programs from {}, or use `noxi settings apps connect`.",
-				self.paths.profile.join("bin").display()
+				"Not on this process's PATH. Run programs from {}, or use `{} connect`.",
+				self.paths.profile.join("bin").display(),
+				self.paths.owner.command()
 			));
 		}
 		if built.join("share/applications").exists() && !data_dir_visible(&self.paths.profile) {
@@ -730,6 +937,7 @@ impl Applications {
 			));
 		}
 		Applied {
+			owner: self.paths.owner,
 			generation: self
 				.generations()
 				.into_iter()
@@ -820,16 +1028,18 @@ impl Applications {
 	}
 
 	fn check_fresh(&self, plan: &Plan) -> Result<()> {
-		let now = match fs::read(&self.paths.declaration) {
-			Ok(raw) => Some(raw),
-			Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-			Err(error) => return Err(error).context("reading the declaration"),
-		};
-		anyhow::ensure!(
-			now == plan.base,
-			"{} changed since this plan was made; plan it again",
-			self.paths.declaration.display()
-		);
+		if !self.shared() {
+			let now = match fs::read(&self.paths.declaration) {
+				Ok(raw) => Some(raw),
+				Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+				Err(error) => return Err(error).context("reading the declaration"),
+			};
+			anyhow::ensure!(
+				now == plan.base,
+				"{} changed since this plan was made; plan it again",
+				self.paths.declaration.display()
+			);
+		}
 		anyhow::ensure!(
 			fs::read_link(&self.paths.profile).ok() == plan.generation,
 			"the application profile changed since this plan was made; plan it again"
@@ -837,14 +1047,12 @@ impl Applications {
 		Ok(())
 	}
 
-	/// Writes the candidate beside the declaration, so saving it is a rename.
+	/// Writes the candidate declaration, for building it before it is saved.
 	fn stage(&self, declaration: &Declaration) -> Result<tempfile::NamedTempFile> {
-		let dir = parent(&self.paths.declaration)?;
-		fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
 		let mut staged = tempfile::Builder::new()
-			.prefix(".applications-")
+			.prefix(STAGED)
 			.suffix(".nix")
-			.tempfile_in(dir)
+			.tempfile_in(&self.paths.state)
 			.context("staging the declaration")?;
 		staged
 			.write_all(render(declaration)?.as_bytes())
@@ -906,6 +1114,10 @@ impl Applications {
 			Path::new(&saved) == built,
 			"{what} evaluates to {saved}, not to the environment that was built"
 		);
+		self.set(built).await
+	}
+
+	async fn set(&self, built: &Path) -> Result<()> {
 		self.nix_env(&["--set".into(), built.display().to_string()])
 			.await
 	}
@@ -916,14 +1128,23 @@ impl Applications {
 	}
 
 	async fn nix_env(&self, args: &[String]) -> Result<()> {
-		let dir = parent(&self.paths.profile)?;
-		fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
 		let mut all = vec![
 			"--profile".to_owned(),
 			self.paths.profile.display().to_string(),
 		];
 		all.extend_from_slice(args);
-		let output = nix_cli::run_program("nix-env", &all, MAX_OUTPUT_BYTES).await?;
+		let output = if self.shared() {
+			anyhow::ensure!(
+				!crate::rebuild::builds_vm(),
+				"{} sends system changes to a VM, and this profile is on the host",
+				crate::rebuild::VM_BUILD_ENV
+			);
+			nix_cli::run_as_root("nix-env", &all, MAX_OUTPUT_BYTES).await?
+		} else {
+			let dir = parent(&self.paths.profile)?;
+			fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+			nix_cli::run_program("nix-env", &all, MAX_OUTPUT_BYTES).await?
+		};
 		anyhow::ensure!(
 			output.success,
 			"switching the application profile failed: {}",
@@ -932,14 +1153,48 @@ impl Applications {
 		Ok(())
 	}
 
-	fn restore(&self, before: Option<&[u8]>) -> Result<()> {
-		match before {
-			Some(raw) => write_atomic(&self.paths.declaration, raw)?,
-			None => {
-				fs::remove_file(&self.paths.declaration).context("removing the declaration")?;
+	/// Takes back the saved declaration `after`, and says what that left. An
+	/// edit made to it meanwhile stays, and `before` is kept beside the lock.
+	fn restore(&self, before: Option<&[u8]>, after: &str) -> Result<String> {
+		let path = &self.paths.declaration;
+		let now = match fs::read(path) {
+			Ok(raw) => Some(raw),
+			Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+			Err(error) => {
+				return Err(error).with_context(|| format!("reading {}", path.display()));
 			}
-		}
-		self.finish_journal()
+		};
+		let said = if now.as_deref() == Some(after.as_bytes()) {
+			match before {
+				Some(raw) => write_atomic(path, raw)?,
+				None => fs::remove_file(resolved(path)).context("removing the declaration")?,
+			}
+			"nothing was changed".to_owned()
+		} else {
+			let mut said = format!(
+				"the active applications are unchanged, and {} keeps the edit that was made to it meanwhile",
+				path.display()
+			);
+			if let Some(raw) = before {
+				let kept = self.paths.state.join("applications-before.nix");
+				write_atomic(&kept, raw)?;
+				said.push_str(&format!(
+					"; the declaration before this change is in {}",
+					kept.display()
+				));
+			}
+			said
+		};
+		self.finish_journal()?;
+		Ok(said)
+	}
+
+	/// [`Self::restore`] after a failed switch. When that fails too, the
+	/// journal stays and the next command tries again.
+	fn undo(&self, before: Option<&[u8]>, after: &str) -> String {
+		self.restore(before, after).unwrap_or_else(|error| {
+			format!("the active applications are unchanged, but the declaration was not put back ({error:#}); the next command tries again")
+		})
 	}
 
 	fn finish_journal(&self) -> Result<()> {
@@ -953,20 +1208,15 @@ impl Applications {
 
 	/// Settles a change that was interrupted: kept when the profile reached
 	/// the new environment, undone otherwise. A declaration someone edited in
-	/// the meantime is left alone.
+	/// the meantime keeps that edit.
 	fn recover(&self) -> Result<Option<String>> {
-		// The caller holds the lock, so a candidate root left here belongs to
-		// a change that died.
-		let _ = fs::remove_file(self.paths.state.join("applications-candidate"));
 		let Ok(raw) = fs::read(self.paths.journal()) else {
 			return Ok(None);
 		};
 		let journal: Journal =
 			serde_json::from_slice(&raw).context("reading the application journal")?;
 		let saved = fs::read_to_string(&self.paths.declaration).ok();
-		if fs::canonicalize(&self.paths.profile).ok().as_ref() == Some(&journal.environment)
-			&& saved.as_ref() == Some(&journal.after)
-		{
+		if fs::canonicalize(&self.paths.profile).ok().as_ref() == Some(&journal.environment) {
 			self.finish_journal()?;
 			return Ok(None);
 		}
@@ -976,17 +1226,17 @@ impl Applications {
 				"an interrupted change had not been saved; nothing changed".into(),
 			));
 		}
-		anyhow::ensure!(
-			saved.as_ref() == Some(&journal.after),
-			"an application change was interrupted and {} was edited since; compare it with {} and delete that journal",
-			self.paths.declaration.display(),
-			self.paths.journal().display()
-		);
-		self.restore(journal.before.as_ref().map(String::as_bytes))?;
-		Ok(Some(
+		let edited = saved.as_ref() != Some(&journal.after);
+		let said = self.restore(
+			journal.before.as_ref().map(String::as_bytes),
+			&journal.after,
+		)?;
+		Ok(Some(if edited {
+			format!("a change was interrupted: {said}")
+		} else {
 			"an interrupted change was undone; the declaration matches the active applications again"
-				.into(),
-		))
+				.into()
+		}))
 	}
 
 	/// One change at a time, across every front-end.
@@ -1004,14 +1254,73 @@ impl Applications {
 		let locked = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
 		anyhow::ensure!(
 			locked == 0,
-			"another change to the user applications is running"
+			"another change to the {} is running",
+			self.paths.owner.applications()
 		);
+		// Whatever is left here belongs to a change that died.
+		let _ = fs::remove_file(self.paths.state.join("applications-candidate"));
+		for entry in fs::read_dir(&self.paths.state)
+			.into_iter()
+			.flatten()
+			.flatten()
+		{
+			if entry.file_name().to_string_lossy().starts_with(STAGED) {
+				let _ = fs::remove_file(entry.path());
+			}
+		}
 		Ok(file)
 	}
 }
 
 fn read_embedded(generation: &Path) -> Option<Declaration> {
 	serde_json::from_slice(&fs::read(generation.join(EMBEDDED)).ok()?).ok()
+}
+
+/// The applications with their versions, for a sentence.
+fn names(applications: &BTreeMap<String, Application>) -> String {
+	if applications.is_empty() {
+		return "no applications".into();
+	}
+	let names: Vec<String> = applications
+		.iter()
+		.map(|(attr, application)| {
+			format!(
+				"{attr} {}",
+				application.version.as_deref().unwrap_or_default()
+			)
+			.trim_end()
+			.to_owned()
+		})
+		.collect();
+	names.join(", ")
+}
+
+/// What building `next` does to the active generation beyond the requested
+/// changes, because the declaration `before` them differed from it already.
+fn unrequested(before: &Declaration, active: &Declaration, next: &Declaration) -> Vec<String> {
+	let version = |application: &Application| application.version.clone().unwrap_or_default();
+	let attrs: BTreeSet<&String> = active
+		.applications
+		.keys()
+		.chain(next.applications.keys())
+		.collect();
+	attrs
+		.into_iter()
+		.filter(|attr| before.applications.get(*attr) == next.applications.get(*attr))
+		.filter_map(|attr| {
+			let why = "because applications.nix differs from the active generation";
+			match (active.applications.get(attr), next.applications.get(attr)) {
+				(Some(old), None) => Some(format!("remove {attr} {}, {why}", version(old))),
+				(None, Some(new)) => Some(format!("add {attr} {}, {why}", version(new))),
+				(Some(old), Some(new)) if old != new => Some(format!(
+					"change {attr} {} -> {}, {why}",
+					version(old),
+					version(new)
+				)),
+				_ => None,
+			}
+		})
+		.collect()
 }
 
 /// The application `profile` declares that `package` is, or `None` when it
@@ -1193,11 +1502,31 @@ fn parent(path: &Path) -> Result<&Path> {
 		.with_context(|| format!("{} has no parent directory", path.display()))
 }
 
+/// The file `path` names, through links whose last target may not exist yet.
+fn resolved(path: &Path) -> PathBuf {
+	let mut path = path.to_path_buf();
+	for _ in 0..40 {
+		let Ok(target) = fs::read_link(&path) else {
+			break;
+		};
+		path = path.parent().unwrap_or(Path::new("/")).join(target);
+	}
+	path
+}
+
+/// Replaces `path` in one step. A link keeps pointing at the file it names,
+/// and the file keeps its mode.
 fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+	let path = &resolved(path);
 	let dir = parent(path)?;
 	fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
 	let mut file = tempfile::NamedTempFile::new_in(dir)
 		.with_context(|| format!("writing in {}", dir.display()))?;
+	if let Ok(metadata) = fs::metadata(path) {
+		file.as_file()
+			.set_permissions(metadata.permissions())
+			.with_context(|| format!("writing in {}", dir.display()))?;
+	}
 	file.write_all(bytes)
 		.and_then(|()| file.as_file().sync_all())
 		.with_context(|| format!("writing {}", path.display()))?;
@@ -1210,9 +1539,9 @@ impl Plan {
 	#[must_use]
 	pub fn view(&self) -> ReportView {
 		let mut view = ReportView::new(if self.changed {
-			"Change user applications"
+			format!("Change {}", self.owner.applications())
 		} else {
-			"User applications already match"
+			format!("The {} already match", self.owner.applications())
 		});
 		view.section("Changes", self.summary.clone());
 		let mut work = vec![match self.downloads {
@@ -1238,7 +1567,13 @@ impl Plan {
 		view.section(
 			"Scope",
 			vec![
-				format!("your user only, in {}", self.profile.display()),
+				match self.owner {
+					Owner::User => format!("your user only, in {}", self.profile.display()),
+					Owner::Machine => format!(
+						"every user of this machine, in {}, which is switched with sudo",
+						self.profile.display()
+					),
+				},
 				format!("applications from {}", self.source),
 				"no NixOS or Home Manager configuration is evaluated, built, or switched".into(),
 			],
@@ -1254,7 +1589,12 @@ impl Applied {
 	#[must_use]
 	pub fn view(&self) -> ReportView {
 		let mut view = ReportView::new(match self.generation {
-			Some(number) => format!("User applications are at generation {number}"),
+			Some(number) => {
+				format!(
+					"The {} are at generation {number}",
+					self.owner.applications()
+				)
+			}
 			None => "Built the application environment".to_owned(),
 		});
 		let mut lines = vec![format!("environment: {}", self.environment.display())];
@@ -1278,7 +1618,9 @@ impl Applied {
 		view.section("Result", lines);
 		view.section("Also provided elsewhere", self.duplicates.clone());
 		view.section("Notes", self.notes.clone());
-		view.action("Show user applications", Step::Ask(Question::Applications));
+		if self.owner == Owner::User {
+			view.action("Show user applications", Step::Ask(Question::Applications));
+		}
 		view
 	}
 }
@@ -1286,7 +1628,10 @@ impl Applied {
 impl Status {
 	#[must_use]
 	pub fn view(&self) -> ReportView {
-		let mut view = ReportView::new("User applications");
+		let mut view = ReportView::new(match self.owner {
+			Owner::User => "User applications",
+			Owner::Machine => "Machine applications",
+		});
 		view.section("Recovered", self.recovered.iter().cloned().collect());
 		view.section(
 			"Applications",
@@ -1303,7 +1648,7 @@ impl Status {
 						if let Some(source) = &application.source {
 							line.push_str(&format!(
 								" from nixpkgs {}{}",
-								short(source.identity()),
+								short(source.label()),
 								if application.held { ", held" } else { "" }
 							));
 						}
@@ -1347,19 +1692,28 @@ impl Status {
 		if let Some(source) = &self.source {
 			about.push(format!("applications from {source}"));
 		}
-		if !self.in_sync {
+		if self.missing {
+			about.push(
+				"the declaration is missing; the next change starts from the active generation and writes it again"
+					.into(),
+			);
+		} else if !self.in_sync {
 			about.push(
 				"the declaration differs from the active generation; the next change builds from the declaration"
 					.into(),
 			);
 		}
 		if !self.on_path {
-			about.push(
-				"not on this process's PATH; `noxi settings apps connect` adds it to your configuration"
-					.into(),
-			);
+			about.push(format!(
+				"not on this process's PATH; `{} connect` adds it to your configuration",
+				self.owner.command()
+			));
 		}
 		view.section("About", about);
+		// The interfaces work on the user's own applications.
+		if self.owner == Owner::Machine {
+			return view;
+		}
 		if !self.applications.is_empty() {
 			view.action(
 				"Update all",

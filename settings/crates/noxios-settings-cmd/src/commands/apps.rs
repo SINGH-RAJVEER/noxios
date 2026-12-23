@@ -1,12 +1,12 @@
-//! `noxios-settings apps`: applications one user owns, in a profile of their
-//! own that no system or Home Manager rebuild touches.
+//! `noxios-settings apps`: applications one user owns or the machine shares, in
+//! a profile of their own that no system or Home Manager rebuild touches.
 
 use std::collections::BTreeSet;
 use std::process::ExitCode;
 
 use anyhow::Result;
 use clap::{Args, Subcommand};
-use noxios_settings_core::applications::{Allow, Applications, Change};
+use noxios_settings_core::applications::{Allow, Applications, Change, Owner};
 use noxios_settings_core::providers::Environment;
 use noxios_settings_engine::source::{PackageSource, host_system};
 
@@ -109,8 +109,9 @@ pub struct Opts {
 	pub yes: bool,
 }
 
-pub async fn run(action: &Action, global: &GlobalArgs) -> Result<ExitCode> {
-	let applications = Applications::from_process()?;
+pub async fn run(action: &Action, machine: bool, global: &GlobalArgs) -> Result<ExitCode> {
+	let owner = if machine { Owner::Machine } else { Owner::User };
+	let applications = Applications::owned_by(owner)?;
 	let environment = Environment::from_process()?;
 	match action {
 		Action::List => {
@@ -185,7 +186,11 @@ pub async fn run(action: &Action, global: &GlobalArgs) -> Result<ExitCode> {
 			keep_declaration,
 			yes,
 		} => {
-			if !confirm_for(*yes, "your user applications", "Switch the generation?")? {
+			anyhow::ensure!(
+				!(machine && *keep_declaration),
+				"the machine applications have no declaration beside their generations to keep"
+			);
+			if !confirm_for(*yes, owner.applications(), "Switch the generation?")? {
 				eprintln!("Nothing changed.");
 				return Ok(ExitCode::SUCCESS);
 			}
@@ -254,7 +259,11 @@ async fn change(
 	if !plan.changed {
 		return Ok(ExitCode::SUCCESS);
 	}
-	if !confirm_for(opts.yes, "your user applications", "Make this change?")? {
+	if !confirm_for(
+		opts.yes,
+		applications.paths.owner.applications(),
+		"Make this change?",
+	)? {
 		eprintln!("Nothing changed.");
 		return Ok(ExitCode::SUCCESS);
 	}

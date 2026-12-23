@@ -26,6 +26,7 @@ fn declaration() -> Declaration {
 fn scope(dir: &Path) -> Applications {
 	Applications {
 		paths: Paths {
+			owner: Owner::User,
 			declaration: dir.join("config/applications.nix"),
 			state: dir.join("state"),
 			profile: dir.join("profiles/noxios-applications"),
@@ -36,6 +37,7 @@ fn scope(dir: &Path) -> Applications {
 
 fn plan(applications: &Applications, base: Option<&[u8]>) -> Plan {
 	Plan {
+		owner: Owner::User,
 		summary: Vec::new(),
 		declaration: declaration(),
 		base: base.map(Into::into),
@@ -120,22 +122,53 @@ fn only_one_change_runs_at_a_time() {
 }
 
 #[test]
-fn an_interrupted_change_never_overwrites_a_later_edit() {
+fn an_unfinished_change_never_overwrites_a_later_edit() {
 	let dir = tempfile::tempdir().unwrap();
 	let applications = scope(dir.path());
-	applications
-		.save(Path::new("/nix/store/new"), None, "after")
-		.unwrap();
-	fs::write(&applications.paths.declaration, "edited since").unwrap();
-	let error = applications.recover().unwrap_err();
-	assert!(error.to_string().contains("was edited since"), "{error:#}");
-	assert_eq!(
-		fs::read_to_string(&applications.paths.declaration).unwrap(),
-		"edited since"
-	);
+	let declaration = &applications.paths.declaration;
+	let read = |path: &Path| fs::read_to_string(path).unwrap();
+	// A declaration kept in a dotfiles repository, readable by a group.
+	let dotfiles = dir.path().join("dotfiles/applications.nix");
+	fs::create_dir_all(declaration.parent().unwrap()).unwrap();
+	std::os::unix::fs::symlink(&dotfiles, declaration).unwrap();
+	write_atomic(declaration, b"before").unwrap();
+	let mode = std::os::unix::fs::PermissionsExt::from_mode(0o640);
+	fs::set_permissions(&dotfiles, mode).unwrap();
+	let mode =
+		|| std::os::unix::fs::PermissionsExt::mode(&fs::metadata(&dotfiles).unwrap().permissions());
 
-	fs::write(&applications.paths.declaration, "after").unwrap();
-	assert!(applications.recover().unwrap().is_some());
-	assert!(!applications.paths.declaration.exists());
-	assert!(applications.recover().unwrap().is_none());
+	// Whether the change failed or the process died makes no difference.
+	for died in [true, false] {
+		let undo = || {
+			if died {
+				applications.recover().unwrap().expect("a recovery")
+			} else {
+				applications.restore(Some(b"before"), "after").unwrap()
+			}
+		};
+		let built = Path::new("/nix/store/new");
+		applications.save(built, Some(b"before"), "after").unwrap();
+		assert_eq!(read(&dotfiles), "after");
+		undo();
+		assert_eq!(read(&dotfiles), "before");
+		assert_eq!(mode() & 0o777, 0o640);
+
+		applications.save(built, Some(b"before"), "after").unwrap();
+		fs::write(declaration, "edited since").unwrap();
+		let said = undo();
+		assert!(said.contains("keeps the edit"), "{said}");
+		assert_eq!(read(&dotfiles), "edited since");
+		let kept = applications.paths.state.join("applications-before.nix");
+		assert!(said.contains(&kept.display().to_string()), "{said}");
+		assert_eq!(read(&kept), "before");
+		assert!(applications.recover().unwrap().is_none());
+		fs::write(declaration, "before").unwrap();
+	}
+	assert!(declaration.is_symlink());
+
+	// What a killed build left is removed by the next command.
+	let left = applications.paths.state.join(format!("{STAGED}x.nix"));
+	fs::write(&left, "").unwrap();
+	drop(applications.lock().unwrap());
+	assert!(!left.exists());
 }

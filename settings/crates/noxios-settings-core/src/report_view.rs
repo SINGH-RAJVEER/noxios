@@ -7,6 +7,9 @@
 
 use std::fmt::Write as _;
 
+use noxios_settings_engine::search::SearchHit;
+use noxios_settings_engine::source::PackageSource;
+
 use crate::Op;
 use crate::applications::{Change, Plan};
 
@@ -70,6 +73,12 @@ pub enum Question {
 		attr: String,
 		/// Ask the channel in Settings and GitHub, not only what is locked.
 		everywhere: bool,
+	},
+	/// What installing a package found in `source` would build, when the
+	/// configuration does not take its packages from there.
+	Install {
+		hit: SearchHit,
+		source: PackageSource,
 	},
 	/// Whether an attribute can be pinned to a nixpkgs commit.
 	Pin { attr: String, revision: String },

@@ -17,7 +17,7 @@ use gpui_kit::{
 use noxios_settings_core::Op;
 use noxios_settings_core::applications::Applications;
 use noxios_settings_core::inquiry::{Inquiry, menu};
-use noxios_settings_core::report_view::{ReportView, Step};
+use noxios_settings_core::report_view::{Question, ReportView, Step};
 
 use crate::app::{Page, SettingsApp};
 use crate::model::InstalledRows;
@@ -250,6 +250,19 @@ impl SettingsApp {
 		self.show_report(menu(package.as_deref(), &typed), window, cx);
 	}
 
+	/// Works out `question` for the open dialog, once the app is free: the
+	/// dialog reads it.
+	pub fn ask_in_report(&self, question: Question, window: &mut Window, cx: &mut Context<Self>) {
+		let Some(reports) = self.reports.clone() else {
+			return;
+		};
+		window.defer(cx, move |window, cx| {
+			reports.update(cx, |reports, cx| {
+				reports.choose(Step::Ask(question), window, cx);
+			});
+		});
+	}
+
 	/// Opens the dialog on `view`.
 	pub fn show_report(&mut self, view: ReportView, window: &mut Window, cx: &mut Context<Self>) {
 		let app = cx.entity().downgrade();
@@ -367,9 +380,15 @@ mod tests {
 			.expect("an explanation instead of an install");
 		reports.read_with(cx, |reports, _| {
 			let shown = &reports.reports[0];
-			assert!(shown.title.starts_with("ripgrep 16.0.0 from nixpkgs 43cfbab572cc"), "{}", shown.title);
 			assert!(
-				matches!(&shown.actions[0].step, Step::Ask(noxios_settings_core::report_view::Question::Pin { revision, .. }) if revision == rev)
+				shown
+					.title
+					.starts_with("ripgrep 16.0.0 from nixpkgs 43cfbab572cc"),
+				"{}",
+				shown.title
+			);
+			assert!(
+				matches!(&shown.actions[0].step, Step::Ask(Question::Pin { revision, .. }) if revision == rev)
 			);
 		});
 	}
