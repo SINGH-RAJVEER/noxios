@@ -378,10 +378,10 @@ These items close the partial and missing rows of [the comparison](NIX-PAIN-POIN
 - [ ] P05 Ambient inputs: `noxi inputs ambient` and `compare`. (merged, fixing review findings)
 - [ ] P07 Duplicated flake inputs: `noxi inputs duplicates`, tested before anything is written. (merged, fixing review findings)
 - [ ] P09 Large source trees: do not pay for files that evaluation never reads. (not started)
-- [ ] P10 Package search: fast, and from the revision that is pinned. (merged, in review)
-- [ ] P11 Command index: which package provides a program. (merged, in review)
-- [ ] P12 Installed programs: why a package is still there after its removal. (merged, in review)
-- [ ] P13 Updating one application: pin and unpin it, in every file or in none. (merged, in review)
+- [x] P10 Package search: fast, and from the revision that is pinned.
+- [x] P11 Command index: which package provides a program.
+- [ ] P12 Installed programs: why a package is still there after its removal. (merged, fixing review findings)
+- [ ] P13 Updating one application: pin and unpin it, in every file or in none. (merged, fixing review findings)
 - [ ] P14 Cache misses: say why something is built locally. (merged, in review)
 - [x] P15 Comparing upgrades: which packages and versions change beyond the lock.
 - [ ] P16 Working offline: `noxi offline check` proves that a command can run without a network. (merged, fixing review findings)
@@ -394,7 +394,7 @@ These items close the partial and missing rows of [the comparison](NIX-PAIN-POIN
 - [ ] P24 Ignored settings: show which setting and which configuration controls a cache. (not started)
 - [ ] P25 Private repositories: the same access in the shell, fetcher, daemon and builder, or the reason why not. (not started)
 - [ ] P26 macOS: install, upgrade, recover and uninstall. (not started, needs Apple hardware to finish)
-- [ ] P27 Missing or stale packages: show their status and alternatives. (merged, in review; upkeep of Nixpkgs is outside noxi)
+- [ ] P27 Missing or stale packages: show their status and alternatives. (merged, fixing review findings; upkeep of Nixpkgs is outside noxi)
 - [ ] P28 Security advisories: which installed packages need a fix. (not started)
 - [ ] P29 Documentation: finish a task without changing manuals, versions or tools. (not started)
 - [ ] P30 Custom flake outputs: `noxi outputs show` and `check` with the schemas of a flake. (merged, fixing review findings)
@@ -402,7 +402,7 @@ These items close the partial and missing rows of [the comparison](NIX-PAIN-POIN
 
 ### NixOS
 
-- [ ] O02 One application without a system rebuild, for a user, a machine or a project. (user and machine scope merged, in review; project scope not started)
+- [ ] O02 One application without a system rebuild, for a user, a machine or a project. (user and machine scope merged, fixing review findings; project scope not started)
 - [ ] O03 Graphical edits next to handwritten Nix. (not started)
 - [ ] O04 Winning definitions of merged options, also inside submodules. (not started)
 - [ ] O05 Generated files: from a line back to the module and option that wrote it. (not started)
