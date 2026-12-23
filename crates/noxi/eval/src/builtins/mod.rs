@@ -27,6 +27,7 @@ use crate::{arithmetic_op, try_cek};
 use self::versions::{VersionPart, VersionPartsIter};
 
 mod extended_regex;
+pub use extended_regex::collating_byte;
 mod from_data;
 pub(crate) use from_data::nul_message;
 mod hash;

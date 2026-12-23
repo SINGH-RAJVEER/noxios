@@ -950,11 +950,11 @@ impl Compiler<'_, '_> {
 	}
 
 	/// Is the given identifier defined *by the user* in any current scope?
-	pub(super) fn is_user_defined(&mut self, ident: &str) -> bool {
-		matches!(
-			self.scope_mut().resolve_local(ident),
-			LocalPosition::Known(_) | LocalPosition::Recursive(_)
-		)
+	pub(super) fn is_user_defined(&self, ident: &str) -> bool {
+		// Functions and thunks see the names of every context around them.
+		self.contexts
+			.iter()
+			.any(|context| !matches!(context.scope.resolve_local(ident), LocalPosition::Unknown))
 	}
 
 	/// Resolve and compile access to an identifier in the scope.

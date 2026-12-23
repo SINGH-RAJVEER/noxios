@@ -1849,6 +1849,12 @@ impl Compiler<'_, '_> {
 		upvalues: Vec<Upvalue>,
 		capture_with: bool,
 	) {
+		// Dead code puts nothing in `slot`, which holds the value of live code
+		// instead. Marking it would finalise that value.
+		if self.dead_scope > 0 {
+			return;
+		}
+
 		// Push the count of arguments to be expected, with one bit set to
 		// indicate whether the with stack needs to be captured.
 		let data = UpvalueData::new(upvalues.len(), capture_with);
