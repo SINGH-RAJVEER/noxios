@@ -13,7 +13,7 @@ pub(crate) use flake_config::FlakeConfig;
 pub(crate) mod git;
 pub(crate) mod github;
 pub mod http;
-pub use tarball::{download_file, unpack as unpack_tarball};
+pub use tarball::{download_file, unpack as unpack_tarball, unpack_file};
 mod lfs;
 mod observe;
 pub use observe::{FetchObserver, set_fetch_observer, settle_failed_fetches, without_credentials};

@@ -416,23 +416,25 @@ pub(super) fn run(settings: Settings, mut args: Vec<String>) -> Result<ExitCode,
 
 /// Where the files and the state of a store are on this host.
 fn locations(opened: &crate::store::OpenStore) -> (PathBuf, PathBuf) {
+	let config = config(opened);
+	(config.real_store_dir, config.state_dir)
+}
+
+/// The directories of a store on this host.
+fn config(opened: &crate::store::OpenStore) -> LocalStoreConfig {
 	if let Some(local) = opened.store.local_store() {
-		let config = local.config();
-		return (config.real_store_dir.clone(), config.state_dir.clone());
+		return local.config().clone();
 	}
 	// A daemon store whose files are below a root has its state there.
 	let root = opened.real_store_dir.as_ref().and_then(|real| {
 		let root = real.to_str()?.strip_suffix(store_dir())?;
 		(!root.is_empty()).then(|| Path::new(root))
 	});
-	let config = root.map_or_else(LocalStoreConfig::system, LocalStoreConfig::with_root);
-	(
-		opened
-			.real_store_dir
-			.clone()
-			.unwrap_or(config.real_store_dir),
-		config.state_dir,
-	)
+	let mut config = root.map_or_else(LocalStoreConfig::system, LocalStoreConfig::with_root);
+	if let Some(real) = &opened.real_store_dir {
+		config.real_store_dir.clone_from(real);
+	}
+	config
 }
 
 /// Where builds of the store run and failed ones are kept.

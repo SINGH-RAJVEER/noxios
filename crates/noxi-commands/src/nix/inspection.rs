@@ -179,18 +179,15 @@ pub(super) fn write_build_log(
 	)))
 }
 
-fn write_local_build_log(
-	local: &noxi_store::LocalStore,
+/// The log of a build of `drv` below `log_dir`, decompressed: any there is, or
+/// only one written `since` then.
+pub(super) fn build_log_in(
+	log_dir: &std::path::Path,
 	drv: &nix_compat::store_path::StorePath,
-	found: &impl Fn(&str),
-) -> Result<bool, Failure> {
+	since: Option<std::time::SystemTime>,
+) -> Result<Option<Box<dyn io::Read + Send>>, Failure> {
 	let name = drv.to_string();
-	let base = local
-		.config()
-		.log_dir
-		.join("drvs")
-		.join(&name[..2])
-		.join(&name[2..]);
+	let base = log_dir.join("drvs").join(&name[..2]).join(&name[2..]);
 	for (path, compression) in [
 		(base.clone(), None),
 		(
@@ -200,19 +197,34 @@ fn write_local_build_log(
 	] {
 		match fs::File::open(&path) {
 			Ok(file) => {
-				found(local.config().human_uri());
-				let mut reader = noxi_store::binary_cache::decompress(
+				if let Some(since) = since
+					&& file.metadata()?.modified()? < since
+				{
+					continue;
+				}
+				return Ok(Some(noxi_store::binary_cache::decompress(
 					compression,
 					Box::new(BufReader::new(file)),
-				)?;
-				io::copy(&mut reader, &mut io::stdout().lock())?;
-				return Ok(true);
+				)?));
 			}
 			Err(error) if error.kind() == io::ErrorKind::NotFound => {}
 			Err(error) => return Err(error.into()),
 		}
 	}
-	Ok(false)
+	Ok(None)
+}
+
+fn write_local_build_log(
+	local: &noxi_store::LocalStore,
+	drv: &nix_compat::store_path::StorePath,
+	found: &impl Fn(&str),
+) -> Result<bool, Failure> {
+	let Some(mut log) = build_log_in(&local.config().log_dir, drv, None)? else {
+		return Ok(false);
+	};
+	found(local.config().human_uri());
+	io::copy(&mut log, &mut io::stdout().lock())?;
+	Ok(true)
 }
 
 /// The derivation at `path` in CppNix's JSON model, which `derivation show`

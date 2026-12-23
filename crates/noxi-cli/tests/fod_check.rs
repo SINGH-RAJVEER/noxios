@@ -2,7 +2,8 @@
 mod common;
 
 use std::fs;
-use std::process::Command;
+use std::path::Path;
+use std::process::{Child, Command, Stdio};
 
 use common::{Fixture, ok, text};
 use serde_json::Value;
@@ -21,6 +22,16 @@ fn write(fixture: &Fixture, url: &str, hash: &str, more: &str) {
 		),
 	)
 	.unwrap();
+}
+
+/// A daemon that is killed with the test.
+struct Daemon(Child);
+
+impl Drop for Daemon {
+	fn drop(&mut self) {
+		let _ = self.0.kill();
+		let _ = self.0.wait();
+	}
 }
 
 const FLAT: &str = "outputHashMode = \"flat\";";
@@ -65,6 +76,7 @@ fn a_moved_source_with_an_old_hash_is_reused_until_verified() {
 		(code, &report["verification"]["result"]),
 		(Some(0), &"matches".into())
 	);
+	assert_eq!(report["verification"]["fetchedFrom"], one.as_str());
 
 	write(&fixture, &two, &old, FLAT);
 	// This is the trap: the build succeeds with the old contents.
@@ -305,4 +317,136 @@ fn a_substituter_does_not_stand_in_for_a_source_that_is_gone() {
 		!fixture.real(&output).exists(),
 		"the check took the output from the cache"
 	);
+}
+
+#[test]
+fn a_hashed_mirror_does_not_stand_in_for_a_source_that_is_gone() {
+	let fixture = Fixture::new();
+	let server = fixture.serve();
+	let url = format!("{server}/one");
+	fs::write(fixture.path("one"), "one\n").unwrap();
+	let hash = hash(&fixture, "file", "one");
+	write(&fixture, &url, &hash, FLAT);
+	let hex = ok(fixture.noxi(&["hash", "convert", "--to", "base16", &hash]));
+	let hex = hex.rsplit(':').next().unwrap();
+	fs::create_dir_all(fixture.path("mirror/sha256")).unwrap();
+	fs::copy(fixture.path("one"), fixture.path("mirror/sha256").join(hex)).unwrap();
+	let mirror = format!("{server}/mirror");
+	let mirrored = ["--option", "hashed-mirrors", &mirror];
+	let verify = || check(&fixture, &[&["--verify"][..], &mirrored].concat());
+	let (code, report) = verify();
+	assert_eq!(code, Some(0), "{report}");
+	assert_eq!(report["verification"]["result"], "matches", "{report}");
+	assert_eq!(report["verification"]["fetchedFrom"], url.as_str());
+
+	fs::remove_file(fixture.path("one")).unwrap();
+	// A build is content with the mirror. The check of the source is not.
+	let build = ["build", "--rebuild", "--no-link", "--file", ".", "source"];
+	ok(fixture.noxi(&[&build[..], &mirrored].concat()));
+	let (code, report) = verify();
+	assert_eq!(code, Some(1), "{report}");
+	assert_eq!(report["verification"]["result"], "failed", "{report}");
+}
+
+#[test]
+fn a_fetcher_with_mirrors_of_its_own_says_what_it_used() {
+	let fixture = Fixture::new();
+	// Its log is found through a daemon as well.
+	let socket = fixture.path("socket");
+	let noxi = |remote: Option<&str>| {
+		let mut command = fixture.command(Path::new(env!("CARGO_BIN_EXE_noxi")));
+		command.env("NIX_DAEMON_SOCKET_PATH", &socket).env(
+			"NIX_CONFIG",
+			"experimental-features = nix-command\nbuild-users-group =\nsubstituters =\nsandbox-paths =\ntrusted-users = *",
+		);
+		if let Some(remote) = remote {
+			command.env("NIX_REMOTE", remote);
+		}
+		command
+	};
+	let _daemon = Daemon(
+		noxi(None)
+			.arg("daemon")
+			.stderr(Stdio::null())
+			.spawn()
+			.unwrap(),
+	);
+	for _ in 0..200 {
+		if socket.exists() {
+			break;
+		}
+		std::thread::sleep(std::time::Duration::from_millis(50));
+	}
+	let remote = format!(
+		"unix://{}?root={}",
+		socket.display(),
+		fixture.path("root").display()
+	);
+	let server = fixture.serve();
+	let (url, mirror) = (format!("{server}/one"), format!("{server}/copy"));
+	fs::write(fixture.path("copy"), "one\n").unwrap();
+	let hash = hash(&fixture, "file", "copy");
+	let fetcher = |announce: &str| {
+		let source = fixture.derivation(
+			"source",
+			&format!(
+				"for from in $url $copy; do {announce}; wget -q -O $out $from && exit; done; exit 1"
+			),
+			&format!("url = \"{url}\"; copy = \"{mirror}\"; outputHash = \"{hash}\"; {FLAT}"),
+		);
+		fs::write(
+			fixture.path("project/default.nix"),
+			format!("{{ source = {source}; }}"),
+		)
+		.unwrap();
+	};
+	for (announce, there, status, result, from, evidence) in [
+		(
+			"echo trying $from",
+			true,
+			0,
+			"matches",
+			Some(&url),
+			Some("build-log"),
+		),
+		("echo trying $from", false, 1, "mirror", Some(&mirror), None),
+		// It keeps to itself what it used, so the source is asked directly.
+		("true", true, 0, "matches", Some(&url), Some("download")),
+		("true", false, 2, "unproven", None, None),
+	] {
+		fetcher(announce);
+		if there {
+			fs::copy(fixture.path("copy"), fixture.path("one")).unwrap();
+		} else {
+			fs::remove_file(fixture.path("one")).unwrap();
+		}
+		let (code, report) = check(&fixture, &["--verify"]);
+		let found = &report["verification"];
+		assert_eq!(code, Some(status), "{report}");
+		assert_eq!(found["result"], result, "{report}");
+		assert_eq!(found["fetchedFrom"].as_str(), from.map(String::as_str));
+		assert_eq!(found["evidence"].as_str(), evidence, "{report}");
+		let line = [
+			"fod", "check", "--json", "--verify", "--file", ".", "source",
+		];
+		let output = noxi(Some(&remote)).args(line).output().unwrap();
+		assert_eq!(
+			output.status.code(),
+			Some(status),
+			"{}",
+			text(&output.stderr)
+		);
+		let through: Value = serde_json::from_slice(&output.stdout).unwrap();
+		assert_eq!(&through["fixedOutputs"][0]["verification"], found);
+	}
+
+	// The log of an earlier build says nothing about this one.
+	fetcher("echo trying $from");
+	fs::copy(fixture.path("copy"), fixture.path("one")).unwrap();
+	let quiet = ["--verify", "--option", "keep-build-log", "false"];
+	assert_eq!(check(&fixture, &quiet).0, Some(0));
+	fs::remove_file(fixture.path("one")).unwrap();
+	let (code, report) = check(&fixture, &quiet);
+	assert_eq!(code, Some(1), "{report}");
+	assert_eq!(report["verification"]["result"], "mirror", "{report}");
 }

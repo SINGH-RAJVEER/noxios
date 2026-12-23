@@ -1,5 +1,5 @@
 use std::fs;
-use std::io::{Cursor, Read};
+use std::io::{BufReader, Cursor, Read, Seek};
 use std::path::PathBuf;
 use std::rc::Rc;
 
@@ -188,8 +188,32 @@ pub fn unpack(bytes: Vec<u8>) -> Result<(Mount, u64)> {
 	let last_modified = if bytes.starts_with(b"PK\x03\x04") || bytes.starts_with(b"PK\x05\x06") {
 		noxi_store::unpack_zip(&bytes, keep.path())?
 	} else {
-		unpack_tar(bytes, keep.path())?
+		let start: Vec<u8> = bytes.iter().take(MAGIC).copied().collect();
+		unpack_tar(&start, Cursor::new(bytes), keep.path())?
 	};
+	mount_unpacked(keep, last_modified)
+}
+
+/// How many bytes tell the formats of archives apart.
+const MAGIC: usize = 6;
+
+/// [`unpack`] for an archive in a file. A tar archive is read as it is
+/// unpacked, whatever its size; a ZIP archive is read into memory.
+pub fn unpack_file(mut file: fs::File) -> Result<(Mount, u64)> {
+	let mut start = Vec::new();
+	file.by_ref().take(MAGIC as u64).read_to_end(&mut start)?;
+	file.rewind()?;
+	if start.starts_with(b"PK") {
+		let mut bytes = Vec::new();
+		file.read_to_end(&mut bytes)?;
+		return unpack(bytes);
+	}
+	let keep = Rc::new(tempfile::tempdir()?);
+	let last_modified = unpack_tar(&start, BufReader::new(file), keep.path())?;
+	mount_unpacked(keep, last_modified)
+}
+
+fn mount_unpacked(keep: Rc<tempfile::TempDir>, last_modified: u64) -> Result<(Mount, u64)> {
 	// `dereferenceSingletonDirectory`: a single top-level directory becomes the
 	// root; any other layout keeps the archive root.
 	let entries: Vec<PathBuf> = fs::read_dir(keep.path())?
@@ -209,17 +233,21 @@ pub fn unpack(bytes: Vec<u8>) -> Result<(Mount, u64)> {
 	))
 }
 
-fn unpack_tar(bytes: Vec<u8>, destination: &std::path::Path) -> Result<u64> {
-	let reader: Box<dyn Read> = if bytes.starts_with(&[0x1f, 0x8b]) {
-		Box::new(flate2::read::GzDecoder::new(Cursor::new(bytes)))
-	} else if bytes.starts_with(b"BZh") {
-		Box::new(bzip2::read::BzDecoder::new(Cursor::new(bytes)))
-	} else if bytes.starts_with(&[0xfd, b'7', b'z', b'X', b'Z', 0]) {
-		Box::new(lzma_rust2::XzReader::new(Cursor::new(bytes), false))
-	} else if bytes.starts_with(&[0x28, 0xb5, 0x2f, 0xfd]) {
-		Box::new(zstd::stream::read::Decoder::new(Cursor::new(bytes))?)
+fn unpack_tar(
+	start: &[u8],
+	archive: impl std::io::BufRead + 'static,
+	destination: &std::path::Path,
+) -> Result<u64> {
+	let reader: Box<dyn Read> = if start.starts_with(&[0x1f, 0x8b]) {
+		Box::new(flate2::read::GzDecoder::new(archive))
+	} else if start.starts_with(b"BZh") {
+		Box::new(bzip2::read::BzDecoder::new(archive))
+	} else if start.starts_with(&[0xfd, b'7', b'z', b'X', b'Z', 0]) {
+		Box::new(lzma_rust2::XzReader::new(archive, false))
+	} else if start.starts_with(&[0x28, 0xb5, 0x2f, 0xfd]) {
+		Box::new(zstd::stream::read::Decoder::new(archive)?)
 	} else {
-		Box::new(Cursor::new(bytes))
+		Box::new(archive)
 	};
 	let mut archive = tar::Archive::new(reader);
 	// Never preserve owner IDs, setuid bits or directory modes from an archive.
