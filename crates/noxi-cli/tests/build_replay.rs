@@ -4,6 +4,7 @@ mod common;
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -69,6 +70,38 @@ impl Failed {
 			.map(|entry| entry.unwrap().path())
 			.collect()
 	}
+
+	fn build(&self) -> String {
+		fails(self.fixture.noxi(&[
+			"build",
+			"--no-link",
+			"--keep-failed",
+			"--file",
+			self.file.to_str().unwrap(),
+		]))
+	}
+
+	/// The message that refuses to replay what is in `directory`.
+	fn refused(&self, directory: &Path) -> String {
+		fails(self.fixture.noxi(&[
+			"build-replay",
+			directory.to_str().unwrap(),
+			"--command",
+			"true",
+		]))
+	}
+
+	/// The directories in the state directory with records in them.
+	fn records(&self) -> Vec<PathBuf> {
+		fs::read_dir(self.fixture.path("root/nix/var/nix/noxi-replay"))
+			.unwrap()
+			.map(|entry| entry.unwrap().path())
+			.collect()
+	}
+}
+
+fn read_json(file: &Path) -> Value {
+	serde_json::from_slice(&fs::read(file).unwrap()).unwrap()
 }
 
 fn parse(output: &std::process::Output) -> Value {
@@ -162,7 +195,7 @@ fn an_impure_value_is_not_written_to_the_record() {
 		.output()
 		.unwrap();
 	assert!(!output.status.success());
-	let record = failed.kept()[0].join("noxi-replay.json");
+	let record = failed.records()[0].join("record.json");
 	let record = fs::read_to_string(record).unwrap();
 	assert!(record.contains("SECRET") && !record.contains("hunter2"));
 }
@@ -209,8 +242,7 @@ fn a_replay_says_why_it_cannot_run() {
 	assert!(record(&[]).contains("a shell needs a terminal"));
 
 	// An input that a collection took is named.
-	let record_file = failed.kept()[0].join("noxi-replay.json");
-	let json: Value = serde_json::from_slice(&fs::read(record_file).unwrap()).unwrap();
+	let json = read_json(&failed.records()[0].join("record.json"));
 	let input = json["binds"]
 		.as_array()
 		.unwrap()
@@ -323,96 +355,190 @@ fn a_shell_gets_the_terminal() {
 	ok(failed.replay(&["--command", "true"]));
 }
 
+/// The names and modes of everything below `directory`.
+fn listing(directory: &Path) -> Vec<(PathBuf, u32)> {
+	let mut found = Vec::new();
+	let mut pending = vec![directory.to_owned()];
+	while let Some(path) = pending.pop() {
+		let metadata = fs::symlink_metadata(&path).unwrap();
+		if metadata.is_dir() {
+			pending.extend(fs::read_dir(&path).unwrap().map(|e| e.unwrap().path()));
+		}
+		let name = path.strip_prefix(directory).unwrap().to_owned();
+		found.push((name, metadata.permissions().mode()));
+	}
+	found.sort();
+	found
+}
+
 #[test]
-fn a_record_is_trusted_only_as_its_build_left_it() {
-	use std::os::unix::fs::PermissionsExt;
+fn a_kept_directory_is_the_one_the_reference_keeps() {
 	let failed = Failed::new("");
-	fails(failed.fixture.noxi(&[
-		"build",
-		"--no-link",
-		"--keep-failed",
-		"--file",
-		failed.file.to_str().unwrap(),
-	]));
-	let kept = failed.kept()[0].clone();
+	failed.build();
+	let ours = failed.kept()[0].clone();
+	let reference = std::env::var_os("NOXI_REFERENCE_BIN")
+		.map(PathBuf::from)
+		.expect("set NOXI_REFERENCE_BIN to the pinned CppNix 2.35.2");
+	fails(
+		failed
+			.fixture
+			.command(&reference.join("nix"))
+			.args(["build", "--no-link", "--keep-failed", "--file"])
+			.arg(&failed.file)
+			.output()
+			.unwrap(),
+	);
+	let theirs = failed
+		.kept()
+		.into_iter()
+		.find(|directory| *directory != ours)
+		.unwrap();
+	assert_eq!(listing(&ours), listing(&theirs));
 	// What the failed build wrote to its outputs is only for its user.
-	let outputs = fs::metadata(kept.join("outputs")).unwrap();
-	assert_eq!(outputs.permissions().mode() & 0o077, 0);
-	let real: Value =
-		serde_json::from_slice(&fs::read(kept.join("noxi-replay.json")).unwrap()).unwrap();
-	fs::write(failed.fixture.path("home/secret"), "planted-secret\n").unwrap();
-	let builds = failed.fixture.path("root/nix/var/nix/builds");
-	let plant = |name: &str, change: &dyn Fn(&mut Value)| {
-		let directory = builds.join(name);
-		fs::create_dir_all(directory.join("build")).unwrap();
-		let mut record = real.clone();
-		change(&mut record);
-		fs::write(directory.join("noxi-replay.json"), record.to_string()).unwrap();
-		directory
-	};
+	let outputs = failed.records()[0].join("outputs");
+	let outputs = fs::metadata(outputs).unwrap().permissions().mode();
+	assert_eq!(outputs & 0o777, 0o700);
+
+	// The reference leaves no record, and what the builder wrote there is not
+	// evaluated in its place.
+	fs::write(theirs.join("build/flake.nix"), "{ outputs = _: { }; }").unwrap();
+	for directory in [theirs.clone(), theirs.join("build")] {
+		let error = failed.refused(&directory);
+		assert!(error.contains("has no record of the sandbox"), "{error}");
+	}
+	// A record is deleted once a build fails after its directory is gone.
+	fs::remove_dir_all(&ours).unwrap();
+	assert_eq!(failed.records().len(), 1);
+	failed.build();
+	let records = failed.records();
+	assert_eq!(records.len(), 1);
+	let record = read_json(&records[0].join("record.json"));
+	assert!(Path::new(record["directory"].as_str().unwrap()).exists());
+}
+
+#[test]
+fn the_sandbox_follows_from_the_derivation_and_the_settings() {
+	let failed = Failed::new("");
+	failed.build();
+	let kept = failed.kept()[0].clone();
+	let files = failed.records()[0].clone();
+	let real = read_json(&files.join("record.json"));
 	let home = failed.fixture.path("home");
-	let future = plant("nix-future", &|record| {
-		record["time"] = 4_000_000_000u64.into();
-		record["network"] = true.into();
-		record["binds"].as_array_mut().unwrap().push(
-			serde_json::json!({"optional": false, "present": true, "source": home, "target": "/x"}),
-		);
-	});
-	// The newest record is the real one, as the planted one claims a time to come.
-	let replay = parse(&failed.replay(&["--json", "--command", "sh", "-c", "cat /x/secret; true"]));
-	assert!(
-		!replay["output"]
-			.as_str()
-			.unwrap()
-			.contains("planted-secret"),
-		"{replay}"
-	);
-	assert_eq!(replay["failedAt"], real["time"], "{replay}");
-	let refused = |directory: &Path| {
-		fails(failed.fixture.noxi(&[
-			"build-replay",
-			directory.to_str().unwrap(),
-			"--command",
-			"true",
-		]))
+	fs::write(home.join("private"), "of the user\n").unwrap();
+	let mut wider = real.clone();
+	wider["network"] = true.into();
+	wider["binds"]
+		.as_array_mut()
+		.unwrap()
+		.push(serde_json::json!({"present": true, "source": home, "target": "/x"}));
+	let look = "cat /x/private 2>&1; grep -c : /proc/net/dev; true";
+	let looks = |more: &[&str]| {
+		let mut args = vec!["build-replay", kept.to_str().unwrap(), "--json"];
+		args.extend(more);
+		args.extend(["--command", "sh", "-c", look]);
+		let replay = parse(&failed.fixture.noxi(&args));
+		assert_eq!(replay["exitCode"], 0, "{replay}");
+		(
+			replay["output"].as_str().unwrap().to_owned(),
+			replay["differences"].to_string(),
+		)
 	};
-	assert!(refused(&future).contains("in the future"));
-	let network = plant("nix-network", &|record| record["network"] = true.into());
+	let unchanged = looks(&[]);
+	assert!(unchanged.0.ends_with("\n1\n"), "{unchanged:?}");
+	assert!(!unchanged.0.contains("of the user"), "{unchanged:?}");
+
+	// What lies where the builder can write is no record.
+	for file in ["build/noxi-replay.json", "noxi-replay.json"] {
+		fs::write(kept.join(file), wider.to_string()).unwrap();
+	}
+	assert_eq!(looks(&[]), unchanged);
+	let replay = parse(&failed.replay(&["--json", "--command", "true"]));
+	assert_eq!(replay["failedAt"], real["time"], "{replay}");
+
+	// Neither does the real record say what the sandbox gets.
+	fs::write(files.join("record.json"), wider.to_string()).unwrap();
+	let (output, differences) = looks(&[]);
+	assert_eq!(output, unchanged.0);
 	assert!(
-		refused(&network).contains("network"),
-		"{}",
-		refused(&network)
+		differences.contains("the sandbox is without the network"),
+		"{differences}"
 	);
-	let mounted = plant("nix-mounted", &|record| {
-		record["binds"].as_array_mut().unwrap().push(
-			serde_json::json!({"optional": false, "present": true, "source": home, "target": "/x"}),
-		);
-	});
 	assert!(
-		refused(&mounted).contains("sandbox-paths"),
-		"{}",
-		refused(&mounted)
+		differences.contains("these were in the sandbox and are not") && differences.contains("/x"),
+		"{differences}"
 	);
-	let writable = plant("nix-writable", &|_| {});
-	fs::set_permissions(
-		writable.join("noxi-replay.json"),
-		fs::Permissions::from_mode(0o666),
-	)
-	.unwrap();
+
+	// The settings do, and the replay says that they changed.
+	fs::write(files.join("record.json"), real.to_string()).unwrap();
+	let path = format!("/x={}", home.display());
+	let (output, differences) = looks(&["--option", "sandbox-paths", &path]);
+	assert_eq!(output, "of the user\n1\n");
 	assert!(
-		refused(&writable).contains("others can write"),
-		"{}",
-		refused(&writable)
+		differences.contains("these are in the sandbox and were not: /x"),
+		"{differences}"
 	);
-	let replay = parse(&failed.fixture.noxi(&[
+	let error = fails(failed.fixture.noxi(&[
 		"build-replay",
-		plant("nix-copy", &|_| {}).to_str().unwrap(),
-		"--json",
-		"--command",
-		"true",
+		kept.to_str().unwrap(),
+		"--option",
+		"sandbox-build-dir",
+		"/elsewhere",
+		"--rerun",
 	]));
-	assert_eq!(
-		replay["exitCode"], 0,
-		"a copy its user made is still theirs"
+	assert!(
+		error.contains("--option sandbox-build-dir /build"),
+		"{error}"
 	);
+}
+
+#[test]
+fn a_record_that_is_not_the_one_noxi_left_is_refused() {
+	let failed = Failed::new("");
+	failed.build();
+	let kept = failed.kept()[0].clone();
+	let files = failed.records()[0].clone();
+	let record = files.join("record.json");
+
+	fs::set_permissions(&record, fs::Permissions::from_mode(0o666)).unwrap();
+	let error = failed.refused(&kept);
+	assert!(error.contains("others can write"), "{error}");
+	fs::set_permissions(&record, fs::Permissions::from_mode(0o644)).unwrap();
+
+	// A builder without a sandbox had all access of its user.
+	let real = fs::read(&record).unwrap();
+	let mut outside = read_json(&record);
+	outside["sandboxed"] = false.into();
+	fs::write(&record, outside.to_string()).unwrap();
+	let error = failed.refused(&kept);
+	assert!(error.contains("was built without a sandbox"), "{error}");
+	fs::write(&record, real).unwrap();
+
+	// Another directory that has the name now.
+	let moved = failed.fixture.path("moved");
+	fs::rename(&kept, &moved).unwrap();
+	fs::create_dir(&kept).unwrap();
+	let error = failed.refused(&moved);
+	assert!(
+		error.contains("is not the one of the failed build"),
+		"{error}"
+	);
+	let error = failed.refused(&kept);
+	assert!(error.contains("has no record of the sandbox"), "{error}");
+
+	// What versions before this one left.
+	fs::rename(&record, kept.join("noxi-replay.json")).unwrap();
+	fs::create_dir(kept.join("build")).unwrap();
+	for directory in [kept.clone(), kept.join("build")] {
+		let error = failed.refused(&directory);
+		assert!(
+			error.contains("the builder could have written it")
+				&& error.contains("build again with '--keep-failed'"),
+			"{error}"
+		);
+	}
+	let replay = failed.replay(&["--json", "--command", "true"]);
+	let shown = text(&replay.stderr);
+	assert!(shown.contains("building it now"), "{shown}");
+	assert!(shown.contains("earlier version"), "{shown}");
+	assert_eq!(parse(&replay)["exitCode"], 0);
 }

@@ -1444,18 +1444,7 @@ impl LocalBuilder<'_> {
 
 	/// `Store::computeFSClosure`.
 	fn closure(&self, path: &StorePath, out: &mut BTreeSet<StorePath>) -> Result<()> {
-		let mut pending = vec![path.clone()];
-		while let Some(path) = pending.pop() {
-			if out.contains(&path) {
-				continue;
-			}
-			let info = self.store.query_path_info(&path)?.ok_or_else(|| {
-				BuildError::Other(format!("path '{}' is not valid", print(&path)))
-			})?;
-			pending.extend(info.references.iter().cloned());
-			out.insert(path);
-		}
-		Ok(())
+		closure(self.store, path, out)
 	}
 
 	/// Whether derivations that do not depend on each other are built at
@@ -1546,23 +1535,8 @@ impl LocalBuilder<'_> {
 	) -> Result<BTreeMap<String, StorePath>> {
 		let drv = &build_drv.basic;
 		let kind = BuildKind::of(build_drv);
-		let parsed = options::structured_attrs(drv.environment())?;
-		let env: BTreeMap<BString, BString> = drv
-			.environment()
-			.iter()
-			.filter(|(k, _)| k.as_slice() != b"__json")
-			.map(|(k, v)| (k.clone(), v.clone()))
-			.collect();
 		let mut warnings = Vec::new();
-		let drv_options = DerivationOptions::new(
-			&env,
-			parsed.as_ref(),
-			drv.input_derivations(),
-			false,
-			&mut warnings,
-		)?
-		.try_resolve(|_, _| None)
-		.ok_or_else(|| BuildError::Other("derivation options name unbuilt inputs".to_owned()))?;
+		let (env, parsed, drv_options) = build_options(build_drv, &mut warnings)?;
 		for warning in warnings {
 			tracing::warn!("{warning}");
 		}
@@ -3071,6 +3045,131 @@ fn open_log_file(
 	}))
 }
 
+/// `Store::computeFSClosure`.
+pub(crate) fn closure(
+	store: &dyn Store,
+	path: &StorePath,
+	out: &mut BTreeSet<StorePath>,
+) -> Result<()> {
+	let mut pending = vec![path.clone()];
+	while let Some(path) = pending.pop() {
+		if out.contains(&path) {
+			continue;
+		}
+		let info = store
+			.query_path_info(&path)?
+			.ok_or_else(|| BuildError::Other(format!("path '{}' is not valid", print(&path))))?;
+		pending.extend(info.references.iter().cloned());
+		out.insert(path);
+	}
+	Ok(())
+}
+
+/// A derivation's variables without `__json`, its structured attributes and
+/// its options.
+type BuildOptions = (
+	BTreeMap<BString, BString>,
+	Option<Map<String, Value>>,
+	DerivationOptions<StorePath>,
+);
+
+/// The options of a derivation whose inputs are built.
+pub(crate) fn build_options(
+	drv: &BuildDerivation,
+	warnings: &mut Vec<String>,
+) -> Result<BuildOptions> {
+	let drv = &drv.basic;
+	let parsed = options::structured_attrs(drv.environment())?;
+	let env: BTreeMap<BString, BString> = drv
+		.environment()
+		.iter()
+		.filter(|(k, _)| k.as_slice() != b"__json")
+		.map(|(k, v)| (k.clone(), v.clone()))
+		.collect();
+	let options = DerivationOptions::new(
+		&env,
+		parsed.as_ref(),
+		drv.input_derivations(),
+		false,
+		warnings,
+	)?
+	.try_resolve(|_, _| None)
+	.ok_or_else(|| BuildError::Other("derivation options name unbuilt inputs".to_owned()))?;
+	Ok((env, parsed, options))
+}
+
+/// `getPathsInSandbox` and `ChrootDerivationBuilder::prepareSandbox`: the host
+/// paths a sandbox shows with these settings: `sandbox-paths`, `inputs`, the
+/// build directory `build` and, with the network, the certificates. A replay
+/// takes its mounts from here too, not from what it recorded.
+pub(crate) fn sandbox_binds<'p>(
+	store: &dyn Store,
+	settings: &BuildSettings,
+	inputs: &BTreeSet<StorePath>,
+	outputs: impl IntoIterator<Item = &'p StorePath>,
+	network: bool,
+	build: Bind,
+) -> Result<Vec<Bind>> {
+	let mut binds = ChrootBinds::default();
+	for path in &settings.sandbox_paths {
+		binds.add(Bind {
+			target: PathBuf::from(&path.target),
+			source: PathBuf::from(&path.source),
+			optional: path.optional,
+		});
+	}
+	// Store paths made visible bring their closures.
+	let mut visible = BTreeSet::new();
+	for path in &settings.sandbox_paths {
+		let in_store = Path::new(&path.source)
+			.strip_prefix(store_dir())
+			.ok()
+			.and_then(|rest| rest.iter().next())
+			.and_then(|name| StorePath::from_bytes(name.as_encoded_bytes()).ok());
+		if let Some(source) = in_store
+			&& store.is_valid_path(&source)?
+		{
+			closure(store, &source, &mut visible)?;
+		}
+	}
+	for path in visible {
+		let path = PathBuf::from(print(&path));
+		binds.set(Bind {
+			target: path.clone(),
+			source: path,
+			optional: false,
+		});
+	}
+	if store_dir()
+		.as_bytes()
+		.starts_with(build.target.as_os_str().as_encoded_bytes())
+	{
+		return Err(BuildError::Other(
+			"`sandbox-build-dir` must not contain the storeDir".to_owned(),
+		));
+	}
+	binds.set(build);
+	for path in inputs {
+		binds.set(Bind {
+			target: PathBuf::from(print(path)),
+			source: store.real_path(path),
+			optional: false,
+		});
+	}
+	for output in outputs {
+		binds.remove(Path::new(&print(output)));
+	}
+	// `ssl-cert-file`, for builders with access to the network.
+	if network && let Some(file) = settings.ca_file().filter(|file| file.exists()) {
+		binds.add(Bind {
+			target: PathBuf::from("/etc/ssl/certs/ca-certificates.crt"),
+			source: fs::canonicalize(file)?,
+			optional: true,
+		});
+	}
+	Ok(binds.iter().cloned().collect())
+}
+
 /// The directories of one build attempt, removed by [`Build::cleanup`].
 struct Build<'b> {
 	builder: &'b LocalBuilder<'b>,
@@ -3476,79 +3575,23 @@ impl<'b> Build<'b> {
 		Ok(s)
 	}
 
-	/// `getPathsInSandbox` and `ChrootDerivationBuilder::prepareSandbox`:
-	/// the host paths the builder sees.
+	/// The host paths the builder sees.
 	fn chroot_binds(&self, input_paths: &BTreeSet<StorePath>) -> Result<Vec<Bind>> {
-		let settings = self.builder.settings;
-		let store = self.builder.store;
-		let mut binds = ChrootBinds::default();
 		if self.direct {
 			return Ok(Vec::new());
 		}
-		for path in &settings.sandbox_paths {
-			binds.add(Bind {
-				target: PathBuf::from(&path.target),
-				source: PathBuf::from(&path.source),
-				optional: path.optional,
-			});
-		}
-		// Store paths made visible bring their closures.
-		let mut closure = BTreeSet::new();
-		for path in &settings.sandbox_paths {
-			let in_store = Path::new(&path.source)
-				.strip_prefix(store_dir())
-				.ok()
-				.and_then(|rest| rest.iter().next())
-				.and_then(|name| StorePath::from_bytes(name.as_encoded_bytes()).ok());
-			if let Some(source) = in_store
-				&& store.is_valid_path(&source)?
-			{
-				self.builder.closure(&source, &mut closure)?;
-			}
-		}
-		for path in closure {
-			let path = PathBuf::from(print(&path));
-			binds.set(Bind {
-				target: path.clone(),
-				source: path,
+		sandbox_binds(
+			self.builder.store,
+			self.builder.settings,
+			input_paths,
+			self.scratch.values(),
+			!self.sandboxed,
+			Bind {
+				target: self.build_top(),
+				source: self.tmp_dir.clone(),
 				optional: false,
-			});
-		}
-		let build_top = self.build_top();
-		if store_dir()
-			.as_bytes()
-			.starts_with(build_top.as_os_str().as_encoded_bytes())
-		{
-			return Err(BuildError::Other(
-				"`sandbox-build-dir` must not contain the storeDir".to_owned(),
-			));
-		}
-		binds.set(Bind {
-			target: build_top,
-			source: self.tmp_dir.clone(),
-			optional: false,
-		});
-		for path in input_paths {
-			binds.set(Bind {
-				target: PathBuf::from(print(path)),
-				source: store.real_path(path),
-				optional: false,
-			});
-		}
-		for output in self.scratch.values() {
-			binds.remove(Path::new(&print(output)));
-		}
-		// `ssl-cert-file`, for builders with access to the network.
-		if !self.sandboxed
-			&& let Some(file) = settings.ca_file().filter(|file| file.exists())
-		{
-			binds.add(Bind {
-				target: PathBuf::from("/etc/ssl/certs/ca-certificates.crt"),
-				source: fs::canonicalize(file)?,
-				optional: true,
-			});
-		}
-		Ok(binds.iter().cloned().collect())
+			},
+		)
 	}
 
 	fn run(
@@ -4011,6 +4054,9 @@ impl<'b> Build<'b> {
 		)
 	}
 
+	/// This runs after [`Build::run`] has reaped the builder and killed what
+	/// it left, so the record of a failed build is written when nothing in
+	/// the sandbox can change it.
 	fn cleanup(&self) {
 		use std::os::unix::fs::PermissionsExt;
 		if self.keep_failed
@@ -4024,6 +4070,7 @@ impl<'b> Build<'b> {
 				.map(|(name, path)| (name.clone(), self.path_in_chroot(path)))
 				.collect();
 			if let Err(error) = replay::keep(
+				&self.builder.store.config().state_dir,
 				&self.top_tmp_dir,
 				record,
 				&outputs,

@@ -143,7 +143,8 @@ fn rebuild(args: &Arguments, store: &dyn Store, drv: &StorePath) -> Result<Vec<O
 		infos.insert(name.clone(), store.query_path_info(path)?);
 	}
 	let builds_in = build_dir(&args.parsed)?;
-	let (real_store, _) = super::locations(&super::super::command_store::open(&args.parsed)?);
+	let (real_store, state_dir) =
+		super::locations(&super::super::command_store::open(&args.parsed)?);
 	let real = |path: &StorePath| real_store.join(path.to_string());
 	let check = |path: &StorePath| {
 		let mut name = real(path).into_os_string();
@@ -177,9 +178,9 @@ fn rebuild(args: &Arguments, store: &dyn Store, drv: &StorePath) -> Result<Vec<O
 	if !paths.values().any(|path| fresh(&check(path))) {
 		return Err(error.into());
 	}
-	// The builder stops at the first output that differs. The others are in
-	// the directory noxi keeps of a failed build.
-	let record = Record::find(&builds_in, &drv.to_absolute_path())
+	// The builder stops at the first output that differs. The others are with
+	// the record noxi keeps of a failed build.
+	let record = Record::find(&state_dir, &drv.to_absolute_path())
 		.map_err(|e| Failure::Error(e.to_string()))?
 		.into_iter()
 		.find(|record| record.time() as i64 >= start);
