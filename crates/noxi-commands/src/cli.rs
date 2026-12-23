@@ -1,5 +1,6 @@
 //! Process setup shared by the legacy command executables.
 
+use std::io::Write as _;
 use std::process::ExitCode;
 
 use nix_compat::nixcpp::settings::Settings;
@@ -92,6 +93,35 @@ pub fn print_error(message: &str) {
 /// `printError`: a message at `lvlError`, which every verbosity prints.
 pub fn print_message(message: &str) {
 	nix_compat::log::logger::log(nix_compat::log::VerbosityLevel::Error, message);
+}
+
+/// Run `main` of an executable. Output that nobody reads any more, as after
+/// `noxi ... | grep -q`, is an error with one line, as in CppNix, not a panic.
+pub fn guarded(main: impl FnOnce() -> ExitCode + std::panic::UnwindSafe) -> ExitCode {
+	/// What `print!` panics with when the reader of the output is gone.
+	fn closed(payload: &(dyn std::any::Any + Send)) -> bool {
+		payload
+			.downcast_ref::<String>()
+			.is_some_and(|message| message.starts_with("failed printing to stdout: Broken pipe"))
+	}
+	let other = std::panic::take_hook();
+	std::panic::set_hook(Box::new(move |info| {
+		if closed(info.payload()) {
+			// The error output can be closed, too.
+			let _ = writeln!(
+				std::io::stderr(),
+				"error: write to standard output: Broken pipe"
+			);
+		} else {
+			other(info);
+		}
+	}));
+	std::panic::catch_unwind(main).unwrap_or_else(|payload| {
+		if closed(&*payload) {
+			return ExitCode::FAILURE;
+		}
+		std::panic::resume_unwind(payload)
+	})
 }
 
 /// Run `command` with the settings from the configuration files and the

@@ -8,6 +8,10 @@ mod types;
 // this binary links through `noxi-system`.
 
 fn main() -> ExitCode {
+	noxi_commands::cli::guarded(run)
+}
+
+fn run() -> ExitCode {
 	if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("settings")) {
 		return settings(env::args_os().skip(2).collect());
 	}

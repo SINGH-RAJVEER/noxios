@@ -806,7 +806,7 @@ fn drained_machines_get_no_new_builds() {
 		format!("{MACHINES} noxi builders drain $ROOT/a --store $ROOT/m0 --option builders \"$B\" > /dev/null; nix-build x.nix -A two --no-out-link --store $ROOT/m0 -j0 --builders \"$B\""),
 		format!("{MACHINES} noxi builders undrain $ROOT/b --store $ROOT/m0 --option builders \"$B\"; nix-build x.nix -A two --no-out-link --store $ROOT/m0 -j0 --builders \"$B\" 2>&1 | grep ' on '"),
 		// Draining waits for the build that runs there.
-		"S=\"$ROOT/b - - 1 2\"; nix-build x.nix -A slow --no-out-link --store $ROOT/m0 -j0 --builders \"$S\" > slow.log 2>&1 & p=$!; i=0; until noxi builders status --json --store $ROOT/m0 --option builders \"$S\" | grep -q '\"runningBuilds\": 1' || [ $i -gt 150 ]; do sleep 0.2; i=$((i+1)); done; noxi builders drain --wait $ROOT/b --store $ROOT/m0 --option builders \"$S\"; wait $p; grep -c -- '-slow$' slow.log".to_owned(),
+		"S=\"$ROOT/b - - 1 2\"; nix-build x.nix -A slow --no-out-link --store $ROOT/m0 -j0 --builders \"$S\" > slow.log 2>&1 & p=$!; i=0; until noxi builders status --json --store $ROOT/m0 --option builders \"$S\" 2>/dev/null | grep -q '\"runningBuilds\": 1' || [ $i -gt 150 ]; do sleep 0.2; i=$((i+1)); done; noxi builders drain --wait $ROOT/b --store $ROOT/m0 --option builders \"$S\"; wait $p; grep -c -- '-slow$' slow.log".to_owned(),
 		"noxi builders drain nowhere --store $ROOT/m0 --option builders \"$ROOT/b\"".to_owned(),
 	];
 	let steps: Vec<&str> = steps.iter().map(String::as_str).collect();
@@ -947,7 +947,7 @@ fn draining_waits_for_every_running_build() {
 		"noxi builders policy static --store $ROOT/m0".to_owned(),
 		// The second build is still running when the first has finished.
 		format!(
-			"{TWICE} nix-build x.nix -A slow -A timedB --no-out-link --store $ROOT/m0 -j0 --builders \"$B\" > slow.log 2>&1 & p=$!; {TWICE} i=0; until noxi builders status --json --store $ROOT/m0 --option builders \"$B\" | grep -q '\"runningBuilds\": 2' || [ $i -gt 150 ]; do sleep 0.1; i=$((i+1)); done; noxi builders drain --wait $ROOT/a --store $ROOT/m0 --option builders \"$B\"; ls m0/nix/store | grep -cE -- '-(slow|timed)$'; wait $p; echo $?"
+			"{TWICE} nix-build x.nix -A slow -A timedB --no-out-link --store $ROOT/m0 -j0 --builders \"$B\" > slow.log 2>&1 & p=$!; {TWICE} i=0; until noxi builders status --json --store $ROOT/m0 --option builders \"$B\" 2>/dev/null | grep -q '\"runningBuilds\": 2' || [ $i -gt 150 ]; do sleep 0.1; i=$((i+1)); done; noxi builders drain --wait $ROOT/a --store $ROOT/m0 --option builders \"$B\"; ls m0/nix/store | grep -cE -- '-(slow|timed)$'; wait $p; echo $?"
 		),
 		// A hook holds `main-lock` from reading the pool to taking a slot.
 		"cd m0/nix/var/nix/current-load; exec 8> main-lock; flock 8; noxi builders drain --wait $ROOT/b --store $ROOT/m0 --option builders $ROOT/b > $ROOT/drain.log 8>&- & p=$!; sleep 1; echo \"before: $(cat $ROOT/drain.log)\"; s=$(ls | grep -- '_a-0$' | sed 's/a-0$/b-7/'); exec 9> $s; flock 9; exec 8>&-; sleep 2; echo \"held: $(cat $ROOT/drain.log)\"; exec 9>&-; wait $p; echo \"after: $(tail -n 1 $ROOT/drain.log)\"".to_owned(),

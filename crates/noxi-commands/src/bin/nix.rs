@@ -6,6 +6,10 @@ use noxi_commands::{
 };
 
 fn main() -> ExitCode {
+	cli::guarded(run)
+}
+
+fn run() -> ExitCode {
 	if std::env::args().nth(1).as_deref() == Some("__noxi_exec_in_store") {
 		return nix::execution::helper(std::env::args().skip(2).collect());
 	}

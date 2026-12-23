@@ -251,3 +251,28 @@ fn explains_diagnostic_codes() {
 	assert_eq!(output.status.code(), Some(1));
 	assert_eq!(output.stderr, b"error: no diagnostic code 'X9999'\n");
 }
+
+/// A reader that has seen enough, such as `grep -q`, closes the output.
+#[test]
+fn closed_output_is_an_error_and_not_a_panic() {
+	let (_store, mut eval) = eval_command();
+	eval.args(["eval", "--expr", "builtins.genList (x: x) 100000"]);
+	let mut version = Command::new(env!("CARGO_BIN_EXE_noxi"));
+	version.arg("--version");
+	for mut command in [eval, version] {
+		let (reader, writer) = std::io::pipe().expect("pipe");
+		drop(reader);
+		let output = command
+			.stdout(writer)
+			.stderr(std::process::Stdio::piped())
+			.output()
+			.expect("run noxi");
+		let error = String::from_utf8_lossy(&output.stderr);
+		assert_eq!(output.status.code(), Some(1), "{error}");
+		assert!(
+			error.contains("error: ") && error.contains("Broken pipe"),
+			"{error}"
+		);
+		assert!(!error.contains("panicked"), "{error}");
+	}
+}

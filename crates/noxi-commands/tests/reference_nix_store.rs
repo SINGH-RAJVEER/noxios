@@ -202,7 +202,13 @@ impl Env {
 						.replace_all(&text, "${1}<pid>")
 						.into_owned()
 				};
-				let mut stdout = normalise(&output.stdout);
+				let stdout = normalise(&output.stdout);
+				// The roots of running processes are those of the whole machine,
+				// and other processes come and go between the two commands.
+				let mut stdout: String = stdout
+					.split_inclusive('\n')
+					.filter(|line| !line.starts_with("\"/proc/"))
+					.collect();
 				if args.contains(&"--roots") {
 					// CppNix's Roots is unordered. Compare the lines exactly
 					// after sorting, unlike --gc --print-roots, which is ordered.
