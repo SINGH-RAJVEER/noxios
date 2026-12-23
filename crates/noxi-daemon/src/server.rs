@@ -338,6 +338,7 @@ pub fn serve_listeners(listeners: Vec<UnixListener>, settings: &DaemonSettings) 
 			return Err(std::io::Error::last_os_error().into());
 		}
 		if pid == 0 {
+			noxi_build::interrupt::forked();
 			drop(listeners);
 			// Each connection is an independent daemon worker, as in daemonLoop.
 			if unsafe { libc::setsid() } == -1 {

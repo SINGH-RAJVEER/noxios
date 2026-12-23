@@ -17,6 +17,8 @@ static WAKE: AtomicI32 = AtomicI32::new(-1);
 /// The read end of a pipe whose write end is closed once the command is
 /// interrupted, so a loop waiting in `poll` wakes up.
 static NOTIFY: AtomicI32 = AtomicI32::new(-1);
+/// The write end of that pipe.
+static NOTIFY_WRITE: AtomicI32 = AtomicI32::new(-1);
 /// The process groups of the running build hooks.
 static GROUPS: Mutex<Vec<libc::pid_t>> = Mutex::new(Vec::new());
 
@@ -62,6 +64,7 @@ pub fn install() {
 		return;
 	}
 	NOTIFY.store(notify[0], Ordering::Relaxed);
+	NOTIFY_WRITE.store(notify[1], Ordering::Relaxed);
 	let spawned = std::thread::Builder::new()
 		.name("interrupt".into())
 		.spawn(move || {
@@ -72,8 +75,7 @@ pub fn install() {
 			// bar shows that the command is shutting down, and waiting loops
 			// wake up.
 			nix_compat::log::logger::interrupted();
-			// SAFETY: closing the write end this thread owns.
-			unsafe { libc::close(notify[1]) };
+			close(&NOTIFY_WRITE);
 			signal_hooks(libc::SIGTERM);
 			std::thread::sleep(Duration::from_secs(5));
 			// The command did not end by itself.
@@ -97,6 +99,25 @@ pub fn install() {
 			libc::sigaction(signal, &action, std::ptr::null_mut());
 		}
 	}
+}
+
+/// Close the descriptor in `slot` once, whoever comes first.
+fn close(slot: &AtomicI32) {
+	let fd = slot.swap(-1, Ordering::Relaxed);
+	if fd != -1 {
+		// SAFETY: the slot owned the descriptor and no longer names it.
+		unsafe { libc::close(fd) };
+	}
+}
+
+/// Give up the pipes of the parent in a process forked without `exec`, which
+/// has no watcher. With a copy of them it would keep the parent's waiting
+/// loops asleep, and a signal to it would interrupt the parent. The flag that
+/// its own signals set still works.
+pub fn forked() {
+	close(&WAKE);
+	close(&NOTIFY);
+	close(&NOTIFY_WRITE);
 }
 
 fn signal_hooks(signal: libc::c_int) {

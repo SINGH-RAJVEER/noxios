@@ -14,7 +14,7 @@ use std::io::{Read, Write};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 const CONFIG: &str =
@@ -88,20 +88,19 @@ struct Stopped {
 	worker_answered: u64,
 }
 
-fn stop(program: &Path, args: &[&str], signal: libc::c_int) -> Stopped {
-	use std::os::unix::process::ExitStatusExt;
-	let dir = noxi_test_support::tempdir().unwrap();
-	let socket = dir.path().join("socket");
-	let stderr = dir.path().join("stderr");
-	let root = dir.path().join("root");
+/// Start a daemon with its files in `dir` and connect a client to it.
+fn start(program: &Path, args: &[&str], dir: &Path) -> (Child, UnixStream) {
+	let socket = dir.join("socket");
+	let stderr = dir.join("stderr");
+	let root = dir.join("root");
 	let mut command = Command::new(program);
 	command
 		.args(args)
 		.args(["--store", &format!("local?root={}", root.display())])
 		.env_clear()
 		.env("PATH", "/run/current-system/sw/bin:/usr/bin:/bin")
-		.env("HOME", dir.path())
-		.env("NIX_CONF_DIR", dir.path().join("conf"))
+		.env("HOME", dir)
+		.env("NIX_CONF_DIR", dir.join("conf"))
 		.env("NIX_CONFIG", CONFIG)
 		.env("NIX_DAEMON_SOCKET_PATH", &socket)
 		.stdin(Stdio::null())
@@ -127,6 +126,13 @@ fn stop(program: &Path, args: &[&str], signal: libc::c_int) -> Stopped {
 	}
 	let mut client = connect(&socket);
 	assert_eq!(query(&mut client), 0);
+	(child, client)
+}
+
+fn stop(program: &Path, args: &[&str], signal: libc::c_int) -> Stopped {
+	use std::os::unix::process::ExitStatusExt;
+	let dir = noxi_test_support::tempdir().unwrap();
+	let (mut child, mut client) = start(program, args, dir.path());
 	// SAFETY: signalling the child this test started.
 	unsafe { libc::kill(child.id() as libc::pid_t, signal) };
 	let signalled = Instant::now();
@@ -146,9 +152,9 @@ fn stop(program: &Path, args: &[&str], signal: libc::c_int) -> Stopped {
 	Stopped {
 		status: status.code(),
 		signal: status.signal(),
-		stderr: std::fs::read(&stderr).unwrap(),
+		stderr: std::fs::read(dir.path().join("stderr")).unwrap(),
 		seconds,
-		socket_kept: socket.exists(),
+		socket_kept: dir.path().join("socket").exists(),
 		worker_answered,
 	}
 }
@@ -208,5 +214,57 @@ fn signalled_daemons_exit_at_once_like_cppnix() {
 				actual.seconds
 			);
 		}
+	}
+}
+
+/// The accept loop once polled for a second while a client was connected. The
+/// best of a few tries does not depend on how busy the machine is.
+#[test]
+fn a_connected_client_does_not_delay_the_shutdown() {
+	let noxi = PathBuf::from(env!("CARGO_BIN_EXE_nix"));
+	let args = ["--extra-experimental-features", "nix-command", "daemon"];
+	let best = (0..5)
+		.map(|_| stop(&noxi, &args, libc::SIGTERM).seconds)
+		.fold(f64::INFINITY, f64::min);
+	assert!(best < 0.5, "noxi took {best}s");
+}
+
+/// The process whose parent is `parent`.
+fn worker_of(parent: u32) -> libc::pid_t {
+	std::fs::read_dir("/proc")
+		.unwrap()
+		.filter_map(|entry| entry.unwrap().file_name().to_str()?.parse().ok())
+		.find(|pid| {
+			std::fs::read_to_string(format!("/proc/{pid}/status"))
+				.is_ok_and(|status| status.contains(&format!("\nPPid:\t{parent}\n")))
+		})
+		.expect("a worker serves the client")
+}
+
+/// A signal to one worker once shut the whole daemon down.
+#[test]
+fn a_signalled_worker_leaves_the_daemon_running_like_cppnix() {
+	let args = ["--extra-experimental-features", "nix-command", "daemon"];
+	for program in [
+		reference_bin().join("nix"),
+		PathBuf::from(env!("CARGO_BIN_EXE_nix")),
+	] {
+		let dir = noxi_test_support::tempdir().unwrap();
+		let (mut child, _client) = start(&program, &args, dir.path());
+		// SAFETY: signalling the worker of the daemon this test started.
+		unsafe { libc::kill(worker_of(child.id()), libc::SIGTERM) };
+		std::thread::sleep(Duration::from_millis(500));
+		let stderr = std::fs::read_to_string(dir.path().join("stderr")).unwrap();
+		let mut other = connect(&dir.path().join("socket"));
+		let answer = query(&mut other);
+		drop(other);
+		child.kill().unwrap();
+		child.wait().unwrap();
+		assert_eq!(answer, 0, "{}", program.display());
+		assert!(
+			!stderr.contains("shutting down"),
+			"{}: {stderr}",
+			program.display()
+		);
 	}
 }
