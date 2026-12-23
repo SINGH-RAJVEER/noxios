@@ -1,14 +1,12 @@
 //! Navigation, hover and completion over one document and the files it
 //! imports, for the language server.
 
-use std::path::PathBuf;
-
 use noxi_eval::syntax::Tree;
 use noxi_eval::syntax::ast::{self, AstNode};
 
 use crate::db::{Db, FileId};
 use crate::eval::{EnvId, Eval, Loc, Value};
-use crate::scope::{Resolution, Scopes, static_attr};
+use crate::scope::{Resolution, ScopeId, Scopes, builtin_names, static_attr};
 use crate::walk::env_at;
 
 /// Evaluation steps for one editor request.
@@ -57,6 +55,24 @@ pub fn doc_comment(src: &str, offset: usize) -> Option<String> {
 	}
 	lines.reverse();
 	Some(lines.join("\n"))
+}
+
+/// The node as a path that names a file: `./a.nix` or `<nixpkgs>`.
+fn path_literal<'a>(node: ast::AnyNode<'a>) -> Option<ast::Expr<'a>> {
+	match node.cast::<ast::Expr>()? {
+		path @ (ast::Expr::PathRel(_) | ast::Expr::PathAbs(_) | ast::Expr::PathSearch(_)) => {
+			Some(path)
+		}
+		_ => None,
+	}
+}
+
+/// Which `with` sets supply a name, as far as the editor can tell.
+struct Supplied<'a> {
+	/// The innermost set known to have it, and where it defines it.
+	from: Option<(ast::Expr<'a>, Option<Loc>)>,
+	/// Sets that may have it and would take precedence.
+	unknown: Vec<ast::Expr<'a>>,
 }
 
 pub struct Analysis<'a, 'd> {
@@ -121,9 +137,9 @@ impl<'a, 'd> Analysis<'a, 'd> {
 		let node = node_at(self.tree, offset);
 		let this = self.file;
 		let here = move |range| Loc { file: this, range };
-		// A relative path: the file it names.
-		if let Some(path) = node.cast::<ast::PathRel>() {
-			if let Value::Path(Some(path)) = self.value_of(ast::Expr::PathRel(path))
+		// A path or `<name>`: the file it names.
+		if let Some(path) = path_literal(node) {
+			if let Value::Path(Some(path)) = self.value_of(path)
 				&& let Some(file) = self.db.load(&path)
 			{
 				return vec![Loc {
@@ -169,24 +185,52 @@ impl<'a, 'd> Analysis<'a, 'd> {
 		match reference.resolution.clone() {
 			Resolution::Lexical(def) => vec![here(self.scopes.defs[def].range)],
 			Resolution::With(candidates) => {
-				let mut found = Vec::new();
-				let mut withs = Vec::new();
-				for scope in candidates {
-					let Some(with) = self.scopes.with_node(scope) else {
-						continue;
-					};
-					let Some(namespace) = with.namespace() else {
-						continue;
-					};
-					let value = self.value_of(namespace);
-					match self.field_loc(&value, &name) {
-						Some(loc) => found.push(loc),
-						None => withs.push(here(namespace.text_range())),
-					}
+				let supplied = self.supplied(&name, &candidates);
+				match supplied.from {
+					Some((_, Some(loc))) => vec![loc],
+					Some((namespace, None)) => vec![here(namespace.text_range())],
+					None => supplied
+						.unknown
+						.iter()
+						.map(|namespace| here(namespace.text_range()))
+						.collect(),
 				}
-				if found.is_empty() { withs } else { found }
 			}
 			Resolution::Global | Resolution::Unbound => Vec::new(),
+		}
+	}
+
+	/// Which of the `with` scopes `candidates`, innermost first, supplies
+	/// `name`.
+	fn supplied(&mut self, name: &str, candidates: &[ScopeId]) -> Supplied<'a> {
+		let mut unknown = Vec::new();
+		for &scope in candidates {
+			let with = self.scopes.with_node(scope);
+			let Some(namespace) = with.and_then(|with| with.namespace()) else {
+				continue;
+			};
+			let value = self.value_of(namespace);
+			let (has, complete) = match &value {
+				Value::Set(set) => {
+					let set = self.eval.set(*set);
+					(set.fields.contains_key(name), set.complete)
+				}
+				_ => (false, false),
+			};
+			if has {
+				let loc = self.field_loc(&value, name);
+				return Supplied {
+					from: Some((namespace, loc)),
+					unknown,
+				};
+			}
+			if !complete {
+				unknown.push(namespace);
+			}
+		}
+		Supplied {
+			from: None,
+			unknown,
 		}
 	}
 
@@ -215,7 +259,7 @@ impl<'a, 'd> Analysis<'a, 'd> {
 				p.cast::<ast::Attrpath>().is_some()
 					|| p.cast::<ast::Inherit>().is_some_and(|i| i.from().is_some())
 			});
-		if attr_name || node.cast::<ast::PathRel>().is_some() {
+		if attr_name || path_literal(node).is_some() {
 			let locs = self.definition(offset);
 			let loc = locs.first()?;
 			let name = node.text();
@@ -250,11 +294,26 @@ impl<'a, 'd> Analysis<'a, 'd> {
 				"**{name}**: builtin, in scope everywhere; no `with` can replace it"
 			)),
 			Resolution::With(candidates) => {
-				let mut out = format!(
-					"**{name}**: supplied by the innermost of {} `with` scope{} whose set has it",
-					candidates.len(),
-					if candidates.len() == 1 { "" } else { "s" }
-				);
+				let supplied = self.supplied(&name, &candidates);
+				let with =
+					|set: &ast::Expr<'_>| format!("`with {};`", crate::diag::snippet(set.text()));
+				let unknown: Vec<String> = supplied.unknown.iter().map(with).collect();
+				let unknown = unknown.join(" or ");
+				let mut out = match supplied.from {
+					Some((set, _)) if unknown.is_empty() => {
+						format!("**{name}**: supplied by {}", with(&set))
+					}
+					Some((set, _)) => format!(
+						"**{name}**: supplied by {}, unless the set of {unknown} inside it has the attribute too",
+						with(&set)
+					),
+					None if unknown.is_empty() => {
+						format!("**{name}**: no `with` set in scope has this attribute")
+					}
+					None => {
+						format!("**{name}**: supplied by {unknown}, if its set has the attribute")
+					}
+				};
 				for loc in self.definition(offset) {
 					out.push_str("\n\n");
 					out.push_str(&self.describe_loc(loc));
@@ -274,6 +333,23 @@ impl<'a, 'd> Analysis<'a, 'd> {
 	) -> Vec<Completion> {
 		let mut out = Vec::new();
 		if let Some((root, attrs)) = chain {
+			let scope = self.scopes.scope_at(offset);
+			if root == "builtins"
+				&& attrs.is_empty()
+				&& self.scopes.resolve(&root, scope) == Resolution::Global
+			{
+				let mut names: Vec<_> = builtin_names().collect();
+				names.sort_unstable();
+				names.dedup();
+				return names
+					.into_iter()
+					.map(|name| Completion {
+						label: name.to_owned(),
+						kind: 3,
+						detail: Some("builtin".to_owned()),
+					})
+					.collect();
+			}
 			let value = self.value_of_chain(offset, &root, &attrs);
 			if let Value::Set(set) = value {
 				let fields: Vec<_> = self
@@ -349,10 +425,6 @@ impl<'a, 'd> Analysis<'a, 'd> {
 		let (line, column) = file.line_col(usize::from(loc.range.start()));
 		format!("{}:{line}:{column}", file.display())
 	}
-
-	pub fn loc_path(&self, loc: Loc) -> Option<PathBuf> {
-		self.db.file(loc.file).path
-	}
 }
 
 pub struct Completion {
@@ -396,6 +468,15 @@ pub struct Repaired {
 }
 
 impl Repaired {
+	/// The offsets of a buffer that parses as it is.
+	pub fn unchanged() -> Self {
+		Self {
+			text: String::new(),
+			at: 0,
+			shift: 0,
+		}
+	}
+
 	/// The offset in the repaired text of `offset` in the buffer.
 	pub fn map(&self, offset: usize) -> usize {
 		if offset < self.at {
@@ -427,17 +508,10 @@ pub fn first_error(src: &str) -> Option<usize> {
 	})
 }
 
-/// Make `src` parse by inserting a placeholder at `hole` (the cursor while
+/// Make `src`, which has a syntax error, parse by inserting a placeholder at `hole` (the cursor while
 /// completing an attribute, else the first syntax error), or else by
 /// removing the line of `hole`.
 pub fn repair(src: &str, hole: usize) -> Option<Repaired> {
-	if crate::db::parses(src) {
-		return Some(Repaired {
-			text: src.to_owned(),
-			at: 0,
-			shift: 0,
-		});
-	}
 	let hole = hole.min(src.len());
 	let (before, after) = src.split_at(hole);
 	for patch in [

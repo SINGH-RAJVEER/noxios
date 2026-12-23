@@ -8,24 +8,34 @@
 //! produce a diagnostic.
 //!
 //! A fault in code that a condition keeps from being evaluated is not an
-//! error. After the walk each finding is followed outwards, through the
-//! conditions around it and around the uses of its `let` binding. One that a
-//! certain test of the same value rules out is dropped. One that depends on a
-//! test the analysis cannot decide, or that is switched off by an unrelated
-//! constant or by a binding without uses, is a warning.
+//! error. After the walk each finding is followed outwards by [`Reacher`],
+//! which decides whether it is dropped or becomes a warning.
+//!
+//! The body of a function is checked with unknown arguments, and again for
+//! each call in the same file whose arguments are known. What fails only for
+//! those arguments is reported at the call.
 
-use std::collections::HashMap;
+use std::collections::HashSet;
+use std::rc::Rc;
 
 use noxi_eval::syntax::ast::{self, AstNode, BinOpKind, UnaryOpKind};
 
 use crate::db::{Db, FileId};
 use crate::diag::{Diagnostic, Severity, closest, snippet};
-use crate::eval::{EnvId, Eval, ROOT, Value, short_circuit, strip_parens};
-use crate::scope::{DefId, DefKind, Resolution, Scopes, call, interpolations, static_attr};
+use crate::eval::{EnvId, Eval, ROOT, Value};
+use crate::reach::{Envs, Frame, Level, Names, Reacher};
+use crate::scope::{Resolution, Scopes, interpolations, static_attr, top_of_call, whole_call};
+use crate::supply::{Supplier, Supply};
 use crate::walk::walk;
 
 /// Evaluation steps for each checked expression.
 const FUEL: u64 = 20_000;
+
+/// How many calls deep the bodies of functions are checked.
+const CALLS: usize = 3;
+
+/// How much code, in bytes, the checks of function bodies in one file read.
+const BODIES: usize = 4 << 20;
 
 fn range<'a>(node: &impl AstNode<'a>) -> std::ops::Range<usize> {
 	let r = node.text_range();
@@ -52,93 +62,40 @@ fn coercible(eval: &Eval<'_, '_>, value: &Value<'_>) -> Option<bool> {
 	}
 }
 
-/// Whether evaluation reaches a site.
-#[derive(Clone)]
-enum Reach {
-	/// Whenever the code around it is evaluated.
-	Live,
-	/// Only if this condition, which the analysis cannot decide and which
-	/// tests the value the diagnostic is about, lets it.
-	Guarded(String),
-	/// Only if this condition, which always rules it out now, changes.
-	Off(String),
-	/// Only if this `let` binding, which has no use, gets one.
-	Unused(String),
-	/// Never: a certain test of the value it is about rules it out.
-	Dead,
+/// A fault that evaluating some code always has.
+struct Finding<'a> {
+	diagnostic: Diagnostic,
+	/// Where it is, and the names of the values it is about; `None` if the
+	/// file fails whatever is evaluated.
+	site: Option<(ast::AnyNode<'a>, Vec<String>)>,
+	/// The code whose evaluation fails, unless only an attribute of it does.
+	fails: Option<ast::AnyNode<'a>>,
 }
 
-struct Checker<'s, 'a> {
-	diagnostics: Vec<Diagnostic>,
-	/// For each diagnostic, where it is and the names of the values it is
-	/// about.
-	sites: Vec<Option<(ast::AnyNode<'a>, Vec<String>)>>,
-	scopes: &'s Scopes<'a>,
-	/// The environment of each node with a condition.
-	envs: HashMap<u32, EnvId>,
-	/// The resolution of each name, by its node.
-	resolutions: HashMap<u32, &'s Resolution>,
-	/// Where each binding is used.
-	uses: HashMap<DefId, Vec<ast::AnyNode<'a>>>,
-	/// The `let` bindings of each entry.
-	bound: HashMap<u32, Vec<DefId>>,
+struct Checker<'a> {
+	file: FileId,
+	names: Rc<Names<'a>>,
+	reacher: Reacher<'a>,
+	supply: Supply,
+	findings: Vec<Finding<'a>>,
+	envs: Envs,
+	/// The calls visited, to check the functions with their arguments.
+	calls: Vec<(ast::Apply<'a>, EnvId)>,
+	/// The node whose evaluation fails for a fault found now.
+	current: Option<ast::AnyNode<'a>>,
+	/// The faults that do not depend on the arguments of a call.
+	unconditional: HashSet<(usize, usize, &'static str)>,
+	/// The calls reported.
+	failing: HashSet<u32>,
+	/// The functions whose bodies are being checked.
+	entered: Vec<u32>,
+	/// How many of them may be entered at once.
+	limit: usize,
+	/// How much more code the checks of function bodies may read.
+	bodies: usize,
 }
 
-/// How many `let` bindings to follow from a name to what it stands for.
-const ALIASES: u32 = 4;
-
-fn squeezed(text: &str) -> String {
-	text.split_whitespace().collect()
-}
-
-/// Whether `test` names the value `subject`, or a set it is an attribute of.
-fn related(test: &str, subject: &str) -> bool {
-	subject
-		.strip_prefix(test)
-		.is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
-}
-
-/// How strict to be about what counts as a test.
-#[derive(Clone, Copy)]
-struct Test {
-	/// The expression is an argument of a call, which need not be a
-	/// condition: only calls of predicates such as `isAttrs s` count.
-	argument: bool,
-	/// The analysis knows the result.
-	certain: bool,
-}
-
-/// Whether an expression is a value written out: `null`, `"x"`, `{ }`.
-fn is_literal(expr: Option<ast::Expr<'_>>) -> bool {
-	match expr.map(strip_parens) {
-		Some(ast::Expr::Ident(ident)) => matches!(ident.text(), "null" | "true" | "false"),
-		Some(
-			ast::Expr::Literal(_) | ast::Expr::Str(_) | ast::Expr::List(_) | ast::Expr::AttrSet(_),
-		) => true,
-		_ => false,
-	}
-}
-
-/// Functions that return nothing of their last argument when the first is
-/// false.
-fn is_conditional(function: Option<&str>) -> bool {
-	matches!(
-		function,
-		Some("optionalString" | "optional" | "optionals" | "optionalAttrs" | "mkIf")
-	)
-}
-
-/// Whether a function's name says it tests its argument.
-fn is_predicate(function: Option<&str>) -> bool {
-	function.is_some_and(|name| {
-		name.strip_prefix("is")
-			.or_else(|| name.strip_prefix("has"))
-			.is_some_and(|rest| rest.starts_with(|c: char| c.is_ascii_uppercase()))
-			|| matches!(name, "typeOf" | "elem" | "any" | "all")
-	})
-}
-
-impl<'a> Checker<'_, 'a> {
+impl<'a> Checker<'a> {
 	fn value(&self, eval: &mut Eval<'a, '_>, expr: ast::Expr<'a>, env: EnvId) -> Value<'a> {
 		eval.refuel(FUEL);
 		eval.eval(expr, env)
@@ -154,298 +111,35 @@ impl<'a> Checker<'_, 'a> {
 	) -> &mut Diagnostic {
 		let diagnostic = Diagnostic::new(range(node), Severity::Error, code, message);
 		self.push(diagnostic, node.any(), subjects);
-		self.diagnostics.last_mut().unwrap()
+		&mut self.findings.last_mut().unwrap().diagnostic
 	}
 
 	fn push(&mut self, diagnostic: Diagnostic, site: ast::AnyNode<'a>, subjects: Vec<String>) {
-		self.diagnostics.push(diagnostic);
-		self.sites.push(Some((site, subjects)));
+		self.findings.push(Finding {
+			diagnostic,
+			site: Some((site, subjects)),
+			fails: self.current,
+		});
 	}
 
-	/// The names of the value of `expr`: its text, and what the names in it
-	/// stand for. `port` with `inherit (cfg) port;` is also `cfg.port`.
 	fn names_of(&self, expr: ast::Expr<'a>) -> Vec<String> {
-		let mut out = Vec::new();
-		self.name(expr, "", ALIASES, &mut out);
-		out
+		self.frame().names_of(expr)
 	}
 
-	/// The names of the set `expr` followed by `path`, and of its attribute
-	/// `attr`, which an operation on the set needs.
 	fn names_of_attr(&self, expr: ast::Expr<'a>, path: &str, attr: &str) -> Vec<String> {
-		let mut out = Vec::new();
-		for suffix in [path.to_owned(), format!("{path}.{attr}")] {
-			self.name(expr, &suffix, ALIASES, &mut out);
-		}
-		out
+		self.frame().names_of_attr(expr, path, attr)
 	}
 
-	/// Add the names of `expr` followed by the attributes `suffix`.
-	fn name(&self, expr: ast::Expr<'a>, suffix: &str, depth: u32, out: &mut Vec<String>) {
-		let (base, suffix) = match strip_parens(expr) {
-			ast::Expr::Select(select) => match (select.expr(), select.attrpath()) {
-				(Some(base), Some(path)) => (
-					strip_parens(base),
-					format!(".{}{suffix}", squeezed(path.text())),
-				),
-				_ => return,
-			},
-			other => (other, suffix.to_owned()),
-		};
-		out.push(format!("{}{suffix}", squeezed(base.text())));
-		if let ast::Expr::Ident(ident) = base {
-			self.alias(ident, &suffix, depth, out);
+	/// The whole file, for the names in it.
+	fn frame(&self) -> Frame<'a> {
+		Frame {
+			names: self.names.clone(),
+			envs: Rc::default(),
+			root: None,
+			arguments: Default::default(),
+			caller: None,
+			depth: 0,
 		}
-	}
-
-	/// Add the names of what `ident` stands for.
-	fn alias(&self, ident: ast::Ident<'a>, suffix: &str, depth: u32, out: &mut Vec<String>) {
-		if depth == 0 {
-			return;
-		}
-		let suffixed = format!(".{}{suffix}", ident.text());
-		match self.resolutions.get(&ident.id()) {
-			Some(Resolution::Lexical(def)) => {
-				if let Some(inherit) = self.scopes.defs[*def].entry.cast::<ast::Inherit>() {
-					match inherit.from().and_then(|from| from.expr()) {
-						Some(from) => self.name(from, &suffixed, depth - 1, out),
-						None => {
-							for attr in inherit.attrs() {
-								if let ast::Attr::Ident(outer) = attr
-									&& outer.text() == ident.text()
-								{
-									self.alias(outer, suffix, depth - 1, out);
-								}
-							}
-						}
-					}
-				} else if let Some(value) = self.definition(*def)
-					&& matches!(
-						strip_parens(value),
-						ast::Expr::Ident(_) | ast::Expr::Select(_)
-					) {
-					self.name(value, suffix, depth - 1, out);
-				}
-			}
-			Some(Resolution::With(withs)) => {
-				for with in withs {
-					if let Some(set) = self.scopes.with_node(*with).and_then(|w| w.namespace()) {
-						self.name(set, &suffixed, depth - 1, out);
-					}
-				}
-			}
-			_ => {}
-		}
-	}
-
-	/// The value of a binding `name = value;`.
-	fn definition(&self, def: DefId) -> Option<ast::Expr<'a>> {
-		let binding = self.scopes.defs[def].entry.cast::<ast::AttrpathValue>()?;
-		(binding.attrpath()?.attrs().count() == 1).then(|| binding.value())?
-	}
-
-	/// Whether `condition` tests one of `subjects`: `s ? a`, `s == null`,
-	/// `s != null`, or a call about `s`. Comparing `s` with something unknown
-	/// does not make code that fails for `s` safe, so it counts only when the
-	/// result is certain.
-	fn tests(&self, condition: ast::Expr<'a>, subjects: &[String], test: Test, depth: u32) -> bool {
-		let either = |a: Option<ast::Expr<'a>>, b: Option<ast::Expr<'a>>| {
-			[a, b]
-				.into_iter()
-				.flatten()
-				.any(|e| self.tests(e, subjects, test, depth))
-		};
-		match strip_parens(condition) {
-			ast::Expr::BinOp(op)
-				if matches!(
-					op.operator(),
-					Some(BinOpKind::And | BinOpKind::Or | BinOpKind::Implication)
-				) =>
-			{
-				return either(op.lhs(), op.rhs());
-			}
-			ast::Expr::UnaryOp(op) if op.operator() == Some(UnaryOpKind::Invert) => {
-				return either(op.expr(), None);
-			}
-			// A condition with a name: `let hasPort = cfg.port != null;`.
-			ast::Expr::Ident(ident) if depth > 0 => {
-				return match self.resolutions.get(&ident.id()) {
-					Some(Resolution::Lexical(def)) => self
-						.definition(*def)
-						.is_some_and(|value| self.tests(value, subjects, test, depth - 1)),
-					_ => false,
-				};
-			}
-			_ => {}
-		}
-		let about = |expr: Option<ast::Expr<'a>>| {
-			expr.is_some_and(|expr| {
-				self.names_of(expr)
-					.iter()
-					.any(|name| subjects.iter().any(|subject| related(name, subject)))
-			})
-		};
-		condition
-			.descendants()
-			.any(|node| match node.cast::<ast::Expr>() {
-				Some(ast::Expr::HasAttr(has)) => about(has.expr()),
-				Some(ast::Expr::BinOp(op)) => {
-					matches!(op.operator(), Some(BinOpKind::Equal | BinOpKind::NotEqual))
-						&& (about(op.lhs()) && (test.certain || is_literal(op.rhs()))
-							|| about(op.rhs()) && (test.certain || is_literal(op.lhs())))
-				}
-				Some(ast::Expr::Apply(apply)) => {
-					(!test.argument || is_predicate(call(apply).0)) && about(apply.argument())
-				}
-				_ => false,
-			})
-	}
-
-	/// Whether evaluation reaches `child` in `parent`: `None` if nothing in
-	/// `parent` stands in its way.
-	fn step(
-		&self,
-		eval: &mut Eval<'a, '_>,
-		parent: ast::Expr<'a>,
-		child: ast::AnyNode<'a>,
-		subjects: &[String],
-	) -> Option<Reach> {
-		let is = |expr: Option<ast::Expr<'a>>| expr.is_some_and(|e| e.id() == child.id());
-		let env = self.envs.get(&parent.id()).copied();
-		let mut truth = |condition| {
-			eval.refuel(FUEL);
-			env.and_then(|env| eval.truth(condition, env))
-		};
-		// The condition, and the value of it that lets evaluation through.
-		let (condition, allowed) = match parent {
-			ast::Expr::IfElse(e) if is(e.body()) => (e.condition()?, true),
-			ast::Expr::IfElse(e) if is(e.else_body()) => (e.condition()?, false),
-			ast::Expr::Assert(e) if is(e.body()) => (e.condition()?, true),
-			ast::Expr::BinOp(op) if is(op.rhs()) => match op.operator()? {
-				kind @ (BinOpKind::And | BinOpKind::Or | BinOpKind::Implication) => {
-					(op.lhs()?, !short_circuit(kind).0)
-				}
-				_ => return None,
-			},
-			ast::Expr::Apply(apply) if is(apply.argument()) => {
-				let (function, arguments) = call(apply);
-				for argument in arguments.into_iter().filter(|a| a.id() != child.id()) {
-					let value = truth(argument);
-					let test = Test {
-						argument: true,
-						certain: value.is_some(),
-					};
-					let tested = self.tests(argument, subjects, test, ALIASES);
-					if value == Some(false) {
-						return Some(if tested && is_conditional(function) {
-							Reach::Dead
-						} else {
-							Reach::Off(argument.text().to_owned())
-						});
-					}
-					if tested && value.is_none() {
-						return Some(Reach::Guarded(argument.text().to_owned()));
-					}
-				}
-				return None;
-			}
-			_ => return None,
-		};
-		let value = truth(condition);
-		let test = Test {
-			argument: false,
-			certain: value.is_some(),
-		};
-		let tested = self.tests(condition, subjects, test, ALIASES);
-		match value {
-			Some(value) if value == allowed => None,
-			Some(_) if tested => Some(Reach::Dead),
-			Some(_) => Some(Reach::Off(condition.text().to_owned())),
-			None if tested => Some(Reach::Guarded(condition.text().to_owned())),
-			None => None,
-		}
-	}
-
-	/// Whether evaluation reaches `site`, as the conditions around it and
-	/// around the uses of the `let` bindings it is in decide.
-	fn reach(
-		&self,
-		eval: &mut Eval<'a, '_>,
-		site: ast::AnyNode<'a>,
-		subjects: &[String],
-		bindings: &mut HashMap<DefId, Option<Reach>>,
-	) -> Reach {
-		let mut weak = None;
-		let mut child = site;
-		while let Some(parent) = child.parent() {
-			if let Some(expr) = parent.cast::<ast::Expr>() {
-				match self.step(eval, expr, child, subjects) {
-					Some(Reach::Dead) => return Reach::Dead,
-					found => weak = weak.or(found),
-				}
-			} else if let Some(defs) = self.bound.get(&parent.id())
-				&& child.cast::<ast::Attrpath>().is_none()
-			{
-				// A name in `inherit` is one binding; the set it is read from
-				// is part of all of them.
-				let own = |def: &&DefId| self.scopes.defs[**def].range == child.text_range();
-				let defs: Vec<DefId> = match defs.iter().find(own) {
-					Some(def) => vec![*def],
-					None => defs.clone(),
-				};
-				let mut reaches = Vec::new();
-				for def in defs {
-					reaches.extend(self.uses_reach(eval, def, subjects, bindings));
-				}
-				let all_dead =
-					!reaches.is_empty() && reaches.iter().all(|r| matches!(r, Reach::Dead));
-				if all_dead {
-					return Reach::Dead;
-				}
-				let live = reaches.is_empty() || reaches.iter().any(|r| matches!(r, Reach::Live));
-				let uses = if live {
-					Reach::Live
-				} else {
-					reaches
-						.into_iter()
-						.find(|r| !matches!(r, Reach::Dead))
-						.unwrap_or(Reach::Live)
-				};
-				return weak.unwrap_or(uses);
-			}
-			child = parent;
-		}
-		weak.unwrap_or(Reach::Live)
-	}
-
-	/// Whether evaluation reaches a `let` binding through any of its uses;
-	/// `None` for one that is being followed already.
-	fn uses_reach(
-		&self,
-		eval: &mut Eval<'a, '_>,
-		def: DefId,
-		subjects: &[String],
-		bindings: &mut HashMap<DefId, Option<Reach>>,
-	) -> Option<Reach> {
-		if let Some(known) = bindings.get(&def) {
-			return known.clone();
-		}
-		bindings.insert(def, None);
-		let mut best = None;
-		for site in self.uses.get(&def).into_iter().flatten() {
-			let reach = self.reach(eval, *site, subjects, bindings);
-			match (&reach, &best) {
-				(Reach::Live, _) => {
-					best = Some(reach);
-					break;
-				}
-				(_, None | Some(Reach::Dead)) => best = Some(reach),
-				_ => {}
-			}
-		}
-		let best = best.unwrap_or_else(|| Reach::Unused(self.scopes.defs[def].name.clone()));
-		bindings.insert(def, Some(best.clone()));
-		Some(best)
 	}
 
 	/// An operand that must have one kind of value.
@@ -671,7 +365,7 @@ impl<'a> Checker<'_, 'a> {
 					}
 				}
 			}
-			Value::Builtin(_) | Value::Unknown => {}
+			Value::Builtin(..) | Value::Unknown => {}
 			other => {
 				let kind = other.describe().unwrap_or("not a function");
 				self.error(
@@ -730,7 +424,7 @@ impl<'a> Checker<'_, 'a> {
 				self.operand(eval, rhs, env, "a number", Value::is_number, &context);
 			}
 			BinOpKind::Concat => {
-				let accept: fn(&Value<'a>) -> bool = |v| matches!(v, Value::List);
+				let accept: fn(&Value<'a>) -> bool = |v| matches!(v, Value::List(_));
 				self.operand(eval, lhs, env, "a list", accept, "an operand of `++`");
 				self.operand(eval, rhs, env, "a list", accept, "an operand of `++`");
 			}
@@ -821,17 +515,60 @@ impl<'a> Checker<'_, 'a> {
 		}
 	}
 
+	/// A name that only a `with` can supply, when no `with` does.
+	fn ident(&mut self, ident: ast::Ident<'a>) {
+		let names = self.names.clone();
+		let Some(Resolution::With(scopes)) = names.resolution(&ident) else {
+			return;
+		};
+		if self.supply.of(ident.text(), scopes) != Supplier::Missing {
+			return;
+		}
+		let mut subjects = vec![ident.text().to_owned()];
+		for scope in scopes {
+			if let Some(set) = names
+				.scopes
+				.with_node(*scope)
+				.and_then(|with| with.namespace())
+			{
+				subjects.extend(self.names_of_attr(set, "", ident.text()));
+			}
+		}
+		self.error(
+			&ident,
+			subjects,
+			"undefined-variable",
+			format!(
+				"undefined variable `{}`: no binding or builtin supplies it, and no `with` set in scope has it; their attributes are all known",
+				ident.text()
+			),
+		);
+	}
+
 	fn visit(&mut self, eval: &mut Eval<'a, '_>, node: ast::AnyNode<'a>, env: EnvId) {
+		// The sets are those of every evaluation, not of one call.
+		if self.entered.is_empty() {
+			self.supply.visit(eval, node, env);
+		}
+		self.envs.visit(node, env);
 		if let Some(inherit) = node.cast::<ast::Inherit>() {
+			self.current = None;
 			self.inherit(eval, inherit, env);
 			return;
 		}
 		let Some(expr) = node.cast::<ast::Expr>() else {
 			return;
 		};
+		self.current = Some(node);
 		match expr {
+			ast::Expr::Ident(ident) => self.ident(ident),
 			ast::Expr::Select(select) => self.select(eval, select, env),
-			ast::Expr::Apply(apply) => self.apply(eval, apply, env),
+			ast::Expr::Apply(apply) => {
+				self.apply(eval, apply, env);
+				if top_of_call(apply).id() == apply.id() {
+					self.calls.push((apply, env));
+				}
+			}
 			ast::Expr::BinOp(op) => self.bin_op(eval, op, env),
 			ast::Expr::UnaryOp(op) => {
 				let Some(operand) = op.expr() else { return };
@@ -892,93 +629,255 @@ fn data_len(eval: &Eval<'_, '_>, set: crate::eval::SetId) -> usize {
 	eval.set(set).fields.len()
 }
 
-/// The static checks of one parsed file.
-pub fn check<'a>(db: &Db<'a>, file: FileId, scopes: &Scopes<'a>) -> Vec<Diagnostic> {
-	let mut resolutions = HashMap::new();
-	let mut uses: HashMap<DefId, Vec<ast::AnyNode<'a>>> = HashMap::new();
-	for reference in &scopes.refs {
-		resolutions.insert(reference.ident.id(), &reference.resolution);
-		if let Resolution::Lexical(def) = reference.resolution {
-			uses.entry(def).or_default().push(reference.ident.any());
+impl<'a> Checker<'a> {
+	/// Check the bodies of the functions that `apply` calls with the
+	/// arguments they get here: the first fault that the call always has, or
+	/// else one that a part of its result has.
+	fn call(
+		&mut self,
+		eval: &mut Eval<'a, '_>,
+		frame: &Frame<'a>,
+		apply: ast::Apply<'a>,
+		env: EnvId,
+	) -> Option<Finding<'a>> {
+		let (function, arguments) = whole_call(apply);
+		let mut callee = self.value(eval, function?, env);
+		let arguments: Vec<_> = arguments
+			.into_iter()
+			.map(|argument| (argument, eval.expr_thunk(argument, env)))
+			.collect();
+		let mut rest = arguments.as_slice();
+		let mut partial = None;
+		while !rest.is_empty()
+			&& let Value::Lambda(lambda, lambda_env) = callee
+		{
+			if eval.db.file_of(lambda.tree()) != Some(self.file)
+				|| self.entered.contains(&lambda.id())
+				|| self.entered.len() >= self.limit
+			{
+				break;
+			}
+			let mut body = self
+				.reacher
+				.enter(eval, frame, &[], (lambda, lambda_env), rest)?;
+			let mut known = false;
+			for (_, thunk) in &rest[..body.taken] {
+				eval.refuel(FUEL);
+				known |= !matches!(eval.force(*thunk), Value::Unknown);
+			}
+			let size = usize::from(body.expr.text_range().len());
+			if known && size <= self.bodies {
+				self.bodies -= size;
+				self.entered.push(lambda.id());
+				let found = self.body(eval, &mut body.frame, body.expr, body.env);
+				self.entered.pop();
+				for (finding, always) in found {
+					let finding = at_call(eval, apply, frame, finding, always);
+					if always {
+						return Some(finding);
+					}
+					partial = partial.or(Some(finding));
+				}
+			}
+			rest = &rest[body.taken..];
+			callee = self.value(eval, body.expr, body.env);
 		}
+		partial
 	}
-	let mut bound: HashMap<u32, Vec<DefId>> = HashMap::new();
-	for (id, def) in scopes.defs.iter().enumerate() {
-		if def.kind == DefKind::Let {
-			bound.entry(def.entry.id()).or_default().push(id);
+
+	/// The faults of a function's body that evaluation reaches for the
+	/// arguments of a call, and whether the call always has each of them.
+	fn body(
+		&mut self,
+		eval: &mut Eval<'a, '_>,
+		frame: &mut Frame<'a>,
+		body: ast::Expr<'a>,
+		env: EnvId,
+	) -> Vec<(Finding<'a>, bool)> {
+		let findings = std::mem::take(&mut self.findings);
+		let envs = std::mem::take(&mut self.envs);
+		let calls = std::mem::take(&mut self.calls);
+		walk(eval, body, env, &mut |eval, node, env| {
+			self.visit(eval, node, env);
+			true
+		});
+		frame.envs = Rc::new(std::mem::replace(&mut self.envs, envs));
+		let mut found = std::mem::replace(&mut self.findings, findings);
+		for (apply, env) in std::mem::replace(&mut self.calls, calls) {
+			found.extend(self.call(eval, frame, apply, env));
 		}
+		let mut out = Vec::new();
+		for finding in found {
+			let Some((site, subjects)) = &finding.site else {
+				continue;
+			};
+			if self.unconditional.contains(&key(&finding.diagnostic)) {
+				continue;
+			}
+			// What a condition may prevent is not certain for this call.
+			if self.reacher.reach(eval, frame, *site, subjects).level > Level::Live {
+				continue;
+			}
+			let always = finding
+				.fails
+				.is_some_and(|node| self.reacher.is_forced(eval, frame, node));
+			out.push((finding, always));
+		}
+		out
 	}
-	let mut checker = Checker {
-		diagnostics: Vec::new(),
-		sites: Vec::new(),
-		scopes,
-		envs: HashMap::new(),
-		resolutions,
-		uses,
-		bound,
+}
+
+/// What tells one fault from another.
+fn key(diagnostic: &Diagnostic) -> (usize, usize, &'static str) {
+	(
+		diagnostic.range.start,
+		diagnostic.range.end,
+		diagnostic.code,
+	)
+}
+
+/// A fault in the body of a function as one of the call that causes it.
+fn at_call<'a>(
+	eval: &Eval<'a, '_>,
+	apply: ast::Apply<'a>,
+	frame: &Frame<'a>,
+	inner: Finding<'a>,
+	always: bool,
+) -> Finding<'a> {
+	let place = eval.db.file_of(apply.tree()).map(|file| {
+		let file = eval.db.file(file);
+		let (line, column) = file.line_col(inner.diagnostic.range.start);
+		format!("{}:{line}:{column}", file.display())
+	});
+	let (severity, what) = if always {
+		(Severity::Error, "this call fails in the function")
+	} else {
+		(
+			Severity::Warning,
+			"a part of what this call returns fails when it is evaluated",
+		)
 	};
-	for reference in &scopes.refs {
+	let mut diagnostic = Diagnostic::new(
+		range(&apply),
+		severity,
+		inner.diagnostic.code,
+		format!("{what}: {}", inner.diagnostic.message),
+	);
+	if let Some(place) = place {
+		diagnostic = diagnostic.note(format!("with these arguments, the fault is at {place}"));
+	}
+	diagnostic.notes.extend(inner.diagnostic.notes);
+	let subjects = whole_call(apply)
+		.1
+		.into_iter()
+		.flat_map(|argument| frame.names_of(argument))
+		.collect();
+	Finding {
+		diagnostic,
+		site: Some((apply.any(), subjects)),
+		fails: always.then(|| apply.any()),
+	}
+}
+
+/// The static checks of one parsed file, and which `with` supplies the names
+/// in it.
+pub fn check<'a>(db: &Db<'a>, file: FileId, scopes: Scopes<'a>) -> (Vec<Diagnostic>, Checked<'a>) {
+	let supply = Supply::empty(&scopes);
+	let names = Rc::new(Names::new(scopes));
+	let reacher = Reacher::default();
+	reacher.add(file, names.clone());
+	let mut checker = Checker {
+		file,
+		names: names.clone(),
+		reacher,
+		supply,
+		findings: Vec::new(),
+		envs: Envs::default(),
+		calls: Vec::new(),
+		current: None,
+		unconditional: HashSet::new(),
+		failing: HashSet::new(),
+		entered: Vec::new(),
+		limit: 1,
+		bodies: BODIES,
+	};
+	for reference in &names.scopes.refs {
 		if reference.resolution == Resolution::Unbound {
 			// The compiler rejects the whole file, whichever branch the
 			// name is in.
-			checker.diagnostics.push(Diagnostic::new(
-				range(&reference.ident),
-				Severity::Error,
-				"undefined-variable",
-				format!(
-					"undefined variable `{}`: no binding, builtin or `with` in scope supplies it",
-					reference.name
+			checker.findings.push(Finding {
+				diagnostic: Diagnostic::new(
+					range(&reference.ident),
+					Severity::Error,
+					"undefined-variable",
+					format!(
+						"undefined variable `{}`: no binding, builtin or `with` in scope supplies it",
+						reference.name
+					),
 				),
-			));
-			checker.sites.push(None);
+				site: None,
+				fails: None,
+			});
 		}
 	}
-	let Some(tree) = db.file(file).tree else {
-		return checker.diagnostics;
-	};
 	let mut eval = Eval::new(db, false);
-	walk(&mut eval, tree.expr(), ROOT, &mut |eval, node, env| {
-		if matches!(
-			node.cast::<ast::Expr>(),
-			Some(
-				ast::Expr::IfElse(_)
-					| ast::Expr::Assert(_)
-					| ast::Expr::BinOp(_)
-					| ast::Expr::Apply(_)
-			)
-		) {
-			checker.envs.insert(node.id(), env);
+	walk(
+		&mut eval,
+		names.scopes.tree.expr(),
+		ROOT,
+		&mut |eval, node, env| {
+			checker.visit(eval, node, env);
+			true
+		},
+	);
+	let mut findings = std::mem::take(&mut checker.findings);
+	checker.unconditional = findings.iter().map(|f| key(&f.diagnostic)).collect();
+	let frame = Frame {
+		envs: Rc::new(std::mem::take(&mut checker.envs)),
+		..checker.frame()
+	};
+	// First the calls that fail by themselves, so that a call of a function
+	// around one of them is not blamed for it.
+	let calls = std::mem::take(&mut checker.calls);
+	for limit in [1, CALLS] {
+		checker.limit = limit;
+		for &(apply, env) in &calls {
+			if checker.failing.contains(&apply.id()) {
+				continue;
+			}
+			if let Some(finding) = checker.call(&mut eval, &frame, apply, env) {
+				checker.failing.insert(apply.id());
+				findings.push(finding);
+			}
 		}
-		checker.visit(eval, node, env);
-		true
-	});
-	let diagnostics = std::mem::take(&mut checker.diagnostics);
-	let sites = std::mem::take(&mut checker.sites);
-	diagnostics
+		checker
+			.unconditional
+			.extend(findings.iter().map(|f| key(&f.diagnostic)));
+	}
+	let diagnostics = findings
 		.into_iter()
-		.zip(sites)
-		.filter_map(|(mut diagnostic, site)| {
-			let Some((node, subjects)) = site else {
+		.filter_map(|finding| {
+			let mut diagnostic = finding.diagnostic;
+			let Some((site, subjects)) = finding.site else {
 				return Some(diagnostic);
 			};
-			let condition = match checker.reach(&mut eval, node, &subjects, &mut HashMap::new()) {
-				Reach::Live => return Some(diagnostic),
-				Reach::Dead => return None,
-				Reach::Guarded(condition) => format!(
-					"it fails only if `{}` lets evaluation get here, which the analysis cannot tell",
-					snippet(&condition)
-				),
-				Reach::Off(condition) => format!(
-					"it is not evaluated as long as `{}` has the value it has now",
-					snippet(&condition)
-				),
-				Reach::Unused(name) => {
-					format!("it is not evaluated: the `let` binding `{name}` has no use")
-				}
-			};
+			let reach = checker.reacher.reach(&mut eval, &frame, site, &subjects);
+			match reach.level {
+				Level::Live => return Some(diagnostic),
+				Level::Dead => return None,
+				Level::Guarded | Level::Off => {}
+			}
 			diagnostic.severity = Severity::Warning;
-			diagnostic.notes.insert(0, condition);
+			diagnostic.notes.insert(0, reach.note);
 			Some(diagnostic)
 		})
-		.collect()
+		.collect();
+	let supply = checker.supply;
+	(diagnostics, Checked { names, supply })
+}
+
+/// What the static checks found out about the names of a file.
+pub struct Checked<'a> {
+	pub names: Rc<Names<'a>>,
+	pub supply: Supply,
 }

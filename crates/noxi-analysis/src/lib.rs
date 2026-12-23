@@ -5,6 +5,7 @@
 //! The `noxi` executable dispatches these as noxi-native commands:
 //! `noxi lint`, `noxi names`, `noxi fix --with` and `noxi lsp`.
 
+pub mod builtins;
 pub mod check;
 pub mod db;
 pub mod diag;
@@ -15,9 +16,15 @@ pub mod interrupt;
 pub mod lsp;
 pub mod merge;
 pub mod names;
+pub mod quoting;
+pub mod reach;
+pub mod rename;
 pub mod scope;
+pub mod search;
 pub mod shell;
+pub mod supply;
 pub mod walk;
+pub mod write;
 
 use std::collections::HashSet;
 use std::io::Write as _;
@@ -75,10 +82,11 @@ pub fn diagnostics(db: &Db<'_>, file: db::FileId) -> Vec<Diagnostic> {
 			out.extend(shell::check_unparsed(f.src));
 		}
 		Some(tree) => {
-			let scopes = Scopes::new(tree);
-			out.extend(shell::check(&scopes));
-			out.extend(check::check(db, file, &scopes));
-			out.extend(names::lint(&scopes, &f));
+			let (findings, checked) = check::check(db, file, Scopes::new(tree));
+			let scopes = &checked.names.scopes;
+			out.extend(shell::check(scopes, &checked.supply));
+			out.extend(findings);
+			out.extend(names::lint(scopes, &checked.supply, &f));
 		}
 	}
 	out.sort_by_key(|d| {
@@ -189,7 +197,7 @@ fn lint(args: Vec<String>) -> ExitCode {
 		if !path.exists() {
 			eprintln!(
 				"noxi lint: cannot read '{}': no such file or directory",
-				path.display()
+				shown(path)
 			);
 			return ExitCode::from(2);
 		}
@@ -203,8 +211,8 @@ fn lint(args: Vec<String>) -> ExitCode {
 		for path in &files {
 			let store = db::Store::default();
 			let db = Db::new(&store);
-			let Some(file) = db.load(path) else {
-				eprintln!("noxi lint: cannot read '{}'", path.display());
+			let Some(file) = db.load_root(path) else {
+				eprintln!("noxi lint: cannot read '{}'", shown(path));
 				continue;
 			};
 			let f = db.file(file);
@@ -280,6 +288,11 @@ fn file_position(arg: &str) -> Option<(PathBuf, Option<(usize, usize)>)> {
 	}
 }
 
+/// A file name for a message on the terminal.
+fn shown(path: &Path) -> String {
+	diag::printable(&path.display().to_string())
+}
+
 fn report_parse_errors(db: &Db<'_>, file: db::FileId) -> ExitCode {
 	let f = db.file(file);
 	for diagnostic in diagnostics(db, file) {
@@ -311,24 +324,25 @@ fn names_command(args: Vec<String>) -> ExitCode {
 	with_stack(move || {
 		let store = db::Store::default();
 		let db = Db::new(&store);
-		let Some(file) = db.load(&path) else {
-			eprintln!("noxi names: cannot read '{}'", path.display());
+		let Some(file) = db.load_root(&path) else {
+			eprintln!("noxi names: cannot read '{}'", shown(&path));
 			return ExitCode::from(2);
 		};
 		let f = db.file(file);
 		let Some(tree) = f.tree else {
-			eprintln!("noxi names: '{}' has syntax errors", path.display());
+			eprintln!("noxi names: '{}' has syntax errors", shown(&path));
 			return report_parse_errors(&db, file);
 		};
 		let Some(offset) = f.lines.offset_of_line_col(f.src, line, column) else {
 			eprintln!(
 				"noxi names: {}:{line}:{column} is outside the file",
-				path.display()
+				shown(&path)
 			);
 			return ExitCode::FAILURE;
 		};
 		let scopes = Scopes::new(tree);
-		match names::explain(&scopes, &f, offset) {
+		let supply = supply::Supply::new(&db, &scopes);
+		match names::explain(&scopes, &supply, &f, offset) {
 			Some((text, value)) => {
 				if json {
 					println!("{value}");
@@ -338,7 +352,7 @@ fn names_command(args: Vec<String>) -> ExitCode {
 				ExitCode::SUCCESS
 			}
 			None => {
-				eprintln!("noxi names: no name at {}:{line}:{column}", path.display());
+				eprintln!("noxi names: no name at {}:{line}:{column}", shown(&path));
 				ExitCode::FAILURE
 			}
 		}
@@ -351,8 +365,8 @@ const FIX_USAGE: &str =
 Rewrite `with` scopes into explicit names: `let inherit (x) a b; in ...`
 (inherit, the default) or `x.a` at each use (select). With a position only
 the innermost `with` around it is rewritten. A `with` is left alone when a
-name in it could also come from another `with`, because which set supplies
-it is only known at evaluation. Prints the result, or writes it in place
+name in it could also come from another `with` and the file does not say
+which attributes their sets have. Prints the result, or writes it in place
 with --write.";
 
 fn fix(args: Vec<String>) -> ExitCode {
@@ -396,107 +410,211 @@ fn fix(args: Vec<String>) -> ExitCode {
 		eprintln!("{FIX_USAGE}");
 		return ExitCode::from(2);
 	};
-	with_stack(move || {
-		let Ok(original) = std::fs::read_to_string(&path) else {
-			eprintln!("noxi fix: cannot read '{}'", path.display());
-			return ExitCode::from(2);
-		};
+	with_stack(move || fix_with(&path, position, style, write))
+}
+
+/// A `with` that `noxi fix` works on.
+struct Target {
+	/// Its place in the file as it was.
+	place: String,
+	/// Its offset in the text so far.
+	offset: usize,
+	outcome: Result<String, String>,
+}
+
+/// Whether the text at `offset` goes away with one of the `chosen` rewrites.
+fn within(chosen: &[(usize, scope::ScopeId, names::Rewrite)], offset: usize) -> bool {
+	chosen
+		.iter()
+		.filter_map(|(_, _, rewrite)| rewrite.removed.as_ref())
+		.any(|range| range.contains(&offset))
+}
+
+fn fix_with(
+	path: &Path,
+	position: Option<(usize, usize)>,
+	style: names::Style,
+	write: bool,
+) -> ExitCode {
+	let Ok(original) = std::fs::read_to_string(path) else {
+		eprintln!("noxi fix: cannot read '{}'", shown(path));
+		return ExitCode::from(2);
+	};
+	let mut text = original.clone();
+	let mut targets: Option<Vec<Target>> = None;
+	// The targets whose rewrite does not keep the meaning of the text so far.
+	let mut rejected: Vec<usize> = Vec::new();
+	// Each pass applies the rewrites that fit together, or rejects some, or is
+	// the last. A rewrite can also make the one around it possible.
+	loop {
 		let store = db::Store::default();
 		let db = Db::new(&store);
-		let Some(tree) = db::parse(&original) else {
-			let file = db.add(Some(path.clone()), &original, None);
-			eprintln!("noxi fix: '{}' has syntax errors", path.display());
+		let Some(tree) = db::parse(&text) else {
+			let file = db.add(Some(path.to_owned()), &text, None);
+			eprintln!("noxi fix: '{}' has syntax errors", shown(path));
 			return report_parse_errors(&db, file);
 		};
-		let file = db.add(Some(path.clone()), &original, Some(&tree));
+		let file = db.add(Some(path.to_owned()), &text, Some(&tree));
 		let f: File<'_> = db.file(file);
-		let offset = match position {
-			Some((line, column)) => match f.lines.offset_of_line_col(&original, line, column) {
-				Some(offset) => Some(offset),
-				None => {
-					eprintln!("noxi fix: {target} is outside the file");
+		let scopes = Scopes::new(&tree);
+		let start_of = |scope| {
+			let node = scopes.with_node(scope).expect("a `with` scope");
+			usize::from(node.text_range().start())
+		};
+		let targets = match &mut targets {
+			Some(targets) => targets,
+			none => {
+				let offset = match position {
+					Some((line, column)) => {
+						let Some(offset) = f.lines.offset_of_line_col(&text, line, column) else {
+							eprintln!(
+								"noxi fix: {}:{line}:{column} is outside the file",
+								shown(path)
+							);
+							return ExitCode::FAILURE;
+						};
+						Some(offset)
+					}
+					None => None,
+				};
+				let mut found = names::withs_at(&scopes, offset);
+				found.sort_by_key(|scope| start_of(*scope));
+				if found.is_empty() {
+					eprintln!(
+						"noxi fix: no `with` {}",
+						if offset.is_some() {
+							"around that position"
+						} else {
+							"in the file"
+						}
+					);
 					return ExitCode::FAILURE;
 				}
-			},
-			None => None,
+				none.insert(
+					found
+						.into_iter()
+						.map(|scope| {
+							let offset = start_of(scope);
+							let (line, column) = f.line_col(offset);
+							Target {
+								place: format!("{}:{line}:{column}", shown(path)),
+								offset,
+								outcome: Err(String::new()),
+							}
+						})
+						.collect(),
+				)
+			}
 		};
-		let scopes = Scopes::new(&tree);
-		let withs = names::withs_at(&scopes, offset);
-		if withs.is_empty() {
-			eprintln!(
-				"noxi fix: no `with` {}",
-				if offset.is_some() {
-					"around that position"
-				} else {
-					"in the file"
-				}
-			);
-			return ExitCode::FAILURE;
-		}
-		let mut edits = Vec::new();
-		let mut refused = 0;
-		for with in withs {
-			let node = scopes.with_node(with).unwrap();
-			let at = {
-				let (line, column) = f.line_col(usize::from(node.text_range().start()));
-				format!("{}:{line}:{column}", path.display())
+		let supply = supply::Supply::new(&db, &scopes);
+		let at: std::collections::HashMap<usize, scope::ScopeId> = names::withs_at(&scopes, None)
+			.into_iter()
+			.map(|scope| (start_of(scope), scope))
+			.collect();
+		let mut chosen: Vec<(usize, scope::ScopeId, names::Rewrite)> = Vec::new();
+		// Outer ones come first, so what is inside a removed set is known.
+		for (index, target) in targets.iter_mut().enumerate() {
+			if target.outcome.is_ok() || rejected.contains(&index) || within(&chosen, target.offset)
+			{
+				continue;
+			}
+			let Some(&with) = at.get(&target.offset) else {
+				target.outcome = Err("the analysis lost track of it".to_owned());
+				continue;
 			};
-			match names::rewrite(&scopes, with, style) {
-				Ok((new, notes)) => {
-					eprintln!(
-						"rewrote `with` at {at}: {}",
-						diag::printable(&notes.join("; "))
-					);
-					edits.extend(new);
+			match names::rewrite(&scopes, &supply, &text, with, style) {
+				Ok(rewrite) if chosen.iter().any(|(_, _, other)| other.overlaps(&rewrite)) => {
+					target.outcome = Err("it overlaps another rewrite".to_owned());
 				}
-				Err(reason) => {
-					refused += 1;
-					eprintln!("kept `with` at {at}: {}", diag::printable(&reason));
-				}
+				Ok(rewrite) => chosen.push((index, with, rewrite)),
+				Err(reason) => target.outcome = Err(reason),
 			}
 		}
-		edits.sort_by_key(|e| e.range.start);
-		if edits.windows(2).any(|w| w[0].range.end > w[1].range.start) {
-			eprintln!(
-				"noxi fix: the rewrites overlap; rewrite one `with` at a time with FILE:LINE:COLUMN"
-			);
-			return ExitCode::FAILURE;
+		if chosen.is_empty() {
+			break;
 		}
-		let rewritten = diag::apply_edits(&original, &edits);
-		if !edits.is_empty() && !db::parses(&rewritten) {
-			eprintln!("noxi fix: the rewrite does not parse; the file was not changed");
-			return ExitCode::FAILURE;
-		}
-		if write {
-			if edits.is_empty() {
-				eprintln!("noxi fix: nothing to write");
-			} else {
-				match std::fs::read_to_string(&path) {
-					Ok(now) if now == original => {
-						if let Err(error) = std::fs::write(&path, &rewritten) {
-							eprintln!("noxi fix: cannot write '{}': {error}", path.display());
-							return ExitCode::FAILURE;
-						}
-						eprintln!("wrote {}", path.display());
+		let apply = |chosen: &[(usize, scope::ScopeId, names::Rewrite)]| {
+			let edits: Vec<diag::Edit> = chosen
+				.iter()
+				.flat_map(|(_, _, rewrite)| rewrite.edits.iter().cloned())
+				.collect();
+			let replaced: Vec<scope::ScopeId> = chosen.iter().map(|(_, with, _)| *with).collect();
+			names::apply_checked(&text, &scopes, &supply, &edits, &replaced)
+				.map(|result| (result, edits))
+		};
+		let mut applied = apply(&chosen);
+		if applied.is_err() {
+			// One of them does not keep the meaning. The others may.
+			for one in std::mem::take(&mut chosen) {
+				let one = [one];
+				match apply(&one) {
+					Ok(result) => {
+						applied = Ok(result);
+						chosen.extend(one);
+						break;
 					}
-					_ => {
-						eprintln!(
-							"noxi fix: '{}' changed since it was read; not written",
-							path.display()
-						);
-						return ExitCode::FAILURE;
+					Err(reason) => {
+						rejected.push(one[0].0);
+						targets[one[0].0].outcome = Err(reason);
 					}
 				}
 			}
-		} else {
-			print!("{rewritten}");
 		}
-		if refused > 0 {
-			ExitCode::FAILURE
-		} else {
-			ExitCode::SUCCESS
+		let Ok((result, edits)) = applied else {
+			// The next pass tries what the rejected ones were in the way of.
+			continue;
+		};
+		rejected.clear();
+		for target in targets.iter_mut() {
+			if target.outcome.is_err() && within(&chosen, target.offset) {
+				target.outcome = Ok("it is removed with the `with` around it".to_owned());
+			}
+			target.offset = names::moved_offset(&edits, target.offset);
 		}
-	})
+		for (index, _, rewrite) in chosen {
+			targets[index].outcome = Ok(rewrite.note);
+		}
+		text = result;
+		if targets.iter().all(|target| target.outcome.is_ok()) {
+			break;
+		}
+	}
+	let mut refused = false;
+	for target in targets.iter().flatten() {
+		match &target.outcome {
+			Ok(note) => eprintln!(
+				"rewrote `with` at {}: {}",
+				target.place,
+				diag::printable(note)
+			),
+			Err(reason) => {
+				refused = true;
+				eprintln!(
+					"kept `with` at {}: {}",
+					target.place,
+					diag::printable(reason)
+				);
+			}
+		}
+	}
+	if !write {
+		print!("{text}");
+	} else if text == original {
+		eprintln!("noxi fix: nothing to write");
+	} else if let Err(error) = write::replace(path, &original, &text) {
+		eprintln!(
+			"noxi fix: '{}' was not written and is unchanged: {error}",
+			shown(path)
+		);
+		return ExitCode::FAILURE;
+	} else {
+		eprintln!("wrote {}", shown(path));
+	}
+	if refused {
+		ExitCode::FAILURE
+	} else {
+		ExitCode::SUCCESS
+	}
 }
 
 /// Run a noxi-native analysis command: `lint`, `names`, `fix` or `lsp`.

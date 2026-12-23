@@ -6,29 +6,33 @@
 //! cannot accept what the shell syntax turns into (a parse error, an
 //! interpolated number, function or Boolean, an undefined name) or turns it
 //! into something no Nix author writes in an interpolation (a URI literal
-//! from `${var:-default}`, a bare relative path from `${var/a/b}`). The
-//! latter still evaluates, so it is a warning. A reverse case is reported only
-//! in code that a shell runs, and only when the name is bound by a `let` that
-//! neither the shell code, the builder nor an enclosing set defines as a
-//! shell variable.
+//! from `${var:-default}`, a bare relative path from `${var/a/b}`), or when
+//! only a `with` could supply a name that the same shell code sets. What
+//! still evaluates is a warning. A reverse case is reported only in code that
+//! a shell runs, where the shell expands it, and only when the name is bound
+//! by a `let` and nothing in the file sets a shell variable of that name.
 
 use noxi_eval::syntax::ast::{self, AstNode, UnaryOpKind};
 use rnix::SyntaxKind;
 
 use crate::diag::{Diagnostic, Edit, Severity};
 use crate::eval::strip_parens;
+use crate::quoting::Script;
 use crate::scope::{DefKind, Resolution, Scopes, call, static_attr};
+use crate::supply::{Supplier, Supply};
+
+/// Whether the shell can have a variable `s`.
+fn is_name(s: &str) -> bool {
+	!s.is_empty()
+		&& s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+		&& !s.starts_with(|c: char| c.is_ascii_digit())
+}
 
 /// Bash parameter expansion syntax that is not Nix: what `text`, the code
 /// right after `${`, means to the shell.
 pub fn shell_expansion(text: &str) -> Option<&'static str> {
 	let line = text.split('\n').next().unwrap_or_default();
 	let body = &line[..line.find('}')?];
-	let is_name = |s: &str| {
-		!s.is_empty()
-			&& s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
-			&& !s.starts_with(|c: char| c.is_ascii_digit())
-	};
 	if matches!(body, "@" | "*" | "#" | "?" | "$" | "!" | "-") {
 		return Some("a special shell parameter");
 	}
@@ -69,6 +73,14 @@ pub fn shell_expansion(text: &str) -> Option<&'static str> {
 	}
 	if op.starts_with(['%', '#', '/', '^', ',', '@']) {
 		return Some("a shell pattern or case expansion");
+	}
+	// `${name-word}` and `${a+b}` are also Nix. Only an upper-case name or a
+	// missing word tells them from it.
+	if op.starts_with('=') && !op.starts_with("==")
+		|| matches!(op, "-" | "+" | "?")
+		|| op.starts_with(['-', '+', '?']) && upper_shell_name(name)
+	{
+		return Some("a shell default-value expansion");
 	}
 	None
 }
@@ -170,7 +182,121 @@ fn escaped(diagnostic: Diagnostic, literal: &str, multiline: bool) -> Diagnostic
 		)
 }
 
-fn forward(scopes: &Scopes<'_>, string: ast::Str<'_>, out: &mut Vec<Diagnostic>) {
+/// An interpolation that reads a Nix variable where the shell reads one of its
+/// own: `${name}`, `${name-word}`, `${name+word}`, `${name?word}` or
+/// `${name//pattern/word}`.
+fn variable(
+	scopes: &Scopes<'_>,
+	supply: &Supply,
+	string: ast::Str<'_>,
+	script: &Script,
+	interpol: ast::Interpol<'_>,
+	expr: ast::Expr<'_>,
+) -> Option<(&'static str, String)> {
+	const DEFAULT: &str = "a shell default-value expansion";
+	let text = &interpol.text()[2..];
+	let ident = match expr {
+		ast::Expr::Ident(ident) => ident,
+		ast::Expr::BinOp(op)
+			if matches!(
+				op.operator(),
+				Some(ast::BinOpKind::Update | ast::BinOpKind::Add)
+			) =>
+		{
+			match op.lhs()? {
+				ast::Expr::Ident(ident) => ident,
+				_ => return None,
+			}
+		}
+		ast::Expr::HasAttr(has) => match has.expr()? {
+			ast::Expr::Ident(ident) => ident,
+			_ => return None,
+		},
+		_ => return None,
+	};
+	// Whether the operator needs no other evidence, because the shell form
+	// is not one a Nix author writes.
+	let end = text
+		.find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+		.unwrap_or(text.len());
+	let (name, rest) = text.split_at(end);
+	let (meaning, plain) = match rest.as_bytes() {
+		[b'}', ..] => ("a shell variable", true),
+		[b'-', b'}', ..] => (DEFAULT, false),
+		[b'-' | b'+' | b'?', ..] => (DEFAULT, true),
+		[b'/', b'/', ..] => (
+			"a shell substitution expansion",
+			!matches!(expr, ast::Expr::BinOp(op) if matches!(
+				op.rhs(),
+				Some(ast::Expr::PathRel(_) | ast::Expr::PathAbs(_))
+			)),
+		),
+		_ => return None,
+	};
+	if !is_name(name) {
+		return None;
+	}
+	let reference = scopes
+		.refs
+		.iter()
+		.find(|r| r.ident.text_range() == ident.text_range())?;
+	let possible = match &reference.resolution {
+		Resolution::Unbound => false,
+		resolution => match supply.of_resolution(ident.text(), resolution)? {
+			Supplier::Decided(_) => return None,
+			Supplier::Missing => false,
+			Supplier::OneOf(_) => true,
+		},
+	};
+	let meant = !plain
+		|| upper_shell_name(name) && (!possible || context(string.any()) != Context::Other)
+		|| if possible {
+			let start = usize::from(interpol.text_range().start());
+			shell_sets(script.before(start), name) && !passes_on(string, script, name)
+		} else {
+			shell_sets(&script.text, name)
+		};
+	meant.then(|| {
+		let ident = ident.text();
+		(
+			meaning,
+			if possible {
+				format!(
+					"Nix reads the Nix variable `{ident}`, which only a `with` set could supply"
+				)
+			} else {
+				format!("Nix reads the Nix variable `{ident}`, which is undefined")
+			},
+		)
+	})
+}
+
+/// Whether the shell variable `name` gets the Nix value of the same name, as
+/// in `name=${name}`.
+fn passes_on(string: ast::Str<'_>, script: &Script, name: &str) -> bool {
+	string
+		.child_nodes()
+		.filter_map(|child| child.cast::<ast::Interpol>())
+		.filter(
+			|interpol| matches!(interpol.expr(), Some(ast::Expr::Ident(ident)) if ident.text() == name),
+		)
+		.any(|interpol| {
+			let before = script.before(usize::from(interpol.text_range().start()));
+			before
+				.rsplit([' ', '\t', '\n', ';', '&', '|', '('])
+				.next()
+				.and_then(|word| word.strip_prefix(name))
+				.is_some_and(|rest| rest.starts_with('=') || rest.starts_with("+="))
+		})
+}
+
+fn forward(
+	scopes: &Scopes<'_>,
+	supply: &Supply,
+	string: ast::Str<'_>,
+	script: &Script,
+	out: &mut Vec<Diagnostic>,
+) {
 	let multiline = string.is_multiline();
 	for child in string.child_nodes() {
 		let Some(interpol) = child.cast::<ast::Interpol>() else {
@@ -180,7 +306,7 @@ fn forward(scopes: &Scopes<'_>, string: ast::Str<'_>, out: &mut Vec<Diagnostic>)
 			continue;
 		};
 		let text = interpol.text();
-		// Each is a warning here: the static checks know whether what Nix reads
+		// Each is a warning: the static checks know whether what Nix reads
 		// fails and whether it is evaluated, and `diagnostics` takes the
 		// severity from them.
 		let meaning = match expr {
@@ -188,7 +314,6 @@ fn forward(scopes: &Scopes<'_>, string: ast::Str<'_>, out: &mut Vec<Diagnostic>)
 				ast::LiteralKind::Integer(_) => Some((
 					"a positional shell parameter",
 					"Nix reads it as an interpolated integer, which fails".to_owned(),
-					Severity::Warning,
 				)),
 				ast::LiteralKind::Uri(_) => shell_expansion(&text[2..]).map(|meaning| {
 					(
@@ -197,7 +322,6 @@ fn forward(scopes: &Scopes<'_>, string: ast::Str<'_>, out: &mut Vec<Diagnostic>)
 							"Nix reads it as a URI literal, so the string contains the plain text `{}`",
 							literal.text()
 						),
-						Severity::Warning,
 					)
 				}),
 				ast::LiteralKind::Float(_) => None,
@@ -205,7 +329,6 @@ fn forward(scopes: &Scopes<'_>, string: ast::Str<'_>, out: &mut Vec<Diagnostic>)
 			ast::Expr::UnaryOp(op) if op.operator() == Some(UnaryOpKind::Invert) => Some((
 				"an indirect shell expansion",
 				"Nix reads it as a negated Boolean, which cannot be interpolated".to_owned(),
-				Severity::Warning,
 			)),
 			// `_` is not allowed in a URI scheme, so `NAME_X:-word` is a function.
 			ast::Expr::Lambda(lambda)
@@ -217,13 +340,11 @@ fn forward(scopes: &Scopes<'_>, string: ast::Str<'_>, out: &mut Vec<Diagnostic>)
 				Some((
 					"a shell default-value expansion",
 					"Nix reads it as a function, which cannot be interpolated".to_owned(),
-					Severity::Warning,
 				))
 			}
 			ast::Expr::PathRel(path) if !path.text().starts_with('.') => Some((
 				"a shell substitution expansion",
 				"Nix reads it as a relative path and copies that file to the store".to_owned(),
-				Severity::Warning,
 			)),
 			ast::Expr::Apply(apply)
 				if matches!(apply.lambda(), Some(ast::Expr::Ident(_)))
@@ -234,37 +355,11 @@ fn forward(scopes: &Scopes<'_>, string: ast::Str<'_>, out: &mut Vec<Diagnostic>)
 				Some((
 					"a shell array element",
 					"Nix reads it as a function call with a list".to_owned(),
-					Severity::Warning,
 				))
 			}
-			ast::Expr::Ident(ident) if upper_shell_name(ident.text()) => {
-				let reference = scopes
-					.refs
-					.iter()
-					.find(|r| r.ident.text_range() == ident.text_range());
-				match reference.map(|r| &r.resolution) {
-					Some(Resolution::Unbound) => Some((
-						"a shell variable",
-						format!(
-							"Nix reads it as the Nix variable `{}`, which is undefined",
-							ident.text()
-						),
-						Severity::Warning,
-					)),
-					Some(Resolution::With(_)) if context(string.any()) != Context::Other => Some((
-						"a shell variable",
-						format!(
-							"Nix reads it as the Nix variable `{}`, which only a `with` set could supply",
-							ident.text()
-						),
-						Severity::Warning,
-					)),
-					_ => None,
-				}
-			}
-			_ => None,
+			_ => variable(scopes, supply, string, script, interpol, expr),
 		};
-		let Some((meaning, consequence, severity)) = meaning else {
+		let Some((meaning, consequence)) = meaning else {
 			continue;
 		};
 		let start = usize::from(interpol.text_range().start());
@@ -272,7 +367,7 @@ fn forward(scopes: &Scopes<'_>, string: ast::Str<'_>, out: &mut Vec<Diagnostic>)
 		out.push(escaped(
 			Diagnostic::new(
 				start..end,
-				severity,
+				Severity::Warning,
 				"shell-expansion",
 				format!("`{text}` looks like {meaning}, but {consequence}"),
 			),
@@ -285,29 +380,49 @@ fn forward(scopes: &Scopes<'_>, string: ast::Str<'_>, out: &mut Vec<Diagnostic>)
 /// Whether the shell code in `text` sets `name` itself.
 fn shell_sets(text: &str, name: &str) -> bool {
 	let is_name = |word: &str| word.split('=').next() == Some(name);
-	text.replace("\\\n", " ")
-		.split(['\n', ';', '(', ')', '|', '&', '{', '}', '`'])
-		.any(|command| {
-			let words: Vec<&str> = command.split_whitespace().collect();
-			words.iter().enumerate().any(|(i, word)| {
-				if word
-					.strip_prefix(name)
-					.is_some_and(|rest| ["=", "+=", "["].iter().any(|op| rest.starts_with(op)))
-				{
-					return true;
-				}
-				let rest = &words[i + 1..];
-				match *word {
-					"for" | "read" | "local" | "export" | "declare" | "typeset" | "readonly"
-					| "select" | "mapfile" | "readarray" | "getopts" => rest.iter().any(|w| is_name(w)),
-					"printf" => rest
-						.iter()
-						.zip(rest.iter().skip(1))
-						.any(|(option, variable)| *option == "-v" && *variable == name),
-					_ => false,
-				}
+	// `${name:=word}` and `${name=word}`
+	let assigned = text.split("${").skip(1).any(|expansion| {
+		expansion
+			.strip_prefix(name)
+			.is_some_and(|rest| rest.starts_with(":=") || rest.starts_with('='))
+	});
+	assigned
+		|| text
+			.replace("\\\n", " ")
+			.split(['\n', ';', '(', ')', '|', '&', '{', '}', '`'])
+			.any(|command| {
+				let words: Vec<&str> = command.split_whitespace().collect();
+				words.iter().enumerate().any(|(i, word)| {
+					if word
+						.strip_prefix(name)
+						.is_some_and(|rest| ["=", "+=", "["].iter().any(|op| rest.starts_with(op)))
+					{
+						return true;
+					}
+					let rest = &words[i + 1..];
+					match *word {
+						"for" | "read" | "let" | "local" | "export" | "declare" | "typeset"
+						| "readonly" | "select" | "mapfile" | "readarray" | "getopts" => {
+							rest.iter().any(|w| is_name(w))
+						}
+						"printf" => rest
+							.iter()
+							.zip(rest.iter().skip(1))
+							.any(|(option, variable)| *option == "-v" && *variable == name),
+						_ => false,
+					}
+				})
 			})
-		})
+}
+
+/// Whether the shell code in a string or in the text interpolated into it sets
+/// `name`.
+fn string_sets(string: ast::Str<'_>, name: &str) -> bool {
+	string
+		.any()
+		.descendants()
+		.filter_map(|node| node.cast::<ast::Str>())
+		.any(|string| shell_sets(&Script::new(string).text, name))
 }
 
 /// The variables every builder of `mkDerivation` and `runCommand` has.
@@ -324,6 +439,9 @@ const BUILDER_VARIABLES: &[&str] = &[
 	"output",
 ];
 
+/// Attributes whose own attributes are variables of the shell code beside them.
+const ENVIRONMENTS: &[&str] = &["env", "environment", "runtimeEnv", "derivationArgs"];
+
 /// Whether the set `expr` defines an attribute `name`; `None` if it is not
 /// written out, so its attributes are not known here.
 fn defines(expr: ast::Expr<'_>, name: &str) -> Option<bool> {
@@ -334,9 +452,20 @@ fn defines(expr: ast::Expr<'_>, name: &str) -> Option<bool> {
 			for entry in set.entries() {
 				match entry {
 					ast::Entry::AttrpathValue(binding) => {
-						let first = binding.attrpath().and_then(|p| p.attrs().next());
-						match first.and_then(|a| static_attr(&a)) {
+						let mut path = binding.attrpath().into_iter().flat_map(|p| p.attrs());
+						match path.next().and_then(|a| static_attr(&a)) {
 							Some(found) if found == name => return Some(true),
+							Some(found) if ENVIRONMENTS.contains(&found.as_ref()) => {
+								let inner = match path.next() {
+									Some(attr) => static_attr(&attr).map(|a| a == name),
+									None => binding.value().and_then(|value| defines(value, name)),
+								};
+								match inner {
+									Some(true) => return Some(true),
+									Some(false) => {}
+									None => unknown = true,
+								}
+							}
 							// Each output is a variable with its path.
 							Some(found) if found == "outputs" => {
 								match binding.value().map(strip_parens) {
@@ -384,9 +513,61 @@ fn defines(expr: ast::Expr<'_>, name: &str) -> Option<bool> {
 	}
 }
 
+/// The phases of a build, which run in one shell in this order.
+const PHASES: &[&str] = &[
+	"unpackPhase",
+	"patchPhase",
+	"configurePhase",
+	"buildPhase",
+	"checkPhase",
+	"installPhase",
+	"fixupPhase",
+	"installCheckPhase",
+	"distPhase",
+];
+
+/// When a phase or a hook around it, such as `preBuild`, runs.
+fn phase_order(name: &str) -> Option<usize> {
+	let (stem, part) = match (name.strip_prefix("pre"), name.strip_prefix("post")) {
+		(Some(stem), _) => (stem, 0),
+		(_, Some(stem)) => (stem, 2),
+		_ => (name.strip_suffix("Phase")?, 1),
+	};
+	let phase = PHASES.iter().position(|phase| {
+		phase
+			.strip_suffix("Phase")
+			.is_some_and(|phase| phase.eq_ignore_ascii_case(stem))
+	})?;
+	Some(3 * phase + part)
+}
+
+/// Whether a string in `set` sets the shell variable `name`, or runs code
+/// that may, before the attribute `own` of the set runs.
+fn phases_set(set: ast::AttrSet<'_>, own: ast::AnyNode<'_>, name: &str) -> bool {
+	use noxi_eval::syntax::ast::HasEntry;
+	let order = |binding: ast::AttrpathValue<'_>| phase_order(binding.attrpath()?.text());
+	let now = own.cast::<ast::AttrpathValue>().and_then(order);
+	set.entries()
+		.filter(|entry| match entry {
+			ast::Entry::AttrpathValue(binding) => match (order(*binding), now) {
+				(Some(other), Some(now)) => other < now,
+				_ => true,
+			},
+			ast::Entry::Inherit(_) => true,
+		})
+		.flat_map(|entry| match entry {
+			ast::Entry::AttrpathValue(binding) => binding.any().descendants(),
+			ast::Entry::Inherit(inherit) => inherit.any().descendants(),
+		})
+		.filter_map(|node| node.cast::<ast::Str>())
+		.map(Script::new)
+		.any(|script| script.runs_other_code() || shell_sets(&script.text, name))
+}
+
 /// Whether the environment of the code in `node` may have `name`: an
 /// enclosing set has the attribute, which `mkDerivation` and similar
-/// functions export to the builder, or the builder sets it.
+/// functions export to the builder, the builder sets it, or another phase
+/// does, which runs in the same shell.
 fn exported(node: ast::AnyNode<'_>, name: &str, context: Context) -> bool {
 	if context == Context::Builder && BUILDER_VARIABLES.contains(&name) {
 		return true;
@@ -394,7 +575,8 @@ fn exported(node: ast::AnyNode<'_>, name: &str, context: Context) -> bool {
 	let mut child = node;
 	while let Some(parent) = child.parent() {
 		if let Some(set) = parent.cast::<ast::AttrSet>()
-			&& defines(ast::Expr::AttrSet(set), name) != Some(false)
+			&& (defines(ast::Expr::AttrSet(set), name) != Some(false)
+				|| context == Context::Builder && phases_set(set, child, name))
 		{
 			return true;
 		}
@@ -464,83 +646,66 @@ fn literal_context(node: ast::AnyNode<'_>) -> bool {
 	false
 }
 
-fn reverse(scopes: &Scopes<'_>, string: ast::Str<'_>, out: &mut Vec<Diagnostic>) {
-	let context = context(string.any());
-	if context == Context::Other || literal_context(string.any()) {
+fn reverse(scopes: &Scopes<'_>, string: ast::Str<'_>, script: &Script, out: &mut Vec<Diagnostic>) {
+	if script.escaped.is_empty() {
 		return;
 	}
-	let multiline = string.is_multiline();
-	let escape = escape(multiline);
+	let context = context(string.any());
+	if context == Context::Other || literal_context(string.any()) || script.runs_other_code() {
+		return;
+	}
+	let Some(literal_parts) = script.literal_parts() else {
+		return;
+	};
+	let escape = escape(string.is_multiline());
 	let whole = string.text();
-	for part in string.parts() {
-		let ast::InterpolPart::Literal(token) = part else {
+	let base = usize::from(string.text_range().start());
+	for escaped in &script.escaped {
+		let name = escaped.body.as_str();
+		let literal = format!("{escape}${{{name}}}");
+		if !is_name(name)
+			|| upper_shell_name(name)
+			|| !whole[escaped.start - base..].starts_with(&literal)
+			|| literal_parts.iter().any(|part| part.contains(&escaped.at))
+		{
+			continue;
+		}
+		let scope = scopes.scope_at(escaped.start as u32);
+		let Resolution::Lexical(def) = scopes.resolve(name, scope) else {
 			continue;
 		};
-		let text = token.text();
-		let base = usize::from(token.text_range().start());
-		let pattern = format!("{escape}${{");
-		let mut from = 0;
-		while let Some(found) = text[from..].find(&pattern) {
-			let at = from + found;
-			from = at + pattern.len();
-			// `'''${` is an escaped `''` followed by an interpolation.
-			if multiline && text[..at].ends_with('\'') {
-				continue;
-			}
-			let rest = &text[from..];
-			let Some(close) = rest.find('}') else {
-				continue;
-			};
-			let name = &rest[..close];
-			if name.is_empty()
-				|| !name
-					.chars()
-					.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == '\'')
-				|| upper_shell_name(name)
-			{
-				continue;
-			}
-			let offset = (base + at) as u32;
-			let scope = scopes.scope_at(offset);
-			let Resolution::Lexical(def) = scopes.resolve(name, scope) else {
-				continue;
-			};
-			let def = &scopes.defs[def];
-			if def.kind != DefKind::Let
-				|| shell_sets(whole, name)
-				|| exported(string.any(), name, context)
-			{
-				continue;
-			}
-			let start = base + at;
-			let end = base + from + close + 1;
-			let literal = &text[at..from + close + 1];
-			out.push(
-				Diagnostic::new(
-					start..end,
-					Severity::Warning,
-					"escaped-interpolation",
-					format!(
-						"`{literal}` passes `${{{name}}}` to the shell, but `{name}` is a Nix `let` binding here that the shell code does not set"
-					),
-				)
-				.note(format!(
-					"the shell will expand an unset variable to nothing; to insert the Nix value write `${{{name}}}`"
-				))
-				.fix(
-					format!("interpolate the Nix binding: `${{{name}}}`"),
-					vec![Edit {
-						range: start..start + escape.len(),
-						text: String::new(),
-					}],
-				),
-			);
+		if scopes.defs[def].kind != DefKind::Let
+			|| string_sets(string, name)
+			|| exported(string.any(), name, context)
+		{
+			continue;
 		}
+		let start = escaped.start;
+		out.push(
+			Diagnostic::new(
+				start..start + literal.len(),
+				Severity::Warning,
+				"escaped-interpolation",
+				format!(
+					"`{literal}` passes `${{{name}}}` to the shell, but `{name}` is a Nix `let` binding here, and nothing here sets a shell variable `{name}`"
+				),
+			)
+			.note(format!(
+				"the shell expands a variable that is not set to nothing; to insert the Nix value write `${{{name}}}`"
+			))
+			.fix(
+				format!("interpolate the Nix binding: `${{{name}}}`"),
+				vec![Edit {
+					range: start..start + escape.len(),
+					text: String::new(),
+				}],
+			),
+		);
 	}
 }
 
 /// The diagnostics of a parsed file.
-pub fn check(scopes: &Scopes<'_>) -> Vec<Diagnostic> {
+pub fn check(scopes: &Scopes<'_>, supply: &Supply) -> Vec<Diagnostic> {
 	let mut out = Vec::new();
 	for node in scopes.tree.expr().descendants() {
 		let Some(string) = node.cast::<ast::Str>() else {
@@ -553,8 +718,9 @@ pub fn check(scopes: &Scopes<'_>) -> Vec<Diagnostic> {
 		{
 			continue;
 		}
-		forward(scopes, string, &mut out);
-		reverse(scopes, string, &mut out);
+		let script = Script::new(string);
+		forward(scopes, supply, string, &script, &mut out);
+		reverse(scopes, string, &script, &mut out);
 	}
 	out
 }

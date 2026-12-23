@@ -3,14 +3,15 @@
 //!
 //! Imported files are parsed once and shared by every request of a language
 //! server until they change on disk; the old version is freed when the last
-//! analysis that uses it ends. The file asked about may be an unsaved editor
-//! buffer, which lives only as long as the request.
+//! analysis that uses it ends. A file open in the editor is read from its
+//! buffer instead, by every document that imports it.
 
-use std::cell::RefCell;
-use std::collections::HashMap;
+use std::cell::{OnceCell, RefCell};
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::ptr::NonNull;
 use std::rc::Rc;
+use std::time::{Duration, SystemTime};
 
 use noxi_eval::syntax::{self, Tree};
 
@@ -104,7 +105,11 @@ impl LineIndex {
 /// One file of an analysis.
 #[derive(Clone)]
 pub struct File<'a> {
+	/// The path to show, as it was given or found.
 	pub path: Option<PathBuf>,
+	/// The directory relative paths in the file are resolved against: the one
+	/// of the file a symbolic link leads to.
+	pub base: Option<PathBuf>,
 	pub src: &'a str,
 	/// `None` when the file has syntax errors.
 	pub tree: Option<&'a Tree<'a>>,
@@ -121,15 +126,10 @@ impl File<'_> {
 			.as_ref()
 			.map_or_else(|| "«string»".to_owned(), |p| p.display().to_string())
 	}
-
-	/// The directory relative paths in the file are resolved against.
-	pub fn dir(&self) -> Option<&Path> {
-		self.path.as_deref().and_then(Path::parent)
-	}
 }
 
-/// A file read from disk: its text and the tree that borrows it.
-struct Source {
+/// A file's text and the tree that borrows it.
+pub struct Source {
 	/// Borrows `text`, so it is dropped before the text is freed.
 	tree: Option<Tree<'static>>,
 	/// Allocated by `Box::into_raw`, freed when the source is dropped.
@@ -171,23 +171,119 @@ impl Drop for Source {
 	}
 }
 
-/// What tells a changed file from the one that was read.
-type Stamp = (Option<std::time::SystemTime>, u64);
+/// What tells a changed file from the one that was read: its size, its time
+/// of modification and, where the system has them, its device, inode and time
+/// of change.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Stamp {
+	size: u64,
+	modified: Option<SystemTime>,
+	#[cfg(unix)]
+	identity: (u64, u64, i64, i64),
+}
+
+impl Stamp {
+	fn of(metadata: &std::fs::Metadata) -> Self {
+		#[cfg(unix)]
+		use std::os::unix::fs::MetadataExt as _;
+		Self {
+			size: metadata.len(),
+			modified: metadata.modified().ok(),
+			#[cfg(unix)]
+			identity: (
+				metadata.dev(),
+				metadata.ino(),
+				metadata.ctime(),
+				metadata.ctime_nsec(),
+			),
+		}
+	}
+
+	/// Whether a file with this stamp read at `now` could change again
+	/// without getting another stamp, because its times are too recent for
+	/// the resolution of the file system's clock.
+	fn is_racy(&self, now: SystemTime) -> bool {
+		let settled = now - Duration::from_millis(100);
+		#[cfg(unix)]
+		let changed = SystemTime::UNIX_EPOCH
+			+ Duration::new(self.identity.2.max(0) as u64, self.identity.3 as u32);
+		#[cfg(not(unix))]
+		let changed = self.modified.unwrap_or(now);
+		changed > settled
+	}
+}
+
+/// A file read from disk by an earlier analysis.
+struct Cached {
+	stamp: Stamp,
+	racy: bool,
+	source: Rc<Source>,
+}
 
 thread_local! {
 	/// Files read from disk by earlier analyses. An entry is replaced when
 	/// its file changed and dropped when the file is gone; an analysis that
 	/// still uses the old text keeps it alive through its [`Store`].
-	static DISK: RefCell<HashMap<PathBuf, (Stamp, Rc<Source>)>> = RefCell::default();
+	static DISK: RefCell<HashMap<PathBuf, Cached>> = RefCell::default();
+}
+
+/// A document open in the editor, parsed when first needed.
+pub struct OpenFile {
+	pub text: String,
+	source: OnceCell<Rc<Source>>,
+}
+
+impl OpenFile {
+	pub fn new(text: String) -> Self {
+		Self {
+			text,
+			source: OnceCell::new(),
+		}
+	}
+
+	/// Whether the text has no syntax errors.
+	pub fn parses(&self) -> bool {
+		self.source().tree().is_some()
+	}
+
+	fn source(&self) -> Rc<Source> {
+		self.source
+			.get_or_init(|| Rc::new(Source::new(self.text.clone())))
+			.clone()
+	}
+}
+
+/// Documents open in the editor, by [`identity`].
+pub type OpenFiles = HashMap<PathBuf, Rc<OpenFile>>;
+
+/// The one path of a file, whatever links lead to it.
+pub fn identity(path: &Path) -> PathBuf {
+	path.canonicalize().unwrap_or_else(|_| {
+		// A file that is not there yet, or not any more.
+		let path = normalize(&absolute(path));
+		match (path.parent().map(Path::canonicalize), path.file_name()) {
+			(Some(Ok(parent)), Some(name)) => parent.join(name),
+			_ => path,
+		}
+	})
 }
 
 /// The files read from disk that one analysis refers to, kept until it ends.
 #[derive(Default)]
 pub struct Store {
 	sources: RefCell<Vec<Rc<Source>>>,
+	open: Rc<OpenFiles>,
 }
 
 impl Store {
+	/// A store that reads the `open` documents instead of their files.
+	pub fn with_open(open: Rc<OpenFiles>) -> Self {
+		Self {
+			sources: RefCell::default(),
+			open,
+		}
+	}
+
 	/// Keep `source` as long as the store.
 	fn keep(&self, source: Rc<Source>) -> &Source {
 		let pointer = Rc::as_ptr(&source);
@@ -222,41 +318,69 @@ pub fn parse(src: &str) -> Option<Tree<'_>> {
 /// The current text of a file and its tree, parsed again only when the file
 /// changed.
 fn read_cached(path: &Path) -> Option<Rc<Source>> {
-	let stamp = std::fs::metadata(path)
-		.ok()
-		.map(|m| (m.modified().ok(), m.len()));
-	let Some(stamp) = stamp else {
-		DISK.with(|disk| disk.borrow_mut().remove(path));
-		return None;
-	};
-	let found = DISK.with(|disk| {
-		let mut disk = disk.borrow_mut();
-		match disk.get(path) {
-			Some((read, source)) if *read == stamp => Some(source.clone()),
-			Some(_) => {
-				disk.remove(path);
-				None
+	let now = SystemTime::now();
+	let cached = DISK.with(|disk| disk.borrow_mut().remove(path));
+	let stamp = Stamp::of(&std::fs::metadata(path).ok()?);
+	let source = match cached {
+		Some(cached) if cached.stamp == stamp && !cached.racy => cached.source,
+		cached => {
+			let text = std::fs::read_to_string(path).ok()?;
+			match cached {
+				Some(cached) if cached.source.text() == text => cached.source,
+				_ => Rc::new(Source::new(text)),
 			}
-			None => None,
 		}
-	});
-	if found.is_some() {
-		return found;
-	}
-	let source = Rc::new(Source::new(std::fs::read_to_string(path).ok()?));
-	DISK.with(|disk| {
-		disk.borrow_mut()
-			.insert(path.to_owned(), (stamp, source.clone()));
-	});
+	};
+	let entry = Cached {
+		stamp,
+		racy: stamp.is_racy(now),
+		source: source.clone(),
+	};
+	DISK.with(|disk| disk.borrow_mut().insert(path.to_owned(), entry));
 	Some(source)
 }
 
-/// The file `import` reads for `path`: `default.nix` of a directory.
+/// `path` from the root, with its `..` components.
+fn absolute(path: &Path) -> PathBuf {
+	std::path::absolute(path).unwrap_or_else(|_| path.to_owned())
+}
+
+/// Remove `.` and `..` components without touching the file system, as
+/// Nix does for path literals.
+pub fn normalize(path: &Path) -> PathBuf {
+	let mut out = PathBuf::new();
+	for component in path.components() {
+		match component {
+			std::path::Component::CurDir => {}
+			std::path::Component::ParentDir => {
+				out.pop();
+			}
+			other => out.push(other),
+		}
+	}
+	out
+}
+
+/// How many symbolic links Nix follows from one path.
+const MAX_LINKS: usize = 1024;
+
+/// The file `import` reads for `path`. As the evaluator does, this follows
+/// the links of the path itself, but not links in the directories above it or
+/// a `default.nix` that is a link, so relative paths in the file start where
+/// they do in an evaluation.
 pub fn import_target(path: &Path) -> PathBuf {
+	let mut path = normalize(&absolute(path));
+	for _ in 0..MAX_LINKS {
+		let Ok(link) = std::fs::read_link(&path) else {
+			break;
+		};
+		let directory = path.parent().unwrap_or(Path::new("/"));
+		path = normalize(&directory.join(link));
+	}
 	if path.is_dir() {
 		path.join("default.nix")
 	} else {
-		path.to_owned()
+		path
 	}
 }
 
@@ -264,8 +388,12 @@ pub fn import_target(path: &Path) -> PathBuf {
 pub struct Db<'a> {
 	store: &'a Store,
 	files: RefCell<Vec<File<'a>>>,
+	/// The files by the path [`import_target`] gives.
 	by_path: RefCell<HashMap<PathBuf, FileId>>,
 	by_tree: RefCell<HashMap<usize, FileId>>,
+	/// The files imports asked for, found or not, by [`identity`]. Kept only
+	/// for the language server.
+	asked: RefCell<HashSet<PathBuf>>,
 }
 
 impl<'a> Db<'a> {
@@ -275,14 +403,15 @@ impl<'a> Db<'a> {
 			files: RefCell::default(),
 			by_path: RefCell::default(),
 			by_tree: RefCell::default(),
+			asked: RefCell::default(),
 		}
 	}
 
-	fn push(&self, file: File<'a>) -> FileId {
+	fn push(&self, file: File<'a>, target: Option<PathBuf>) -> FileId {
 		let mut files = self.files.borrow_mut();
 		let id = files.len() as FileId;
-		if let Some(path) = &file.path {
-			self.by_path.borrow_mut().insert(path.clone(), id);
+		if let Some(target) = target {
+			self.by_path.borrow_mut().insert(target, id);
 		}
 		if let Some(tree) = file.tree {
 			self.by_tree
@@ -295,27 +424,74 @@ impl<'a> Db<'a> {
 
 	/// Add the file asked about, which may differ from the file on disk.
 	pub fn add(&self, path: Option<PathBuf>, src: &'a str, tree: Option<&'a Tree<'a>>) -> FileId {
-		self.push(File {
-			path,
-			src,
-			tree,
-			lines: Rc::new(LineIndex::new(src)),
-		})
+		let target = path.as_deref().map(import_target);
+		self.push(
+			File {
+				path,
+				base: target.as_deref().and_then(Path::parent).map(Path::to_owned),
+				src,
+				tree,
+				lines: Rc::new(LineIndex::new(src)),
+			},
+			target,
+		)
 	}
 
-	/// Read and parse a file from disk, once per analysis.
+	fn add_source(
+		&self,
+		path: Option<PathBuf>,
+		target: Option<PathBuf>,
+		source: Rc<Source>,
+	) -> FileId {
+		let source = self.store.keep(source);
+		self.push(
+			File {
+				path,
+				base: target.as_deref().and_then(Path::parent).map(Path::to_owned),
+				src: source.text(),
+				tree: source.tree(),
+				lines: source.lines.clone(),
+			},
+			target,
+		)
+	}
+
+	/// Add an open document as the file asked about.
+	pub fn add_open(&self, path: Option<PathBuf>, open: &OpenFile) -> FileId {
+		let target = path.as_deref().map(import_target);
+		self.add_source(path, target, open.source())
+	}
+
+	/// Read and parse the file asked about, shown with the path it was given.
+	pub fn load_root(&self, path: &Path) -> Option<FileId> {
+		let target = import_target(path);
+		let source = read_cached(&target)?;
+		Some(self.add_source(Some(path.to_owned()), Some(target), source))
+	}
+
+	/// Read and parse the file an `import` of `path` reads, once per
+	/// analysis: from its open document if it has one, else from disk.
 	pub fn load(&self, path: &Path) -> Option<FileId> {
-		let path = import_target(path);
-		if let Some(&id) = self.by_path.borrow().get(&path) {
+		let target = import_target(path);
+		if let Some(&id) = self.by_path.borrow().get(&target) {
 			return Some(id);
 		}
-		let source = self.store.keep(read_cached(&path)?);
-		Some(self.push(File {
-			path: Some(path),
-			src: source.text(),
-			tree: source.tree(),
-			lines: source.lines.clone(),
-		}))
+		let mut open = None;
+		if !self.store.open.is_empty() {
+			let identity = identity(&target);
+			open = self.store.open.get(&identity).map(|open| open.source());
+			self.asked.borrow_mut().insert(identity);
+		}
+		let source = match open {
+			Some(source) => source,
+			None => read_cached(&target)?,
+		};
+		Some(self.add_source(Some(target.clone()), Some(target), source))
+	}
+
+	/// The files imports asked for, if the store has open documents.
+	pub fn asked(&self) -> HashSet<PathBuf> {
+		self.asked.borrow().clone()
 	}
 
 	pub fn file(&self, id: FileId) -> File<'a> {

@@ -138,6 +138,17 @@ const STORE_BUILTINS: &[&str] = &[
 	"toFile",
 ];
 
+/// The names of the attributes of `builtins`, those that need a feature or a
+/// setting included.
+pub fn builtin_names() -> impl Iterator<Item = &'static str> {
+	noxi_eval::builtins::pure_builtins()
+		.into_iter()
+		.chain(noxi_eval::builtins::impure_builtins())
+		.chain(noxi_eval::builtins::placeholders())
+		.map(|(name, _)| name)
+		.chain(STORE_BUILTINS.iter().copied())
+}
+
 /// Every name the evaluator binds in the outermost scope: `true`, `false`,
 /// `null`, `builtins`, the builtins CppNix exposes unprefixed, and `__name`
 /// for every other builtin. The ones of
@@ -147,12 +158,7 @@ fn globals() -> &'static std::collections::HashSet<String> {
 		std::sync::OnceLock::new();
 	GLOBALS.get_or_init(|| {
 		let unprefixed = noxi_eval::global_builtin_names();
-		let mut names: Vec<String> = noxi_eval::builtins::pure_builtins()
-			.into_iter()
-			.chain(noxi_eval::builtins::impure_builtins())
-			.chain(noxi_eval::builtins::placeholders())
-			.map(|(name, _)| name)
-			.chain(STORE_BUILTINS.iter().copied())
+		let mut names: Vec<String> = builtin_names()
 			.filter(|name| !matches!(*name, "builtins" | "true" | "false" | "null"))
 			.map(|name| {
 				if unprefixed.contains(&name) {
@@ -619,20 +625,7 @@ impl<'a> Scopes<'a> {
 /// The arguments of the whole call `f a b c` that `apply` is part of, in
 /// order, and the name of the function: `c` in `a.b.c x`.
 pub fn call<'a>(apply: ast::Apply<'a>) -> (Option<&'a str>, Vec<ast::Expr<'a>>) {
-	let mut top = apply;
-	while let Some(parent) = top.parent().and_then(|p| p.cast::<ast::Apply>()) {
-		if parent.lambda().map(|l| l.id()) != Some(top.id()) {
-			break;
-		}
-		top = parent;
-	}
-	let mut arguments = Vec::new();
-	let mut function = Some(ast::Expr::Apply(top));
-	while let Some(ast::Expr::Apply(inner)) = function {
-		arguments.extend(inner.argument());
-		function = inner.lambda();
-	}
-	arguments.reverse();
+	let (function, arguments) = whole_call(apply);
 	let name = match function.map(crate::eval::strip_parens) {
 		Some(ast::Expr::Ident(ident)) => Some(ident.text()),
 		Some(ast::Expr::Select(select)) => select
@@ -642,4 +635,29 @@ pub fn call<'a>(apply: ast::Apply<'a>) -> (Option<&'a str>, Vec<ast::Expr<'a>>) 
 		_ => None,
 	};
 	(name, arguments)
+}
+
+/// The outermost application of the whole call that `apply` is part of.
+pub fn top_of_call(apply: ast::Apply<'_>) -> ast::Apply<'_> {
+	let mut top = apply;
+	while let Some(parent) = top.parent().and_then(|p| p.cast::<ast::Apply>()) {
+		if parent.lambda().map(|l| l.id()) != Some(top.id()) {
+			break;
+		}
+		top = parent;
+	}
+	top
+}
+
+/// The function and the arguments of the whole call that `apply` is part of.
+pub fn whole_call<'a>(apply: ast::Apply<'a>) -> (Option<ast::Expr<'a>>, Vec<ast::Expr<'a>>) {
+	let top = top_of_call(apply);
+	let mut arguments = Vec::new();
+	let mut function = Some(ast::Expr::Apply(top));
+	while let Some(ast::Expr::Apply(inner)) = function {
+		arguments.extend(inner.argument());
+		function = inner.lambda();
+	}
+	arguments.reverse();
+	(function, arguments)
 }

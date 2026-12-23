@@ -3,18 +3,21 @@
 //! Values are shapes: the kind of a value (integer, string, set, function,
 //! ...) and, for attribute sets, which attributes they have. Anything the
 //! evaluator cannot know without running the program is `Unknown`: the
-//! arguments of a function being checked, the result of most builtins,
-//! the attributes a `with` set supplies, dynamic attribute names.
+//! arguments of a function being checked, the attributes a `with` set
+//! supplies, most dynamic attribute names. Of a builtin's result it knows the
+//! kind, and the value where that takes no more than the shapes it has.
 //!
 //! In strict mode every answer is sound: a value is a known kind only if it
 //! has that kind in every evaluation, and a set is complete only if it has
 //! no other attributes. The static checks report errors from strict answers
 //! alone. Lenient mode, for completion and navigation, also guesses: it
-//! takes the fixed point of an unknown function applied to `self: { ... }`
-//! and keeps the known attributes of a set merged with an unknown one.
+//! takes the fixed point of an unknown function applied to `self: { ... }`,
+//! keeps the known attributes of a set merged with an unknown one and looks
+//! up `<nixpkgs>`, which depends on the environment.
 //!
 //! Evaluation is bounded by fuel and depth. Running out yields `Unknown`.
 
+use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -22,7 +25,8 @@ use std::rc::Rc;
 use noxi_eval::syntax::ast::{self, AstNode, BinOpKind, HasEntry, UnaryOpKind};
 use rnix::TextRange;
 
-use crate::db::{Db, FileId};
+use crate::builtins::{self, Kind};
+use crate::db::{Db, FileId, normalize};
 use crate::scope::{is_global, static_attr};
 
 pub type EnvId = u32;
@@ -33,6 +37,9 @@ pub type SetId = u32;
 pub const ROOT: EnvId = 0;
 
 const MAX_DEPTH: u32 = 300;
+
+/// How many elements of a list builtins such as `any` look at.
+const MAX_ELEMENTS: usize = 64;
 
 /// A source location.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -47,16 +54,18 @@ pub enum Value<'a> {
 	Null,
 	/// A Boolean, with its value when every evaluation gives the same one.
 	Bool(Option<bool>),
-	Int,
+	/// An integer, with its value when every evaluation gives the same one.
+	Int(Option<i64>),
 	Float,
 	/// A string, with its text when it is a literal.
 	Str(Option<Rc<str>>),
 	/// A path, resolved when it is a literal.
 	Path(Option<Rc<Path>>),
-	List,
+	/// A list, with its elements when they are written out.
+	List(Option<Rc<[ThunkId]>>),
 	Lambda(ast::Lambda<'a>, EnvId),
-	/// A builtin function by name.
-	Builtin(&'static str),
+	/// A builtin function by name, with the arguments it has so far.
+	Builtin(&'static str, Rc<[ThunkId]>),
 	Set(SetId),
 }
 
@@ -67,19 +76,27 @@ impl Value<'_> {
 			Value::Unknown => return None,
 			Value::Null => "null",
 			Value::Bool(_) => "a Boolean",
-			Value::Int => "an integer",
+			Value::Int(_) => "an integer",
 			Value::Float => "a float",
 			Value::Str(_) => "a string",
 			Value::Path(_) => "a path",
-			Value::List => "a list",
-			Value::Lambda(..) | Value::Builtin(_) => "a function",
+			Value::List(_) => "a list",
+			Value::Lambda(..) | Value::Builtin(..) => "a function",
 			Value::Set(_) => "a set",
 		})
 	}
 
 	pub fn is_number(&self) -> bool {
-		matches!(self, Value::Int | Value::Float)
+		matches!(self, Value::Int(_) | Value::Float)
 	}
+}
+
+/// What a dynamic attribute name evaluates to.
+enum DynamicName {
+	Known(String),
+	/// `null`: the attribute is left out.
+	Absent,
+	Unknown,
 }
 
 #[derive(Clone, Debug)]
@@ -185,6 +202,8 @@ pub struct Eval<'a, 'd> {
 	pub inputs: Option<Vec<Input>>,
 	/// Definitions merged into `rec` literals, filled in by the walk.
 	pub merges: crate::merge::Merges<'a>,
+	/// The set `builtins`, built when first needed.
+	builtins: Option<SetId>,
 }
 
 impl<'a, 'd> Eval<'a, 'd> {
@@ -202,6 +221,7 @@ impl<'a, 'd> Eval<'a, 'd> {
 			deepest: 0,
 			inputs: None,
 			merges: Default::default(),
+			builtins: None,
 		}
 	}
 
@@ -323,6 +343,9 @@ impl<'a, 'd> Eval<'a, 'd> {
 				if !complete {
 					self.sets[set as usize].complete = false;
 				}
+				if rec.is_some() {
+					self.apply_overrides(set);
+				}
 				if let Some(inner) = rec {
 					let names = self.sets[set as usize]
 						.fields
@@ -369,12 +392,9 @@ impl<'a, 'd> Eval<'a, 'd> {
 				"true" => Value::Bool(Some(true)),
 				"false" => Value::Bool(Some(false)),
 				"null" => Value::Null,
-				"builtins" => Value::Unknown,
-				_ => match noxi_eval::global_builtin_names()
-					.iter()
-					.find(|global| **global == name)
-				{
-					Some(global) => Value::Builtin(global),
+				"builtins" => Value::Set(self.builtins()),
+				_ => match builtins::function(name.strip_prefix("__").unwrap_or(name)) {
+					Some((name, _)) => Value::Builtin(name, Rc::from([])),
 					None => Value::Unknown,
 				},
 			};
@@ -396,6 +416,32 @@ impl<'a, 'd> Eval<'a, 'd> {
 			}
 		}
 		Value::Unknown
+	}
+
+	/// The set `builtins`. It is not complete: which builtins there are
+	/// depends on the settings of the evaluation.
+	fn builtins(&mut self) -> SetId {
+		if let Some(set) = self.builtins {
+			return set;
+		}
+		let mut data = SetData::default();
+		for name in builtins::functions() {
+			let thunk = self.value_thunk(Value::Builtin(name, Rc::from([])));
+			data.fields
+				.insert(name.to_owned(), Field { thunk, loc: None });
+		}
+		if self.lenient {
+			let unknown = self.value_thunk(Value::Unknown);
+			for name in crate::scope::builtin_names() {
+				data.fields.entry(name.to_owned()).or_insert(Field {
+					thunk: unknown,
+					loc: None,
+				});
+			}
+		}
+		let set = self.new_set(data);
+		self.builtins = Some(set);
+		set
 	}
 
 	/// The thunk bound to `name` in `env` by a binding, if any.
@@ -488,21 +534,13 @@ impl<'a, 'd> Eval<'a, 'd> {
 				} => {
 					let mut attrs = path.attrs().skip(skip);
 					let Some(first) = attrs.next() else { continue };
-					let name = static_attr(&first).or_else(|| {
-						let ast::Attr::Dynamic(name) = first else {
-							return None;
-						};
-						if !dynamic {
-							return None;
+					let name = match self.attribute_name(&first, dynamic.then_some(env)) {
+						DynamicName::Known(name) => name,
+						DynamicName::Absent => continue,
+						DynamicName::Unknown => {
+							data.complete = false;
+							continue;
 						}
-						match self.eval(name.expr()?, env) {
-							Value::Str(Some(text)) => Some(text.to_string()),
-							_ => None,
-						}
-					});
-					let Some(name) = name else {
-						data.complete = false;
-						continue;
 					};
 					let loc = self.loc(&first);
 					let rest = attrs.next().is_some();
@@ -622,6 +660,35 @@ impl<'a, 'd> Eval<'a, 'd> {
 		self.new_set(data)
 	}
 
+	/// The name an attribute has, evaluating a dynamic one in `env`.
+	fn attribute_name(&mut self, attr: &ast::Attr<'a>, env: Option<EnvId>) -> DynamicName {
+		if let Some(name) = static_attr(attr) {
+			return DynamicName::Known(name);
+		}
+		let (ast::Attr::Dynamic(dynamic), Some(env)) = (attr, env) else {
+			return DynamicName::Unknown;
+		};
+		match dynamic.expr().map(|name| self.eval(name, env)) {
+			Some(Value::Str(Some(text))) => DynamicName::Known(text.to_string()),
+			Some(Value::Null) => DynamicName::Absent,
+			_ => DynamicName::Unknown,
+		}
+	}
+
+	/// The attributes of `__overrides` in a recursive set replace those of
+	/// the set, and the names in its scope, and add new ones.
+	fn apply_overrides(&mut self, set: SetId) {
+		if self.lenient || !self.set(set).fields.contains_key("__overrides") {
+			return;
+		}
+		let unknown = self.value_thunk(Value::Unknown);
+		let data = &mut self.sets[set as usize];
+		data.complete = false;
+		for field in data.fields.values_mut() {
+			field.thunk = unknown;
+		}
+	}
+
 	/// An environment that binds `names` to unknown values.
 	pub fn unknown_env(&mut self, names: Vec<String>, env: EnvId) -> EnvId {
 		let unknown = self.value_thunk(Value::Unknown);
@@ -633,17 +700,29 @@ impl<'a, 'd> Eval<'a, 'd> {
 
 	/// The environment of a `let` body.
 	pub fn let_env(&mut self, node: &impl HasEntry<'a>, env: EnvId) -> EnvId {
-		self.rec_env(node, env).0
+		self.recursive_env(node, env, false).0
 	}
 
 	/// The environment of a `rec` set's values, and the set.
 	pub fn rec_env(&mut self, node: &impl HasEntry<'a>, env: EnvId) -> (EnvId, SetId) {
+		self.recursive_env(node, env, true)
+	}
+
+	fn recursive_env(
+		&mut self,
+		node: &impl HasEntry<'a>,
+		env: EnvId,
+		overrides: bool,
+	) -> (EnvId, SetId) {
 		let inner = self.env(EnvData::Names {
 			names: HashMap::new(),
 			parent: env,
 		});
 		let items = Self::items_of(node, inner, env);
 		let set = self.build(items);
+		if overrides {
+			self.apply_overrides(set);
+		}
 		let names = self.sets[set as usize]
 			.fields
 			.iter()
@@ -662,7 +741,7 @@ impl<'a, 'd> Eval<'a, 'd> {
 	}
 
 	/// The environment of a function's body for an argument `arg`.
-	fn lambda_env(&mut self, lambda: &ast::Lambda<'a>, env: EnvId, arg: ThunkId) -> EnvId {
+	pub fn lambda_env(&mut self, lambda: &ast::Lambda<'a>, env: EnvId, arg: ThunkId) -> EnvId {
 		let inner = self.env(EnvData::Names {
 			names: HashMap::new(),
 			parent: env,
@@ -807,11 +886,24 @@ impl<'a, 'd> Eval<'a, 'd> {
 					None => Value::Unknown,
 				}
 			}
-			Value::Builtin("import") => match self.force(arg) {
-				Value::Path(Some(path)) => self.import(&path),
-				_ => Value::Unknown,
-			},
-			Value::Unknown | Value::Builtin(_) if self.lenient => {
+			Value::Builtin(name, args) => {
+				let args: Rc<[ThunkId]> = args.iter().copied().chain([arg]).collect();
+				match builtins::function(name) {
+					Some((_, arity)) if args.len() < arity => Value::Builtin(name, args),
+					Some(_) => self.builtin(name, &args),
+					None => Value::Unknown,
+				}
+			}
+			Value::Set(set) => {
+				let Some(functor) = self.set(set).fields.get("__functor").map(|f| f.thunk) else {
+					return Value::Unknown;
+				};
+				let functor = self.force(functor);
+				let this = self.value_thunk(Value::Set(set));
+				let function = self.nested_apply(functor, this);
+				self.nested_apply(function, arg)
+			}
+			Value::Unknown if self.lenient => {
 				// Guess that an unknown function applied to `self: ...`
 				// returns its fixed point, as `makeExtensible` and `fix` do.
 				let Value::Lambda(lambda, env) = self.force(arg) else {
@@ -827,6 +919,296 @@ impl<'a, 'd> Eval<'a, 'd> {
 			}
 			_ => Value::Unknown,
 		}
+	}
+
+	/// Apply a function to an argument within the bounds of the evaluation.
+	fn nested_apply(&mut self, function: Value<'a>, arg: ThunkId) -> Value<'a> {
+		if self.fuel == 0 || self.depth >= MAX_DEPTH {
+			return Value::Unknown;
+		}
+		self.fuel -= 1;
+		self.depth += 1;
+		let value = self.apply(function, arg);
+		self.depth -= 1;
+		value
+	}
+
+	/// The elements of a list of up to [`MAX_ELEMENTS`], if they are known.
+	fn elements(&mut self, list: ThunkId) -> Option<Rc<[ThunkId]>> {
+		match self.force(list) {
+			Value::List(Some(items)) if items.len() <= MAX_ELEMENTS => Some(items),
+			_ => None,
+		}
+	}
+
+	/// The text of a string argument, if it is known.
+	fn text(&mut self, string: ThunkId) -> Option<Rc<str>> {
+		match self.force(string) {
+			Value::Str(text) => text,
+			_ => None,
+		}
+	}
+
+	/// `predicate` applied to each element, if every result is known.
+	fn tested(&mut self, predicate: ThunkId, items: &[ThunkId]) -> Vec<Option<bool>> {
+		let predicate = self.force(predicate);
+		items
+			.iter()
+			.map(|item| match self.nested_apply(predicate.clone(), *item) {
+				Value::Bool(value) => value,
+				_ => None,
+			})
+			.collect()
+	}
+
+	/// The result of a builtin called with all its arguments.
+	fn builtin(&mut self, name: &str, args: &[ThunkId]) -> Value<'a> {
+		if let Some(value) = self.known_result(name, args) {
+			return value;
+		}
+		match builtins::result(name) {
+			Some(Kind::Bool) => Value::Bool(None),
+			Some(Kind::Int) => Value::Int(None),
+			Some(Kind::Str) => Value::Str(None),
+			Some(Kind::List) => Value::List(None),
+			Some(Kind::Set) => Value::Set(self.new_set(SetData::default())),
+			None => Value::Unknown,
+		}
+	}
+
+	/// What a builtin returns for these arguments, when that is more than the
+	/// kind of its results.
+	fn known_result(&mut self, name: &str, args: &[ThunkId]) -> Option<Value<'a>> {
+		let is = |known: Option<bool>| Some(Value::Bool(known));
+		match (name, args) {
+			("import", [path]) => match self.force(*path) {
+				Value::Path(Some(path)) => Some(self.import(&path)),
+				Value::Set(set) => {
+					let path = self.set(set).fields.get("outPath")?.thunk;
+					match self.force(path) {
+						Value::Path(Some(path)) => Some(self.import(&path)),
+						_ => None,
+					}
+				}
+				_ => None,
+			},
+			("seq" | "deepSeq" | "trace" | "traceVerbose" | "warn" | "addErrorContext", [_, x])
+			| ("break", [x]) => Some(self.force(*x)),
+			(
+				"isAttrs" | "isBool" | "isFloat" | "isFunction" | "isInt" | "isList" | "isNull"
+				| "isPath" | "isString",
+				[x],
+			) => {
+				let wanted = match name {
+					"isAttrs" => "a set",
+					"isBool" => "a Boolean",
+					"isFloat" => "a float",
+					"isFunction" => "a function",
+					"isInt" => "an integer",
+					"isList" => "a list",
+					"isNull" => "null",
+					"isPath" => "a path",
+					_ => "a string",
+				};
+				is(self.force(*x).describe().map(|kind| kind == wanted))
+			}
+			("typeOf", [x]) => {
+				let kind = match self.force(*x) {
+					Value::Unknown => return None,
+					Value::Null => "null",
+					Value::Bool(_) => "bool",
+					Value::Int(_) => "int",
+					Value::Float => "float",
+					Value::Str(_) => "string",
+					Value::Path(_) => "path",
+					Value::List(_) => "list",
+					Value::Lambda(..) | Value::Builtin(..) => "lambda",
+					Value::Set(_) => "set",
+				};
+				Some(Value::Str(Some(Rc::from(kind))))
+			}
+			("hasAttr", [attr, set]) => {
+				let attr = self.text(*attr)?;
+				let Value::Set(set) = self.force(*set) else {
+					return None;
+				};
+				let set = self.set(set);
+				if set.fields.contains_key(&*attr) {
+					is(Some(true))
+				} else {
+					set.complete.then_some(Value::Bool(Some(false)))
+				}
+			}
+			("getAttr", [attr, set]) => {
+				let attr = self.text(*attr)?;
+				let Value::Set(set) = self.force(*set) else {
+					return None;
+				};
+				let thunk = self.set(set).fields.get(&*attr)?.thunk;
+				Some(self.force(thunk))
+			}
+			("attrNames" | "attrValues", [set]) => {
+				let Value::Set(set) = self.force(*set) else {
+					return None;
+				};
+				let data = self.set(set);
+				if !data.complete || data.fields.len() > MAX_ELEMENTS {
+					return None;
+				}
+				let items: Rc<[ThunkId]> = if name == "attrValues" {
+					data.fields.values().map(|field| field.thunk).collect()
+				} else {
+					let names: Vec<String> = data.fields.keys().cloned().collect();
+					names
+						.into_iter()
+						.map(|name| self.value_thunk(Value::Str(Some(Rc::from(name)))))
+						.collect()
+				};
+				Some(Value::List(Some(items)))
+			}
+			("length", [list]) => match self.force(*list) {
+				Value::List(Some(items)) => Some(Value::Int(i64::try_from(items.len()).ok())),
+				_ => None,
+			},
+			("elem", [x, list]) => {
+				let items = self.elements(*list)?;
+				let x = self.force(*x);
+				let mut all_differ = true;
+				for item in items.iter() {
+					let item = self.force(*item);
+					match self.equal(&x, &item) {
+						Some(true) => return is(Some(true)),
+						Some(false) => {}
+						None => all_differ = false,
+					}
+				}
+				all_differ.then_some(Value::Bool(Some(false)))
+			}
+			("any" | "all", [predicate, list]) => {
+				let items = self.elements(*list)?;
+				let results = self.tested(*predicate, &items);
+				let decisive = name == "any";
+				if results.contains(&Some(decisive)) {
+					is(Some(decisive))
+				} else if results.contains(&None) {
+					None
+				} else {
+					is(Some(!decisive))
+				}
+			}
+			("filter", [predicate, list]) => {
+				let items = self.elements(*list)?;
+				let results = self.tested(*predicate, &items);
+				if results.contains(&None) {
+					return None;
+				}
+				let kept = items
+					.iter()
+					.zip(results)
+					.filter_map(|(item, keep)| (keep == Some(true)).then_some(*item))
+					.collect();
+				Some(Value::List(Some(kept)))
+			}
+			("map", [function, list]) => {
+				let items = self.elements(*list)?;
+				let items = items
+					.iter()
+					.map(|item| self.thunk(Code::Apply(*function, *item)))
+					.collect();
+				Some(Value::List(Some(items)))
+			}
+			("head", [list]) => {
+				let first = *self.elements(*list)?.first()?;
+				Some(self.force(first))
+			}
+			("tail", [list]) => {
+				let items = self.elements(*list)?;
+				Some(Value::List(Some(Rc::from(items.get(1..)?))))
+			}
+			("elemAt", [list, at]) => {
+				let Value::Int(Some(at)) = self.force(*at) else {
+					return None;
+				};
+				let item = *self.elements(*list)?.get(usize::try_from(at).ok()?)?;
+				Some(self.force(item))
+			}
+			("toString", [x]) => match self.force(*x) {
+				Value::Str(text) => Some(Value::Str(text)),
+				Value::Int(Some(n)) => Some(Value::Str(Some(Rc::from(n.to_string())))),
+				_ => None,
+			},
+			("stringLength", [x]) => {
+				let text = self.text(*x)?;
+				Some(Value::Int(i64::try_from(text.len()).ok()))
+			}
+			("dirOf", [x]) => match self.force(*x) {
+				Value::Path(_) => Some(Value::Path(None)),
+				Value::Str(_) => Some(Value::Str(None)),
+				_ => None,
+			},
+			("add" | "sub" | "mul" | "div", [a, b]) => {
+				let kind = match name {
+					"add" => BinOpKind::Add,
+					"sub" => BinOpKind::Sub,
+					"mul" => BinOpKind::Mul,
+					_ => BinOpKind::Div,
+				};
+				let (a, b) = (self.force(*a), self.force(*b));
+				Some(arithmetic(kind, &a, &b))
+			}
+			("lessThan", [a, b]) => {
+				let (a, b) = (self.force(*a), self.force(*b));
+				is(compare(&a, &b).map(Ordering::is_lt))
+			}
+			("mapAttrs", [function, set]) => {
+				let Value::Set(set) = self.force(*set) else {
+					return None;
+				};
+				let mut data = self.set(set).clone();
+				for (name, field) in &mut data.fields {
+					let name = self.value_thunk(Value::Str(Some(Rc::from(name.as_str()))));
+					let partial = self.thunk(Code::Apply(*function, name));
+					field.thunk = self.thunk(Code::Apply(partial, field.thunk));
+				}
+				Some(Value::Set(self.new_set(data)))
+			}
+			("removeAttrs", [set, names]) => {
+				let Value::Set(set) = self.force(*set) else {
+					return None;
+				};
+				let names = self.elements(*names)?;
+				let mut data = self.set(set).clone();
+				for name in names.iter() {
+					let name = self.text(*name)?;
+					data.fields.remove(&*name);
+				}
+				Some(Value::Set(self.new_set(data)))
+			}
+			("partition", _) => {
+				Some(self.fixed_set(&[("right", Value::List(None)), ("wrong", Value::List(None))]))
+			}
+			("parseDrvName", _) => {
+				Some(self.fixed_set(&[("name", Value::Str(None)), ("version", Value::Str(None))]))
+			}
+			("tryEval", _) => {
+				Some(self.fixed_set(&[("success", Value::Bool(None)), ("value", Value::Unknown)]))
+			}
+			_ => None,
+		}
+	}
+
+	/// A set with exactly these attributes.
+	fn fixed_set(&mut self, attributes: &[(&str, Value<'a>)]) -> Value<'a> {
+		let mut data = SetData {
+			fields: BTreeMap::new(),
+			complete: true,
+		};
+		for (name, value) in attributes {
+			let thunk = self.value_thunk(value.clone());
+			data.fields
+				.insert((*name).to_owned(), Field { thunk, loc: None });
+		}
+		Value::Set(self.new_set(data))
 	}
 
 	/// Follow static attribute names from `value`; `None` at the first
@@ -860,7 +1242,7 @@ impl<'a, 'd> Eval<'a, 'd> {
 	fn eval_inner(&mut self, expr: ast::Expr<'a>, env: EnvId) -> Value<'a> {
 		match expr {
 			ast::Expr::Literal(literal) => match literal.kind() {
-				ast::LiteralKind::Integer(_) => Value::Int,
+				ast::LiteralKind::Integer(token) => Value::Int(token.value().ok()),
 				ast::LiteralKind::Float(_) => Value::Float,
 				ast::LiteralKind::Uri(uri) => Value::Str(Some(Rc::from(uri.text()))),
 			},
@@ -878,9 +1260,9 @@ impl<'a, 'd> Eval<'a, 'd> {
 				let parts = path.parts();
 				match (parts.as_slice(), self.db.file_of(path.tree())) {
 					([ast::InterpolPart::Literal(text)], Some(file)) => {
-						match self.db.file(file).dir() {
-							Some(dir) => {
-								Value::Path(Some(Rc::from(normalize(&dir.join(text.text())))))
+						match self.db.file(file).base {
+							Some(base) => {
+								Value::Path(Some(Rc::from(normalize(&base.join(text.text())))))
 							}
 							None => Value::Path(None),
 						}
@@ -890,12 +1272,22 @@ impl<'a, 'd> Eval<'a, 'd> {
 			}
 			ast::Expr::PathAbs(path) => match path.parts().as_slice() {
 				[ast::InterpolPart::Literal(text)] => {
-					Value::Path(Some(Rc::from(Path::new(text.text()))))
+					Value::Path(Some(Rc::from(normalize(Path::new(text.text())))))
 				}
 				_ => Value::Path(None),
 			},
-			ast::Expr::PathHome(_) | ast::Expr::PathSearch(_) => Value::Path(None),
-			ast::Expr::List(_) => Value::List,
+			ast::Expr::PathHome(_) => Value::Path(None),
+			ast::Expr::PathSearch(path) => Value::Path(
+				path.content()
+					.filter(|_| self.lenient)
+					.and_then(|name| crate::search::find(name.text().trim_matches(['<', '>'])))
+					.map(Rc::from),
+			),
+			ast::Expr::List(list) => Value::List(Some(
+				list.items()
+					.map(|item| self.expr_thunk(item, env))
+					.collect(),
+			)),
 			ast::Expr::Lambda(lambda) => Value::Lambda(lambda, env),
 			ast::Expr::Ident(ident) => self.lookup(ident.text(), env),
 			ast::Expr::Paren(paren) => match paren.expr() {
@@ -989,7 +1381,7 @@ impl<'a, 'd> Eval<'a, 'd> {
 					Value::Bool(op.expr().and_then(|e| self.truth(e, env)).map(|b| !b))
 				}
 				Some(UnaryOpKind::Negate) => match op.expr().map(|e| self.eval(e, env)) {
-					Some(Value::Int) => Value::Int,
+					Some(Value::Int(n)) => Value::Int(n.and_then(i64::checked_neg)),
 					Some(Value::Float) => Value::Float,
 					_ => Value::Unknown,
 				},
@@ -1003,7 +1395,7 @@ impl<'a, 'd> Eval<'a, 'd> {
 					BinOpKind::Equal | BinOpKind::NotEqual => {
 						let left = self.eval(lhs, env);
 						let right = self.eval(rhs, env);
-						let equal = Self::equal(&left, &right);
+						let equal = self.equal(&left, &right);
 						Value::Bool(match kind {
 							BinOpKind::Equal => equal,
 							_ => equal.map(|b| !b),
@@ -1012,7 +1404,16 @@ impl<'a, 'd> Eval<'a, 'd> {
 					BinOpKind::Less
 					| BinOpKind::LessOrEq
 					| BinOpKind::More
-					| BinOpKind::MoreOrEq => Value::Bool(None),
+					| BinOpKind::MoreOrEq => {
+						let left = self.eval(lhs, env);
+						let right = self.eval(rhs, env);
+						Value::Bool(compare(&left, &right).map(|order| match kind {
+							BinOpKind::Less => order.is_lt(),
+							BinOpKind::LessOrEq => order.is_le(),
+							BinOpKind::More => order.is_gt(),
+							_ => order.is_ge(),
+						}))
+					}
 					BinOpKind::And | BinOpKind::Or | BinOpKind::Implication => {
 						let (decisive, result) = short_circuit(kind);
 						match self.truth(lhs, env) {
@@ -1025,7 +1426,16 @@ impl<'a, 'd> Eval<'a, 'd> {
 							},
 						}
 					}
-					BinOpKind::Concat => Value::List,
+					BinOpKind::Concat => {
+						let left = self.eval(lhs, env);
+						let right = self.eval(rhs, env);
+						Value::List(match (left, right) {
+							(Value::List(Some(a)), Value::List(Some(b))) => {
+								Some(a.iter().chain(b.iter()).copied().collect())
+							}
+							_ => None,
+						})
+					}
 					BinOpKind::Update => {
 						let left = self.eval(lhs, env);
 						let right = self.eval(rhs, env);
@@ -1034,27 +1444,34 @@ impl<'a, 'd> Eval<'a, 'd> {
 					BinOpKind::Add => {
 						let left = self.eval(lhs, env);
 						match left {
-							Value::Path(_) => Value::Path(None),
-							Value::Str(_) => Value::Str(None),
-							Value::Int | Value::Float => {
+							Value::Path(path) => {
 								let right = self.eval(rhs, env);
-								match (left, right) {
-									(Value::Int, Value::Int) => Value::Int,
-									(_, Value::Int | Value::Float) => Value::Float,
-									_ => Value::Unknown,
-								}
+								Value::Path(match (path, right) {
+									(Some(path), Value::Str(Some(text))) => Some(Rc::from(
+										normalize(Path::new(&format!("{}{text}", path.display()))),
+									)),
+									_ => None,
+								})
 							}
-							_ => Value::Unknown,
+							Value::Str(text) => {
+								let right = self.eval(rhs, env);
+								Value::Str(match (text, right) {
+									(Some(a), Value::Str(Some(b))) => {
+										Some(Rc::from(format!("{a}{b}")))
+									}
+									_ => None,
+								})
+							}
+							left => {
+								let right = self.eval(rhs, env);
+								arithmetic(kind, &left, &right)
+							}
 						}
 					}
 					BinOpKind::Sub | BinOpKind::Mul | BinOpKind::Div => {
 						let left = self.eval(lhs, env);
 						let right = self.eval(rhs, env);
-						match (left, right) {
-							(Value::Int, Value::Int) => Value::Int,
-							(l, r) if l.is_number() && r.is_number() => Value::Float,
-							_ => Value::Unknown,
-						}
+						arithmetic(kind, &left, &right)
 					}
 					_ => Value::Unknown,
 				}
@@ -1082,8 +1499,18 @@ impl<'a, 'd> Eval<'a, 'd> {
 	/// The value of `e ? a.b`, when it is certain. `?` is false on a value
 	/// that is not a set.
 	fn has_attr(&mut self, has: ast::HasAttr<'a>, env: EnvId) -> Option<bool> {
-		let mut value = self.eval(has.expr()?, env);
-		for attr in has.attrpath()?.attrs() {
+		self.has_path(has.expr()?, has.attrpath()?, env)
+	}
+
+	/// Whether the value of `base` has the attribute path `path`.
+	pub fn has_path(
+		&mut self,
+		base: ast::Expr<'a>,
+		path: ast::Attrpath<'a>,
+		env: EnvId,
+	) -> Option<bool> {
+		let mut value = self.eval(base, env);
+		for attr in path.attrs() {
 			let name = static_attr(&attr)?;
 			let thunk = match &value {
 				Value::Set(set) => {
@@ -1103,14 +1530,55 @@ impl<'a, 'd> Eval<'a, 'd> {
 	}
 
 	/// `left == right`, when it is certain: values of different kinds are
-	/// unequal (an integer and a float may be equal), and literal strings
-	/// and Booleans compare by value.
-	fn equal(left: &Value<'a>, right: &Value<'a>) -> Option<bool> {
+	/// unequal (an integer and a float may be equal), literals compare by
+	/// value, lists by their elements, and sets by the names they have.
+	fn equal(&mut self, left: &Value<'a>, right: &Value<'a>) -> Option<bool> {
+		if self.fuel == 0 || self.depth >= MAX_DEPTH {
+			return None;
+		}
 		match (left, right) {
 			(Value::Unknown, _) | (_, Value::Unknown) => None,
 			(Value::Null, Value::Null) => Some(true),
 			(Value::Bool(Some(a)), Value::Bool(Some(b))) => Some(a == b),
+			(Value::Int(Some(a)), Value::Int(Some(b))) => Some(a == b),
 			(Value::Str(Some(a)), Value::Str(Some(b))) => Some(a == b),
+			(Value::List(Some(a)), Value::List(Some(b))) => {
+				if a.len() != b.len() {
+					return Some(false);
+				}
+				if a.len() > MAX_ELEMENTS {
+					return None;
+				}
+				self.fuel -= 1;
+				self.depth += 1;
+				let mut equal = Some(true);
+				for (a, b) in a.iter().zip(b.iter()) {
+					let (a, b) = (self.force(*a), self.force(*b));
+					match self.equal(&a, &b) {
+						Some(true) => {}
+						// An element before it may fail or never be compared.
+						Some(false) => {
+							equal = Some(false);
+							break;
+						}
+						None => equal = None,
+					}
+				}
+				self.depth -= 1;
+				equal
+			}
+			(Value::Set(a), Value::Set(b)) => {
+				let (a, b) = (self.set(*a), self.set(*b));
+				// Derivations compare by their output path.
+				let derivation = |set: &SetData| set.fields.contains_key("type");
+				if !a.complete || !b.complete || derivation(a) || derivation(b) {
+					None
+				} else if !a.fields.keys().eq(b.fields.keys()) {
+					Some(false)
+				} else {
+					a.fields.is_empty().then_some(true)
+				}
+			}
 			(a, b) if a.is_number() && b.is_number() => None,
 			(a, b) => match (a.describe(), b.describe()) {
 				(Some(x), Some(y)) if x != y => Some(false),
@@ -1167,13 +1635,15 @@ impl<'a, 'd> Eval<'a, 'd> {
 			}
 			(Value::Path(_), Value::Path(_)) => Value::Path(None),
 			(Value::Bool(x), Value::Bool(y)) => Value::Bool(if x == y { x } else { None }),
+			(Value::Int(x), Value::Int(y)) => Value::Int(if x == y { x } else { None }),
+			(Value::List(x), Value::List(y)) => Value::List(if x == y { x } else { None }),
 			(Value::Str(x), Value::Str(y)) => Value::Str(if x == y { x } else { None }),
 			(a, b) => match (a.describe(), b.describe()) {
-				(Some(x), Some(y)) if x == y && !matches!(a, Value::Set(_) | Value::Lambda(..)) => {
-					match a {
-						Value::Str(_) => Value::Str(None),
-						other => other,
-					}
+				(Some(x), Some(y))
+					if x == y
+						&& !matches!(a, Value::Set(_) | Value::Lambda(..) | Value::Builtin(..)) =>
+				{
+					a
 				}
 				_ => Value::Unknown,
 			},
@@ -1191,6 +1661,31 @@ pub fn short_circuit(kind: BinOpKind) -> (bool, bool) {
 	}
 }
 
+/// `left kind right` on numbers. An overflow or a division by zero fails, so
+/// its result is not known.
+fn arithmetic<'a>(kind: BinOpKind, left: &Value<'a>, right: &Value<'a>) -> Value<'a> {
+	match (left, right) {
+		(Value::Int(a), Value::Int(b)) => Value::Int(a.zip(*b).and_then(|(a, b)| match kind {
+			BinOpKind::Add => a.checked_add(b),
+			BinOpKind::Sub => a.checked_sub(b),
+			BinOpKind::Mul => a.checked_mul(b),
+			BinOpKind::Div => a.checked_div(b),
+			_ => None,
+		})),
+		(a, b) if a.is_number() && b.is_number() => Value::Float,
+		_ => Value::Unknown,
+	}
+}
+
+/// The order of two values, when it is certain.
+fn compare(left: &Value<'_>, right: &Value<'_>) -> Option<Ordering> {
+	match (left, right) {
+		(Value::Int(Some(a)), Value::Int(Some(b))) => Some(a.cmp(b)),
+		(Value::Str(Some(a)), Value::Str(Some(b))) => Some(a.as_bytes().cmp(b.as_bytes())),
+		_ => None,
+	}
+}
+
 /// The expression inside any parentheses.
 pub fn strip_parens(mut expr: ast::Expr<'_>) -> ast::Expr<'_> {
 	while let ast::Expr::Paren(paren) = expr {
@@ -1200,20 +1695,4 @@ pub fn strip_parens(mut expr: ast::Expr<'_>) -> ast::Expr<'_> {
 		}
 	}
 	expr
-}
-
-/// Remove `.` and `..` components without touching the file system, as
-/// Nix does for path literals.
-pub fn normalize(path: &Path) -> PathBuf {
-	let mut out = PathBuf::new();
-	for component in path.components() {
-		match component {
-			std::path::Component::CurDir => {}
-			std::path::Component::ParentDir => {
-				out.pop();
-			}
-			other => out.push(other),
-		}
-	}
-	out
 }

@@ -3,7 +3,9 @@
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, ChildStdout, Command, Output, Stdio};
+use std::process::{Child, Command, ExitStatus, Output, Stdio};
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::time::{Duration, Instant};
 
 use noxi_test_support::{TempDir, tempdir};
 use serde_json::{Value, json};
@@ -94,7 +96,7 @@ in
 	j = "port ${n}";
 	ok1 = config.port or 80;
 	ok2 = f { anything = 1; };
-	ok3 = config ? prot;
+	ok3 = config ? prt;
 	ok4 = (x: x.foo) { foo = 1; };
 	ok5 = { __functor = self: x: x; } 1;
 	ok6 = mk { name = "x"; version = "1"; };
@@ -153,7 +155,7 @@ fn lint_treats_unknown_values_as_unknown() {
 let
 	cfg = config.services.foo;
 	merged = { a = 1; } // args;
-	pick = s: s.whatever;
+	pick = s: s.whatever or null;
 	dynamic = { ${lib.name} = 1; };
 in
 with pkgs;
@@ -200,17 +202,18 @@ with pkgs;
 #[test]
 fn names_explain_bindings_with_scopes_and_builtins() {
 	let root = project(&[("names.nix", NAMES)]);
-	// `a`: only the two `with` scopes can supply it.
+	// `a`: both sets have it, and the inner one supplies it.
 	let output = run(root.path(), &["names", "names.nix:8:3"]);
 	assert!(output.status.success(), "{}", stderr(&output));
 	let text = stdout(&output);
 	assert!(
-		text.contains("the first of these `with` sets that has attribute `a` supplies it"),
+		text.contains("resolved: `with pkgs;` at names.nix:7:1 supplies `a`"),
 		"{text}"
 	);
-	let pkgs = text.find("`with pkgs;`").expect(&text);
-	let lib = text.find("`with lib;`").expect(&text);
-	assert!(pkgs < lib, "innermost first: {text}");
+	assert!(
+		text.contains("not `with lib;` at names.nix:6:1: an inner set has the attribute"),
+		"{text}"
+	);
 	// `b`: the `let` binding wins over both `with` scopes.
 	let text = stdout(&run(root.path(), &["names", "names.nix:8:5"]));
 	assert!(text.contains("resolved: `let` binding `b` at"), "{text}");
@@ -247,17 +250,75 @@ fn names_fail_without_a_name_or_a_position() {
 	);
 }
 
+/// `NAMES` with sets that only a caller knows.
+const UNKNOWN_SETS: &str = "{ lib, pkgs }:
+let
+	b = 5;
+in
+with lib;
+with pkgs;
+[ a b hello map ]
+";
+
 #[test]
-fn lint_warns_about_ambiguous_with() {
-	let root = project(&[("names.nix", NAMES)]);
-	let (code, report) = lint_json(root.path(), &["names.nix"]);
+fn ambiguous_with_is_what_the_file_does_not_decide() {
+	let root = project(&[
+		("unknown.nix", UNKNOWN_SETS),
+		("names.nix", NAMES),
+		(
+			"mixed.nix",
+			"{ pkgs }: let a = { x = 1; }; b = { y = 2; }; in with pkgs; with a; with b; [ x y z ]",
+		),
+		(
+			"missing.nix",
+			"let a = { x = 1; }; in with a; with { y = 2; }; [ x y z ]",
+		),
+	]);
+	let (code, report) = lint_json(root.path(), &["unknown.nix"]);
 	assert_eq!(code, Some(0), "warnings do not fail: {report:#}");
-	let ambiguous: Vec<_> = codes(&report)
-		.into_iter()
-		.filter(|(_, c)| c == "ambiguous-with")
-		.collect();
 	// `a` and `hello` come from a `with`; `b` and `map` do not.
-	assert_eq!(ambiguous.len(), 2, "{report:#}");
+	assert_eq!(
+		codes(&report),
+		[
+			(7, "ambiguous-with".to_owned()),
+			(7, "ambiguous-with".to_owned())
+		],
+		"{report:#}"
+	);
+	let text = stdout(&run(root.path(), &["names", "unknown.nix:7:3"]));
+	assert!(
+		text.contains("the first of these `with` sets that has attribute `a` supplies it"),
+		"{text}"
+	);
+	let pkgs = text.find("`with pkgs;`").expect(&text);
+	let lib = text.find("`with lib;`").expect(&text);
+	assert!(pkgs < lib, "innermost first: {text}");
+	// Here the file has both sets, or every set but the outermost.
+	let (_, report) = lint_json(root.path(), &["names.nix", "mixed.nix"]);
+	assert_eq!(codes(&report), [], "{report:#}");
+	for (column, set, others) in [
+		(79, "with a;", 2),
+		(81, "with b;", 2),
+		(83, "with pkgs;", 2),
+	] {
+		let position = format!("mixed.nix:1:{column}");
+		let text = stdout(&run(root.path(), &["names", "--json", &position]));
+		let json: Value = serde_json::from_str(&text).unwrap();
+		let resolution = &json["resolution"];
+		assert_eq!(resolution["candidates"][0]["with"], set, "{json:#}");
+		assert_eq!(resolution["decided"], column != 83, "{json:#}");
+		assert_eq!(
+			resolution["excluded"].as_array().unwrap().len(),
+			others,
+			"{json:#}"
+		);
+	}
+	// No set has `z`, so evaluating it fails.
+	let (code, report) = lint_json(root.path(), &["missing.nix"]);
+	assert_eq!(code, Some(1), "{report:#}");
+	assert_eq!(codes(&report), [(1, "undefined-variable".to_owned())]);
+	let text = stdout(&run(root.path(), &["names", "missing.nix:1:55"]));
+	assert!(text.contains("resolved: nothing"), "{text}");
 }
 
 /// The value of a file under `noxi eval`.
@@ -323,7 +384,7 @@ with lib; {
 
 #[test]
 fn fix_with_refuses_rewrites_that_could_change_meaning() {
-	let root = project(&[("names.nix", NAMES)]);
+	let root = project(&[("names.nix", UNKNOWN_SETS)]);
 	let output = run(root.path(), &["fix", "--with", "--write", "names.nix"]);
 	assert_eq!(output.status.code(), Some(1));
 	let err = stderr(&output);
@@ -331,7 +392,7 @@ fn fix_with_refuses_rewrites_that_could_change_meaning() {
 	assert!(err.contains("could also come from `with pkgs;`"), "{err}");
 	assert_eq!(
 		std::fs::read_to_string(root.path().join("names.nix")).unwrap(),
-		NAMES
+		UNKNOWN_SETS
 	);
 	// The set expression names a binding the rewrite would capture.
 	let source = "let a = { a = { x = 1; }; }; in with a; a.x\n";
@@ -341,6 +402,148 @@ fn fix_with_refuses_rewrites_that_could_change_meaning() {
 	assert!(stderr(&output).contains("no name in the body comes from this `with`"));
 	let output = run(root.path(), &["fix", "names.nix"]);
 	assert_eq!(output.status.code(), Some(2));
+}
+
+#[test]
+fn fix_with_decides_nested_sets_that_the_file_has() {
+	let nested = "let a = { x = 1; z = 3; }; b = { y = 2; z = 4; }; in with a; with b; [ x y z ]";
+	// An outer set that is itself a rewritten `with`.
+	let inner = "let c = { l = { v = 1; }; }; in with (with c; l); [ v ]";
+	// A use of the outer set in an inner one that is removed.
+	let unread = "let u = { a = 1; }; in with u; [ (with { b = a; }; 2) a ]";
+	// A function has no JSON form.
+	let names = NAMES.replace("map ]", "(map (x: x) [ 1 ]) ]");
+	for source in [names.as_str(), nested, inner, unread] {
+		for style in ["inherit", "select"] {
+			let root = project(&[("f.nix", source)]);
+			let before = evaluate(root.path(), "f.nix");
+			let arguments = ["fix", "--with", "--style", style, "--write", "f.nix"];
+			let output = run(root.path(), &arguments);
+			let text = std::fs::read_to_string(root.path().join("f.nix")).unwrap();
+			assert_eq!(evaluate(root.path(), "f.nix"), before, "{text}");
+			// The select style does not repeat `(with c; l)`, but rewrites
+			// the `with` in it.
+			let left = usize::from(source == inner && style == "select");
+			assert_eq!(text.matches("with ").count(), left, "{text}");
+			assert_eq!(output.status.success(), left == 0, "{}", stderr(&output));
+		}
+	}
+}
+
+/// The comments of `text` that the tests below use, in order.
+fn comments(text: &str) -> Vec<&str> {
+	text.split_inclusive(['\n', '/'])
+		.flat_map(|part| part.split(' '))
+		.filter(|word| word.starts_with("c-"))
+		.map(str::trim)
+		.collect()
+}
+
+#[test]
+fn fix_with_keeps_every_comment() {
+	for (used, source) in [
+		(true, "let l = { a = 1; }; in with l; # c-1 \n[ a ]\n"),
+		(true, "let l = { a = 1; }; in with /* c-1 */ l; [ a ]\n"),
+		(
+			true,
+			"let l = { a = 1; }; in with l /* c-1 */; /* c-2 */ [ a ]\n",
+		),
+		(
+			true,
+			"let l = { a = 1; }; in with # c-1 \n l # c-2 \n ; # c-3 \n [ a /* c-4 */ ]\n",
+		),
+		(
+			false,
+			"let l = { a = 1; }; in with /* c-1 */ l /* c-2 */; # c-3 \n[ 2 ]\n",
+		),
+		(
+			false,
+			"let l = { a = 1; }; in with { /* c-1 */ b = 1; }; [ 2 ]\n",
+		),
+	] {
+		for style in ["inherit", "select"] {
+			let root = project(&[("f.nix", source)]);
+			let before = evaluate(root.path(), "f.nix");
+			let arguments = ["fix", "--with", "--style", style, "--write", "f.nix"];
+			let output = run(root.path(), &arguments);
+			assert!(output.status.success(), "{source}{}", stderr(&output));
+			let text = std::fs::read_to_string(root.path().join("f.nix")).unwrap();
+			assert_eq!(comments(&text), comments(source), "{style}: {source}{text}");
+			assert_eq!(evaluate(root.path(), "f.nix"), before, "{text}");
+			assert!(!text.contains("with "), "{text}");
+			assert_eq!(
+				used,
+				text.contains("inherit (") || text.contains("l.a"),
+				"{text}"
+			);
+		}
+	}
+}
+
+#[cfg(unix)]
+#[test]
+fn fix_write_replaces_the_file_or_leaves_it() {
+	use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _, symlink};
+	let source = format!(
+		"let l = {{ a = 1; }}; in with l; [ a ]\n# {}\n",
+		"x".repeat(40_000)
+	);
+	let root = project(&[("real/f.nix", &source)]);
+	let real = root.path().join("real/f.nix");
+	let link = root.path().join("link.nix");
+	symlink("real/f.nix", &link).unwrap();
+	std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o640)).unwrap();
+	let entries = || std::fs::read_dir(root.path().join("real")).unwrap().count();
+	// A limit on the size of files stands in for a full disk.
+	let limited = |command: &Command| {
+		let mut shell = Command::new("bash");
+		shell
+			.args(["-c", "trap '' XFSZ; ulimit -f 16; exec \"$@\"", "bash"])
+			.arg(command.get_program())
+			.args(command.get_args())
+			.current_dir(root.path());
+		for (name, value) in command.get_envs() {
+			match value {
+				Some(value) => shell.env(name, value),
+				None => shell.env_remove(name),
+			};
+		}
+		shell.output().unwrap()
+	};
+	let mut command = noxi(root.path());
+	command.args(["fix", "--with", "--write", "link.nix"]);
+	let output = limited(&command);
+	assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+	assert!(
+		stderr(&output).contains("was not written and is unchanged"),
+		"{}",
+		stderr(&output)
+	);
+	assert_eq!(std::fs::read_to_string(&real).unwrap(), source);
+	assert_eq!(entries(), 1, "a temporary file is left");
+	// Without the limit, the target of the link is replaced as a whole.
+	let before = std::fs::metadata(&real).unwrap();
+	let output = command.output().unwrap();
+	assert!(output.status.success(), "{}", stderr(&output));
+	assert!(link.is_symlink());
+	let after = std::fs::metadata(&real).unwrap();
+	assert_eq!(after.mode(), before.mode());
+	assert_ne!(after.ino(), before.ino(), "the file was written in place");
+	assert_eq!(entries(), 1);
+	assert!(
+		std::fs::read_to_string(&real)
+			.unwrap()
+			.contains("let inherit (l) a; in [ a ]")
+	);
+	// A file that may not be written is refused, though its directory
+	// would allow replacing it.
+	std::fs::write(&real, &source).unwrap();
+	std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o440)).unwrap();
+	if std::fs::OpenOptions::new().write(true).open(&real).is_err() {
+		let output = command.output().unwrap();
+		assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+		assert_eq!(std::fs::read_to_string(&real).unwrap(), source);
+	}
 }
 
 const SHELL: &str = r#"let
@@ -502,7 +705,73 @@ const GUARDED: &[&str] = &[
 	"let port = null; optionalString = c: s: if c then s else \"\"; in optionalString false \"--port ${port}\"",
 	// A binding without uses.
 	"let s = { a = 1; }; inherit (s) a b; in a",
+	// An attribute without a name is dropped with its value.
+	"let proxy = null; in { ${if proxy != null then \"http_proxy\" else null} = \"http://${proxy}\"; }",
+	"let proxy = null; n = if proxy == null then null else \"p\"; in { ${n} = \"http://${proxy}\"; }",
+	"let proxy = null; in { a.${if proxy != null then \"p\" else null}.b = \"http://${proxy}\"; }",
+	// Another attribute of the set says whether this one is read.
+	"let proxy = null; in { enable = proxy != null; script = \"${proxy}\"; }.enable",
+	"let x = null; o = { cond = x != null; val = x.y; }; in if o.cond then o.val else 0",
+	// Conditions on numbers and lists, and names in a list.
+	"let s = { a = 1; }; names = builtins.attrNames s; in if builtins.elem \"b\" names then s.b else 0",
+	"let n = 0; s = { }; in if n > 0 then s.x else 0",
+	"let v = 2; s = { }; in if v == 1 then s.x else 0",
+	"let xs = [ ]; s = { }; in if xs != [ ] then s.x else 0",
+	"let xs = [ ]; s = { }; in if builtins.length xs > 0 then s.x else 0",
+	// Functions of the file that do not use an argument.
+	"let x = null; f = { c, s }: if c then s else \"\"; in f { c = x != null; s = x.y; }",
+	"let x = null; f = a: if a.c then a.s else \"\"; in f { c = x != null; s = x.y; }",
+	"let x = null; f = c: s: if !c then \"\" else s; g = c: s: f c s; in g (x != null) x.y",
+	"let x = null; f = c: s: let r = if c then s else \"\"; in r; in f (x != null) x.y",
+	"let s = rec { x = null; a = if x != null then b else \"\"; b = \"${x}\"; }; in s.a",
 ];
+
+/// Code that sets attributes in ways the analysis has to follow.
+const OVERRIDES: &[&str] = &[
+	"rec { __overrides = { b = 1; }; a = 2; }.b",
+	"{ a = rec { __overrides = { b = 1; }; }; a.c = 2; }.a.b",
+	"let { __overrides = { b = 1; body = 3; }; a = 2; body = 1; }",
+	"rec { __overrides = { a = { z = 1; }; }; a = 2; b = a.z; }.b",
+];
+
+#[test]
+fn lint_follows_overrides_links_and_parent_directories() {
+	for (expression, found) in evaluated_and_linted(OVERRIDES) {
+		assert!(found.is_empty(), "{expression}: {found:#?}");
+	}
+	// `__overrides` is an ordinary name in a `let`.
+	let root = project(&[
+		("let.nix", "let __overrides = { b = 1; }; a = { }; in a.b"),
+		("h.nix", "{ b = 1; }"),
+		("sub/h.nix", "{ a = 1; }"),
+		("sub/up.nix", "(import ../h.nix).b"),
+		("dir/default.nix", "(import ./h.nix).b"),
+		("dir/h.nix", "{ b = 1; }"),
+	]);
+	let (_, report) = lint_json(root.path(), &["let.nix"]);
+	assert_eq!(codes(&report), [(1, "missing-attribute".to_owned())]);
+	// Relative paths start in the directory of the file, wherever the
+	// command runs and whatever link leads to the file.
+	let up = |directory: &Path, file: &str| {
+		assert_eq!(evaluate(directory, file).trim(), "1");
+		let mut command = noxi(root.path());
+		command
+			.current_dir(directory)
+			.args(["lint", "--json", file]);
+		let output = command.output().unwrap();
+		let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+		assert_eq!(codes(&report), [], "{file}: {report:#}");
+	};
+	std::fs::create_dir_all(root.path().join("sub/.config")).unwrap();
+	std::fs::create_dir_all(root.path().join("sub/.store")).unwrap();
+	up(&root.path().join("sub"), "up.nix");
+	up(root.path(), "sub/up.nix");
+	#[cfg(unix)]
+	{
+		std::os::unix::fs::symlink("../dir/default.nix", root.path().join("sub/link.nix")).unwrap();
+		up(root.path(), "sub/link.nix");
+	}
+}
 
 #[test]
 fn lint_reports_no_errors_on_guarded_code() {
@@ -542,6 +811,44 @@ fn lint_keeps_errors_that_guards_do_not_cover() {
 		),
 		// Undefined names fail wherever they are.
 		("if false then nope else 1", "undefined-variable"),
+		// The function uses the argument, whatever its condition is.
+		(
+			"let s = { port = 1; }; mkService = enable: port: { inherit enable port; }; in (mkService false s.prot).port",
+			"missing-attribute",
+		),
+		("let f = a: b: b; in f false (1 + \"a\")", "invalid-operand"),
+		(
+			"let f = a: b: a; s = { }; in f s.prot false",
+			"missing-attribute",
+		),
+		(
+			"builtins.foldl' (a: b: a || b) false null.x",
+			"select-non-set",
+		),
+		(
+			"let x = null; mkIf = c: v: v; in mkIf (x != null) x.y",
+			"select-non-set",
+		),
+		(
+			"let x = null; in builtins.seq (builtins.isAttrs x) x.y",
+			"select-non-set",
+		),
+		(
+			"let x = null; f = c: s: if c then \"\" else s; in f (x != null) x.y",
+			"select-non-set",
+		),
+		(
+			"let s = { a = 1; }; in { has = s ? a; v = s.b; }.v",
+			"missing-attribute",
+		),
+		// Faults in a function for the arguments of a call.
+		("let f = x: x.y; in f { }", "missing-attribute"),
+		("let f = { a }: a.b; in f { a = 1; }", "select-non-set"),
+		("let f = x: x + 1; in f { }", "invalid-operand"),
+		// Kinds of results of builtins.
+		("(toString 1).a", "select-non-set"),
+		("builtins.length [ ] + \"a\"", "invalid-operand"),
+		("(builtins.attrNames { a = 1; }) { }", "not-a-function"),
 	];
 	for (expression, code) in failing {
 		let root = project(&[("e.nix", expression)]);
@@ -649,7 +956,7 @@ fn double_underscore_names_come_from_with() {
 	]);
 	let text = stdout(&run(root.path(), &["names", "d.nix:1:44"]));
 	assert!(
-		text.contains("supplies `__foo` if its set has that attribute"),
+		text.contains("supplies `__foo`; its set has that attribute"),
 		"{text}"
 	);
 	let before = evaluate(root.path(), "d.nix");
@@ -751,6 +1058,116 @@ let flag = "f"; out = "o"; in
 	assert_eq!(codes(&report), expected, "{report:#}");
 }
 
+#[test]
+fn lint_explains_shell_names_that_nix_does_not_have() {
+	let source = r#"{ pkgs, hello, gtk-doc, a, b }:
+{
+	buildPhase = ''
+		for f in *; do echo ${f}; done
+		dest=$out/lib; mkdir -p ${dest}
+		echo ${NIX_CFLAGS_COMPILE-} ${dontStrip-}
+		echo ${FOO-word} ${FOO+word}
+		echo ${f//a/b}
+	'';
+	installPhase = with pkgs; ''
+		for f in *; do echo ${f}; done
+		hello=${hello}; world=${world}; echo ${world} ${stdenv}
+		echo ${gtk-doc} ${toString (a // b)} ${a + b}
+	'';
+}
+"#;
+	let root = project(&[("s.nix", source)]);
+	let (code, report) = lint_json(root.path(), &["s.nix"]);
+	assert_eq!(code, Some(1), "{report:#}");
+	let found: Vec<(u64, &str, &str)> = report["diagnostics"]
+		.as_array()
+		.unwrap()
+		.iter()
+		.map(|d| {
+			assert_eq!(d["code"], "shell-expansion", "{d:#}");
+			assert_eq!(d["fix"]["edits"][0]["text"], "''", "{d:#}");
+			let message = d["message"].as_str().unwrap();
+			(
+				d["line"].as_u64().unwrap(),
+				message.split('`').nth(1).unwrap(),
+				d["severity"].as_str().unwrap(),
+			)
+		})
+		.collect();
+	assert_eq!(
+		found,
+		[
+			(4, "${f}", "error"),
+			(5, "${dest}", "error"),
+			(6, "${NIX_CFLAGS_COMPILE-}", "error"),
+			(6, "${dontStrip-}", "error"),
+			(7, "${FOO-word}", "error"),
+			(7, "${FOO+word}", "error"),
+			(8, "${f//a/b}", "error"),
+			// A package could have the name.
+			(11, "${f}", "warning"),
+		],
+		"{report:#}"
+	);
+}
+
+#[test]
+fn escaped_interpolations_are_reported_only_where_the_shell_expands_them() {
+	let quiet = r#"{ mkDerivation, writeShellApplication, common }:
+let libdir = "l"; version = "1"; flag = "f"; in
+{
+	quoted = mkDerivation { buildPhase = ''
+		substituteInPlace foo.pc.in --replace-fail 'libdir=''${libdir}' x # don't
+		sed 's/''${version}/1/' f # ''${version}
+		cat > g <<'EOF'
+		''${libdir}
+		EOF
+	''; };
+	path = mkDerivation { env.version = "2"; buildPhase = ''echo ''${version}''; };
+	set = mkDerivation { env = { version = "2"; }; buildPhase = ''echo ''${version}''; };
+	runtime = writeShellApplication { runtimeEnv = { inherit flag; }; text = ''echo ''${flag}''; };
+	sourced = mkDerivation { buildPhase = ''source ./env; echo ''${flag}''; };
+	dot = mkDerivation { buildPhase = ''. ./env && echo ''${flag}''; };
+	evaluated = mkDerivation { buildPhase = ''eval "$settings"; echo ''${flag}''; };
+	shared = mkDerivation { buildPhase = ''
+		${common}
+		echo ''${flag}
+	''; };
+	written = mkDerivation { buildPhase = ''
+		${if common then "flag=1; export flag" else ""}
+		echo ''${flag}
+	''; };
+	phases = mkDerivation { preBuild = "flag=1"; buildPhase = ''echo ''${flag}''; };
+	assigned = mkDerivation { buildPhase = '': ''${flag:=1}; let version=1; echo ''${flag} ''${version}''; };
+}
+"#;
+	let loud = r#"{ mkDerivation }:
+let flag = "f"; in
+{
+	double = mkDerivation { buildPhase = ''echo "it's ''${flag}"''; };
+	document = mkDerivation { buildPhase = ''
+		cat > g <<EOF
+		'don't' ''${flag}
+		EOF
+	''; };
+	written = mkDerivation { buildPhase = ''
+		${toString (map (x: "echo ${x} y") [ ])}
+		echo ''${flag}
+	''; };
+	after = mkDerivation { buildPhase = ''echo 'a' ''${flag} # source''; };
+	other = mkDerivation { env.other = 1; buildPhase = ''echo $(echo ''${flag})''; };
+}
+"#;
+	let root = project(&[("quiet.nix", quiet), ("loud.nix", loud)]);
+	let (_, report) = lint_json(root.path(), &["quiet.nix"]);
+	assert_eq!(codes(&report), [], "{report:#}");
+	let (_, report) = lint_json(root.path(), &["loud.nix"]);
+	let expected: Vec<_> = [4, 7, 12, 14, 15]
+		.map(|line| (line, "escaped-interpolation".to_owned()))
+		.into();
+	assert_eq!(codes(&report), expected, "{report:#}");
+}
+
 #[cfg(unix)]
 #[test]
 fn lint_reads_each_directory_once_and_prints_safe_text() {
@@ -810,6 +1227,12 @@ const TRUE_POSITIVES: &[(&str, u64, &str)] = &[
 		"nixos/lib/eval-cacheable-options.nix",
 		47,
 		"missing-attribute",
+	),
+	// `with import ../../lib;` has no `strict`, and nothing else binds it.
+	(
+		"nixos/maintainers/option-usages.nix",
+		107,
+		"undefined-variable",
 	),
 	(
 		"nixos/modules/services/misc/errbot.nix",
@@ -873,24 +1296,100 @@ fn nixpkgs_lib_and_top_level_have_no_false_positives() {
 	assert_eq!(found, expected);
 }
 
+/// How long a test waits for the server before it gives up.
+const PATIENCE: Duration = Duration::from_secs(120);
+
+fn start_server(command: &mut Command) -> Child {
+	command
+		.stdin(Stdio::piped())
+		.stdout(Stdio::piped())
+		.stderr(Stdio::inherit())
+		.spawn()
+		.expect("start noxi lsp")
+}
+
+fn wait(child: &mut Child) -> ExitStatus {
+	let start = Instant::now();
+	loop {
+		if let Some(status) = child.try_wait().unwrap() {
+			return status;
+		}
+		assert!(start.elapsed() < PATIENCE, "the server does not end");
+		std::thread::sleep(Duration::from_millis(10));
+	}
+}
+
+fn read_message(output: &mut impl BufRead) -> Option<Value> {
+	let mut length = 0;
+	loop {
+		let mut line = String::new();
+		if output.read_line(&mut line).ok()? == 0 {
+			return None;
+		}
+		let line = line.trim_end();
+		if line.is_empty() {
+			break;
+		}
+		if let Some(value) = line.strip_prefix("Content-Length: ") {
+			length = value.parse().ok()?;
+		}
+	}
+	let mut body = vec![0; length];
+	output.read_exact(&mut body).ok()?;
+	serde_json::from_slice(&body).ok()
+}
+
+fn framed(message: &Value) -> Vec<u8> {
+	let body = message.to_string();
+	format!("Content-Length: {}\r\n\r\n{body}", body.len()).into_bytes()
+}
+
+/// A client of `noxi lsp` that never waits longer than [`PATIENCE`]: threads
+/// do the reading and writing, which can block.
 struct Server {
 	child: Child,
-	input: ChildStdin,
-	output: BufReader<ChildStdout>,
+	input: Sender<Vec<u8>>,
+	output: Receiver<Value>,
 	next: u64,
 }
 
+impl Drop for Server {
+	fn drop(&mut self) {
+		let _ = self.child.kill();
+		let _ = self.child.wait();
+	}
+}
+
 impl Server {
-	fn start(root: &Path) -> Self {
-		let mut child = noxi(root)
-			.arg("lsp")
-			.stdin(Stdio::piped())
-			.stdout(Stdio::piped())
-			.stderr(Stdio::inherit())
-			.spawn()
-			.expect("start noxi lsp");
-		let input = child.stdin.take().unwrap();
-		let output = BufReader::new(child.stdout.take().unwrap());
+	/// A server that has not been initialized.
+	fn spawn(root: &Path) -> Self {
+		Self::spawn_command(noxi(root).arg("lsp"))
+	}
+
+	fn spawn_command(command: &mut Command) -> Self {
+		let mut child = start_server(command);
+		let mut stdin = child.stdin.take().unwrap();
+		let mut stdout = BufReader::new(child.stdout.take().unwrap());
+		let (input, to_send) = channel::<Vec<u8>>();
+		let (received, output) = channel();
+		std::thread::spawn(move || {
+			for bytes in to_send {
+				if stdin
+					.write_all(&bytes)
+					.and_then(|()| stdin.flush())
+					.is_err()
+				{
+					return;
+				}
+			}
+		});
+		std::thread::spawn(move || {
+			while let Some(message) = read_message(&mut stdout) {
+				if received.send(message).is_err() {
+					return;
+				}
+			}
+		});
 		Self {
 			child,
 			input,
@@ -899,31 +1398,26 @@ impl Server {
 		}
 	}
 
+	fn start(root: &Path) -> Self {
+		let mut server = Self::spawn(root);
+		let response = server.request("initialize", json!({"capabilities": {}}));
+		assert!(response["result"].is_object(), "{response:#}");
+		server.notify("initialized", json!({}));
+		server
+	}
+
 	fn send(&mut self, message: Value) {
-		let body = message.to_string();
-		write!(self.input, "Content-Length: {}\r\n\r\n{body}", body.len()).unwrap();
-		self.input.flush().unwrap();
+		self.send_bytes(framed(&message));
+	}
+
+	fn send_bytes(&mut self, bytes: Vec<u8>) {
+		self.input.send(bytes).unwrap();
 	}
 
 	fn receive(&mut self) -> Value {
-		let mut length = 0;
-		loop {
-			let mut line = String::new();
-			assert!(
-				self.output.read_line(&mut line).unwrap() > 0,
-				"server closed"
-			);
-			let line = line.trim_end();
-			if line.is_empty() {
-				break;
-			}
-			if let Some(value) = line.strip_prefix("Content-Length: ") {
-				length = value.parse().unwrap();
-			}
-		}
-		let mut body = vec![0; length];
-		self.output.read_exact(&mut body).unwrap();
-		serde_json::from_slice(&body).unwrap()
+		self.output
+			.recv_timeout(PATIENCE)
+			.expect("a message of the server")
 	}
 
 	fn request(&mut self, method: &str, params: Value) -> Value {
@@ -968,8 +1462,7 @@ impl Server {
 		let response = self.request("shutdown", Value::Null);
 		assert_eq!(response["result"], Value::Null);
 		self.notify("exit", Value::Null);
-		let status = self.child.wait().unwrap();
-		assert!(status.success());
+		assert!(wait(&mut self.child).success());
 	}
 }
 
@@ -986,7 +1479,7 @@ fn lsp_serves_diagnostics_definitions_hover_and_completion() {
 		),
 		("other.nix", "{\n\t/** A value. */\n\tvalue = 1;\n}\n"),
 	]);
-	let mut server = Server::start(root.path());
+	let mut server = Server::spawn(root.path());
 	let init = server.request("initialize", json!({"capabilities": {}}));
 	assert_eq!(init["result"]["capabilities"]["definitionProvider"], true);
 	server.notify("initialized", json!({}));
@@ -1085,7 +1578,6 @@ fn lsp_resolves_flake_inputs_from_the_lock_without_fetching() {
 	let flake = "{\n\tinputs.nixpkgs.url = \"github:NixOS/nixpkgs\";\n\toutputs = { self, nixpkgs, missing }@inputs: {\n\t\tx = inputs.nixpkgs.lib.mkIf true 1;\n\t\ty = missing.foo;\n\t\tz = inputs.nixpkgs.lib.\n\t};\n}\n";
 	let root = project(&[("flake.nix", flake), ("flake.lock", &lock.to_string())]);
 	let mut server = Server::start(root.path());
-	server.request("initialize", json!({"capabilities": {}}));
 	let uri = server.open(&root.path().join("flake.nix"));
 	let completion = server.request("textDocument/completion", at(&uri, 5, 25));
 	let labels: Vec<String> = completion["result"]["items"]
@@ -1129,7 +1621,6 @@ fn lsp_hovers_after_text_that_is_not_ascii() {
 	let source = "let\n  s = \"ääääääää\"; z = 1;\n  # doc for q\n  q = 2; /** doc for ü */ r = 3;\nin [ z q r ]\n";
 	let root = project(&[("u.nix", source)]);
 	let mut server = Server::start(root.path());
-	server.request("initialize", json!({"capabilities": {}}));
 	let uri = server.open(&root.path().join("u.nix"));
 	let mut hover = |character| {
 		let response = server.request("textDocument/hover", at(&uri, 4, character));
@@ -1170,7 +1661,6 @@ fn change(uri: &str, version: usize, text: &str) -> Value {
 fn lsp_checks_only_the_last_of_a_burst_of_changes() {
 	let root = project(&[("s.nix", &slow_document(1))]);
 	let mut server = Server::start(root.path());
-	server.request("initialize", json!({"capabilities": {}}));
 	let uri = server.open(&root.path().join("s.nix"));
 	let last = 40;
 	for version in 2..last {
@@ -1198,7 +1688,6 @@ fn lsp_checks_only_the_last_of_a_burst_of_changes() {
 fn lsp_cancels_requests() {
 	let root = project(&[("s.nix", &slow_document(1))]);
 	let mut server = Server::start(root.path());
-	server.request("initialize", json!({"capabilities": {}}));
 	let uri = server.open(&root.path().join("s.nix"));
 	// The first request keeps the server busy while the others wait.
 	for id in 101..=110 {
@@ -1241,51 +1730,66 @@ fn lsp_cancels_requests() {
 #[test]
 fn lsp_reads_input_while_its_output_is_blocked() {
 	let root = project(&[("c.nix", "let a = 1; in a\n")]);
-	let mut server = Server::start(root.path());
-	server.request("initialize", json!({"capabilities": {}}));
-	let uri = server.open(&root.path().join("c.nix"));
+	let mut child = start_server(noxi(root.path()).arg("lsp"));
+	let mut input = child.stdin.take().unwrap();
+	let mut output = BufReader::new(child.stdout.take().unwrap());
+	let uri = format!("file://{}", root.path().join("c.nix").display());
+	let request = |id: u64, method: &str, params: Value| json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
+	let mut messages = vec![
+		request(1, "initialize", json!({"capabilities": {}})),
+		json!({
+			"jsonrpc": "2.0",
+			"method": "textDocument/didOpen",
+			"params": {"textDocument": {"uri": uri, "languageId": "nix", "version": 1, "text": "let a = 1; in a\n"}},
+		}),
+	];
 	// More answers and more requests than two pipes hold.
+	let completion = |id| request(id, "textDocument/completion", at(&uri, 0, 14));
+	messages.extend((1000..1300).map(completion));
 	let filler = "x".repeat(200_000);
 	let changed = change(&uri, 2, &format!("let a = 1; in a # {filler}\n"));
-	let mut requests = Vec::new();
-	for id in 1000..1300 {
-		requests.push(json!({
-			"jsonrpc": "2.0",
-			"id": id,
-			"method": "textDocument/completion",
-			"params": at(&uri, 0, 14),
-		}));
-	}
-	requests.extend(std::iter::repeat_n(changed, 5));
-	let (sent, all_sent) = std::sync::mpsc::channel();
-	let Server {
-		mut child,
-		mut input,
-		mut output,
-		..
-	} = server;
+	messages.extend(std::iter::repeat_n(changed, 5));
+	messages.push(completion(1300));
+	let (sent, all_sent) = channel();
 	let writer = std::thread::spawn(move || {
-		for request in requests {
-			let body = request.to_string();
-			if write!(input, "Content-Length: {}\r\n\r\n{body}", body.len()).is_err() {
-				return None;
-			}
+		for message in messages {
+			input.write_all(&framed(&message)).ok()?;
 		}
 		sent.send(()).ok()?;
 		Some(input)
 	});
-	let finished = all_sent.recv_timeout(std::time::Duration::from_secs(30));
-	if finished.is_err() {
+	if all_sent.recv_timeout(Duration::from_secs(30)).is_err() {
 		child.kill().unwrap();
 		child.wait().unwrap();
 		panic!("the server stopped reading while nobody read its output");
 	}
-	// The answers are all there once the client reads them.
+	// The answers are all there once the client reads them: a completion, or
+	// that the text has changed since the request.
 	drop(writer.join().unwrap());
-	let mut text = String::new();
-	output.read_to_string(&mut text).unwrap();
-	assert_eq!(text.matches("\"isIncomplete\"").count(), 300);
+	let (answers, all_answers) = channel();
+	std::thread::spawn(move || {
+		let messages: Vec<Value> = std::iter::from_fn(|| read_message(&mut output)).collect();
+		let _ = answers.send(messages);
+	});
+	let answers = all_answers.recv_timeout(PATIENCE);
+	let _ = child.kill();
 	child.wait().unwrap();
+	let mut answered = Vec::new();
+	let mut dropped = 0;
+	for message in answers.expect("the server ends") {
+		let Some(id @ 1000..) = message["id"].as_u64() else {
+			continue;
+		};
+		let superseded = message["error"]["code"] == -32801 && id < 1300;
+		assert!(superseded || message["result"].is_object(), "{message:#}");
+		dropped += usize::from(superseded);
+		answered.push(id);
+	}
+	answered.sort_unstable();
+	assert_eq!(answered, (1000..=1300).collect::<Vec<_>>());
+	// The output blocks before all requests are answered, and the text changes
+	// after them.
+	assert!(dropped > 0);
 }
 
 #[cfg(target_os = "linux")]
@@ -1304,7 +1808,6 @@ fn lsp_frees_the_old_text_of_changed_imports() {
 		("big.nix", &big(0)),
 	]);
 	let mut server = Server::start(root.path());
-	server.request("initialize", json!({"capabilities": {}}));
 	let uri = server.open(&root.path().join("main.nix"));
 	let resident = |server: &Server| -> u64 {
 		std::fs::read_to_string(format!("/proc/{}/status", server.child.id()))
@@ -1375,4 +1878,293 @@ map (s: let p = lib.systems.elaborate s; in [ p.isLinux p.isMusl p.isAarch64 p.i
 		assert!(text.contains("let inherit ("), "{file} was not rewritten");
 	}
 	assert_eq!(evaluate(root.path(), "probe.nix"), before);
+}
+
+#[test]
+fn lsp_reads_open_buffers_and_checks_importers_again() {
+	let root = project(&[
+		("main.nix", "let lib = import ./lib.nix; in lib.b\n"),
+		("lib.nix", "{ a = 1; }\n"),
+		("disk.nix", "(import ./other.nix).b\n"),
+		("other.nix", "{ a = 1; }\n"),
+		("later.nix", "(import ./new).b\n"),
+	]);
+	let mut server = Server::start(root.path());
+	let main = server.open(&root.path().join("main.nix"));
+	let found = server.diagnostics(&main);
+	assert_eq!(found[0]["code"], "missing-attribute", "{found:#?}");
+	// A change in the buffer of the import counts before it is saved.
+	let lib = server.open(&root.path().join("lib.nix"));
+	assert_eq!(server.diagnostics(&main).len(), 1);
+	server.send(change(&lib, 2, "{\n\ta = 1;\n\tb = 2;\n}\n"));
+	assert_eq!(server.diagnostics(&main), [] as [Value; 0]);
+	let definition = server.request("textDocument/definition", at(&main, 0, 35));
+	assert_eq!(definition["result"][0]["uri"], lib, "{definition:#}");
+	assert_eq!(
+		definition["result"][0]["range"]["start"],
+		json!({"line": 2, "character": 1})
+	);
+	// Closing it without saving goes back to the file.
+	server.notify(
+		"textDocument/didClose",
+		json!({"textDocument": {"uri": lib}}),
+	);
+	assert_eq!(server.diagnostics(&main).len(), 1);
+	// Files that are not open change on disk, or appear.
+	let disk = server.open(&root.path().join("disk.nix"));
+	assert_eq!(server.diagnostics(&disk).len(), 1);
+	let later = server.open(&root.path().join("later.nix"));
+	assert_eq!(server.diagnostics(&later), [] as [Value; 0]);
+	let changed = |name: &str| json!({"changes": [{"uri": format!("file://{}", root.path().join(name).display()), "type": 2}]});
+	std::fs::write(root.path().join("other.nix"), "{ b = 1; }\n").unwrap();
+	server.notify("workspace/didChangeWatchedFiles", changed("other.nix"));
+	assert_eq!(server.diagnostics(&disk), [] as [Value; 0]);
+	std::fs::create_dir(root.path().join("new")).unwrap();
+	std::fs::write(root.path().join("new/default.nix"), "{ a = 1; }\n").unwrap();
+	server.notify(
+		"workspace/didChangeWatchedFiles",
+		changed("new/default.nix"),
+	);
+	assert_eq!(server.diagnostics(&later).len(), 1);
+	server.shutdown();
+}
+
+#[cfg(unix)]
+#[test]
+fn lsp_notices_imports_replaced_by_files_with_the_same_time() {
+	let root = project(&[
+		("main.nix", "(import ./lib.nix).b\n"),
+		("a.nix", "{ a = 1; }\n"),
+		("b.nix", "{ b = 1; }\n"),
+	]);
+	// Files of the store all have the same time, and these the same size.
+	for name in ["a.nix", "b.nix"] {
+		let file = std::fs::File::options()
+			.write(true)
+			.open(root.path().join(name))
+			.unwrap();
+		file.set_modified(std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1))
+			.unwrap();
+	}
+	let import = root.path().join("lib.nix");
+	std::fs::rename(root.path().join("a.nix"), &import).unwrap();
+	std::thread::sleep(Duration::from_millis(200));
+	let mut server = Server::start(root.path());
+	let main = server.open(&root.path().join("main.nix"));
+	assert_eq!(server.diagnostics(&main).len(), 1);
+	std::fs::rename(root.path().join("b.nix"), &import).unwrap();
+	server.send(change(&main, 2, "(import ./lib.nix).b # again\n"));
+	assert_eq!(server.diagnostics(&main), [] as [Value; 0]);
+	server.shutdown();
+}
+
+#[test]
+fn lsp_follows_the_life_cycle_of_the_protocol() {
+	let root = project(&[("a.nix", "nope\n")]);
+	let mut server = Server::spawn(root.path());
+	let error = |response: Value| response["error"]["code"].as_i64();
+	let early = server.request("textDocument/hover", json!({}));
+	assert_eq!(error(early), Some(-32002));
+	let capabilities = json!({"capabilities": {"workspace": {"didChangeWatchedFiles": {"dynamicRegistration": true}}}});
+	let first = server.request("initialize", capabilities.clone());
+	assert_eq!(
+		first["result"]["capabilities"]["renameProvider"]["prepareProvider"],
+		true
+	);
+	server.notify("initialized", json!({}));
+	let watch = server.receive();
+	assert_eq!(watch["method"], "client/registerCapability", "{watch:#}");
+	// The answer to the server's request is not a request.
+	server.send(json!({"jsonrpc": "2.0", "id": watch["id"], "result": null}));
+	let again = server.request("initialize", capabilities);
+	assert_eq!(error(again), Some(-32600));
+	server.send(json!([1]));
+	assert_eq!(error(server.receive()), Some(-32600));
+	// What is not JSON is refused, and the next message is read.
+	server.send_bytes(b"Content-Length: 5\r\n\r\n{nope".to_vec());
+	assert_eq!(error(server.receive()), Some(-32700));
+	let uri = server.open(&root.path().join("a.nix"));
+	assert_eq!(server.diagnostics(&uri).len(), 1);
+	assert_eq!(
+		server.request("shutdown", Value::Null)["result"],
+		Value::Null
+	);
+	let late = server.request("textDocument/hover", at(&uri, 0, 0));
+	assert_eq!(error(late), Some(-32600));
+	server.notify("exit", Value::Null);
+	assert!(wait(&mut server.child).success());
+	// A header that does not say where the next message starts ends it.
+	for header in [
+		"Content-Length: 18000000000000000000\r\n\r\n",
+		"Content-Length: 1000000000000000\r\n\r\n",
+		"Content-Length: x\r\n\r\n",
+		"Content-Type: x\r\n\r\n",
+	] {
+		let mut server = Server::start(root.path());
+		server.send_bytes(header.into());
+		assert_eq!(error(server.receive()), Some(-32700), "{header}");
+		assert_eq!(wait(&mut server.child).code(), Some(1), "{header}");
+	}
+}
+
+#[test]
+fn lsp_finds_references_and_renames_them() {
+	let source = "let
+	n = 1;
+	s.a = n;
+	s.b = 2;
+	f = x@{ y ? n, ... }: x.y + y;
+	inherit (s) a;
+in
+{
+	inherit n s;
+	r = rec { m = 2; v = n; inherit n; };
+	w = with { n = 5; k = 6; }; [ n k a (f { y = 3; }) ];
+}
+";
+	let root = project(&[("r.nix", source)]);
+	let before = evaluate(root.path(), "r.nix");
+	let mut server = Server::start(root.path());
+	let uri = server.open(&root.path().join("r.nix"));
+	let mut references = |line, character, declaration| {
+		let mut params = at(&uri, line, character);
+		params["context"] = json!({"includeDeclaration": declaration});
+		let response = server.request("textDocument/references", params);
+		response["result"]
+			.as_array()
+			.unwrap_or_else(|| panic!("{response:#}"))
+			.iter()
+			.map(|r| {
+				let start = &r["range"]["start"];
+				(
+					start["line"].as_u64().unwrap(),
+					start["character"].as_u64().unwrap(),
+				)
+			})
+			.collect::<Vec<_>>()
+	};
+	// `n` in the value of `v` is the attribute that `inherit n;` adds.
+	let uses = [(2, 7), (4, 13), (8, 9), (9, 33), (10, 31)];
+	assert_eq!(references(1, 1, false), uses);
+	// From a use, with the binding.
+	let mut all = uses.to_vec();
+	all.insert(0, (1, 1));
+	assert_eq!(references(2, 7, true), all);
+	// Both definitions bind `s`.
+	assert_eq!(references(3, 1, true), [(2, 1), (3, 1), (5, 10), (8, 11)]);
+	let mut rename = |line, character, name: &str| {
+		let mut params = at(&uri, line, character);
+		params["newName"] = json!(name);
+		server.request("textDocument/rename", params)
+	};
+	let apply = |response: &Value| {
+		let mut edits: Vec<_> = response["result"]["changes"][&uri]
+			.as_array()
+			.unwrap_or_else(|| panic!("{response:#}"))
+			.clone();
+		edits.sort_by_key(|e| {
+			let start = &e["range"]["start"];
+			(start["line"].as_u64(), start["character"].as_u64())
+		});
+		let offset = |position: &Value| {
+			let line = position["line"].as_u64().unwrap() as usize;
+			let start: usize = source.split_inclusive('\n').take(line).map(str::len).sum();
+			start + position["character"].as_u64().unwrap() as usize
+		};
+		let mut text = source.to_owned();
+		for e in edits.iter().rev() {
+			let range = offset(&e["range"]["start"])..offset(&e["range"]["end"]);
+			text.replace_range(range, e["newText"].as_str().unwrap());
+		}
+		text
+	};
+	for (line, character, name, expected) in [
+		(1, 1, "number", "inherit s; n = number;"),
+		(2, 1, "set", "inherit (set) a;"),
+		(
+			4,
+			5,
+			"arguments",
+			"arguments@{ y ? n, ... }: arguments.y + y",
+		),
+	] {
+		let text = apply(&rename(line, character, name));
+		assert!(text.contains(expected), "{text}");
+		std::fs::write(root.path().join("renamed.nix"), &text).unwrap();
+		assert_eq!(evaluate(root.path(), "renamed.nix"), before, "{text}");
+	}
+	// Taken names, names in the way at a use, and names that others use.
+	for (line, character, name) in [
+		(1, 1, "s"),
+		(1, 1, "m"),
+		(1, 1, "k"),
+		(1, 1, "with"),
+		(4, 9, "z"),
+		(5, 13, "z"),
+		(9, 11, "z"),
+		(10, 33, "z"),
+	] {
+		let response = rename(line, character, name);
+		assert!(
+			response["error"]["message"].is_string(),
+			"{line}:{character} {name}: {response:#}"
+		);
+	}
+	let prepared = server.request("textDocument/prepareRename", at(&uri, 1, 1));
+	assert_eq!(prepared["result"]["placeholder"], "n", "{prepared:#}");
+	let refused = server.request("textDocument/prepareRename", at(&uri, 9, 11));
+	assert!(
+		refused["error"]["message"]
+			.as_str()
+			.unwrap()
+			.contains("`rec` set"),
+		"{refused:#}"
+	);
+	server.shutdown();
+}
+
+#[test]
+fn lsp_follows_search_paths_and_decided_with_sets() {
+	let root = project(&[
+		(
+			"m.nix",
+			"let pkgs = import <nixpkgs> { }; a = { x = 1; }; b = { y = 2; }; in with a; with b; [ x pkgs.hello builtins.h ]\n",
+		),
+		("channel/default.nix", "{ ... }: { hello = 1; }\n"),
+	]);
+	let mut command = noxi(root.path());
+	command.env(
+		"NIX_PATH",
+		format!("nixpkgs={}", root.path().join("channel").display()),
+	);
+	let mut server = Server::spawn_command(command.arg("lsp"));
+	server.request("initialize", json!({"capabilities": {}}));
+	let uri = server.open(&root.path().join("m.nix"));
+	let channel = format!(
+		"file://{}",
+		root.path().join("channel/default.nix").display()
+	);
+	for character in [20, 95] {
+		let definition = server.request("textDocument/definition", at(&uri, 0, character));
+		assert_eq!(definition["result"][0]["uri"], channel, "{definition:#}");
+	}
+	// `x` is in the outer set only, which the file shows.
+	let definition = server.request("textDocument/definition", at(&uri, 0, 86));
+	assert_eq!(
+		definition["result"],
+		json!([{"uri": uri, "range": {"start": {"line": 0, "character": 39}, "end": {"line": 0, "character": 40}}}])
+	);
+	let hover = server.request("textDocument/hover", at(&uri, 0, 86));
+	let text = hover["result"]["contents"]["value"].as_str().unwrap();
+	assert!(text.contains("supplied by `with a;`"), "{text}");
+	let completion = server.request("textDocument/completion", at(&uri, 0, 109));
+	assert!(
+		completion["result"]["items"]
+			.as_array()
+			.unwrap()
+			.iter()
+			.any(|item| item["label"] == "hashString"),
+		"{completion:#}"
+	);
+	server.shutdown();
 }
