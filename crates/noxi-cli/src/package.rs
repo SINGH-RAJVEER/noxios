@@ -7,18 +7,22 @@
 //! The first search of a locked revision and platform evaluates every package
 //! once and keeps the result; later searches of it read that catalog.
 
-use std::io::IsTerminal as _;
+use std::io::{IsTerminal as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 
-use regex::{Regex, RegexBuilder};
+use noxi_commands::search_pattern::{compile, hilite};
+use regex::bytes::Regex;
 use serde_json::{Map, Value};
 
 use noxi_flakeref::flake_ref::FlakeRef;
 use noxi_flakeref::input::FetchSettings;
 use noxi_flakeref::lockfile::{LockFile, parse_input_attr_path, print_input_attr_path};
 
-const USAGE: &str = "usage: noxi package search [--flake DIR] [--input NAME] [--system SYSTEM] [--json] [--exclude REGEX]... REGEX...";
+const USAGE: &str = "usage: noxi package search [--flake DIR] [--input NAME] [--system SYSTEM] [--json] [--refresh] [--exclude REGEX]... REGEX...";
+
+/// How many package lists are kept, the most recently used ones.
+const KEPT_CATALOGS: usize = 8;
 
 #[derive(Default)]
 struct Search {
@@ -26,6 +30,9 @@ struct Search {
 	input: Option<String>,
 	system: Option<String>,
 	json: bool,
+	/// Evaluate the packages again, also when their list is cached.
+	refresh: bool,
+	help: bool,
 	excludes: Vec<String>,
 	patterns: Vec<String>,
 }
@@ -33,6 +40,15 @@ struct Search {
 pub fn main(args: Vec<String>) -> ExitCode {
 	match args.split_first() {
 		Some((command, rest)) if command == "search" => match parse(rest) {
+			Ok(search) if search.help => {
+				println!("{USAGE}");
+				ExitCode::SUCCESS
+			}
+			// Exit code 1, as `nix search` without a regular expression.
+			Ok(search) if search.patterns.is_empty() => {
+				eprintln!("error: name what to search for; '^' matches every package\n{USAGE}");
+				ExitCode::FAILURE
+			}
 			Ok(search) => run(search),
 			Err(message) => {
 				eprintln!("error: {message}\n{USAGE}");
@@ -64,16 +80,19 @@ fn parse(args: &[String]) -> Result<Search, String> {
 			"--input" => search.input = Some(value()?),
 			"--system" => search.system = Some(value()?),
 			"--json" => search.json = true,
+			"--refresh" => search.refresh = true,
+			"--help" | "-h" => search.help = true,
 			"--exclude" | "-e" => search.excludes.push(value()?),
 			"--" => search.patterns.extend(args.by_ref().cloned()),
 			flag if flag.starts_with('-') => return Err(format!("unrecognised flag '{flag}'")),
 			_ => search.patterns.push(arg.clone()),
 		}
 	}
-	if search.patterns.is_empty() {
-		return Err("name what to search for; '^' matches every package".into());
-	}
 	Ok(search)
+}
+
+fn all(patterns: &[String]) -> Result<Vec<Regex>, String> {
+	patterns.iter().map(|pattern| compile(pattern)).collect()
 }
 
 fn run(search: Search) -> ExitCode {
@@ -93,18 +112,7 @@ fn run(search: Search) -> ExitCode {
 		describe(&locked),
 		path.display()
 	);
-	let compile = |patterns: &[String]| -> Result<Vec<Regex>, String> {
-		patterns
-			.iter()
-			.map(|pattern| {
-				RegexBuilder::new(pattern)
-					.case_insensitive(true)
-					.build()
-					.map_err(|error| error.to_string())
-			})
-			.collect()
-	};
-	let (patterns, excludes) = match (compile(&search.patterns), compile(&search.excludes)) {
+	let (patterns, excludes) = match (all(&search.patterns), all(&search.excludes)) {
 		(Ok(patterns), Ok(excludes)) => (patterns, excludes),
 		(Err(error), _) | (_, Err(error)) => {
 			eprintln!("error: {error}");
@@ -112,7 +120,7 @@ fn run(search: Search) -> ExitCode {
 		}
 	};
 	eprintln!("Searching {source}.");
-	let packages = match catalog(&locked, &system) {
+	let packages = match catalog(&locked, &system, search.refresh) {
 		Ok(packages) => packages,
 		Err(message) => {
 			eprintln!("error: {message}");
@@ -131,7 +139,7 @@ fn run(search: Search) -> ExitCode {
 
 /// Every package of `locked` for `system`, as `nix search --json` reports
 /// them, from the cache when this revision was searched before.
-fn catalog(locked: &FlakeRef, system: &str) -> Result<Map<String, Value>, String> {
+fn catalog(locked: &FlakeRef, system: &str, refresh: bool) -> Result<Map<String, Value>, String> {
 	let reference = locked.to_string();
 	// Only a reference with a revision or hash names fixed contents.
 	let immutable = reference.contains("rev=")
@@ -144,6 +152,7 @@ fn catalog(locked: &FlakeRef, system: &str) -> Result<Map<String, Value>, String
 		))
 	});
 	if immutable
+		&& !refresh
 		&& let Some(file) = &file
 		&& let Ok(bytes) = std::fs::read(file)
 		&& let Ok(cached) = serde_json::from_slice::<Value>(&bytes)
@@ -151,13 +160,20 @@ fn catalog(locked: &FlakeRef, system: &str) -> Result<Map<String, Value>, String
 		&& cached["system"] == system
 		&& let Some(packages) = cached["packages"].as_object()
 	{
+		// Its age decides which lists are removed.
+		let _ = std::fs::File::options()
+			.append(true)
+			.open(file)
+			.and_then(|file| file.set_modified(std::time::SystemTime::now()));
 		return Ok(packages.clone());
 	}
-	let program = std::env::current_exe().map_err(|error| format!("locating noxi: {error}"))?;
-	let output = Command::new(program)
+	if !immutable {
+		check_unchanged(locked, &reference)?;
+	}
+	// Asked before the search, so a change made during it is not kept.
+	let keep = immutable && locks_its_inputs(&reference);
+	let output = noxi()?
 		.args([
-			"--extra-experimental-features",
-			"nix-command flakes",
 			"search",
 			"--system",
 			system,
@@ -176,7 +192,7 @@ fn catalog(locked: &FlakeRef, system: &str) -> Result<Map<String, Value>, String
 	}
 	let packages: Map<String, Value> = serde_json::from_slice(&output.stdout)
 		.map_err(|error| format!("reading the packages of {reference}: {error}"))?;
-	if immutable && let Some(file) = &file {
+	if keep && let Some(file) = &file {
 		let cached =
 			serde_json::json!({ "reference": reference, "system": system, "packages": packages });
 		// The cache only saves time, so failing to write it is no error.
@@ -187,9 +203,84 @@ fn catalog(locked: &FlakeRef, system: &str) -> Result<Map<String, Value>, String
 			if std::fs::write(&partial, cached.to_string()).is_ok() {
 				let _ = std::fs::rename(&partial, file);
 			}
+			remove_old_catalogs(dir);
 		}
 	}
 	Ok(packages)
+}
+
+fn noxi() -> Result<Command, String> {
+	let program = std::env::current_exe().map_err(|error| format!("locating noxi: {error}"))?;
+	let mut command = Command::new(program);
+	command.args(["--extra-experimental-features", "nix-command flakes"]);
+	Ok(command)
+}
+
+fn metadata(reference: &str, lock: &str) -> Result<Value, String> {
+	let output = noxi()?
+		.args(["flake", "metadata", "--json", lock, reference])
+		.output()
+		.map_err(|error| format!("reading {reference}: {error}"))?;
+	if !output.status.success() {
+		return Err(format!(
+			"reading {reference} failed: {}",
+			String::from_utf8_lossy(&output.stderr).trim()
+		));
+	}
+	serde_json::from_slice(&output.stdout).map_err(|error| format!("reading {reference}: {error}"))
+}
+
+/// Whether the packages of `reference` depend on it alone. Inputs that its
+/// own `flake.lock` does not fix are looked up again by each evaluation.
+fn locks_its_inputs(reference: &str) -> bool {
+	// A lock that needs changes is an error with this flag, except for one
+	// that has inputs without a revision, such as a changed Git tree.
+	let Ok(metadata) = metadata(reference, "--no-update-lock-file") else {
+		return false;
+	};
+	metadata["locks"]["nodes"].as_object().is_some_and(|nodes| {
+		nodes
+			.values()
+			.all(|node| node["locked"].get("dirtyRev").is_none())
+	})
+}
+
+/// Fails when a reference without a revision, such as a Git tree with
+/// uncommitted changes, no longer has the contents that were locked.
+fn check_unchanged(locked: &FlakeRef, reference: &str) -> Result<(), String> {
+	let Ok(Some(wanted)) = locked.input.get_nar_hash() else {
+		return Ok(());
+	};
+	let metadata = metadata(reference, "--no-write-lock-file")?;
+	let now = metadata["locked"]["narHash"].as_str().unwrap_or_default();
+	if now == wanted.to_sri_string() {
+		return Ok(());
+	}
+	Err(format!(
+		"{reference} changed since it was locked: the lock has {}, and it is now {}; run `noxi flake update` to lock what it holds now",
+		wanted.to_sri_string(),
+		if now.is_empty() { "unknown" } else { now }
+	))
+}
+
+fn remove_old_catalogs(dir: &Path) {
+	let Ok(entries) = std::fs::read_dir(dir) else {
+		return;
+	};
+	let mut catalogs: Vec<_> = entries
+		.flatten()
+		.map(|entry| entry.path())
+		.filter(|path| {
+			path.extension()
+				.is_some_and(|extension| extension == "json")
+		})
+		.filter_map(|path| Some((path.metadata().ok()?.modified().ok()?, path)))
+		.collect();
+	catalogs.sort();
+	let extra = catalogs.len().saturating_sub(KEPT_CATALOGS);
+	for (_, path) in &catalogs[..extra] {
+		let _ = std::fs::remove_file(path);
+	}
 }
 
 fn cache_dir() -> Option<PathBuf> {
@@ -230,16 +321,18 @@ fn print_matches(
 			field(package, "description"),
 		);
 		let targets = [path.as_str(), name.as_str(), description.as_str()];
-		if excludes
-			.iter()
-			.any(|regex| targets.iter().any(|target| regex.is_match(target)))
-		{
+		if excludes.iter().any(|regex| {
+			targets
+				.iter()
+				.any(|target| regex.is_match(target.as_bytes()))
+		}) {
 			continue;
 		}
-		if !patterns
-			.iter()
-			.all(|regex| targets.iter().any(|target| regex.is_match(target)))
-		{
+		if !patterns.iter().all(|regex| {
+			targets
+				.iter()
+				.any(|target| regex.is_match(target.as_bytes()))
+		}) {
 			continue;
 		}
 		count += 1;
@@ -252,7 +345,7 @@ fn print_matches(
 				.iter()
 				.flat_map(|regex| {
 					regex
-						.find_iter(text)
+						.find_iter(text.as_bytes())
 						.map(|found| (found.start(), found.end()))
 				})
 				.collect()
@@ -265,16 +358,20 @@ fn print_matches(
 		} else {
 			format!(" ({version})")
 		};
-		println!(
-			"* \x1b[0;1m{}\x1b[0m{version}",
-			hilite(path, spans(path), "\x1b[32;1m", "\x1b[0;1m")
-		);
+		let mut out = b"* \x1b[0;1m".to_vec();
+		out.extend(hilite(path, spans(path), "\x1b[32;1m", "\x1b[0;1m"));
+		out.extend(format!("\x1b[0m{version}\n").bytes());
 		if !description.is_empty() {
-			println!(
-				"  {}",
-				hilite(&description, spans(&description), "\x1b[32;1m", "\x1b[0m")
-			);
+			out.extend(b"  ");
+			out.extend(hilite(
+				&description,
+				spans(&description),
+				"\x1b[32;1m",
+				"\x1b[0m",
+			));
+			out.push(b'\n');
 		}
+		let _ = std::io::stdout().write_all(&out);
 	}
 	if json {
 		let json = Value::Object(matched);
@@ -288,29 +385,6 @@ fn print_matches(
 		}
 	}
 	count
-}
-
-/// Wraps the merged `matches` of `text` in `prefix` and `postfix`.
-fn hilite(text: &str, mut matches: Vec<(usize, usize)>, prefix: &str, postfix: &str) -> String {
-	matches.sort_by_key(|found| found.0);
-	let mut out = String::new();
-	let mut last = 0;
-	let mut index = 0;
-	while index < matches.len() {
-		let (start, mut end) = matches[index];
-		index += 1;
-		while index < matches.len() && matches[index].0 <= end {
-			end = end.max(matches[index].1);
-			index += 1;
-		}
-		out.push_str(&text[last..start]);
-		out.push_str(prefix);
-		out.push_str(&text[start..end]);
-		out.push_str(postfix);
-		last = end;
-	}
-	out.push_str(&text[last..]);
-	out
 }
 
 /// The `flake.lock` of `flake`, or of the nearest directory above that has

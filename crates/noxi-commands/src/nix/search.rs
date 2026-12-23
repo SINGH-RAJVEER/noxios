@@ -7,6 +7,7 @@
 //! failures, which the evaluator does not let a builtin catch, abort the
 //! search.
 use std::future::Future;
+use std::io::Write as _;
 use std::pin::Pin;
 use std::process::ExitCode;
 use std::rc::Rc;
@@ -16,13 +17,14 @@ use noxi_eval::{
 	ErrorKind, NixAttrs, Value,
 	generators::{self, GenCo},
 };
-use regex::{Regex, RegexBuilder};
+use regex::bytes::Regex;
 
 use super::Parsed;
 use super::flakes::State;
 use crate::cli::Failure;
-use crate::suggestions::Suggestions;
 use crate::instantiate::{self, nix_string_literal};
+use crate::search_pattern::{compile, hilite};
+use crate::suggestions::Suggestions;
 
 /// The options the search builtin reads from the command request.
 #[derive(Clone, Debug, Default)]
@@ -51,32 +53,6 @@ fn drv_name(full: &str) -> (&str, &str) {
 		}
 	}
 	(full, "")
-}
-
-/// `hiliteMatches`: wrap the merged matches in `prefix` and `postfix`.
-fn hilite(s: &str, mut matches: Vec<(usize, usize)>, prefix: &str, postfix: &str) -> String {
-	if matches.is_empty() {
-		return s.to_owned();
-	}
-	matches.sort_by_key(|m| m.0);
-	let mut out = String::new();
-	let mut last_end = 0;
-	let mut index = 0;
-	while index < matches.len() {
-		let (start, mut end) = matches[index];
-		out.push_str(&s[last_end..start]);
-		index += 1;
-		while index < matches.len() && matches[index].0 <= end {
-			end = end.max(matches[index].1);
-			index += 1;
-		}
-		out.push_str(prefix);
-		out.push_str(&s[start..end]);
-		out.push_str(postfix);
-		last_end = end;
-	}
-	out.push_str(&s[last_end..]);
-	out
 }
 
 fn info(message: &str) {
@@ -162,7 +138,7 @@ async fn visit_inner(
 			}
 		}
 		let description = description.replace('\n', " ");
-		let any = |s: &str| walk.excludes.iter().any(|r| r.is_match(s));
+		let any = |s: &str| walk.excludes.iter().any(|r| r.is_match(s.as_bytes()));
 		if any(shown) || any(name) || any(&description) {
 			return Ok(Ok(()));
 		}
@@ -176,7 +152,7 @@ async fn visit_inner(
 				(name, None),
 				(description.as_str(), Some(&mut description_matches)),
 			] {
-				for m in regex.find_iter(target) {
+				for m in regex.find_iter(target.as_bytes()) {
 					found = true;
 					if let Some(matches) = matches.as_deref_mut() {
 						matches.push((m.start(), m.end()));
@@ -207,16 +183,22 @@ async fn visit_inner(
 				} else {
 					format!(" ({version})")
 				};
-				println!(
-					"* \x1b[0;1m{}\x1b[0m{version}",
-					hilite(shown, path_matches, "\x1b[32;1m", "\x1b[0;1m")
-				);
+				let mut out = b"* \x1b[0;1m".to_vec();
+				out.extend(hilite(shown, path_matches, "\x1b[32;1m", "\x1b[0;1m"));
+				out.extend(format!("\x1b[0m{version}\n").bytes());
 				if !description.is_empty() {
-					println!(
-						"  {}",
-						hilite(&description, description_matches, "\x1b[32;1m", "\x1b[0m")
-					);
+					out.extend(b"  ");
+					out.extend(hilite(
+						&description,
+						description_matches,
+						"\x1b[32;1m",
+						"\x1b[0m",
+					));
+					out.push(b'\n');
 				}
+				std::io::stdout()
+					.write_all(&out)
+					.map_err(|error| ErrorKind::EvalError(error.to_string()))?;
 			}
 		}
 		return Ok(Ok(()));
@@ -303,20 +285,15 @@ pub async fn builtin(
 		.search
 		.clone()
 		.ok_or_else(|| ErrorKind::EvalError("search request missing".into()))?;
-	let compile = |patterns: &[String]| -> Result<Vec<Regex>, ErrorKind> {
+	let all = |patterns: &[String]| -> Result<Vec<Regex>, ErrorKind> {
 		patterns
 			.iter()
-			.map(|re| {
-				RegexBuilder::new(re)
-					.case_insensitive(true)
-					.build()
-					.map_err(|e| ErrorKind::EvalError(e.to_string()))
-			})
+			.map(|pattern| compile(pattern).map_err(ErrorKind::EvalError))
 			.collect()
 	};
 	let mut walk = Walk {
-		regexes: compile(&request.regexes)?,
-		excludes: compile(&request.excludes)?,
+		regexes: all(&request.regexes)?,
+		excludes: all(&request.excludes)?,
 		json: request.json.then(serde_json::Map::new),
 		results: 0,
 	};
