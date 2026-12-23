@@ -41,6 +41,7 @@ use noxi_store::{
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 
+use crate::adaptive::{Admission, Gate, Ticket};
 use crate::error::{BuildError, FailureStatus, Result};
 use crate::hook::{HookEvent, HookInstance, Hooks, Reply};
 use crate::options::{self, DerivationOptions, DrvRef, OutputChecks, OutputChecksSpec};
@@ -102,6 +103,9 @@ pub struct LocalBuilder<'a> {
 	/// The outputs of the impure derivations built by this request, which the
 	/// store does not record. Each is built once per request.
 	impure: Arc<Mutex<BTreeMap<StorePath, BTreeMap<String, StorePath>>>>,
+	/// noxi's adaptive policy, if it is enabled: decides when local builds
+	/// start.
+	gate: Option<Arc<Gate>>,
 	/// The build hook, if there is one to offer builds to.
 	hooks: Option<Arc<Hooks>>,
 	/// The turn of the goal this builder realises; see [`Hooks`].
@@ -157,6 +161,10 @@ impl KnownOutput {
 
 impl<'a> LocalBuilder<'a> {
 	pub fn new(store: &'a LocalStore, settings: &'a BuildSettings) -> Self {
+		let gate = Gate::from_env(&store.config().state_dir, settings.max_build_jobs);
+		// The gate needs the goals to come in order, also without a hook.
+		let hooks =
+			Hooks::new(settings).or_else(|| gate.as_ref().map(|_| Hooks::without_hook(settings)));
 		Self {
 			store,
 			eval_store: None,
@@ -166,7 +174,8 @@ impl<'a> LocalBuilder<'a> {
 			mode: BuildMode::Normal,
 			checked: Arc::default(),
 			impure: Arc::default(),
-			hooks: Hooks::new(settings),
+			gate,
+			hooks,
 			turn: Arc::new(AtomicU64::new(NO_TURN)),
 			auto_gc_error: Arc::default(),
 		}
@@ -200,6 +209,10 @@ impl<'a> LocalBuilder<'a> {
 	/// The build hook, if builds can be offered to one.
 	pub(crate) fn hooks(&self) -> Option<&Arc<Hooks>> {
 		self.hooks.as_ref()
+	}
+
+	pub(crate) fn gate(&self) -> Option<&Arc<Gate>> {
+		self.gate.as_ref()
 	}
 
 	/// Cancel this request when the flag becomes true. Running sandbox
@@ -1597,6 +1610,9 @@ impl LocalBuilder<'_> {
 			.hooks
 			.as_deref()
 			.map(|hooks| hooks.turn((turn != NO_TURN).then_some(turn)));
+		// The place in the queue of the adaptive policy, and its permission.
+		let mut ticket: Option<Ticket> = None;
+		let mut admission: Option<Admission> = None;
 		loop {
 			let cancelled = || self.is_cancelled();
 			if let Some(turn) = &turn {
@@ -1605,13 +1621,18 @@ impl LocalBuilder<'_> {
 			// A goal waiting for a lock another process holds lets the
 			// others go first.
 			let held = turn.as_ref().is_some_and(|turn| turn.held());
-			let mut locks = match self.prepare(drv_path, build_drv, outputs, !held)? {
+			// So does one in the queue, which might be admitted meanwhile.
+			let wait = !held && admission.is_none() && ticket.is_none();
+			let mut locks = match self.prepare(drv_path, build_drv, outputs, wait)? {
 				Prepared::Valid(paths) => return Ok(paths),
 				Prepared::Locked(locks) => locks,
 				Prepared::Busy => {
 					if let Some(turn) = &mut turn {
 						turn.release();
 					}
+					// Other builds may start while this one waits.
+					admission = None;
+					ticket = None;
 					continue;
 				}
 			};
@@ -1624,6 +1645,8 @@ impl LocalBuilder<'_> {
 					Reply::Accept(hook) => {
 						drop(waiting);
 						drop(turn);
+						drop(admission);
+						drop(ticket);
 						return self.build_with_hook(
 							drv_path,
 							build_drv,
@@ -1637,6 +1660,8 @@ impl LocalBuilder<'_> {
 					Reply::Postpone => {
 						use nix_compat::log::{ActivityType, VerbosityLevel, logger};
 						locks.unlock();
+						admission = None;
+						ticket = None;
 						if let Some(turn) = &mut turn {
 							turn.release();
 						}
@@ -1664,12 +1689,33 @@ impl LocalBuilder<'_> {
 			if let Some(error) = rejection.take() {
 				return Err(error);
 			}
+			if let Some(gate) = &self.gate
+				&& admission.is_none()
+			{
+				let queued = ticket
+					.get_or_insert_with(|| gate.enter(drv_path, self.settings.effective_cores()));
+				admission = queued.poll();
+				if admission.is_some() {
+					ticket = None;
+				} else {
+					locks.unlock();
+					drop(turn.take());
+					// Another process may make the outputs before this one
+					// can, or a machine take the build.
+					admission = queued.wait(self.poll_interval(), &cancelled)?;
+					if admission.is_some() {
+						ticket = None;
+					}
+					continue;
+				}
+			}
 			let slot = match &self.hooks {
 				Some(hooks) => match hooks.acquire_slot(&key) {
 					Some(slot) => Some(slot),
 					None => {
 						locks.unlock();
 						drop(turn.take());
+						admission = None;
 						turn = Some(hooks.wait_for_slot(&key, &cancelled)?);
 						continue;
 					}
@@ -1677,6 +1723,9 @@ impl LocalBuilder<'_> {
 				None => None,
 			};
 			drop(turn);
+			if let Some(admission) = &mut admission {
+				admission.announce();
+			}
 			let result = self.build_locally(
 				drv_path,
 				build_drv,
@@ -1687,6 +1736,7 @@ impl LocalBuilder<'_> {
 				kind,
 				&input_paths,
 				external,
+				admission.as_ref(),
 				locks,
 				events,
 			);
@@ -1749,14 +1799,14 @@ impl LocalBuilder<'_> {
 		Ok(Prepared::Locked(locks))
 	}
 
+	fn poll_interval(&self) -> std::time::Duration {
+		let seconds = self.settings.config.get_int("build-poll-interval", 5);
+		std::time::Duration::from_secs(seconds.max(1) as u64)
+	}
+
 	/// `waitForAWhile`: until the next `build-poll-interval`.
 	fn wait_for_a_while(&self) -> Result<()> {
-		let seconds = self
-			.settings
-			.config
-			.get_int("build-poll-interval", 5)
-			.max(1) as u64;
-		let deadline = std::time::Instant::now() + std::time::Duration::from_secs(seconds);
+		let deadline = std::time::Instant::now() + self.poll_interval();
 		while std::time::Instant::now() < deadline {
 			self.check_cancelled()?;
 			std::thread::sleep(std::time::Duration::from_millis(50));
@@ -1829,6 +1879,7 @@ impl LocalBuilder<'_> {
 		kind: BuildKind,
 		input_paths: &BTreeSet<StorePath>,
 		external: Option<&ExternalBuilder>,
+		admission: Option<&Admission>,
 		mut locks: PathLocks,
 		events: &mut dyn FnMut(BuildEvent<'_>),
 	) -> Result<BTreeMap<String, StorePath>> {
@@ -1910,7 +1961,7 @@ impl LocalBuilder<'_> {
 		// A builtin builder's directory may hold credentials.
 		build.keep_failed = self.settings.keep_failed && builtin.is_none();
 		let result = build
-			.run(drv, env, kind, outputs, input_paths, events)
+			.run(drv, env, kind, outputs, input_paths, admission, events)
 			.and_then(|()| {
 				self.check_cancelled()?;
 				self.register_outputs(
@@ -1925,6 +1976,9 @@ impl LocalBuilder<'_> {
 		let built = result.inspect_err(|error| {
 			*build.failure.borrow_mut() = Some(error.to_string());
 		})?;
+		if let Some(admission) = admission {
+			admission.record();
+		}
 		build.succeeded.set(true);
 		drop(build);
 		self.run_post_build_hook(drv_path, &built)?;
@@ -3375,6 +3429,7 @@ impl<'b> Build<'b> {
 		env: &BTreeMap<BString, BString>,
 		input_paths: &BTreeSet<StorePath>,
 		rewrites: &BTreeMap<String, String>,
+		cores: u32,
 	) -> Result<BTreeMap<BString, BString>> {
 		let settings = self.builder.settings;
 		let build_top = self.build_top();
@@ -3386,7 +3441,7 @@ impl<'b> Build<'b> {
 		set("PATH", "/path-not-set");
 		set("HOME", HOME_DIR);
 		set("NIX_STORE", store_dir());
-		set("NIX_BUILD_CORES", &settings.effective_cores().to_string());
+		set("NIX_BUILD_CORES", &cores.to_string());
 
 		if let Some(attrs) = &self.structured {
 			// `StructuredAttrs::prepareStructuredAttrs`.
@@ -3594,6 +3649,7 @@ impl<'b> Build<'b> {
 		)
 	}
 
+	#[allow(clippy::too_many_arguments)]
 	fn run(
 		&self,
 		drv: &UnverifiedDerivation,
@@ -3601,12 +3657,15 @@ impl<'b> Build<'b> {
 		kind: BuildKind,
 		outputs: &BTreeMap<String, KnownOutput>,
 		input_paths: &BTreeSet<StorePath>,
+		admission: Option<&Admission>,
 		events: &mut dyn FnMut(BuildEvent<'_>),
 	) -> Result<()> {
 		let settings = self.builder.settings;
 
 		let rewrites = &self.input_rewrites;
-		let mut env = self.environment(drv, env, input_paths, rewrites)?;
+		// The adaptive policy gives a build that starts next to others fewer.
+		let cores = admission.map_or_else(|| settings.effective_cores(), Admission::cores);
+		let mut env = self.environment(drv, env, input_paths, rewrites, cores)?;
 
 		// `ExternalDerivationBuilder::startChild`: the program is told about
 		// the build in `TOP/build.json` and runs outside the sandbox.
@@ -3742,15 +3801,17 @@ impl<'b> Build<'b> {
 				&|| too_long() || self.builder.tick(),
 			)
 		};
-		let meter =
-			crate::adaptive::Meter::begin(&self.drv_path, &self.builder.store.config().state_dir);
-		let status = match recursive {
-			Some((listener, context)) => serve_recursive(listener, &context, run),
+		let mut run = || match admission {
+			Some(admission) => admission.measure(&mut run),
 			None => run(),
 		};
-		if let Some(meter) = meter {
-			meter.finish(matches!(&status, Ok(status) if status.success()));
-		}
+		let status = match recursive {
+			Some((listener, context)) => {
+				let _recursive = crate::adaptive::Recursive::begin();
+				serve_recursive(listener, &context, run)
+			}
+			None => run(),
+		};
 		let status = status.map_err(|e| self.builder.auto_gc_error(e));
 		// `killSandbox`: nothing the builder started may outlive it.
 		if let Some(user) = &self.build_user {

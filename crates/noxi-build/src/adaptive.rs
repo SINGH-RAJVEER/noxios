@@ -1,23 +1,27 @@
 //! Adaptive local build scheduling, a noxi extension that the environment
 //! variable `NOXI_ADAPTIVE_JOBS` enables. `max-jobs` stays the limit. While
 //! memory pressure, the memory left or the load say that the machine is
-//! busy, no further build starts next to the running ones. Each build is
-//! measured, and its peak memory is kept in the store's state directory, so
-//! that later runs know what a derivation needs before it starts.
+//! busy, no further build starts next to the running ones, whichever
+//! process of the store runs them. Each build is measured, and its peak
+//! memory is kept in the store's state directory, so that later runs know
+//! what a derivation needs before it starts.
 //!
 //! The sources are the pressure stall information of the system
 //! (`/proc/pressure/memory`) and of this process's cgroup v2
-//! (`memory.pressure`, `memory.max` and `memory.current`), `MemAvailable`
+//! (`memory.pressure` and the limits of it and its parents), `MemAvailable`
 //! of `/proc/meminfo` and the load average. A source that cannot be read
 //! is left out, with a warning; without any, the static limits apply.
+//!
+//! [`Gate`] decides at the point where a build would take a local slot: its
+//! outputs are known to be missing, its inputs are there and no machine took
+//! it. Builds held back hold no lock and no slot.
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
 use nix_compat::log::VerbosityLevel;
@@ -25,10 +29,18 @@ use nix_compat::log::logger;
 use nix_compat::store_path::StorePath;
 use serde_json::{Map, Value, json};
 
+use crate::error::{BuildError, Result as BuildResult};
+use crate::running::{self, Build, Entry, Registry};
+use crate::state_file::{self, Damaged, noxi_dir};
+
 /// The environment variable that enables the policy.
 pub const VARIABLE: &str = "NOXI_ADAPTIVE_JOBS";
 
 const MIB: u64 = 1024 * 1024;
+
+/// The memory a build that was never measured is assumed to need by
+/// default.
+pub const UNMEASURED: u64 = 1024 * MIB;
 
 /// Which cgroup's readings count besides the system's.
 #[derive(Clone, Debug, PartialEq)]
@@ -55,6 +67,16 @@ pub struct Policy {
 	pub meminfo: PathBuf,
 	pub loadavg: PathBuf,
 	pub cgroup: Cgroup,
+	/// The memory a build that was never measured is counted with.
+	pub unmeasured: u64,
+	/// Whether builds that start next to others get fewer cores than
+	/// `cores` allows.
+	pub cores: bool,
+	/// How long later builds that fit may pass one that is held back.
+	pub pass_for: Duration,
+	/// How long a command that runs no build itself waits for those of
+	/// other commands on the store.
+	pub others_wait: Duration,
 }
 
 impl Default for Policy {
@@ -67,11 +89,16 @@ impl Default for Policy {
 			meminfo: PathBuf::from("/proc/meminfo"),
 			loadavg: PathBuf::from("/proc/loadavg"),
 			cgroup: Cgroup::Auto,
+			unmeasured: UNMEASURED,
+			cores: true,
+			pass_for: Duration::from_secs(60),
+			others_wait: Duration::from_secs(300),
 		}
 	}
 }
 
-fn bytes(value: &str) -> Option<u64> {
+/// A size in bytes, with an optional `K`, `M` or `G` suffix.
+pub fn bytes(value: &str) -> Option<u64> {
 	let (number, unit) = match value.find(|c: char| !c.is_ascii_digit()) {
 		Some(at) => value.split_at(at),
 		None => (value, ""),
@@ -107,16 +134,29 @@ pub fn parse(value: &str) -> Result<Option<Policy>, String> {
 				.filter(|n| n.is_finite() && *n >= 0.0)
 				.ok_or_else(|| format!("'{setting}' is not a number for '{key}'"))
 		};
+		let size =
+			|| bytes(setting).ok_or_else(|| format!("'{setting}' is not a size for '{key}'"));
+		let seconds = || {
+			setting
+				.parse::<u32>()
+				.map(|n| Duration::from_secs(n.into()))
+				.map_err(|_| format!("'{setting}' is not a number of seconds for '{key}'"))
+		};
 		match key {
 			"memory-pressure" => policy.memory_pressure = number()?,
 			"load" if setting == "off" => policy.load = None,
 			"load" => policy.load = Some(number()?),
-			"reserve" => {
-				policy.reserve = Some(
-					bytes(setting)
-						.ok_or_else(|| format!("'{setting}' is not a size for 'reserve'"))?,
-				)
+			"reserve" => policy.reserve = Some(size()?),
+			"unmeasured" => policy.unmeasured = size()?,
+			"cores" => {
+				policy.cores = match setting {
+					"on" => true,
+					"off" => false,
+					_ => return Err(format!("'{setting}' is not 'on' or 'off' for 'cores'")),
+				}
 			}
+			"pass-for" => policy.pass_for = seconds()?,
+			"others-wait" => policy.others_wait = seconds()?,
 			"psi" => policy.psi = PathBuf::from(setting),
 			"meminfo" => policy.meminfo = PathBuf::from(setting),
 			"loadavg" => policy.loadavg = PathBuf::from(setting),
@@ -137,10 +177,6 @@ pub fn parse(value: &str) -> Result<Option<Policy>, String> {
 pub fn config() -> &'static Result<Option<Policy>, String> {
 	static CONFIG: OnceLock<Result<Option<Policy>, String>> = OnceLock::new();
 	CONFIG.get_or_init(|| parse(&std::env::var(VARIABLE).unwrap_or_default()))
-}
-
-fn enabled() -> bool {
-	matches!(config(), Ok(Some(_)))
 }
 
 fn read(path: &Path) -> Result<String, String> {
@@ -212,7 +248,7 @@ fn meminfo(path: &Path) -> Result<(u64, u64), String> {
 		text.lines()
 			.find_map(|line| line.strip_prefix(name)?.trim().strip_suffix("kB"))
 			.and_then(|kb| kb.trim().parse::<u64>().ok())
-			.map(|kb| kb * 1024)
+			.map(|kb| kb.saturating_mul(1024))
 			.ok_or_else(|| format!("'{}' has no '{name}'", path.display()))
 	};
 	Ok((field("MemAvailable:")?, field("MemTotal:")?))
@@ -243,6 +279,53 @@ fn own_cgroup() -> Result<PathBuf, String> {
 	Ok(dir)
 }
 
+/// The memory the cgroup `dir` may still take below the closest limit of it
+/// and its parents, counting the page cache the kernel can drop as free.
+/// `None` without a limit.
+fn cgroup_headroom(dir: &Path) -> Option<Result<u64, String>> {
+	let number = |path: &Path| -> Result<Option<u64>, String> {
+		match read(path)?.trim() {
+			"max" => Ok(None),
+			text => text
+				.parse()
+				.map(Some)
+				.map_err(|_| format!("'{}' is not a number", path.display())),
+		}
+	};
+	let headroom = |dir: &Path| -> Result<Option<u64>, String> {
+		let limit = number(&dir.join("memory.max"))?;
+		// Above `memory.high` the kernel slows the cgroup down.
+		let high = number(&dir.join("memory.high")).ok().flatten();
+		let Some(limit) = limit.into_iter().chain(high).min() else {
+			return Ok(None);
+		};
+		let current = number(&dir.join("memory.current"))?.unwrap_or(0);
+		let cache = read(&dir.join("memory.stat"))
+			.ok()
+			.and_then(|text| {
+				let line = text
+					.lines()
+					.find_map(|l| l.strip_prefix("inactive_file "))?;
+				line.trim().parse::<u64>().ok()
+			})
+			.unwrap_or(0);
+		Ok(Some(limit.saturating_sub(current.saturating_sub(cache))))
+	};
+	let mut closest: Option<u64> = None;
+	for (depth, dir) in dir.ancestors().enumerate() {
+		// The root of the hierarchy has no limits.
+		if depth > 0 && !dir.join("memory.max").exists() {
+			break;
+		}
+		match headroom(dir) {
+			Ok(Some(room)) => closest = Some(closest.map_or(room, |closest| closest.min(room))),
+			Ok(None) => {}
+			Err(error) => return Some(Err(error)),
+		}
+	}
+	closest.map(Ok)
+}
+
 /// What the sources say at one moment.
 #[derive(Clone, Debug)]
 pub struct Readings {
@@ -252,8 +335,8 @@ pub struct Readings {
 	pub memory: Result<(u64, u64), String>,
 	/// The cgroup counted besides the system, or why there is none.
 	pub cgroup: Option<Result<PathBuf, String>>,
-	/// The memory the cgroup may still take below its `memory.max`, if it
-	/// has a limit.
+	/// The memory the cgroup may still take below the closest limit of it
+	/// and its parents, if there is one.
 	pub cgroup_headroom: Option<Result<u64, String>>,
 	pub load: Option<Result<f64, String>>,
 	pub cpus: usize,
@@ -343,21 +426,7 @@ impl Monitor {
 			Some(Err(error)) => Some(Err(error.clone())),
 			Some(Ok((dir, stall))) => {
 				stalls.push((stall.path.clone(), stall.sample()));
-				let limit = read(&dir.join("memory.max"));
-				let current = read(&dir.join("memory.current"));
-				cgroup_headroom = match (limit, current) {
-					(Ok(limit), _) if limit.trim() == "max" => None,
-					(Ok(limit), Ok(current)) => {
-						match (limit.trim().parse::<u64>(), current.trim().parse::<u64>()) {
-							(Ok(limit), Ok(current)) => Some(Ok(limit.saturating_sub(current))),
-							_ => Some(Err(format!(
-								"'{}' has an unreadable limit or usage",
-								dir.display()
-							))),
-						}
-					}
-					(Err(error), _) | (_, Err(error)) => Some(Err(error)),
-				};
+				cgroup_headroom = self::cgroup_headroom(dir);
 				Some(Ok(dir.clone()))
 			}
 		};
@@ -381,14 +450,14 @@ impl Monitor {
 			})
 	}
 
-	/// Why a build of `name`, which needs about `estimate` bytes, may not
+	/// Why a build of `name`, which needs about `estimate`, may not
 	/// start next to running builds that will still take `committed` more
 	/// bytes; `None` if it may.
 	pub fn hold(
 		&self,
 		readings: &Readings,
 		name: &str,
-		estimate: Option<u64>,
+		estimate: Estimate,
 		committed: u64,
 	) -> Option<String> {
 		let policy = &self.policy;
@@ -402,11 +471,19 @@ impl Monitor {
 		}
 		if let Some(available) = readings.available() {
 			let reserve = self.reserve(readings);
-			let need = estimate.unwrap_or(0);
-			if available < reserve + committed + need {
+			let need = estimate.bytes();
+			if available < reserve.saturating_add(committed).saturating_add(need) {
 				let needs = match estimate {
-					Some(bytes) => format!("'{name}' needed {} MiB before", bytes / MIB),
-					None => format!("'{name}' has not been measured"),
+					Estimate::Measured(bytes) => {
+						format!("'{name}' needed {} MiB before", bytes / MIB)
+					}
+					Estimate::AtMost(bytes) => {
+						format!("'{name}' needed at most {} MiB before", bytes / MIB)
+					}
+					Estimate::Assumed(bytes) => format!(
+						"'{name}' has not been measured and counts as {} MiB",
+						bytes / MIB
+					),
 				};
 				return Some(format!(
 					"{} MiB of memory are available, the running builds are expected to take {} MiB more, {needs}, and {} MiB are kept free",
@@ -436,6 +513,25 @@ pub fn derivation_name(path: &StorePath) -> String {
 	name.strip_suffix(".drv").unwrap_or(name).to_owned()
 }
 
+/// The memory a build is expected to need.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Estimate {
+	/// The largest peak of earlier builds.
+	Measured(u64),
+	/// Earlier builds were too short to be measured, but took no more.
+	AtMost(u64),
+	/// There is nothing to go by.
+	Assumed(u64),
+}
+
+impl Estimate {
+	pub fn bytes(self) -> u64 {
+		match self {
+			Estimate::Measured(bytes) | Estimate::AtMost(bytes) | Estimate::Assumed(bytes) => bytes,
+		}
+	}
+}
+
 /// How many measurements of a derivation are kept.
 const KEPT: usize = 5;
 /// How many derivations the history keeps, dropping the oldest.
@@ -445,8 +541,11 @@ const MAX_ENTRIES: usize = 4096;
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Measured {
 	pub builds: u64,
-	/// The latest peaks of resident memory, in bytes, newest last.
+	/// The latest peaks of memory in use, in bytes, newest last.
 	pub peaks: Vec<u64>,
+	/// What the latest build that was too short to be measured did not
+	/// exceed.
+	pub at_most: Option<u64>,
 	/// The latest durations, in seconds, newest last.
 	pub seconds: Vec<f64>,
 	/// Seconds since 1970 of the latest build.
@@ -480,6 +579,7 @@ impl Measured {
 				.iter()
 				.filter_map(Value::as_u64)
 				.collect(),
+			at_most: value.get("atMostBytes").and_then(Value::as_u64),
 			seconds: numbers("seconds")
 				.iter()
 				.filter_map(Value::as_f64)
@@ -497,45 +597,12 @@ impl Measured {
 		json!({
 			"builds": self.builds,
 			"peakBytes": self.peaks,
+			"atMostBytes": self.at_most,
 			"seconds": self.seconds,
 			"updated": self.updated,
 			"source": self.source,
 		})
 	}
-}
-
-/// The directory of noxi's own state in a store's state directory.
-pub fn noxi_dir(state_dir: &Path) -> PathBuf {
-	state_dir.join("noxi")
-}
-
-/// Read a JSON document, `null` if it is missing or unreadable.
-pub fn read_json(path: &Path) -> Value {
-	fs::read(path)
-		.ok()
-		.and_then(|bytes| serde_json::from_slice(&bytes).ok())
-		.unwrap_or(Value::Null)
-}
-
-/// Change the JSON document at `path` under its lock file, replacing it
-/// whole, so that concurrent processes see one version or the other.
-pub fn update_json<T>(path: &Path, change: impl FnOnce(&mut Value) -> T) -> std::io::Result<T> {
-	let dir = path.parent().unwrap_or(Path::new("."));
-	fs::create_dir_all(dir)?;
-	let lock_path = path.with_extension("lock");
-	let lock = noxi_store::lock::open_lock_file(&lock_path, true)?
-		.ok_or_else(|| std::io::Error::other("cannot open the lock file"))?;
-	noxi_store::lock::lock_file(&lock, noxi_store::lock::LockType::Write, true)?;
-	let mut value = read_json(path);
-	let result = change(&mut value);
-	let temporary = path.with_extension(format!("tmp-{}", std::process::id()));
-	{
-		let mut file = fs::File::create(&temporary)?;
-		file.write_all(serde_json::to_string_pretty(&value)?.as_bytes())?;
-		file.write_all(b"\n")?;
-	}
-	fs::rename(&temporary, path)?;
-	Ok(result)
 }
 
 fn now() -> u64 {
@@ -556,7 +623,11 @@ impl History {
 	}
 
 	pub fn load(state_dir: &Path) -> Self {
-		let value = read_json(&Self::path(state_dir));
+		// Only measurements: a file that cannot be used counts as none.
+		let value = state_file::read(&Self::path(state_dir))
+			.ok()
+			.flatten()
+			.unwrap_or(Value::Null);
 		let derivations = value
 			.get("derivations")
 			.and_then(Value::as_object)
@@ -570,22 +641,29 @@ impl History {
 		Self { derivations }
 	}
 
+	/// The memory a build of `name` needed before, if that is known.
 	pub fn estimate(&self, name: &str) -> Option<u64> {
-		self.derivations.get(name).and_then(Measured::peak)
+		let entry = self.derivations.get(name)?;
+		entry.peak().or(entry.at_most)
+	}
+
+	/// The memory to count a build of `name` with.
+	pub fn expect(&self, name: &str, unmeasured: u64) -> Estimate {
+		let entry = self.derivations.get(name);
+		match (
+			entry.and_then(Measured::peak),
+			entry.and_then(|entry| entry.at_most),
+		) {
+			(Some(peak), _) => Estimate::Measured(peak),
+			(None, Some(bytes)) => Estimate::AtMost(bytes),
+			(None, None) => Estimate::Assumed(unmeasured),
+		}
 	}
 
 	/// Add a measurement of `name`.
-	pub fn record(
-		state_dir: &Path,
-		name: &str,
-		peak: u64,
-		seconds: f64,
-		source: &str,
-	) -> std::io::Result<()> {
-		update_json(&Self::path(state_dir), |value| {
-			if !value.is_object() {
-				*value = json!({ "version": 1, "derivations": {} });
-			}
+	pub fn record(state_dir: &Path, name: &str, peak: Peak, seconds: f64) -> Result<(), String> {
+		state_file::update(&Self::path(state_dir), Damaged::Replace, |value| {
+			let mut value = value.unwrap_or_else(|| json!({ "version": 1, "derivations": {} }));
 			let entries = value
 				.as_object_mut()
 				.unwrap()
@@ -599,8 +677,15 @@ impl History {
 				.get(name)
 				.map(Measured::from_json)
 				.unwrap_or_default();
-			entry.builds += 1;
-			entry.peaks.push(peak);
+			entry.builds = entry.builds.saturating_add(1);
+			match peak {
+				Peak::Known(bytes, source) => {
+					entry.peaks.push(bytes);
+					entry.source = source.to_owned();
+				}
+				Peak::AtMost(bytes) => entry.at_most = Some(bytes),
+				Peak::Unknown => {}
+			}
 			entry.seconds.push((seconds * 1000.0).round() / 1000.0);
 			if entry.peaks.len() > KEPT {
 				entry.peaks.remove(0);
@@ -609,7 +694,6 @@ impl History {
 				entry.seconds.remove(0);
 			}
 			entry.updated = now();
-			entry.source = source.to_owned();
 			entries.insert(name.to_owned(), entry.to_json());
 			while entries.len() > MAX_ENTRIES {
 				let oldest = entries
@@ -621,83 +705,209 @@ impl History {
 					None => break,
 				};
 			}
+			value
 		})
 	}
 }
 
+/// What is known about the most memory a finished build used at once.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Peak {
+	/// Its peak in bytes, and what it was measured with.
+	Known(u64, &'static str),
+	/// It was too short to be sampled, but took no more than this.
+	AtMost(u64),
+	Unknown,
+}
+
 /// A build being measured.
 struct Live {
-	/// The resident memory of the builder's session at the last sample.
-	rss: AtomicU64,
-	/// The largest sample.
+	/// How the build is described to other processes, with the memory the
+	/// builder's session used at the last sample.
+	build: Mutex<Build>,
+	/// The file of that description.
+	file: Option<Arc<fs::File>>,
+	/// The largest sample; 0 if there was none.
 	sampled_peak: AtomicU64,
 	/// The largest resident set of one process, from `wait4`.
 	process_peak: AtomicU64,
+	/// The resident set of this process's image that `wait4` counts too.
+	image: AtomicU64,
+	seconds: Mutex<f64>,
 	stop: AtomicBool,
 }
 
-/// The builds this process is measuring, by derivation path.
-static RUNNING: Mutex<BTreeMap<String, Arc<Live>>> = Mutex::new(BTreeMap::new());
+fn locked<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+	mutex.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+impl Live {
+	fn new(build: Build, file: Option<Arc<fs::File>>) -> Self {
+		Self {
+			build: Mutex::new(build),
+			file,
+			sampled_peak: AtomicU64::new(0),
+			process_peak: AtomicU64::new(0),
+			image: AtomicU64::new(u64::MAX),
+			seconds: Mutex::new(0.0),
+			stop: AtomicBool::new(false),
+		}
+	}
+
+	/// Tell other processes what the build uses, when that changed enough
+	/// to matter.
+	fn update(&self, session: i32, used: u64) {
+		let mut build = locked(&self.build);
+		let told = build.used;
+		if build.session == session && told.abs_diff(used) < 4 * MIB {
+			return;
+		}
+		build.session = session;
+		build.used = used;
+		if let Some(file) = &self.file {
+			running::describe(file, &build);
+		}
+	}
+
+	fn peak(&self) -> Peak {
+		let sampled = self.sampled_peak.load(Ordering::Relaxed);
+		let process = self.process_peak.load(Ordering::Relaxed);
+		// Linux keeps the largest resident set across exec, so `wait4` also
+		// counts the noxi process the builder was forked from. Only a value
+		// clearly above that is the builder's.
+		let image = self.image.load(Ordering::Relaxed);
+		let own = process > image.saturating_add(8 * MIB);
+		if own && process > sampled {
+			Peak::Known(process, "largest resident process, from wait4")
+		} else if sampled > 0 {
+			Peak::Known(
+				sampled,
+				"memory of the builder's session, sampled every 250 ms",
+			)
+		} else if process > 0 {
+			Peak::AtMost(process)
+		} else {
+			Peak::Unknown
+		}
+	}
+}
 
 thread_local! {
 	/// The build the sandbox of this thread runs.
 	static CURRENT: RefCell<Option<Arc<Live>>> = const { RefCell::new(None) };
 }
 
-/// The resident memory still in use by the running build of `drv_path`.
-fn live_rss(drv_path: &str) -> Option<u64> {
-	let running = RUNNING.lock().unwrap_or_else(|e| e.into_inner());
-	running
-		.get(drv_path)
-		.map(|live| live.rss.load(Ordering::Relaxed))
+/// A process in `/proc`.
+#[derive(Clone, Copy)]
+struct Process {
+	pid: libc::pid_t,
+	session: i32,
+	/// Its resident memory, in bytes.
+	rss: u64,
+	/// It still runs the image of the process that forked it.
+	forked: bool,
 }
 
-/// The resident memory of the processes of session `session`, in bytes.
-fn session_rss(session: libc::pid_t) -> u64 {
+/// The processes of this machine, as they were at most `age` ago: builds
+/// that run at the same time are sampled together.
+fn processes(age: Duration) -> Arc<Vec<Process>> {
+	type Snapshot = Option<(Instant, Arc<Vec<Process>>)>;
+	static LAST: Mutex<Snapshot> = Mutex::new(None);
+	let mut last = locked(&LAST);
+	if let Some((at, processes)) = &*last
+		&& at.elapsed() <= age
+	{
+		return processes.clone();
+	}
+	let at = Instant::now();
 	// SAFETY: sysconf has no preconditions.
 	let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(1) as u64;
-	let Ok(entries) = fs::read_dir("/proc") else {
-		return 0;
-	};
-	let mut total = 0;
-	for entry in entries.flatten() {
+	let mut found = Vec::new();
+	for entry in fs::read_dir("/proc").into_iter().flatten().flatten() {
 		let name = entry.file_name();
-		if !name.as_encoded_bytes().iter().all(u8::is_ascii_digit) {
+		let Some(pid) = name.to_str().and_then(|name| name.parse().ok()) else {
 			continue;
-		}
+		};
 		let Ok(stat) = fs::read_to_string(entry.path().join("stat")) else {
 			continue;
 		};
 		// The fields after the parenthesised command start with the state,
-		// the third; the session is the sixth and the resident pages the
-		// twenty-fourth.
+		// the third; the session is the sixth, the flags the ninth and the
+		// resident pages the twenty-fourth.
 		let fields: Vec<&str> = stat
 			.rsplit_once(')')
 			.map_or("", |(_, rest)| rest)
 			.split_whitespace()
 			.collect();
 		let field = |number: usize| fields.get(number - 3).and_then(|f| f.parse::<i64>().ok());
-		if field(6) == Some(session as i64) {
-			total += field(24).unwrap_or(0).max(0) as u64 * page;
-		}
+		const PF_FORKNOEXEC: i64 = 0x40;
+		found.push(Process {
+			pid,
+			session: field(6).unwrap_or(0) as i32,
+			rss: (field(24).unwrap_or(0).max(0) as u64).saturating_mul(page),
+			forked: field(9).unwrap_or(0) & PF_FORKNOEXEC != 0,
+		});
 	}
-	total
+	let found = Arc::new(found);
+	*last = Some((at, found.clone()));
+	found
+}
+
+/// The memory of a process with shared pages divided among the processes
+/// that map them, or its resident memory if that cannot be read.
+fn proportional(process: &Process) -> u64 {
+	fs::read_to_string(format!("/proc/{}/smaps_rollup", process.pid))
+		.ok()
+		.and_then(|text| {
+			let kb = text.lines().find_map(|line| line.strip_prefix("Pss:"))?;
+			kb.trim().strip_suffix("kB")?.trim().parse::<u64>().ok()
+		})
+		.map_or(process.rss, |kb| kb.saturating_mul(1024))
 }
 
 /// Called by the sandbox once the builder `pid`, which leads its session,
-/// runs: sample its memory while it does.
-pub(crate) fn builder_started(pid: libc::pid_t) {
+/// is about to be executed: sample its memory while it runs. `image` is the
+/// largest resident set the process had before, if that is known.
+pub(crate) fn builder_started(pid: libc::pid_t, image: Option<u64>) {
 	let Some(live) = CURRENT.with(|current| current.borrow().clone()) else {
 		return;
 	};
+	if let Some(image) = image {
+		live.image.store(image, Ordering::Relaxed);
+	}
+	// So that commands the builder calls know that it waits for them.
+	live.update(pid, 0);
 	let _ = std::thread::Builder::new()
 		.name("noxi-meter".into())
 		.spawn(move || {
-			while !live.stop.load(Ordering::Relaxed) {
-				let rss = session_rss(pid);
-				live.rss.store(rss, Ordering::Relaxed);
-				live.sampled_peak.fetch_max(rss, Ordering::Relaxed);
-				std::thread::sleep(Duration::from_millis(250));
+			let mut pause = Duration::from_millis(20);
+			// The resident and the proportional memory at the last sample
+			// that looked at both.
+			let (mut resident, mut used) = (0u64, 0u64);
+			loop {
+				std::thread::sleep(pause);
+				if live.stop.load(Ordering::Relaxed) {
+					return;
+				}
+				let all = processes(pause / 3);
+				let session: Vec<&Process> = all.iter().filter(|p| p.session == pid).collect();
+				// Until it is executed, and for a builtin builder always, the
+				// memory is noxi's.
+				if session.iter().any(|p| p.pid == pid && !p.forked) {
+					let total = session
+						.iter()
+						.fold(0, |sum: u64, p| sum.saturating_add(p.rss));
+					// The proportional size costs a walk over the page tables.
+					if used == 0 || total.abs_diff(resident) > resident / 16 {
+						resident = total;
+						used = session
+							.iter()
+							.fold(0, |sum: u64, p| sum.saturating_add(proportional(p)));
+					}
+					live.sampled_peak.fetch_max(used, Ordering::Relaxed);
+					live.update(pid, used);
+				}
+				pause = (pause * 2).min(Duration::from_millis(250));
 			}
 		});
 }
@@ -713,60 +923,473 @@ pub(crate) fn builder_exited(max_rss: u64) {
 	});
 }
 
-/// Measures one local build, when the policy is enabled.
-pub struct Meter {
-	key: String,
-	name: String,
-	state_dir: PathBuf,
-	started: Instant,
-	live: Arc<Live>,
+/// Builds of this process that serve recursive Nix calls. Builds started
+/// through them must not wait for the build that waits for them.
+static RECURSIVE: AtomicUsize = AtomicUsize::new(0);
+
+/// Marks a build that serves recursive Nix calls while it exists.
+pub(crate) struct Recursive;
+
+impl Recursive {
+	pub(crate) fn begin() -> Self {
+		RECURSIVE.fetch_add(1, Ordering::Relaxed);
+		Self
+	}
 }
 
-impl Meter {
-	pub fn begin(drv_path: &StorePath, state_dir: &Path) -> Option<Self> {
-		if !enabled() {
-			return None;
-		}
-		let live = Arc::new(Live {
-			rss: AtomicU64::new(0),
-			sampled_peak: AtomicU64::new(0),
-			process_peak: AtomicU64::new(0),
-			stop: AtomicBool::new(false),
-		});
-		let key = drv_path.to_absolute_path();
-		RUNNING
-			.lock()
-			.unwrap_or_else(|e| e.into_inner())
-			.insert(key.clone(), live.clone());
-		CURRENT.with(|current| *current.borrow_mut() = Some(live.clone()));
-		Some(Self {
-			key,
-			name: derivation_name(drv_path),
+impl Drop for Recursive {
+	fn drop(&mut self) {
+		RECURSIVE.fetch_sub(1, Ordering::Relaxed);
+	}
+}
+
+/// How often a held build is looked at again.
+const INTERVAL: Duration = Duration::from_millis(50);
+/// How long a decision waits for another process that makes one.
+const REGISTRY_WAIT: Duration = Duration::from_secs(5);
+
+/// A build that wants to start.
+struct Waiter {
+	path: StorePath,
+	name: String,
+	/// `NIX_BUILD_CORES` if it ran alone.
+	cores: u32,
+	/// Since when the policy holds it back, and the reason last reported.
+	held: Option<(Instant, Option<String>)>,
+	admitted: Option<Admission>,
+}
+
+/// A build of this gate that may run.
+struct Own {
+	live: Arc<Live>,
+	/// Its registration for other processes.
+	entry: Option<Entry>,
+}
+
+struct State {
+	monitor: Monitor,
+	readings: Option<(Instant, Readings)>,
+	history: History,
+	history_stamp: Option<SystemTime>,
+	warned: BTreeSet<String>,
+	next: u64,
+	/// In the order in which they came.
+	waiting: BTreeMap<u64, Waiter>,
+	running: BTreeMap<u64, Own>,
+	/// When the waiting builds were last looked at.
+	looked: Option<Instant>,
+}
+
+/// Decides when the local builds of one request may start.
+pub struct Gate {
+	state: Mutex<State>,
+	changed: Condvar,
+	state_dir: PathBuf,
+	/// `max-jobs`.
+	limit: usize,
+	/// The request comes from a build of this process.
+	nested: bool,
+}
+
+impl std::fmt::Debug for Gate {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		f.debug_struct("Gate").finish_non_exhaustive()
+	}
+}
+
+/// The `NIX_BUILD_CORES` of a build that starts next to `running` others,
+/// which were given `given` cores: those that are left of `cpus`, but at
+/// least an equal share, and at most `cores`.
+fn share_of_cores(cpus: u32, cores: u32, running: u32, given: u32) -> u32 {
+	if running == 0 {
+		return cores;
+	}
+	cpus.saturating_sub(given)
+		.max(cpus / running.saturating_add(1))
+		.clamp(1, cores.max(1))
+}
+
+impl Gate {
+	/// The gate of the policy [`VARIABLE`] selects, if it enables one, for
+	/// a request that may run `max_jobs` builds at once.
+	pub fn from_env(state_dir: &Path, max_jobs: u64) -> Option<Arc<Self>> {
+		let policy = match config() {
+			Ok(policy) => policy.clone()?,
+			Err(error) => {
+				static WARNED: AtomicBool = AtomicBool::new(false);
+				if !WARNED.swap(true, Ordering::Relaxed) {
+					logger::warn(&format!(
+						"ignoring {VARIABLE}: {error}; using the static max-jobs limit"
+					));
+				}
+				return None;
+			}
+		};
+		Some(Arc::new(Self {
+			state: Mutex::new(State {
+				monitor: Monitor::new(policy),
+				readings: None,
+				history: History::default(),
+				history_stamp: None,
+				warned: BTreeSet::new(),
+				next: 0,
+				waiting: BTreeMap::new(),
+				running: BTreeMap::new(),
+				looked: None,
+			}),
+			changed: Condvar::new(),
 			state_dir: state_dir.to_owned(),
-			started: Instant::now(),
-			live,
-		})
+			limit: usize::try_from(max_jobs.max(1)).unwrap_or(usize::MAX),
+			nested: RECURSIVE.load(Ordering::Relaxed) > 0,
+		}))
 	}
 
-	/// Record the build's peak memory and duration if it succeeded.
-	pub fn finish(self, succeeded: bool) {
-		self.live.stop.store(true, Ordering::Relaxed);
-		let sampled = self.live.sampled_peak.load(Ordering::Relaxed);
-		let process = self.live.process_peak.load(Ordering::Relaxed);
-		if !succeeded || sampled.max(process) == 0 {
+	/// Queue the build of `path`, which gets `cores` cores if it runs
+	/// alone.
+	pub(crate) fn enter(self: &Arc<Self>, path: &StorePath, cores: u32) -> Ticket {
+		let mut state = locked(&self.state);
+		let number = state.next;
+		state.next += 1;
+		state.waiting.insert(
+			number,
+			Waiter {
+				path: path.clone(),
+				name: derivation_name(path),
+				cores,
+				held: None,
+				admitted: None,
+			},
+		);
+		Ticket {
+			gate: self.clone(),
+			number,
+		}
+	}
+
+	/// Look which of the waiting builds may start. The first goes first; one
+	/// that does not fit may be passed by later ones that do, for a while.
+	/// `Admission`s are made here and nowhere else, with the lock on the
+	/// state and on the store's registry held.
+	fn look(self: &Arc<Self>, state: &mut State) {
+		state.looked = Some(Instant::now());
+		if state.running.len() >= self.limit || state.waiting.values().all(|w| w.admitted.is_some())
+		{
 			return;
 		}
-		let source = if sampled >= process {
-			"resident memory of the builder's session, sampled every 250 ms"
-		} else {
-			"largest resident process, from wait4"
+		state.refresh(&self.state_dir);
+		let registry = match Registry::lock(&self.state_dir, true, REGISTRY_WAIT) {
+			Ok(registry) => registry,
+			Err(error) => {
+				state.warn_others(&error);
+				None
+			}
 		};
+		let own: BTreeSet<PathBuf> = state
+			.running
+			.values()
+			.filter_map(|own| Some(own.entry.as_ref()?.path().to_owned()))
+			.collect();
+		let others = match registry.as_ref().map(|registry| registry.others(&own)) {
+			Some(Ok(others)) => others,
+			Some(Err(error)) => {
+				state.warn_others(&error);
+				Vec::new()
+			}
+			None => Vec::new(),
+		};
+		// SAFETY: getsid has no preconditions.
+		let session = unsafe { libc::getsid(0) };
+		// A command that a running build calls must not wait for it.
+		// 0 is a session of another PID namespace, or not known yet.
+		let nested =
+			self.nested || session != 0 && others.iter().any(|build| build.session == session);
+		let mut builds = others.clone();
+		builds.extend(
+			state
+				.running
+				.values()
+				.map(|own| locked(&own.live.build).clone()),
+		);
+		let readings = state.readings();
+		let static_only = readings.nothing_readable();
+		let waiting: Vec<u64> = state
+			.waiting
+			.iter()
+			.filter(|(_, waiter)| waiter.admitted.is_none())
+			.map(|(number, _)| *number)
+			.collect();
+		let mut first = true;
+		for number in waiting {
+			if state.running.len() >= self.limit {
+				break;
+			}
+			let waiter = &state.waiting[&number];
+			let policy = &state.monitor.policy;
+			let estimate = state.history.expect(&waiter.name, policy.unmeasured);
+			let held_for = waiter.held.as_ref().map(|(since, _)| since.elapsed());
+			let alone = state.running.is_empty();
+			let free = static_only
+				|| builds.is_empty()
+				|| alone && (nested || held_for.is_some_and(|held| held >= policy.others_wait));
+			let committed = builds
+				.iter()
+				.fold(0, |sum: u64, build| sum.saturating_add(build.outstanding()));
+			let reason = (!free)
+				.then(|| {
+					state
+						.monitor
+						.hold(&readings, &waiter.name, estimate, committed)
+				})
+				.flatten();
+			if let Some(reason) = reason {
+				let starved = held_for.is_some_and(|held| held >= policy.pass_for);
+				let waiter = state.waiting.get_mut(&number).expect("not removed");
+				let (_, told) = waiter.held.get_or_insert_with(|| (Instant::now(), None));
+				// One line for the build that is next, and one if the reason
+				// changes, not one for each that waits behind it.
+				if first && told.as_deref().map(kind) != Some(kind(&reason)) {
+					let others = match others.len() {
+						0 => String::new(),
+						1 => "; one build of another command runs on this store".to_owned(),
+						n => format!("; {n} builds of other commands run on this store"),
+					};
+					logger::log(
+						VerbosityLevel::Info,
+						&format!(
+							"noxi: holding back '{}': {reason}{others}",
+							waiter.path.to_absolute_path()
+						),
+					);
+					*told = Some(reason);
+				}
+				first = false;
+				if starved {
+					break;
+				}
+				continue;
+			}
+			let cores = if policy.cores {
+				let cpus = u32::try_from(readings.cpus).unwrap_or(u32::MAX);
+				let given = builds
+					.iter()
+					.fold(0, |sum: u32, b| sum.saturating_add(b.cores));
+				share_of_cores(cpus, waiter.cores, builds.len() as u32, given)
+			} else {
+				waiter.cores
+			};
+			let build = Build {
+				name: waiter.name.clone(),
+				estimate: estimate.bytes(),
+				used: 0,
+				cores,
+				session: 0,
+			};
+			let entry = match registry.as_ref().map(|registry| registry.add(&build)) {
+				Some(Ok(entry)) => Some(entry),
+				Some(Err(error)) => {
+					state.warn_others(&error);
+					None
+				}
+				None => None,
+			};
+			builds.push(build.clone());
+			let live = Arc::new(Live::new(build, entry.as_ref().map(Entry::file)));
+			state.running.insert(
+				number,
+				Own {
+					live: live.clone(),
+					entry,
+				},
+			);
+			let waiter = state.waiting.get_mut(&number).expect("not removed");
+			waiter.admitted = Some(Admission {
+				gate: self.clone(),
+				number,
+				path: waiter.path.clone(),
+				name: waiter.name.clone(),
+				cores,
+				live,
+				// Only a build that was reported held is reported started.
+				held: waiter
+					.held
+					.as_ref()
+					.filter(|(_, told)| told.is_some())
+					.map(|(since, _)| *since),
+			});
+			self.changed.notify_all();
+		}
+	}
+}
+
+impl State {
+	fn refresh(&mut self, state_dir: &Path) {
+		let stamp = fs::metadata(History::path(state_dir))
+			.and_then(|meta| meta.modified())
+			.ok();
+		if stamp != self.history_stamp {
+			self.history = History::load(state_dir);
+			self.history_stamp = stamp;
+		}
+	}
+
+	/// What the sources say, read again at most every [`INTERVAL`], with a
+	/// warning for each that cannot be read.
+	fn readings(&mut self) -> Readings {
+		if let Some((at, readings)) = &self.readings
+			&& at.elapsed() < INTERVAL
+		{
+			return readings.clone();
+		}
+		let readings = self.monitor.read();
+		for problem in readings.unreadable() {
+			self.warn(problem.clone(), &problem);
+		}
+		if readings.nothing_readable() {
+			self.warn(
+				"nothing".to_owned(),
+				"no pressure source can be read; using the static max-jobs limit",
+			);
+		}
+		self.readings = Some((Instant::now(), readings.clone()));
+		readings
+	}
+
+	fn warn(&mut self, key: String, problem: &str) {
+		if self.warned.insert(key) {
+			logger::warn(&format!("adaptive jobs: {problem}"));
+		}
+	}
+
+	fn warn_others(&mut self, error: &str) {
+		self.warn(
+			"others".to_owned(),
+			&format!("builds of other commands on this store are not counted: {error}"),
+		);
+	}
+}
+
+/// A build's place in the queue of its gate. Dropping it gives the place
+/// up.
+pub(crate) struct Ticket {
+	gate: Arc<Gate>,
+	number: u64,
+}
+
+impl Ticket {
+	/// Whether the build may start now. The ticket is used up then.
+	pub(crate) fn poll(&self) -> Option<Admission> {
+		let mut state = locked(&self.gate.state);
+		if state.waiting.get(&self.number)?.admitted.is_none() {
+			self.gate.look(&mut state);
+		}
+		self.take(&mut state)
+	}
+
+	/// Take the permission, if there is one, and leave the queue, so that
+	/// the build is not looked at again as one that waits.
+	fn take(&self, state: &mut State) -> Option<Admission> {
+		state.waiting.get(&self.number)?.admitted.as_ref()?;
+		state.waiting.remove(&self.number)?.admitted
+	}
+
+	/// Wait until the build may start, for at most `patience`. The ticket is
+	/// used up if this returns the permission.
+	pub(crate) fn wait(
+		&self,
+		patience: Duration,
+		cancelled: &dyn Fn() -> bool,
+	) -> BuildResult<Option<Admission>> {
+		let started = Instant::now();
+		loop {
+			if cancelled() {
+				return Err(BuildError::Cancelled);
+			}
+			let mut state = locked(&self.gate.state);
+			if state
+				.looked
+				.is_none_or(|looked| looked.elapsed() >= INTERVAL)
+			{
+				self.gate.look(&mut state);
+			}
+			if let Some(admission) = self.take(&mut state) {
+				return Ok(Some(admission));
+			}
+			if started.elapsed() >= patience {
+				return Ok(None);
+			}
+			drop(
+				self.gate
+					.changed
+					.wait_timeout(state, INTERVAL)
+					.unwrap_or_else(|e| e.into_inner()),
+			);
+		}
+	}
+}
+
+impl Drop for Ticket {
+	fn drop(&mut self) {
+		let waiter = locked(&self.gate.state).waiting.remove(&self.number);
+		// An admission that was not taken locks the state when it is dropped.
+		drop(waiter);
+	}
+}
+
+/// The permission to run one local build, which counts as running until
+/// this is dropped.
+pub(crate) struct Admission {
+	gate: Arc<Gate>,
+	number: u64,
+	path: StorePath,
+	name: String,
+	cores: u32,
+	live: Arc<Live>,
+	/// Since when it was held back, if that was reported.
+	held: Option<Instant>,
+}
+
+impl Admission {
+	/// `NIX_BUILD_CORES` of the builder.
+	pub(crate) fn cores(&self) -> u32 {
+		self.cores
+	}
+
+	/// Report that a build that was held back starts.
+	pub(crate) fn announce(&mut self) {
+		if let Some(since) = self.held.take() {
+			logger::log(
+				VerbosityLevel::Info,
+				&format!(
+					"noxi: starting '{}' after holding it back for {:.1} s",
+					self.path.to_absolute_path(),
+					since.elapsed().as_secs_f64()
+				),
+			);
+		}
+	}
+
+	/// Measure the builder that `run` runs on this thread.
+	pub(crate) fn measure<T>(&self, run: impl FnOnce() -> T) -> T {
+		struct Measuring<'a>(&'a Live, Instant);
+		impl Drop for Measuring<'_> {
+			fn drop(&mut self) {
+				self.0.stop.store(true, Ordering::Relaxed);
+				*locked(&self.0.seconds) = self.1.elapsed().as_secs_f64();
+				CURRENT.with(|current| current.borrow_mut().take());
+			}
+		}
+		CURRENT.with(|current| *current.borrow_mut() = Some(self.live.clone()));
+		let _measuring = Measuring(&self.live, Instant::now());
+		run()
+	}
+
+	/// Record what the build, which succeeded, took.
+	pub(crate) fn record(&self) {
 		if let Err(error) = History::record(
-			&self.state_dir,
+			&self.gate.state_dir,
 			&self.name,
-			sampled.max(process),
-			self.started.elapsed().as_secs_f64(),
-			source,
+			self.live.peak(),
+			*locked(&self.live.seconds),
 		) {
 			logger::log(
 				VerbosityLevel::Debug,
@@ -779,142 +1402,14 @@ impl Meter {
 	}
 }
 
-impl Drop for Meter {
+impl Drop for Admission {
 	fn drop(&mut self) {
 		self.live.stop.store(true, Ordering::Relaxed);
-		RUNNING
-			.lock()
-			.unwrap_or_else(|e| e.into_inner())
-			.remove(&self.key);
-		CURRENT.with(|current| current.borrow_mut().take());
-	}
-}
-
-/// Decides, for one scheduler, whether another build may start.
-pub struct Gate {
-	monitor: Monitor,
-	state_dir: PathBuf,
-	history: History,
-	history_stamp: Option<SystemTime>,
-	warned: BTreeSet<String>,
-	/// The goal held back, why, and since when.
-	held: Option<(StorePath, String, Instant)>,
-}
-
-impl Gate {
-	/// The gate of the policy [`VARIABLE`] selects, if it enables one.
-	pub fn from_env(state_dir: &Path) -> Option<Self> {
-		match config() {
-			Ok(Some(policy)) => Some(Self::new(policy.clone(), state_dir)),
-			Ok(None) => None,
-			Err(error) => {
-				static WARNED: AtomicBool = AtomicBool::new(false);
-				if !WARNED.swap(true, Ordering::Relaxed) {
-					logger::warn(&format!(
-						"ignoring {VARIABLE}: {error}; using the static max-jobs limit"
-					));
-				}
-				None
-			}
-		}
-	}
-
-	pub fn new(policy: Policy, state_dir: &Path) -> Self {
-		Self {
-			monitor: Monitor::new(policy),
-			state_dir: state_dir.to_owned(),
-			history: History::default(),
-			history_stamp: None,
-			warned: BTreeSet::new(),
-			held: None,
-		}
-	}
-
-	fn refresh_history(&mut self) {
-		let stamp = fs::metadata(History::path(&self.state_dir))
-			.and_then(|meta| meta.modified())
-			.ok();
-		if stamp != self.history_stamp {
-			self.history = History::load(&self.state_dir);
-			self.history_stamp = stamp;
-		}
-	}
-
-	/// Whether `next` may start next to the builds of `running`. It always
-	/// may when none runs. Holding and releasing a goal are logged.
-	pub fn admit(&mut self, next: &StorePath, running: &[&StorePath]) -> bool {
-		if running.is_empty() {
-			self.release(next);
-			return true;
-		}
-		self.refresh_history();
-		let readings = self.monitor.read();
-		for problem in readings.unreadable() {
-			if self.warned.insert(problem.clone()) {
-				logger::warn(&format!("adaptive jobs: {problem}"));
-			}
-		}
-		if readings.nothing_readable() {
-			if self.warned.insert("nothing".to_owned()) {
-				logger::warn(
-					"adaptive jobs: no pressure source can be read; using the static max-jobs limit",
-				);
-			}
-			return true;
-		}
-		let committed = running
-			.iter()
-			.map(|path| {
-				let estimate = self.history.estimate(&derivation_name(path)).unwrap_or(0);
-				let used = live_rss(&path.to_absolute_path()).unwrap_or(0);
-				estimate.saturating_sub(used)
-			})
-			.sum();
-		let name = derivation_name(next);
-		let reason = self
-			.monitor
-			.hold(&readings, &name, self.history.estimate(&name), committed);
-		let shown = next.to_absolute_path();
-		match reason {
-			Some(reason) => {
-				let same = self
-					.held
-					.as_ref()
-					.is_some_and(|(path, why, _)| path == next && kind(why) == kind(&reason));
-				if !same {
-					logger::log(
-						VerbosityLevel::Info,
-						&format!("noxi: holding back '{shown}': {reason}"),
-					);
-					let since = match &self.held {
-						Some((path, _, since)) if path == next => *since,
-						_ => Instant::now(),
-					};
-					self.held = Some((next.clone(), reason, since));
-				}
-				false
-			}
-			None => {
-				self.release(next);
-				true
-			}
-		}
-	}
-
-	/// Report that `next` starts, if it was held back.
-	fn release(&mut self, next: &StorePath) {
-		if let Some((path, _, since)) = self.held.take()
-			&& &path == next
-		{
-			logger::log(
-				VerbosityLevel::Info,
-				&format!(
-					"noxi: starting '{}' after holding it back for {:.1} s",
-					next.to_absolute_path(),
-					since.elapsed().as_secs_f64()
-				),
-			);
-		}
+		let mut state = locked(&self.gate.state);
+		state.running.remove(&self.number);
+		state.looked = None;
+		drop(state);
+		self.gate.changed.notify_all();
 	}
 }
 
@@ -942,6 +1437,15 @@ mod tests {
 		assert!(parse("load=fast").is_err());
 		assert!(parse("speed=1").is_err());
 		assert!(parse("reserve=1T").is_err());
+		let policy = parse("unmeasured=2G,cores=off,pass-for=5,others-wait=0")
+			.unwrap()
+			.unwrap();
+		assert_eq!(policy.unmeasured, 2048 * MIB);
+		assert!(!policy.cores);
+		assert_eq!(policy.pass_for, Duration::from_secs(5));
+		assert_eq!(policy.others_wait, Duration::ZERO);
+		assert!(parse("cores=2").is_err());
+		assert!(parse("pass-for=1.5").is_err());
 	}
 
 	#[test]
@@ -991,28 +1495,72 @@ mod tests {
 		assert_eq!(readings.available(), Some(2048 * MIB));
 		assert_eq!(readings.unreadable().len(), 1);
 		assert!(!readings.nothing_readable());
-		assert_eq!(monitor.hold(&readings, "a", None, 0), None);
-		assert_eq!(
-			monitor.hold(&readings, "a", Some(512 * MIB), 256 * MIB),
-			None
-		);
-		let reason = monitor
-			.hold(&readings, "a", Some(512 * MIB), 768 * MIB)
-			.unwrap();
+		let hold = |estimate, committed| monitor.hold(&readings, "a", estimate, committed);
+		let need = Estimate::Measured(512 * MIB);
+		assert_eq!(hold(Estimate::Assumed(1024 * MIB), 0), None);
+		assert_eq!(hold(need, 512 * MIB), None);
+		let reason = hold(need, 768 * MIB).unwrap();
 		assert!(reason.contains("'a' needed 512 MiB before"), "{reason}");
+		// Figures of a damaged file do not overflow.
+		assert!(hold(Estimate::Measured(u64::MAX), u64::MAX).is_some());
+	}
+
+	#[test]
+	fn the_page_cache_and_parents_of_a_cgroup_count() {
+		let dir = tempfile::tempdir().unwrap();
+		let child = dir.path().join("a/b");
+		fs::create_dir_all(&child).unwrap();
+		let write = |dir: &Path, max: &str, current: u64, cache: u64| {
+			fs::write(dir.join("memory.max"), max).unwrap();
+			fs::write(dir.join("memory.current"), current.to_string()).unwrap();
+			fs::write(
+				dir.join("memory.stat"),
+				format!("anon 1\nactive_file 5\ninactive_file {cache}\n"),
+			)
+			.unwrap();
+		};
+		assert!(cgroup_headroom(&child).unwrap().is_err());
+		write(&child, "max\n", 900, 100);
+		assert_eq!(cgroup_headroom(&child), None);
+		write(&child, "1000\n", 900, 700);
+		assert_eq!(cgroup_headroom(&child), Some(Ok(800)));
+		write(&dir.path().join("a"), "1000\n", 950, 0);
+		assert_eq!(cgroup_headroom(&child), Some(Ok(50)));
+		fs::write(child.join("memory.high"), "210\n").unwrap();
+		assert_eq!(cgroup_headroom(&child), Some(Ok(10)));
+	}
+
+	#[test]
+	fn cores_are_shared_with_running_builds() {
+		assert_eq!(share_of_cores(8, 8, 0, 0), 8);
+		// `cores` stays the upper bound, and applies alone to a single build.
+		assert_eq!(share_of_cores(8, 32, 0, 0), 32);
+		assert_eq!(share_of_cores(8, 2, 0, 0), 2);
+		assert_eq!(share_of_cores(8, 2, 1, 2), 2);
+		assert_eq!(share_of_cores(8, 8, 1, 8), 4);
+		// Cores the running builds were not given are free.
+		assert_eq!(share_of_cores(8, 8, 1, 2), 6);
+		assert_eq!(share_of_cores(8, 8, 20, 60), 1);
 	}
 
 	#[test]
 	fn the_history_keeps_recent_peaks() {
 		let dir = tempfile::tempdir().unwrap();
 		for peak in 1..=7 {
-			History::record(dir.path(), "x", peak * MIB, 1.0, "test").unwrap();
+			History::record(dir.path(), "x", Peak::Known(peak * MIB, "test"), 1.0).unwrap();
 		}
 		let history = History::load(dir.path());
 		let entry = &history.derivations["x"];
 		assert_eq!(entry.builds, 7);
 		assert_eq!(entry.peaks.len(), KEPT);
 		assert_eq!(history.estimate("x"), Some(7 * MIB));
-		assert_eq!(history.estimate("y"), None);
+		assert_eq!(history.expect("x", 5), Estimate::Measured(7 * MIB));
+		assert_eq!(history.expect("y", 5), Estimate::Assumed(5));
+		History::record(dir.path(), "y", Peak::AtMost(3), 0.1).unwrap();
+		History::record(dir.path(), "z", Peak::Unknown, 0.1).unwrap();
+		let history = History::load(dir.path());
+		assert_eq!(history.expect("y", 5), Estimate::AtMost(3));
+		assert_eq!(history.expect("z", 5), Estimate::Assumed(5));
+		assert_eq!(history.derivations["z"].mean_seconds(), Some(0.1));
 	}
 }

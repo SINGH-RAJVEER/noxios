@@ -210,17 +210,13 @@ impl LocalBuilder<'_> {
 		let stop = AtomicBool::new(false);
 		// With a build hook, builds here take one of `max-jobs` slots and
 		// builds on other machines as many as the machines accept.
-		let hooks = self.hooks().filter(|hooks| hooks.may_accept);
-		let limit = match hooks {
-			Some(_) => 256,
-			None => usize::try_from(self.settings.max_build_jobs.max(1)).unwrap_or(usize::MAX),
+		// noxi's adaptive policy also counts the slots, so that goals it
+		// holds back do not keep others from being looked at.
+		let limit = if self.gate().is_some() || self.hooks().is_some_and(|hooks| hooks.may_accept) {
+			256
+		} else {
+			usize::try_from(self.settings.max_build_jobs.max(1)).unwrap_or(usize::MAX)
 		};
-		// noxi's adaptive policy holds back local builds while the machine
-		// is busy; `limit` stays the bound. Builds that may go to other
-		// machines are not held.
-		let mut gate = (hooks.is_none() && limit > 1)
-			.then(|| crate::adaptive::Gate::from_env(&self.store.config().state_dir))
-			.flatten();
 		std::thread::scope(|scope| {
 			let _stop_on_drop = StopOnDrop(&stop);
 			let (tx, rx) = mpsc::sync_channel(64);
@@ -231,12 +227,6 @@ impl LocalBuilder<'_> {
 					stop.store(true, Ordering::Relaxed);
 				}
 				while active.len() < limit && !stop.load(Ordering::Relaxed) {
-					if let Some(gate) = &mut gate
-						&& let Some((_, next)) = ready.first()
-						&& !gate.admit(next, &active.keys().collect::<Vec<_>>())
-					{
-						break;
-					}
 					let Some((_, path)) = ready.pop_first() else {
 						break;
 					};

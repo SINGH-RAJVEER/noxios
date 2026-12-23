@@ -222,6 +222,20 @@ impl Hooks {
 		}))
 	}
 
+	/// The order of the goals of a request without a build hook.
+	pub(crate) fn without_hook(settings: &BuildSettings) -> Arc<Self> {
+		Arc::new(Self {
+			state: Mutex::new(State {
+				instance: None,
+				disabled: true,
+			}),
+			may_accept: false,
+			max_jobs: settings.max_build_jobs,
+			order: Mutex::default(),
+			changed: Condvar::new(),
+		})
+	}
+
 	fn order(&self) -> std::sync::MutexGuard<'_, Order> {
 		self.order.lock().unwrap_or_else(|e| e.into_inner())
 	}

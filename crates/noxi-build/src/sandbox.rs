@@ -337,9 +337,12 @@ pub fn run_cancellable(
 	// Read setup messages until the child reports it is ready.
 	let mut reader = PtyReader::new(master);
 	let mut messages = Vec::new();
-	loop {
+	let image = loop {
 		match reader.read_line()? {
-			Some(line) if line.first() == Some(&2) => break,
+			Some(line) if line.first() == Some(&2) => {
+				let kb = std::str::from_utf8(&line[1..]).ok();
+				break kb.and_then(|kb| kb.trim().parse::<u64>().ok());
+			}
 			Some(line) if line.first() == Some(&1) => {
 				let rest = reader.read_rest()?;
 				let status = builder.wait()?;
@@ -370,12 +373,12 @@ pub fn run_cancellable(
 				)));
 			}
 		}
-	}
+	};
 
 	// Forward the builder's output until it closes the terminal.
 	drop(startup);
 	started();
-	crate::adaptive::builder_started(pid);
+	crate::adaptive::builder_started(pid, image.map(|kb| kb.saturating_mul(1024)));
 	let start = Instant::now();
 	let mut last_output = Instant::now();
 	let mut timed_out = None;
@@ -426,7 +429,13 @@ pub fn run_cancellable(
 	// one that keeps running is killed as before.
 	let mut builder = builder;
 	let pid = builder.0.take().expect("builder is running");
-	exits_within(pid, EXIT_GRACE);
+	// The time limit holds here too, as it does for a builder that is
+	// killed at once.
+	let grace = match spec.timeout {
+		0 => EXIT_GRACE,
+		timeout => EXIT_GRACE.min(Duration::from_secs(timeout).saturating_sub(start.elapsed())),
+	};
+	let stopped = !exits_within(pid, grace, cancelled) && cancelled();
 	// SAFETY: signalling our own child and its process group. An exited
 	// builder stays a zombie until it is reaped, so its PID is not reused.
 	unsafe {
@@ -435,6 +444,9 @@ pub fn run_cancellable(
 	}
 	let (status, max_rss) = wait_pid_usage(pid)?;
 	crate::adaptive::builder_exited(max_rss);
+	if stopped {
+		return Err(BuildError::Cancelled);
+	}
 	Ok(ExitStatus(status))
 }
 
@@ -442,9 +454,11 @@ pub fn run_cancellable(
 /// it is killed.
 const EXIT_GRACE: Duration = Duration::from_millis(500);
 
-/// Whether the child `pid` exits within `grace`. It is not reaped.
-fn exits_within(pid: libc::pid_t, grace: Duration) -> bool {
+/// Whether the child `pid` exits within `grace`, or before the build is
+/// cancelled. It is not reaped.
+fn exits_within(pid: libc::pid_t, grace: Duration, cancelled: &dyn Fn() -> bool) -> bool {
 	let deadline = Instant::now() + grace;
+	let mut look = Instant::now() + Duration::from_millis(100);
 	let mut pause = Duration::from_micros(100);
 	loop {
 		// SAFETY: `info` is plain data that waitid fills in.
@@ -467,6 +481,12 @@ fn exits_within(pid: libc::pid_t, grace: Duration) -> bool {
 		}
 		if Instant::now() >= deadline {
 			return false;
+		}
+		if Instant::now() >= look {
+			if cancelled() {
+				return false;
+			}
+			look = Instant::now() + Duration::from_millis(100);
 		}
 		std::thread::sleep(pause);
 		pause = (pause * 2).min(Duration::from_millis(10));
@@ -936,8 +956,9 @@ fn child_main(sync_read: RawFd, spec: &SandboxSpec<'_>, plan: &ChildPlan) -> i32
 				return run_builtin(builtin);
 			}
 			// This process ignores SIGPIPE, as Rust programs do, and an
-			// ignored signal stays ignored across exec. CppNix's builders
-			// start with the default actions and no signal blocked.
+			// ignored signal stays ignored across exec. The builder starts
+			// with the default actions and no signal blocked. CppNix's
+			// builders do too, except for signals its caller ignored.
 			restore_signals();
 			if spec.external.is_some() {
 				// SAFETY: the argument array is a NUL-terminated pointer
@@ -1044,7 +1065,15 @@ fn child_setup(sync_read: RawFd, spec: &SandboxSpec<'_>, plan: &ChildPlan) -> io
 	}
 	// An external builder reports that it started itself.
 	if spec.external.is_none() {
-		write_stderr(b"\x02\n");
+		// With the most memory this process, a copy of noxi, had resident:
+		// the kernel counts it for the program it executes too.
+		// SAFETY: `usage` is plain data that getrusage fills in.
+		let image = unsafe {
+			let mut usage: libc::rusage = std::mem::zeroed();
+			libc::getrusage(libc::RUSAGE_SELF, &mut usage);
+			usage.ru_maxrss
+		};
+		write_stderr(format!("\x02{image}\n").as_bytes());
 	}
 	if spec.terminal.is_some() {
 		crate::replay::attach_terminal()?;

@@ -2,10 +2,12 @@
 //! now, whether it would start another build, and the memory and time
 //! earlier builds of each derivation took.
 
+use std::collections::BTreeSet;
 use std::process::ExitCode;
 use std::time::Duration;
 
-use noxi_build::adaptive::{self, History, Monitor, Policy, Readings};
+use noxi_build::adaptive::{self, Estimate, History, Monitor, Policy, Readings};
+use noxi_build::running::Registry;
 use serde_json::{Value, json};
 
 use super::Arguments;
@@ -14,8 +16,10 @@ use crate::cli::Failure;
 pub(super) const USAGE: &str = "Usage: noxi build-load [--json] [--history]
 
 Show the readings the adaptive scheduling of local builds uses: memory
-pressure, available memory and load, whether another build would start next
-to running ones, and what earlier builds of each derivation needed.
+pressure, available memory and load, the builds that run on the store with
+the scheduling enabled, whether another one that was never measured would
+start next to running ones, and what earlier builds of each derivation
+needed.
 
 The scheduling is enabled by the environment variable NOXI_ADAPTIVE_JOBS of
 the process that builds: a command, or the daemon for builds through it.
@@ -55,7 +59,22 @@ pub(super) fn run(args: Arguments) -> Result<ExitCode, Failure> {
 	std::thread::sleep(Duration::from_millis(300));
 	let readings = monitor.read();
 	let reserve = monitor.reserve(&readings);
-	let hold = monitor.hold(&readings, "a build", None, 0);
+	let running = Registry::lock(&state_dir, false, Duration::from_secs(5)).and_then(|registry| {
+		registry.map_or_else(
+			|| Ok(Vec::new()),
+			|registry| registry.others(&BTreeSet::new()),
+		)
+	});
+	let committed = running
+		.iter()
+		.flatten()
+		.fold(0, |sum: u64, build| sum.saturating_add(build.outstanding()));
+	let hold = monitor.hold(
+		&readings,
+		"a build",
+		Estimate::Assumed(monitor.policy.unmeasured),
+		committed,
+	);
 	let history = History::load(&state_dir);
 	let mut measured: Vec<_> = history.derivations.iter().collect();
 	measured.sort_by(|(a, x), (b, y)| y.peak().cmp(&x.peak()).then_with(|| a.cmp(b)));
@@ -71,10 +90,23 @@ pub(super) fn run(args: Arguments) -> Result<ExitCode, Failure> {
 				"memoryPressure": policy.memory_pressure,
 				"load": policy.load,
 				"reserveBytes": reserve,
+				"unmeasuredBytes": policy.unmeasured,
+				"cores": policy.cores,
+				"passForSeconds": policy.pass_for.as_secs(),
+				"othersWaitSeconds": policy.others_wait.as_secs(),
 			},
 			"readings": readings_json(&readings),
 			"staticLimitsOnly": static_only,
 			"unreadable": readings.unreadable(),
+			"runningBuilds": match &running {
+				Ok(running) => running.iter().map(|build| json!({
+					"name": build.name,
+					"expectedBytes": build.estimate,
+					"usedBytes": build.used,
+					"cores": build.cores,
+				})).collect::<Vec<_>>().into(),
+				Err(error) => json!({ "error": error }),
+			},
 			"anotherBuild": {
 				"starts": hold.is_none() || static_only,
 				"reason": if static_only { None } else { hold.clone() },
@@ -84,6 +116,7 @@ pub(super) fn run(args: Arguments) -> Result<ExitCode, Failure> {
 				"name": name,
 				"builds": entry.builds,
 				"peakBytes": entry.peak(),
+				"atMostBytes": entry.at_most,
 				"meanSeconds": entry.mean_seconds(),
 				"updated": entry.updated,
 				"source": entry.source,
@@ -130,7 +163,10 @@ pub(super) fn run(args: Arguments) -> Result<ExitCode, Failure> {
 		);
 	}
 	if let Some(Ok(headroom)) = &readings.cgroup_headroom {
-		println!("Below the cgroup's memory.max: {}", mib(*headroom));
+		println!(
+			"Below the closest limit of the cgroup and its parents: {}",
+			mib(*headroom)
+		);
 	}
 	if let (Some(Ok(load)), Some(factor)) = (&readings.load, monitor.policy.load) {
 		println!(
@@ -139,6 +175,24 @@ pub(super) fn run(args: Arguments) -> Result<ExitCode, Failure> {
 			factor * readings.cpus as f64
 		);
 	}
+	match &running {
+		Ok(running) => {
+			println!(
+				"Builds on this store that are scheduled this way: {}",
+				running.len()
+			);
+			for build in running {
+				println!(
+					"  {}: expected to need {}, uses {}, {} cores",
+					build.name,
+					mib(build.estimate),
+					mib(build.used),
+					build.cores
+				);
+			}
+		}
+		Err(error) => println!("The builds that run on this store are unknown: {error}"),
+	}
 	for problem in readings.unreadable() {
 		println!("Not available: {problem}");
 	}
@@ -146,8 +200,10 @@ pub(super) fn run(args: Arguments) -> Result<ExitCode, Failure> {
 		println!("No pressure source can be read; builds use the static max-jobs limit.");
 	} else {
 		match &hold {
-			None => println!("Another build would start now."),
-			Some(reason) => println!("Another build would be held back: {reason}."),
+			None => println!("Another build would start next to running ones now."),
+			Some(reason) => {
+				println!("Another build would be held back while others run: {reason}.")
+			}
 		}
 	}
 	if args.has("history") {
@@ -157,7 +213,11 @@ pub(super) fn run(args: Arguments) -> Result<ExitCode, Failure> {
 		for (name, entry) in &measured {
 			println!(
 				"{name}: peak {}, {:.1} s on average, {} {}",
-				entry.peak().map_or("unknown".into(), mib),
+				match (entry.peak(), entry.at_most) {
+					(Some(peak), _) => mib(peak),
+					(None, Some(bytes)) => format!("at most {}", mib(bytes)),
+					(None, None) => "unknown".to_owned(),
+				},
 				entry.mean_seconds().unwrap_or(0.0),
 				entry.builds,
 				if entry.builds == 1 { "build" } else { "builds" }

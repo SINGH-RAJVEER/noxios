@@ -26,6 +26,7 @@ use noxi_store::build_derivation::OutputFeatures;
 use noxi_store::lock::{LockType, lock_file, open_lock_file};
 use noxi_store::{Realisation, Store, ValidPathInfo};
 
+use crate::builder_pool::{self, Occupant, Pool};
 use crate::cli::Failure;
 use crate::machine;
 
@@ -47,6 +48,33 @@ impl Primary {
 			Primary::Other(store) => store.as_ref(),
 		}
 	}
+}
+
+/// What noxi's builder pool, if `noxi builders` set one up, changes in the
+/// choice of a machine for one derivation.
+struct Plan {
+	/// The derivation's name, under which builds are measured.
+	name: String,
+	/// The machines left out, by index, with a message that says why.
+	skipped: BTreeMap<usize, String>,
+	/// Under the cost policy, for a derivation that was built before: the
+	/// seconds it is expected to take on each machine, and the history.
+	costs: Option<(Vec<f64>, builder_pool::History)>,
+	/// The memory builds may use on each machine, where it is limited.
+	limits: Vec<Option<u64>>,
+	/// The memory the derivation needed in earlier local builds.
+	measured: Option<u64>,
+	/// Whether some machine in question has room for the build when it is
+	/// idle. If none has, an idle one takes it all the same.
+	fits_somewhere: bool,
+}
+
+/// The least number of seconds worth waiting for a busy machine.
+const WORTH_WAITING: f64 = 10.0;
+
+/// The memory a build is counted with.
+fn need(measured: Option<u64>) -> u64 {
+	measured.unwrap_or(noxi_build::adaptive::UNMEASURED)
 }
 
 fn escape_uri(uri: &str) -> String {
@@ -96,6 +124,8 @@ struct Hook {
 	/// The state directory of the store, which holds noxi's builder pool.
 	state_dir: PathBuf,
 	machines: Vec<(Machine, bool)>,
+	/// The pool's state cannot be used, and a warning said so.
+	pool_unusable: bool,
 }
 
 pub fn main(mut settings: Settings, args: Vec<String>) -> Result<ExitCode, Failure> {
@@ -190,6 +220,7 @@ pub fn main(mut settings: Settings, args: Vec<String>) -> Result<ExitCode, Failu
 		current_load: state_dir.join("current-load"),
 		state_dir,
 		machines: machines.into_iter().map(|m| (m, true)).collect(),
+		pool_unusable: false,
 	};
 	loop {
 		match source.read_string() {
@@ -210,7 +241,7 @@ pub fn main(mut settings: Settings, args: Vec<String>) -> Result<ExitCode, Failu
 		if let Some((index, peer, _slot)) = hook.find_machine(&request)? {
 			let started = Instant::now();
 			let result = hook.build_on(index, peer.as_ref(), &request.drv_path, &mut source);
-			crate::builder_pool::record_build(
+			builder_pool::record_build(
 				&hook.state_dir,
 				&hook.machines[index].0.store_uri.render(true),
 				&noxi_build::adaptive::derivation_name(&request.drv_path),
@@ -220,6 +251,13 @@ pub fn main(mut settings: Settings, args: Vec<String>) -> Result<ExitCode, Failu
 			return result;
 		}
 	}
+}
+
+/// Whether `machine` can build the derivation of `request`.
+fn builds(machine: &Machine, request: &Request) -> bool {
+	machine.system_supported(&request.system)
+		&& machine.all_supported(&request.features)
+		&& machine.mandatory_met(&request.features)
 }
 
 fn parse_reference(uri: &str, cwd: &Path) -> Result<StoreReference, Failure> {
@@ -250,6 +288,175 @@ fn drain_available(fd: i32) -> String {
 }
 
 impl Hook {
+	/// The builder pool, if there is one that can be used.
+	fn pool(&mut self) -> Option<Pool> {
+		match Pool::load(&self.state_dir) {
+			Ok(pool) => pool,
+			Err(error) => {
+				if !std::mem::replace(&mut self.pool_unusable, true) {
+					logger::warn(&format!(
+						"ignoring the builder pool, so drained machines may get builds: {error}"
+					));
+				}
+				None
+			}
+		}
+	}
+
+	/// What `pool` changes for `request`.
+	fn plan(&self, pool: &Pool, request: &Request, could_build_locally: bool) -> Plan {
+		let name = noxi_build::adaptive::derivation_name(&request.drv_path);
+		let now = builder_pool::now();
+		let mut skipped = BTreeMap::new();
+		let mut suitable = Vec::new();
+		let mut unreachable = Vec::new();
+		let uris: Vec<String> = self
+			.machines
+			.iter()
+			.map(|(machine, _)| machine.store_uri.render(true))
+			.collect();
+		for (index, uri) in uris.iter().enumerate() {
+			let (machine, enabled) = &self.machines[index];
+			if !*enabled || !builds(machine, request) {
+				continue;
+			}
+			let state = pool.machine(uri);
+			if state.drained {
+				skipped.insert(
+					index,
+					format!(
+						"noxi: '{uri}' is drained; 'noxi builders undrain {uri}' gives it builds again"
+					),
+				);
+			} else if pool.policy == builder_pool::Policy::Cost
+				&& let Some(left) = state.backoff(now)
+			{
+				unreachable.push((index, left, state.error));
+			} else {
+				suitable.push(index);
+			}
+		}
+		// A machine that could not be reached is the last choice, but it is
+		// one: without it this build could only fail.
+		if suitable.is_empty() && !could_build_locally {
+			suitable.extend(unreachable.iter().map(|(index, ..)| *index));
+		} else {
+			for (index, left, error) in unreachable {
+				skipped.insert(
+					index,
+					format!(
+						"noxi: '{}' could not be reached ({}); other builds do without it for {left} s, or until 'noxi builders probe' reaches it",
+						uris[index],
+						error.as_deref().unwrap_or("unknown error")
+					),
+				);
+			}
+		}
+		let costs = (pool.policy == builder_pool::Policy::Cost)
+			.then(|| {
+				let machines: Vec<(String, f32)> = uris
+					.iter()
+					.cloned()
+					.zip(self.machines.iter().map(|(m, _)| m.speed_factor))
+					.collect();
+				let history = builder_pool::History::load(&self.state_dir);
+				Some((history.estimates(&machines, &name)?, history))
+			})
+			.flatten();
+		let limits: Vec<Option<u64>> = uris.iter().map(|uri| pool.machine(uri).memory).collect();
+		let measured = limits
+			.iter()
+			.any(Option::is_some)
+			.then(|| noxi_build::adaptive::History::load(&self.state_dir).estimate(&name))
+			.flatten();
+		Plan {
+			name,
+			skipped,
+			costs,
+			fits_somewhere: suitable.iter().any(|index| {
+				self.machines[*index].0.max_jobs > 0
+					&& limits[*index].is_none_or(|limit| limit >= need(measured))
+			}),
+			limits,
+			measured,
+		}
+	}
+
+	/// Whether to wait for a busy machine rather than build on the free
+	/// machine `free`: the expected ends of the builds that run there say
+	/// that it would finish the build in less than half the time, counting
+	/// what was already waited, which also bounds the wait. `busy` are the
+	/// machines without room and what they run.
+	fn worth_waiting(
+		&self,
+		plan: &Plan,
+		drv_path: &StorePath,
+		free: usize,
+		busy: &[(usize, Vec<Occupant>)],
+	) -> bool {
+		let Some((estimates, history)) = &plan.costs else {
+			return false;
+		};
+		let uri = |index: usize| self.machines[index].0.store_uri.render(true);
+		let now = builder_pool::now();
+		let here = estimates[free];
+		let soonest = busy
+			.iter()
+			.filter(|(index, _)| uri(*index) != uri(free))
+			.filter_map(|(index, occupants)| {
+				let used: u64 = occupants
+					.iter()
+					.fold(0, |sum, o| need(o.memory).saturating_add(sum));
+				let left = occupants
+					.iter()
+					.filter(|occupant| {
+						plan.limits[*index].is_none_or(|limit| {
+							(used - need(occupant.memory)).saturating_add(need(plan.measured))
+								<= limit
+						})
+					})
+					.filter_map(|occupant| {
+						let mean = history.mean(&uri(*index), occupant.name.as_deref()?)?;
+						let left = mean - now.saturating_sub(occupant.started) as f64;
+						// One that takes longer than before may take any time.
+						(left > 0.0).then_some(left)
+					})
+					.reduce(f64::min)?;
+				Some((*index, left + estimates[*index]))
+			})
+			.min_by(|(_, a), (_, b)| a.total_cmp(b));
+		let Some((index, there)) = soonest else {
+			return false;
+		};
+		let worth = |waited: f64| {
+			let there = waited + there;
+			there * 2.0 <= here && here - there >= WORTH_WAITING
+		};
+		if !worth(0.0) {
+			return false;
+		}
+		let drv = drv_path.to_absolute_path();
+		let interval = self.settings.get_int("build-poll-interval", 5).max(1) as u64;
+		// Without a record of when the wait began there would be no bound.
+		let Some(waited) = builder_pool::waited(&self.state_dir, &drv, 60 + 4 * interval) else {
+			return false;
+		};
+		if !worth(waited as f64) {
+			return false;
+		}
+		if waited == 0 {
+			print(
+				VerbosityLevel::Info,
+				&format!(
+					"noxi: '{drv}' waits for the busy machine '{}', where it is expected to end in {there:.0} s, against {here:.0} s on '{}'",
+					uri(index),
+					uri(free)
+				),
+			);
+		}
+		true
+	}
+
 	/// Answer a request. An accepted one returns the machine, its store and
 	/// the lock on its build slot.
 	fn find_machine(
@@ -270,80 +477,67 @@ impl Hook {
 		loop {
 			let main_lock = open_lock(&self.current_load.join("main-lock"))?;
 			lock_file(&main_lock, LockType::Write, true)?;
-			// noxi's pool, if `noxi builders` set one up: drained machines,
-			// and under the cost policy unreachable machines, are left out.
-			let pool = crate::builder_pool::Pool::load(&self.state_dir);
-			let cost = pool
-				.as_ref()
-				.filter(|pool| pool.policy == crate::builder_pool::Policy::Cost)
-				.map(|pool| {
-					let machines: Vec<(String, f32)> = self
-						.machines
-						.iter()
-						.map(|(m, _)| (m.store_uri.render(true), m.speed_factor))
-						.collect();
-					pool.estimates(
-						&machines,
-						&noxi_build::adaptive::derivation_name(&request.drv_path),
-					)
-					.0
-				});
-			let mut skipped = Vec::new();
+			let plan = self
+				.pool()
+				.map(|pool| self.plan(&pool, request, could_build_locally));
+			let mut busy = Vec::new();
 			let mut right_type = false;
-			let mut best: Option<(usize, f32, File)> = None;
+			let mut best: Option<(usize, f32, (u32, File))> = None;
 			for (index, (machine, enabled)) in self.machines.iter().enumerate() {
 				let uri = machine.store_uri.render(true);
 				print(
 					VerbosityLevel::Debug,
 					&format!("considering building on remote machine '{uri}'"),
 				);
-				if !*enabled
-					|| !machine.system_supported(&request.system)
-					|| !machine.all_supported(&request.features)
-					|| !machine.mandatory_met(&request.features)
-				{
+				if !*enabled || !builds(machine, request) {
 					continue;
 				}
-				if let Some(pool) = &pool {
-					let state = pool.machine(&uri);
-					if state.drained {
-						skipped.push(format!(
-							"noxi: '{uri}' is drained; 'noxi builders undrain {uri}' gives it builds again"
-						));
-						continue;
-					}
-					if cost.is_some()
-						&& let Some(left) = state.backoff(crate::builder_pool::now())
-					{
-						skipped.push(format!(
-							"noxi: '{uri}' could not be reached ({}); it is tried again in {left} s or after 'noxi builders probe'",
-							state.error.as_deref().unwrap_or("unknown error")
-						));
-						continue;
-					}
+				if let Some(plan) = &plan
+					&& plan.skipped.contains_key(&index)
+				{
+					continue;
 				}
 				right_type = true;
 				let mut free = None;
 				let mut load = 0u64;
+				let mut occupants = Vec::new();
 				for slot in 0..machine.max_jobs {
-					let lock = open_lock(&self.current_load.join(format!(
-						"{}-{slot}",
-						escape_uri(&machine.store_uri.render(true))
-					)))?;
+					let name = builder_pool::slot_name(&uri, slot);
+					let lock = open_lock(&self.current_load.join(&name))?;
 					if !lock_file(&lock, LockType::Write, false)? {
 						load += 1;
+						if plan.is_some() {
+							occupants.push(builder_pool::occupant(&self.state_dir, &name, &lock));
+						}
 					} else if free.is_none() {
-						free = Some(lock);
+						free = Some((slot, lock));
 					}
 				}
-				let Some(free) = free else {
+				// Memory the pool sets aside for builds there. An idle machine
+				// always has room, unless the build fits on another one.
+				let room = plan.as_ref().is_none_or(|plan| {
+					plan.limits[index].is_none_or(|limit| {
+						let used = occupants
+							.iter()
+							.fold(0, |sum: u64, o| sum.saturating_add(need(o.memory)));
+						used.saturating_add(need(plan.measured)) <= limit
+							|| occupants.is_empty() && !plan.fits_somewhere
+					})
+				});
+				let Some(free) = free.filter(|_| room) else {
+					busy.push((index, occupants));
 					continue;
 				};
 				let load = load as f32;
 				let better = best.as_ref().is_none_or(|(best, best_load, _)| {
 					// The cost policy: the estimated duration, longer while
-					// the machine's other slots are busy.
-					if let Some(estimates) = &cost {
+					// the machine's other slots are busy. A derivation that
+					// was never built is placed as CppNix does.
+					if let Some(Plan {
+						costs: Some((estimates, _)),
+						..
+					}) = &plan
+					{
 						let finish = |index: usize, load: f32| {
 							let slots = f64::from(self.machines[index].0.max_jobs.max(1));
 							estimates[index] * (1.0 + f64::from(load) / slots)
@@ -374,7 +568,7 @@ impl Hook {
 						},
 						&self.no_machine(request),
 					);
-					for note in &skipped {
+					for note in plan.iter().flat_map(|plan| plan.skipped.values()) {
 						print(
 							if could_build_locally {
 								VerbosityLevel::Chatty
@@ -388,7 +582,26 @@ impl Hook {
 				}
 				return Ok(None);
 			};
+			let (number, slot) = slot;
+			if let Some(plan) = &plan
+				&& self.worth_waiting(plan, &request.drv_path, index, &busy)
+			{
+				reply("# postpone");
+				return Ok(None);
+			}
 			let _ = slot.set_modified(SystemTime::now());
+			if let Some(plan) = &plan {
+				builder_pool::record_occupant(
+					&self.state_dir,
+					&builder_pool::slot_name(
+						&self.machines[index].0.store_uri.render(true),
+						number,
+					),
+					&slot,
+					&plan.name,
+					plan.measured,
+				);
+			}
 			drop(main_lock);
 			let machine = &self.machines[index].0;
 			let uri = machine.store_uri.render(true);
@@ -400,7 +613,7 @@ impl Hook {
 			};
 			match connected {
 				Ok(peer) => {
-					crate::builder_pool::record_connection(
+					builder_pool::record_connection(
 						&self.state_dir,
 						&uri,
 						Ok(connecting.elapsed()),
@@ -418,11 +631,14 @@ impl Hook {
 						VerbosityLevel::Error,
 						&format!("cannot build on '{uri}': error: {error}{said}"),
 					);
-					crate::builder_pool::record_connection(
-						&self.state_dir,
-						&uri,
-						Err(&format!("{error}{said}")),
-					);
+					// An interrupted connection says nothing about the machine.
+					if plan.is_some() && !builder_pool::interrupted_meanwhile() {
+						builder_pool::record_connection(
+							&self.state_dir,
+							&uri,
+							Err(&format!("{error}{said}")),
+						);
+					}
 					self.machines[index].1 = false;
 				}
 			}

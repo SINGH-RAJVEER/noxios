@@ -22,9 +22,11 @@ pub mod options;
 pub mod recursive;
 pub mod refscan;
 pub mod replay;
+pub mod running;
 pub mod sandbox;
 pub mod seccomp;
 pub mod settings;
+pub mod state_file;
 pub mod structured;
 pub mod user_lock;
 

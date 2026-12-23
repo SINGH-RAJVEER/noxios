@@ -192,7 +192,7 @@ const COMMANDS: &[Native] = &[
 	Native {
 		words: &["builders", "status"],
 		usage: builders::STATUS_USAGE,
-		flags: &[("json", Takes::Nothing)],
+		flags: &[("json", Takes::Nothing), ("history", Takes::Nothing)],
 		installables: false,
 		run: builders::status,
 	},
@@ -213,9 +213,16 @@ const COMMANDS: &[Native] = &[
 	Native {
 		words: &["builders", "probe"],
 		usage: builders::PROBE_USAGE,
-		flags: &[("json", Takes::Nothing)],
+		flags: &[("json", Takes::Nothing), ("limit", Takes::Value)],
 		installables: false,
 		run: builders::probe,
+	},
+	Native {
+		words: &["builders", "memory"],
+		usage: builders::MEMORY_USAGE,
+		flags: &[],
+		installables: false,
+		run: builders::memory,
 	},
 	Native {
 		words: &["builders", "policy"],
