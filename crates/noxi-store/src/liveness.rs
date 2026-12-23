@@ -293,14 +293,15 @@ pub enum RootKind {
 		number: u64,
 		current: bool,
 	},
-	/// A link in the store's own `gcroots` or `profiles` directory. A link in
-	/// `gcroots` may point at a link elsewhere, as NixOS's
+	/// A link in the store's own `gcroots` or `profiles` directory. It may
+	/// point at another link, as NixOS's
 	/// `gcroots/booted-system -> /run/booted-system` does; the source is then
-	/// the link in `gcroots`, and `through` the link it points at.
+	/// the link in the state directory, and `through` the link it points at,
+	/// which may also be a generation it pins.
 	Direct { through: Option<PathBuf> },
-	/// A link elsewhere. `registered` says that a link in `gcroots/auto`
-	/// points at it, as one made with `--out-link` has; otherwise how the
-	/// collector came to it is not known.
+	/// A link elsewhere that only `gcroots/auto` names, if anything does.
+	/// `registered` says that a link there points at it, as one made with
+	/// `--out-link` has; otherwise how the collector came to it is not known.
 	Indirect { registered: bool },
 	/// A running process uses the path: its executable, working directory, an
 	/// open or mapped file, or its environment.
@@ -353,36 +354,62 @@ impl Root {
 }
 
 /// Tell apart the roots `find_roots` returned for a store with `state_dir`.
+///
+/// `find_roots` names the link that points into the store, whichever links in
+/// the state directory led to it. Each of those keeps the path by itself, so
+/// each is a root here. One in `gcroots/auto` only registers its target, and
+/// counts by itself only if another link names the same target.
 pub fn classify(roots: &Roots, state_dir: &Path) -> Vec<Root> {
-	let links = gcroots_links(state_dir);
+	let links = naming_links(state_dir);
 	let mut classified = Vec::new();
 	for (path, sources) in roots {
 		for source in sources {
-			let (kind, source) = match classify_source(source, state_dir) {
-				RootKind::Indirect { .. } => match links.get(Path::new(source)) {
-					Some((link, false)) => (
-						RootKind::Direct {
-							through: Some(PathBuf::from(source)),
-						},
-						link.to_string_lossy().into_owned(),
-					),
-					found => (
-						RootKind::Indirect {
-							registered: found.is_some(),
-						},
-						source.clone(),
-					),
-				},
-				kind => (kind, source.clone()),
+			let kind = classify_source(source, state_dir);
+			let naming = match &kind {
+				RootKind::Generation { .. } | RootKind::Indirect { .. } => links
+					.get(&resolved(Path::new(source)))
+					.map_or(&[][..], Vec::as_slice),
+				_ => &[],
 			};
-			classified.push(Root {
-				kind,
-				source,
-				path: path.clone(),
-			});
+			let pinned = naming.iter().any(|link| !link.auto);
+			let mut add = |kind: RootKind, source: String| {
+				classified.push(Root {
+					kind,
+					source,
+					path: path.clone(),
+				});
+			};
+			let generation = matches!(kind, RootKind::Generation { .. });
+			if generation {
+				add(kind, source.clone());
+			} else if !pinned {
+				add(
+					match kind {
+						RootKind::Indirect { .. } => RootKind::Indirect {
+							registered: !naming.is_empty(),
+						},
+						kind => kind,
+					},
+					source.clone(),
+				);
+			}
+			// Removing the link itself would leave these dangling, so a link
+			// that is pinned is given up by removing all that name it.
+			for link in naming
+				.iter()
+				.filter(|link| pinned && !(generation && link.auto))
+			{
+				add(
+					RootKind::Direct {
+						through: Some(link.target.clone()),
+					},
+					link.link.to_string_lossy().into_owned(),
+				);
+			}
 		}
 	}
 	classified.sort();
+	classified.dedup();
 	classified
 }
 
@@ -405,6 +432,11 @@ fn classify_source(source: &str, state_dir: &Path) -> RootKind {
 		return RootKind::Hidden;
 	}
 	let link = Path::new(source);
+	// A link in `gcroots` may be named like a generation, but nothing switches
+	// it, and only who made it knows what it is for.
+	if link.starts_with(state_dir.join("gcroots")) {
+		return RootKind::Direct { through: None };
+	}
 	if let Some((profile, number)) = generation(link) {
 		let current = fs::read_link(&profile).is_ok_and(|target| {
 			profile
@@ -427,53 +459,80 @@ fn classify_source(source: &str, state_dir: &Path) -> RootKind {
 	}
 }
 
-/// The links in `gcroots` that point outside the store, by what they point
-/// at, which the collector follows to a link to the store. The flag says the
-/// link is in `gcroots/auto`; a link elsewhere in `gcroots` wins over one
-/// there for the same target.
-fn gcroots_links(state_dir: &Path) -> BTreeMap<PathBuf, (PathBuf, bool)> {
-	let top = state_dir.join("gcroots");
-	let auto = top.join("auto");
-	let mut links: BTreeMap<PathBuf, (PathBuf, bool)> = BTreeMap::new();
-	let mut pending = vec![top];
+/// `path` without `.` and `..`, which are taken as text: `canonPath`.
+pub(crate) fn normalised(path: &Path) -> PathBuf {
+	let mut normalised = PathBuf::new();
+	for component in path.components() {
+		match component {
+			Component::ParentDir => {
+				normalised.pop();
+			}
+			Component::CurDir => {}
+			component => normalised.push(component),
+		}
+	}
+	normalised
+}
+
+/// `link` with its directory resolved, but not the link itself.
+pub fn resolved(link: &Path) -> PathBuf {
+	match (link.parent().map(fs::canonicalize), link.file_name()) {
+		(Some(Ok(parent)), Some(name)) => parent.join(name),
+		_ => link.to_owned(),
+	}
+}
+
+/// A link in the state directory that points at a link.
+struct NamingLink {
+	link: PathBuf,
+	/// What it points at, as an absolute path.
+	target: PathBuf,
+	/// Whether it is in `gcroots/auto`.
+	auto: bool,
+}
+
+/// The links in `gcroots` and `profiles` that point outside the store, by the
+/// resolved path of what they point at, which the collector follows to a link
+/// to the store. A profile's link to its current generation is not one.
+fn naming_links(state_dir: &Path) -> BTreeMap<PathBuf, Vec<NamingLink>> {
+	let auto = state_dir.join("gcroots/auto");
+	let mut links: BTreeMap<PathBuf, Vec<NamingLink>> = BTreeMap::new();
+	let mut pending = vec![state_dir.join("gcroots"), state_dir.join("profiles")];
 	while let Some(directory) = pending.pop() {
 		let Ok(entries) = fs::read_dir(&directory) else {
 			continue;
 		};
 		for entry in entries.flatten() {
-			let path = entry.path();
-			let Ok(metadata) = fs::symlink_metadata(&path) else {
+			let link = entry.path();
+			let Ok(metadata) = fs::symlink_metadata(&link) else {
 				continue;
 			};
 			if metadata.is_dir() {
-				pending.push(path);
+				pending.push(link);
 				continue;
 			}
-			let Ok(target) = fs::read_link(&path) else {
+			let Ok(target) = fs::read_link(&link) else {
 				continue;
 			};
-			// `absPath`: relative to the link's directory, without `.` and `..`.
-			let mut absolute = PathBuf::new();
-			for component in directory.join(target).components() {
-				match component {
-					Component::ParentDir => {
-						absolute.pop();
-					}
-					Component::CurDir => {}
-					component => absolute.push(component),
-				}
-			}
-			if absolute.starts_with(nix_compat::store_path::store_dir()) {
+			let target = normalised(&directory.join(target));
+			if target.starts_with(nix_compat::store_path::store_dir())
+				|| generation(&target)
+					.is_some_and(|(profile, _)| resolved(&profile) == resolved(&link))
+			{
 				continue;
 			}
-			let in_auto = path.starts_with(&auto);
-			if !links
-				.get(&absolute)
-				.is_some_and(|(_, auto)| !auto || in_auto)
-			{
-				links.insert(absolute, (path, in_auto));
-			}
+			links
+				.entry(resolved(&target))
+				.or_default()
+				.push(NamingLink {
+					auto: link.starts_with(&auto),
+					link,
+					target,
+				});
 		}
+	}
+	for links in links.values_mut() {
+		links.sort_by(|a, b| a.link.cmp(&b.link));
 	}
 	links
 }
@@ -785,8 +844,16 @@ mod tests {
 		std::os::unix::fs::symlink(&project, gcroots.join("auto/a")).unwrap();
 		std::os::unix::fs::symlink(&both, gcroots.join("auto/b")).unwrap();
 		std::os::unix::fs::symlink(&both, gcroots.join("both")).unwrap();
+		// A generation that a link in `gcroots` pins, and the profile's own
+		// link to it, which does not.
+		fs::create_dir(state.join("profiles")).unwrap();
+		let pinned = state.join("profiles/p-1-link");
+		std::os::unix::fs::symlink("/nix/store/x", &pinned).unwrap();
+		std::os::unix::fs::symlink("p-1-link", state.join("profiles/p")).unwrap();
+		std::os::unix::fs::symlink("../profiles/./p-1-link", gcroots.join("pin-1-link")).unwrap();
 		let path = StorePath::from_bytes(b"00000000000000000000000000000000-x").unwrap();
-		let sources = [&system, &project, &both, &dir.path().join("elsewhere")]
+		let elsewhere = dir.path().join("elsewhere");
+		let sources = [&system, &project, &both, &elsewhere, &pinned]
 			.map(|link| link.to_str().unwrap().to_owned());
 		let roots = Roots::from([(path, sources.iter().cloned().collect())]);
 		let found: BTreeSet<(RootKind, String)> = classify(&roots, &state)
@@ -813,9 +880,30 @@ mod tests {
 					},
 					source(gcroots.join("both"))
 				),
+				// Both keep the path, whichever is removed first.
+				(
+					RootKind::Direct {
+						through: Some(both.clone())
+					},
+					source(gcroots.join("auto/b"))
+				),
+				(
+					RootKind::Generation {
+						profile: state.join("profiles/p"),
+						number: 1,
+						current: true
+					},
+					source(pinned.clone())
+				),
+				(
+					RootKind::Direct {
+						through: Some(pinned.clone())
+					},
+					source(gcroots.join("pin-1-link"))
+				),
 				(
 					RootKind::Indirect { registered: false },
-					source(dir.path().join("elsewhere"))
+					source(elsewhere.clone())
 				),
 			])
 		);

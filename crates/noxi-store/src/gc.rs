@@ -451,8 +451,11 @@ impl LocalStore {
 			if target_str.starts_with(store_dir_with_slash()) {
 				found(path, &target_str, roots)?;
 			} else {
-				// An indirect root: a link to a link into the store.
-				let target = path.parent().unwrap_or(Path::new("/")).join(&target);
+				// An indirect root: a link to a link into the store. `absPath`
+				// names it without `..`.
+				let target = crate::liveness::normalised(
+					&path.parent().unwrap_or(Path::new("/")).join(&target),
+				);
 				if fs::symlink_metadata(&target).is_err() {
 					if path.starts_with(state_dir.join("gcroots/auto")) {
 						log(&format!(

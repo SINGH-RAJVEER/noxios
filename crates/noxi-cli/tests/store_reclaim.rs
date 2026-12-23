@@ -417,3 +417,125 @@ fn a_system_link_that_the_state_directory_names_is_not_removed() {
 		"the system link itself is never removed"
 	);
 }
+
+#[test]
+fn a_generation_that_a_link_pins_is_kept_until_the_pin_is_asked_for() {
+	let store = Store::new();
+	let profile = store.profile.to_str().unwrap();
+	let generation = |number: u32| store.profile.with_file_name(format!("test-{number}-link"));
+	let pin = store.fixture.path("root/nix/var/nix/gcroots/keep");
+	symlink(generation(1), &pin).unwrap();
+	// Nothing else is old, so there is nothing to give up.
+	let error = fails(
+		store
+			.fixture
+			.noxi(&["store", "reclaim", profile, "--delete"]),
+	);
+	assert!(error.contains("pins"), "{error}");
+
+	ok(store
+		.fixture
+		.noxi(&["build", "--no-link", "--profile", profile, &store.tool]));
+	let alive = store.json(&["store", "why-alive", &store.old, "--json"]);
+	let kinds: BTreeSet<&str> = alive["paths"][0]["roots"]
+		.as_array()
+		.unwrap()
+		.iter()
+		.map(|root| root["kind"].as_str().unwrap())
+		.collect();
+	assert_eq!(kinds, BTreeSet::from(["direct", "generation"]), "{alive}");
+	let deleted = store.json(&["store", "reclaim", profile, "--delete", "--json"]);
+	assert_eq!(deleted["pinnedGenerations"][0]["generation"], 1);
+	assert!(!generation(2).is_symlink() && generation(1).is_symlink());
+	assert!(store.fixture.real(&store.old).exists());
+
+	// Naming it is not enough either. The preview is of giving up the pin as
+	// well, and says that this takes more than `--delete`.
+	let one = generation(1);
+	let one = one.to_str().unwrap();
+	let preview = store.json(&["store", "reclaim", one, "--json"]);
+	assert_eq!(preview["roots"].as_array().unwrap().len(), 2, "{preview}");
+	let refused = preview["deleteRefused"].as_str().unwrap();
+	assert!(refused.contains("--include-system"), "{refused}");
+	let error = fails(store.fixture.noxi(&["store", "reclaim", one, "--delete"]));
+	assert!(error.contains(refused), "{error}");
+	assert!(generation(1).is_symlink() && pin.is_symlink());
+
+	let before = store.bytes();
+	ok(store
+		.fixture
+		.noxi(&["store", "reclaim", profile, "--delete", "--include-system"]));
+	assert!(!generation(1).is_symlink() && !pin.is_symlink());
+	assert_eq!(before - store.bytes(), preview["exclusive"]["freedBytes"]);
+	assert!(!store.fixture.real(&store.old).exists());
+	assert!(store.fixture.real(&store.tool).exists());
+}
+
+#[test]
+fn every_link_that_names_a_system_link_keeps_its_path() {
+	let store = Store::new();
+	fs::remove_file(store.fixture.path("project/tool")).unwrap();
+	let run = store.fixture.path("run");
+	fs::create_dir(&run).unwrap();
+	let system = run.join("system");
+	symlink(&store.tool, &system).unwrap();
+	let gcroots = store.fixture.path("root/nix/var/nix/gcroots");
+	symlink(&system, gcroots.join("first")).unwrap();
+	symlink(&system, gcroots.join("second")).unwrap();
+	symlink("../../../../../run/system", gcroots.join("third")).unwrap();
+	let listed = ok(store
+		.fixture
+		.command(&reference("nix-store"))
+		.args(["--gc", "--print-roots"])
+		.output()
+		.unwrap());
+	let line = format!("{system:?} -> {}", store.tool);
+	assert!(listed.lines().any(|listed| listed == line), "{listed}");
+
+	let alive = store.json(&["store", "why-alive", &store.tool, "--json"]);
+	let roots: BTreeSet<(String, String)> = alive["paths"][0]["roots"]
+		.as_array()
+		.unwrap()
+		.iter()
+		.map(|root| {
+			let text = |name: &str| root[name].as_str().unwrap().to_owned();
+			(text("source"), text("through"))
+		})
+		.collect();
+	let through = system.to_str().unwrap();
+	assert_eq!(
+		roots,
+		["first", "second", "third"]
+			.map(|name| {
+				let link = gcroots.join(name);
+				(link.to_str().unwrap().to_owned(), through.to_owned())
+			})
+			.into()
+	);
+
+	// Giving up one of them frees nothing.
+	let first = gcroots.join("first");
+	let first = first.to_str().unwrap();
+	let preview = store.json(&["store", "reclaim", first, "--json"]);
+	assert_eq!(preview["exclusive"]["freedBytes"], 0, "{preview}");
+	assert!(preview["deleteRefused"].is_string(), "{preview}");
+	let before = store.bytes();
+	ok(store
+		.fixture
+		.noxi(&["store", "reclaim", first, "--delete", "--include-system"]));
+	assert_eq!(store.bytes(), before);
+	let error = fails(
+		store
+			.fixture
+			.noxi(&["store", "reclaim", through, "--delete"]),
+	);
+	assert!(error.contains("--include-system"), "{error}");
+	let preview = store.json(&["store", "reclaim", through, "--json"]);
+	ok(store
+		.fixture
+		.noxi(&["store", "reclaim", through, "--delete", "--include-system"]));
+	assert_eq!(before - store.bytes(), preview["exclusive"]["freedBytes"]);
+	assert!(before > store.bytes());
+	assert!(!gcroots.join("second").is_symlink() && !gcroots.join("third").is_symlink());
+	assert!(system.is_symlink());
+}

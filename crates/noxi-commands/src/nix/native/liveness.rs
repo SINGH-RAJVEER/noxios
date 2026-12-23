@@ -10,7 +10,7 @@ use std::process::ExitCode;
 use nix_compat::store_path::{StorePath, store_dir};
 use noxi_store::gc::{GcAction, GcOptions};
 use noxi_store::liveness::{
-	self, Edge, Graph, Measure, PathSet, Root, RootKind, Usage, uninspected_processes,
+	self, Edge, Graph, Measure, PathSet, Root, RootKind, Usage, resolved, uninspected_processes,
 };
 use noxi_store::{Store, profiles};
 use serde_json::{Value, json};
@@ -33,7 +33,8 @@ pub(super) const RECLAIM_USAGE: &str =
 Show what giving up garbage collector roots frees. TARGET is one of:
 
   a root           a result link, or a generation link such as PROFILE-12-link
-  a profile        every generation of it but the current one
+  a profile        every generation of it but the current one and the ones a
+                   link in gcroots pins
   a directory      every root in it, such as the ones of a project
   a store path     every root that keeps it
 
@@ -43,9 +44,10 @@ Without a TARGET, list what each root holds. Nothing is deleted without
   --delete           remove the roots and the store paths only they kept
   --include-current  let --delete give up the current generation of a profile
                      outside the store's and the user's profile directories
-  --include-system   let --delete remove links in the store's gcroots directory,
-                     indirect roots no gcroots/auto link names or that another
-                     user owns, and, as root, ones outside root's home
+  --include-system   let --delete remove links in the store's gcroots directory
+                     and the generations they pin, indirect roots no
+                     gcroots/auto link names, links another user owns outside
+                     the state directory, and, as root, ones outside root's home
   --all              do not shorten lists
   --json             print JSON";
 
@@ -334,16 +336,8 @@ pub(super) fn why_alive(args: Arguments) -> Result<ExitCode, Failure> {
 	Ok(ExitCode::SUCCESS)
 }
 
-/// `link` with its directory resolved, but not the link itself.
-fn resolved(link: &Path) -> PathBuf {
-	match (link.parent().map(fs::canonicalize), link.file_name()) {
-		(Some(Ok(parent)), Some(name)) => parent.join(name),
-		_ => link.to_owned(),
-	}
-}
-
-/// The links that name `root`: its own, and the one a link in `gcroots` points
-/// at.
+/// The links that name `root`: its own, and the one a link in the state
+/// directory points at.
 fn links(root: &Root) -> impl Iterator<Item = &Path> {
 	let through = match &root.kind {
 		RootKind::Direct {
@@ -354,8 +348,24 @@ fn links(root: &Root) -> impl Iterator<Item = &Path> {
 	root.link().into_iter().chain(through)
 }
 
-/// The roots `target` names, as indices into `view.roots`.
-fn select(view: &View, target: &str) -> Result<BTreeSet<usize>, Failure> {
+/// The links in the state directory that name the link of `root` as well, and
+/// so pin it.
+fn pins<'a>(view: &'a View, root: &'a Root) -> impl Iterator<Item = &'a Root> {
+	let link = root.link().map(resolved);
+	view.roots.iter().filter(move |pin| {
+		matches!(&pin.kind, RootKind::Direct { through: Some(through) } if Some(resolved(through)) == link)
+	})
+}
+
+/// The roots `target` names, as indices into `view.roots`. Generations of a
+/// profile that are left out because they are pinned go to `pinned`, unless
+/// `system` includes them with their pins.
+fn select(
+	view: &View,
+	target: &str,
+	system: bool,
+	pinned: &mut BTreeSet<usize>,
+) -> Result<BTreeSet<usize>, Failure> {
 	let path = crate::instantiate::absolute_path(&std::env::current_dir()?, Path::new(target));
 	let choose = |test: &dyn Fn(&Root) -> bool| -> BTreeSet<usize> {
 		view.roots
@@ -404,6 +414,24 @@ fn select(view: &View, target: &str) -> Result<BTreeSet<usize>, Failure> {
 					}
 				)));
 			}
+			let (kept, mut old): (BTreeSet<usize>, BTreeSet<usize>) = old
+				.into_iter()
+				.partition(|index| pins(view, &view.roots[*index]).next().is_some());
+			if system {
+				old.extend(choose(&|root| {
+					kept.iter()
+						.flat_map(|index| pins(view, &view.roots[*index]))
+						.any(|pin| pin == root)
+				}));
+				old.extend(kept);
+			} else if old.is_empty() {
+				return Err(Failure::Error(format!(
+					"{}; name a generation to see what giving it up frees",
+					pinned_note(view, &kept)
+				)));
+			} else {
+				pinned.extend(kept);
+			}
 			return Ok(old);
 		}
 	}
@@ -424,6 +452,19 @@ fn select(view: &View, target: &str) -> Result<BTreeSet<usize>, Failure> {
 		"'{}' is not a garbage collector root of this store",
 		path.display()
 	)))
+}
+
+/// Which generations are not given up with the others of their profile.
+fn pinned_note(view: &View, kept: &BTreeSet<usize>) -> String {
+	let kept: Vec<String> = kept
+		.iter()
+		.map(|index| {
+			let root = &view.roots[*index];
+			let by: Vec<&str> = pins(view, root).map(|pin| pin.source.as_str()).collect();
+			format!("{}, which {} pins", describe(root), by.join(" and "))
+		})
+		.collect();
+	format!("keeping {}", kept.join("; "))
 }
 
 /// The name a list shows for what holds a root: a process once, however many
@@ -541,10 +582,16 @@ pub(super) fn reclaim(args: Arguments) -> Result<ExitCode, Failure> {
 		return overview(&args);
 	}
 	let view = View::open(&args)?;
-	let mut indices = BTreeSet::new();
+	let (mut indices, mut pinned) = (BTreeSet::new(), BTreeSet::new());
 	for target in &args.parsed.operands {
-		indices.extend(select(&view, target)?);
+		indices.extend(select(
+			&view,
+			target,
+			args.has("include-system"),
+			&mut pinned,
+		)?);
 	}
+	pinned.retain(|index| !indices.contains(index));
 	let (mut selected, mut others) = (Vec::new(), Vec::new());
 	for (index, root) in view.roots.iter().enumerate() {
 		if indices.contains(&index) {
@@ -580,15 +627,22 @@ pub(super) fn reclaim(args: Arguments) -> Result<ExitCode, Failure> {
 	let rollbacks = rollbacks(&selected)?;
 	let uninspected = view.uninspected();
 
-	if args.has("delete") {
-		check_deletable(
-			&view,
-			&selected,
-			args.has("include-current"),
-			args.has("include-system"),
-		)?;
+	// What the figures promise comes only with a deletion that is not refused.
+	let refusal = refusal(
+		&view,
+		&selected,
+		args.has("include-current"),
+		args.has("include-system"),
+	);
+	if let Some(refusal) = refusal.as_ref().filter(|_| args.has("delete")) {
+		return Err(Failure::Error(refusal.clone()));
 	}
 	let mut report = json!({
+		"deleteRefused": refusal,
+		"pinnedGenerations": pinned
+			.iter()
+			.map(|index| root_json(&view.roots[*index]))
+			.collect::<Vec<_>>(),
 		"roots": selected.iter().map(|root| root_json(root)).collect::<Vec<_>>(),
 		"exclusive": usage_json(exclusive.len(), &usage),
 		"shared": {
@@ -708,6 +762,12 @@ pub(super) fn reclaim(args: Arguments) -> Result<ExitCode, Failure> {
 			garbage.len(),
 			if garbage.len() == 1 { "is" } else { "are" }
 		);
+		if !pinned.is_empty() {
+			println!("note: {}", pinned_note(&view, &pinned));
+		}
+		if let Some(refusal) = &refusal {
+			println!("note: --delete alone does not do this: {refusal}");
+		}
 		if uninspected > 0 {
 			println!("note: {}", uninspected_note(uninspected));
 		}
@@ -745,13 +805,9 @@ fn print_list(lines: impl ExactSizeIterator<Item = String>, shown: usize) {
 	}
 }
 
-/// Refuse roots `--delete` cannot or must not remove.
-fn check_deletable(
-	view: &View,
-	selected: &[&Root],
-	current: bool,
-	system: bool,
-) -> Result<(), Failure> {
+/// Why `--delete` cannot or must not remove a root of `selected`, if there is
+/// one.
+fn refusal(view: &View, selected: &[&Root], current: bool, system: bool) -> Option<String> {
 	let home = profiles::home_dir();
 	let user_profiles = std::env::var_os("XDG_STATE_HOME")
 		.map(PathBuf::from)
@@ -759,57 +815,69 @@ fn check_deletable(
 		.join("nix");
 	// SAFETY: geteuid cannot fail.
 	let uid = unsafe { libc::geteuid() };
+	// Links outside the state directory belong to whoever made them.
+	let foreign = |link: &Path| match fs::symlink_metadata(link) {
+		Ok(metadata) if metadata.uid() != uid => Some("another user owns it"),
+		Ok(_) if uid == 0 && !link.starts_with(&home) => {
+			Some("it is not in the home directory of root, which runs this")
+		}
+		Ok(_) => None,
+		Err(_) => Some("it cannot be read"),
+	};
 	for root in selected {
 		let Some(link) = root.link() else {
-			return Err(Failure::Error(format!(
+			return Some(format!(
 				"cannot give up {}: it is not a link that can be removed",
 				describe(root)
-			)));
+			));
 		};
-		let refusal = match &root.kind {
+		let reason = match &root.kind {
 			RootKind::Generation {
 				profile,
 				current: true,
 				..
-			} => {
-				if profile.starts_with(&view.state_dir) || profile.starts_with(&user_profiles) {
-					return Err(Failure::Error(format!(
-						"refusing to remove {}: switch the profile to another generation first",
-						describe(root)
-					)));
-				}
-				if !current {
-					return Err(Failure::Error(format!(
-						"refusing to remove {}: add --include-current to give up the profile's current generation as well",
-						describe(root)
-					)));
-				}
-				None
+			} if profile.starts_with(&view.state_dir) || profile.starts_with(&user_profiles) => {
+				return Some(format!(
+					"refusing to remove {}: switch the profile to another generation first",
+					describe(root)
+				));
 			}
-			RootKind::Generation { .. } => None,
+			RootKind::Generation { current: true, .. } if !current => {
+				return Some(format!(
+					"refusing to remove {}: add --include-current to give up the profile's current generation as well",
+					describe(root)
+				));
+			}
 			_ if system => None,
+			RootKind::Generation { profile, .. } => {
+				if let Some(pin) = pins(view, root).next() {
+					return Some(format!(
+						"refusing to remove {}: {} pins it; add --include-system to remove both",
+						describe(root),
+						pin.source
+					));
+				}
+				if profile.starts_with(&view.state_dir) {
+					None
+				} else {
+					foreign(link)
+				}
+			}
 			RootKind::Direct { .. } => Some("it is a root of the store itself"),
 			RootKind::Indirect { registered: false } => {
 				Some("no link in gcroots/auto names it, so it is not one a build made")
 			}
-			RootKind::Indirect { .. } => match fs::symlink_metadata(link) {
-				Ok(metadata) if metadata.uid() != uid => Some("another user owns it"),
-				Ok(_) if uid == 0 && !link.starts_with(&home) => {
-					Some("it is not in the home directory of root, which runs this")
-				}
-				Ok(_) => None,
-				Err(_) => Some("it cannot be read"),
-			},
+			RootKind::Indirect { .. } => foreign(link),
 			_ => unreachable!("only links get here"),
 		};
-		if let Some(reason) = refusal {
-			return Err(Failure::Error(format!(
+		if let Some(reason) = reason {
+			return Some(format!(
 				"refusing to remove {}: {reason}; add --include-system to remove it anyway",
 				describe(root)
-			)));
+			));
 		}
 	}
-	Ok(())
+	None
 }
 
 /// Why this process cannot remove `link`, if it cannot.
@@ -875,8 +943,9 @@ fn delete(
 			through: Some(through),
 		} = &root.kind
 		{
-			if resolved(&link.parent().unwrap_or(Path::new("/")).join(&target)) != resolved(through)
-			{
+			let named =
+				crate::instantiate::absolute_path(link.parent().unwrap_or(Path::new("/")), &target);
+			if resolved(&named) != resolved(through) {
 				return Err(Failure::Error(format!(
 					"'{}' points to '{}' now; nothing was removed",
 					link.display(),
@@ -902,8 +971,13 @@ fn delete(
 			)));
 		}
 	}
+	let mut removed = BTreeSet::new();
 	for root in selected {
 		let link = root.link().expect("checked before");
+		// The collector may know one link by two paths.
+		if !removed.insert(resolved(link)) {
+			continue;
+		}
 		fs::remove_file(link)?;
 		if let RootKind::Generation {
 			profile,
