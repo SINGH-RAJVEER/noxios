@@ -637,7 +637,7 @@ pub fn main(mut settings: Settings, mut args: Vec<String>) -> Result<ExitCode, F
 		match args.as_slice() {
 			_ if args.is_empty() || args == ["--help"] || args == ["-h"] => {
 				println!(
-					"Usage: noxi <command>\n\nProject commands: flake, develop, print-dev-env, env\nPackage commands: build, eval, run, shell, search, package, profile, store, why\nInspection commands: store why-alive, store reclaim, build-replay, build-diff, fod check, offline check, build-load, builders\nCode commands: lint, names, fix --with, lsp\nSystem commands: system, install, snapshot, settings, explain"
+					"Usage: noxi <command>\n\nProject commands: flake, develop, print-dev-env, env\nPackage commands: build, eval, run, shell, search, package, profile, store, why\nInspection commands: store why-alive, store reclaim, build-replay, build-diff, fod check, offline check, build-load, builders\nFlake commands: inputs ambient, inputs compare, inputs duplicates, inputs releases, outputs show, outputs check\nCode commands: lint, names, fix --with, lsp\nSystem commands: system, install, snapshot, settings, explain"
 				);
 				return Ok(ExitCode::SUCCESS);
 			}
@@ -795,6 +795,7 @@ pub fn main(mut settings: Settings, mut args: Vec<String>) -> Result<ExitCode, F
 	};
 	// The narinfo disk cache reads its lifetimes from the global settings.
 	noxi_store::narinfo_disk_cache::configure(&parsed.settings);
+	native::record_settings(&parsed.settings);
 	if parsed.command.starts_with("hash ") {
 		return hash::run(parsed);
 	}

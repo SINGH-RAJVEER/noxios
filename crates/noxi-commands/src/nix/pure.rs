@@ -104,7 +104,14 @@ impl EvalIO for PureIO {
 	fn import_path(&self, path: &Path) -> io::Result<PathBuf> {
 		self.source(path)?.import_path(path)
 	}
-	fn get_env(&self, _: &OsStr) -> Option<OsString> {
+	fn get_env(&self, name: &OsStr) -> Option<OsString> {
+		if let Some(observer) = noxi_eval::ambient::observer() {
+			observer(noxi_eval::ambient::Ambient::Env {
+				name,
+				value: None,
+				hidden: true,
+			});
+		}
 		None
 	}
 	fn store_dir(&self) -> Option<String> {

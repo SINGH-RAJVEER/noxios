@@ -43,6 +43,7 @@ From a checkout, `nix run . -- eval --expr '1 + 2'` builds and runs the same com
 | [Native system commands](docs/system-commands.md) | `noxi system` build, test, boot, switch, dry-activate and rollback on top of the compatibility engine |
 | [Store and build inspection](docs/store-inspection.md) | Roots and reclaimable space, fixed-output reuse, build differences, sandbox replay, and offline readiness |
 | [Build scheduling](docs/build-scheduling.md) | Adaptive local build scheduling under memory pressure, and a remote builder pool with draining, availability and measured costs |
+| [Ambient inputs](docs/ambient-inputs.md) | `noxi inputs ambient` and `noxi inputs compare`: what an evaluation took from the machine, and how two machines differ |
 | [System snapshots](docs/snapshots.md) | The per-rebuild journal of source, lock, closure and generation, and `noxi snapshot` rollback |
 
 Use [CONTEXT.md](CONTEXT.md) for project vocabulary. The copied CppNix tests remain in [tests/nix/](tests/nix/) with provenance in [verification](docs/verification.md#test-snapshot). The imported Rust crates live in `crates/noxi/`, and their extracted hash and flake reference code lives in `crates/noxi-hash/` and `crates/noxi-flakeref/`, with the upstream revision in `crates/noxi/PROVENANCE.md`; their current presence is not a compatibility result. `crates/compat-tests/` contains initial fixture checks and records known gaps. [CHANGELOG.md](CHANGELOG.md) records each crate's changes by version.

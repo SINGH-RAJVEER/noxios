@@ -1,13 +1,19 @@
 //! Commands of `noxi` that CppNix does not have. They are recognised before
 //! the `nix` command line is parsed, so the tables taken from the reference
 //! and the output of the commands in them stay as they are.
+mod ambient;
 mod build_load;
 mod builders;
 mod diff;
+mod duplicates;
+mod flake_edit;
 mod fod;
 mod liveness;
 mod offline;
+mod outputs;
+mod releases;
 mod replay;
+mod trial;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -61,6 +67,75 @@ const COMMANDS: &[Native] = &[
 		],
 		installables: false,
 		run: liveness::reclaim,
+	},
+	Native {
+		words: &["inputs", "ambient"],
+		usage: ambient::USAGE,
+		flags: &[
+			("json", Takes::Nothing),
+			("key-file", Takes::Value),
+			("show-values", Takes::Nothing),
+			("project", Takes::Value),
+		],
+		installables: false,
+		run: ambient::record,
+	},
+	Native {
+		words: &["inputs", "compare"],
+		usage: ambient::COMPARE_USAGE,
+		flags: &[("json", Takes::Nothing)],
+		installables: false,
+		run: ambient::compare,
+	},
+	Native {
+		words: &["inputs", "duplicates"],
+		usage: duplicates::USAGE,
+		flags: &[
+			("json", Takes::Nothing),
+			("flake", Takes::Value),
+			("test", Takes::Nothing),
+			("apply", Takes::Nothing),
+			("apply-changed", Takes::Nothing),
+		],
+		installables: false,
+		run: duplicates::run,
+	},
+	Native {
+		words: &["inputs", "releases"],
+		usage: releases::USAGE,
+		flags: &[
+			("json", Takes::Nothing),
+			("flake", Takes::Value),
+			("migrate", Takes::Nothing),
+			("change", Takes::Value),
+			("url", Takes::Value),
+			("apply", Takes::Nothing),
+		],
+		installables: false,
+		run: releases::run,
+	},
+	Native {
+		words: &["outputs", "show"],
+		usage: outputs::SHOW_USAGE,
+		flags: &[
+			("json", Takes::Nothing),
+			("all-systems", Takes::Nothing),
+			("legacy", Takes::Nothing),
+		],
+		installables: false,
+		run: outputs::show,
+	},
+	Native {
+		words: &["outputs", "check"],
+		usage: outputs::CHECK_USAGE,
+		flags: &[
+			("json", Takes::Nothing),
+			("all-systems", Takes::Nothing),
+			("legacy", Takes::Nothing),
+			("no-build", Takes::Nothing),
+		],
+		installables: false,
+		run: outputs::check,
 	},
 	Native {
 		words: &["build-diff"],
@@ -176,11 +251,18 @@ struct Arguments {
 	parsed: Parsed,
 	/// The command's own flags.
 	own: BTreeMap<&'static str, Vec<String>>,
+	/// The other flags as they were given, for commands that run `noxi`.
+	globals: Vec<String>,
 }
 
 impl Arguments {
 	fn has(&self, name: &str) -> bool {
 		self.own.contains_key(name)
+	}
+
+	/// The value of a flag of the command.
+	fn value(&self, name: &str) -> Option<&str> {
+		self.own.get(name)?.first().map(String::as_str)
 	}
 }
 
@@ -218,12 +300,19 @@ fn select(args: &[String]) -> Option<(&'static Native, Vec<usize>)> {
 }
 
 pub(super) fn handles(args: &[String]) -> bool {
-	args.first().is_some_and(|arg| arg == offline::WORKFLOW) || select(args).is_some()
+	args.first()
+		.is_some_and(|arg| arg == offline::WORKFLOW || arg == ambient::WORKFLOW)
+		|| select(args).is_some()
 }
+
+pub(super) use ambient::record_settings;
 
 pub(super) fn run(settings: Settings, mut args: Vec<String>) -> Result<ExitCode, Failure> {
 	if args.first().is_some_and(|arg| arg == offline::WORKFLOW) {
 		return offline::workflow(settings, args);
+	}
+	if args.first().is_some_and(|arg| arg == ambient::WORKFLOW) {
+		return ambient::workflow(settings, args);
 	}
 	let (command, words) = select(&args).expect("checked by handles");
 	for index in words.into_iter().rev() {
@@ -287,6 +376,7 @@ pub(super) fn run(settings: Settings, mut args: Vec<String>) -> Result<ExitCode,
 		forwarded.push(arg);
 		forwarded.extend(args.by_ref().take(arity.unwrap_or(usize::MAX)));
 	}
+	let globals = forwarded[1..].to_vec();
 	forwarded.push("--".into());
 	forwarded.extend(operands);
 
@@ -317,7 +407,11 @@ pub(super) fn run(settings: Settings, mut args: Vec<String>) -> Result<ExitCode,
 	}
 	noxi_store::narinfo_disk_cache::configure(&parsed.settings);
 	ensure_diverted_root(&parsed)?;
-	(command.run)(Arguments { parsed, own })
+	(command.run)(Arguments {
+		parsed,
+		own,
+		globals,
+	})
 }
 
 /// Where the files and the state of a store are on this host.

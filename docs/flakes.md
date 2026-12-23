@@ -223,3 +223,52 @@ Still open: the JSON parser's wording for malformed lock files (nlohmann `parse_
 With `verified-fetches` enabled, Git inputs accept `verifyCommit`, `publicKey` with optional `keytype`, and `publicKeys` lists. Providing keys enables verification by default. Verification uses Git and `ssh-keygen` and checks the selected commit against the supplied keys and exports the verified commit directly. Unpinned local worktrees must be clean. A cached NAR does not satisfy signature verification. In a local offline test, noxi refused the wrong signer even with that NAR already in the store, while CppNix 2.35.2 reused it.
 
 The upstream `fetchGitVerification.sh` passes under CppNix 2.35.2 and noxi. It exercises Ed25519 and RSA signatures, incorrect keys, dirty worktrees, key lists, and flake inputs. An unsigned commit with explicit verification enabled was also refused by both engines.
+
+## Duplicated inputs
+
+`noxi inputs duplicates` lists the sources that `flake.lock` holds at several revisions, which inputs require each, the size of each source if the store has it, and which nested inputs could follow another one. Sources are the same project if they come from the same address; Nixpkgs is also recognised in the tarballs of its channels and of FlakeHub, and candidates from different places are marked.
+
+Whether an input can be shared is only known by trying it, so without a test each candidate is `not tested`. With `--test`, or with outputs such as `packages.x86_64-linux.default` or `nixosConfigurations.host`, every candidate is tested in two ways. The outputs are evaluated with the input overridden to the shared revision, and their derivations are compared with those of the flake as it is. The `follows` line is added to a temporary copy, which is locked, and the graph in its lock file has to be the graph that was evaluated. The derivations are not taken from the edited copy, because the edit changes the source of the flake itself and with it every derivation that uses `self`.
+
+| Result | Meaning |
+| --- | --- |
+| `not tested` | No test was asked for, or it could not be done; the reason follows |
+| `does not evaluate` | An output that evaluates now fails with the shared revision |
+| `evaluates, derivations unchanged` | The tested outputs have the same derivations |
+| `evaluates, derivations change` | They evaluate, and the named ones have other derivations, which were not built |
+
+Several candidates that pass alone are also tested together. `--apply` writes the edits after which no derivation changes, and `--apply-changed` also those that change derivations. An edit reaches every output, so both also test what `--test` alone tests, whatever outputs are named, and write nothing that stops one of them from evaluating. Both write `flake.nix` and the lock file that was tried, and neither if a file changed in the meantime. The edit keeps the formatting and the comments of `flake.nix`. If the inputs are computed, inherited or otherwise not written out as attributes, the edit is refused and nothing is claimed. The results hold for the tested outputs and system only.
+
+## Releases of Nixpkgs and Home Manager
+
+`noxi inputs releases` shows the release of each locked Nixpkgs and Home Manager. It reads `lib.trivial.release` and `release.json` in the sources, because a branch name does not have to be right. An input is only looked at if its name or address mentions one of the two, since that can fetch it; the others are listed as not inspected. With configurations, such as `nixosConfigurations.host` or `homeConfigurations.user`, it evaluates them and compares the release of the Home Manager and of the `pkgs` that each user of a configuration really gets. Without a configuration it is not known which of the locked sources are used together. The exit status is 0 if every named configuration was evaluated and none has a mismatch, 1 for a mismatch, and 2 if it is not known. In JSON, `mismatch` is then `null`.
+
+`noxi inputs releases --migrate CONFIGURATION...` looks for a version of the Home Manager input with the release of the Nixpkgs in use, or of another input with `--change`. It tries the URL with the release number replaced, the usual release branch and the development branch, or the one given with `--url`. Each is locked in a temporary copy, its release is read from its source, and the configurations are evaluated with it. The first that passes all of this is shown and, with `--apply`, written. This step can use the network. Nothing is built or activated.
+
+`stateVersion` is shown with a note that it does not have to match. It says which defaults the stored state was made with and is never changed or suggested to be.
+
+## Outputs described by schemas
+
+`noxi outputs show` and `noxi outputs check` use the `schemas` output of the flake itself, in the format of [flake-schemas](https://github.com/DeterminateSystems/flake-schemas), version 1. `noxi flake show` and `noxi flake check` do not look at it, and their output stays that of CppNix.
+
+```nix
+schemas.images = {
+	version = 1;
+	doc = "Disk images of this project.";
+	inventory = output: {
+		children = builtins.mapAttrs (name: image: {
+			what = "disk image";
+			forSystems = [ image.system ];
+			derivationAttrPath = [ ];
+			isFlakeCheck = true;
+			evalChecks.hasName = image ? name;
+		}) output;
+	};
+};
+```
+
+An inventory node can have `children`, `what`, `shortDescription`, `forSystems`, `isLegacy`, `isFlakeCheck`, `derivationAttrPath` (relative to the attribute of the node) and `evalChecks`. `allowIFD = false` forbids import from derivation in the schema. The `derivation` attribute of earlier drafts is reported and not used. Schemas are not taken from inputs or built in, so a flake that wants those of flake-schemas has to include them in its own `schemas`.
+
+`noxi outputs check` passes if every schema is well formed, every entry of `evalChecks` is `true`, every `derivationAttrPath` leads to a derivation that evaluates, and the derivations of nodes with `isFlakeCheck` build. `--no-build` lists the last ones instead. Nodes for other systems and legacy nodes are left out and counted, unless `--all-systems` or `--legacy` is given. Derivations for other systems are evaluated and not built. Outputs without a schema are listed as not checked, and a run that checked nothing has exit status 1.
+
+A schema can throw, abort, recurse without end or return the wrong type. Each output is evaluated in a process of its own. If that fails, its nodes and their parts are evaluated one by one, so that the report names the failing part and the rest is still shown. After 200 such evaluations for one output, the remainder of it is reported as not inspected, and so is what is nested more than 32 deep.
