@@ -303,7 +303,7 @@ pub(crate) fn record_registry(
 		});
 	observer(noxi_eval::ambient::Ambient::Registry {
 		original: &original.display(),
-		resolved: &observe::without_credentials(&resolved.display()),
+		resolved: &resolved.display(),
 		registry,
 	});
 }
@@ -313,10 +313,10 @@ pub(crate) fn record_source(store: &EvaluatorStore, what: &str, requested: &Inpu
 	if let Some(observer) = noxi_eval::ambient::observer() {
 		observer(noxi_eval::ambient::Ambient::Fetch {
 			what,
-			input: &observe::without_credentials(&requested.display()),
+			input: &requested.display(),
 			local: requested.get_source_path().as_deref(),
 			locked: requested.is_locked(&store.fetch_settings()),
-			result: Some(&observe::without_credentials(&locked.display())),
+			result: Some(&locked.display()),
 		});
 	}
 }

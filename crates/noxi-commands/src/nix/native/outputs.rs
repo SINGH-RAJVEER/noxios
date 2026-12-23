@@ -9,18 +9,20 @@
 use std::collections::BTreeSet;
 use std::fmt::Write;
 use std::process::ExitCode;
+use std::time::Duration;
 
+use noxi_build::settings::BuildSettings;
 use serde_json::{Value, json};
 
 use super::super::command_store::print_json;
 use super::duplicates::system;
 use super::trial::{self, Noxi};
-use super::{Arguments, flake_edit, plural};
+use super::{Arguments, flake_edit, plural, seal};
 use crate::cli::Failure;
 use crate::instantiate::nix_string_literal;
 
 pub(super) const SHOW_USAGE: &str =
-	"Usage: noxi outputs show [--json] [--all-systems] [--legacy] [FLAKE]
+	"Usage: noxi outputs show [--json] [--all-systems] [--legacy] [--time-limit SECONDS] [FLAKE]
 
 Show the outputs of a flake as the flake's own `schemas` output describes
 them. A schema is an attribute set with `version = 1`, `doc` and `inventory`,
@@ -30,24 +32,31 @@ conventional ones there is `noxi flake show`.
 
   --all-systems  include nodes for other systems
   --legacy       include nodes that a schema marks as legacy
+  --time-limit N end each evaluation after N seconds (default: 120; 0 for no
+                 limit) and name the part that took longer
   --json         print JSON
 
 The exit status is 1 if a schema could not be used.";
 
 pub(super) const CHECK_USAGE: &str =
-	"Usage: noxi outputs check [--json] [--no-build] [--all-systems] [--legacy] [FLAKE]
+	"Usage: noxi outputs check [--json] [--no-build] [--all-systems] [--legacy] [--time-limit SECONDS] [FLAKE]
 
 Check the outputs of a flake with the flake's own `schemas` output: each
 schema has to be well formed, each of its `evalChecks` has to be true, and
 each `derivationAttrPath` has to lead to a derivation that evaluates. The
-derivations of nodes with `isFlakeCheck` are built. Outputs without a schema
-are listed as not checked; for the conventional ones there is `noxi flake
-check`.
+derivations of nodes with `isFlakeCheck` are built if they are for this
+system: `forSystems` of the node, or of the nearest node above it that has
+one, and the `system` of the derivation have to allow it. The others are
+listed with the reason. Outputs without a schema are listed as not checked;
+for the conventional ones there is `noxi flake check`.
 
   --no-build     do not build, and list what was not built
   --all-systems  include nodes for other systems, whose derivations are only
                  evaluated
   --legacy       include nodes that a schema marks as legacy
+  --time-limit N end each evaluation after N seconds (default: 120; 0 for no
+                 limit), which fails the check that took longer; builds have
+                 the setting `timeout`
   --json         print JSON
 
 The exit status is 0 if every check passed, and 1 if one failed, if a schema
@@ -95,6 +104,13 @@ const PARTS: &[&str] = &[
 /// output.
 const MOST_RUNS: usize = 200;
 
+/// How many of them may take longer than the time limit. One check that does
+/// not end takes one more for each level that it is below the output.
+const MOST_TIMEOUTS: usize = 8;
+
+/// How many seconds an evaluation can take if nothing else was asked for.
+const TIME_LIMIT: u64 = 120;
+
 #[derive(Default)]
 struct Node {
 	what: Option<String>,
@@ -105,14 +121,20 @@ struct Node {
 	checks: Vec<(String, Option<String>)>,
 	derivation: Option<Derivation>,
 	is_check: bool,
-	/// Whether the node is for the current system, as far as it says.
+	/// Whether the node is for the current system, as far as it or a node
+	/// above it says.
 	here: bool,
+	/// Whether it has the `derivation` of an earlier draft of the format.
+	earlier: bool,
+	/// Whether `derivationAttrPath` could be read.
+	unread: bool,
 	problems: Vec<String>,
 }
 
 struct Derivation {
 	attribute: Vec<String>,
 	path: Option<String>,
+	system: Option<String>,
 }
 
 struct Inspector<'a> {
@@ -194,14 +216,14 @@ impl Inspector<'_> {
 		};
 		self.noxi
 			.apply(&format!("{}#.", self.reference), function, &more)
-			.map_err(|error| brief(&error))
+			.map_err(|error| seal::Secrets::plain_lines(&brief(&error)))
 	}
 
 	/// Whether another evaluation may be spent on a failure.
 	fn spend(&self) -> bool {
 		let runs = self.runs.get();
 		self.runs.set(runs + 1);
-		runs < MOST_RUNS
+		runs < MOST_RUNS && self.noxi.timeouts.get() < MOST_TIMEOUTS
 	}
 
 	/// Why something that threw did, found by not catching it.
@@ -231,7 +253,7 @@ impl Inspector<'_> {
 	}
 
 	/// The node at `path` and what is below it.
-	fn node(&self, output: &str, path: &[String], ifd: bool) -> Node {
+	fn node(&self, output: &str, path: &[String], ifd: bool, here: bool) -> Node {
 		match self.query(&Query {
 			output,
 			path,
@@ -241,18 +263,19 @@ impl Inspector<'_> {
 			catch: true,
 			ifd,
 		}) {
-			Ok(value) => self.read(output, path, &value, ifd),
-			Err(error) => self.take_apart(output, path, &error, ifd),
+			Ok(value) => self.read(output, path, &value, ifd, here),
+			Err(error) => self.take_apart(output, path, &error, ifd, here),
 		}
 	}
 
-	/// A node of an evaluation that succeeded.
-	fn read(&self, output: &str, path: &[String], value: &Value, ifd: bool) -> Node {
+	/// A node of an evaluation that succeeded, below one that is `here`.
+	fn read(&self, output: &str, path: &[String], value: &Value, ifd: bool, here: bool) -> Node {
 		let mut node = Node {
-			here: true,
+			here,
 			..Default::default()
 		};
 		self.merge(&mut node, output, path, value, ifd);
+		node.finish();
 		for child in value["children"].as_array().into_iter().flatten() {
 			let name = child["name"].as_str().unwrap_or("").to_owned();
 			if child["tooDeep"] == true {
@@ -263,7 +286,7 @@ impl Inspector<'_> {
 			}
 			let mut below = path.to_vec();
 			below.push(name.clone());
-			let child = self.read(output, &below, &child["node"], ifd);
+			let child = self.read(output, &below, &child["node"], ifd, node.here);
 			node.children.push((name, child));
 		}
 		node
@@ -288,7 +311,10 @@ impl Inspector<'_> {
 		if let Some(omitted) = value["omitted"].as_str() {
 			node.omitted = Some(omitted.to_owned());
 		}
+		node.earlier |= value["earlier"] == true;
 		for (name, field) in value["fields"].as_object().into_iter().flatten() {
+			node.unread |= name == "derivationAttrPath"
+				&& (field["threw"] == true || field["wrong"].is_string());
 			if field["threw"] == true {
 				node.problems.push(format!(
 					"`{name}` cannot be evaluated: {}",
@@ -323,9 +349,10 @@ impl Inspector<'_> {
 					}
 					"isFlakeCheck" => node.is_check = value == true,
 					"forSystems" => {
-						node.here = value.as_array().is_none_or(|systems| {
-							systems.iter().any(|system| *system == self.system.as_str())
-						});
+						if let Some(systems) = value.as_array() {
+							node.here =
+								systems.iter().any(|system| *system == self.system.as_str());
+						}
 					}
 					"derivationAttrPath" => {
 						node.derivation = value.as_array().map(|names| {
@@ -336,6 +363,7 @@ impl Inspector<'_> {
 							Derivation {
 								attribute,
 								path: None,
+								system: None,
 							}
 						});
 					}
@@ -367,6 +395,7 @@ impl Inspector<'_> {
 			let shown = flake_edit::attribute_path(&found.attribute);
 			if let Some(path) = derivation["drvPath"].as_str() {
 				found.path = Some(path.to_owned());
+				found.system = derivation["system"].as_str().map(str::to_owned);
 			} else if let Some(missing) = derivation["missing"].as_str() {
 				node.problems.push(format!(
 					"`derivationAttrPath` leads to {shown}, but there is no attribute '{missing}' on the way"
@@ -383,25 +412,31 @@ impl Inspector<'_> {
 				));
 			}
 		}
-		if value["earlier"] == true && node.derivation.is_none() && node.omitted.is_none() {
-			node.problems.push(
-				"`derivation` is from an earlier draft of the format and was not looked at; use `derivationAttrPath`"
-					.into(),
-			);
-		}
 	}
 
 	/// Find out what is wrong with a node whose evaluation failed as a whole.
-	fn take_apart(&self, output: &str, path: &[String], error: &str, ifd: bool) -> Node {
+	fn take_apart(
+		&self,
+		output: &str,
+		path: &[String],
+		error: &str,
+		ifd: bool,
+		here: bool,
+	) -> Node {
 		let mut node = Node {
-			here: true,
+			here,
 			..Default::default()
 		};
 		let budget = |node: &mut Node| {
 			let left = self.spend();
 			if !left && !self.stopped.replace(true) {
+				let after = if self.noxi.timeouts.get() < MOST_TIMEOUTS {
+					format!("{MOST_RUNS} evaluations of failing parts")
+				} else {
+					format!("{MOST_TIMEOUTS} evaluations that took longer than the time limit")
+				};
 				node.problems.push(format!(
-					"the rest of `{output}` was not inspected, after {MOST_RUNS} evaluations of failing parts; the error here was: {error}"
+					"the rest of `{output}` was not inspected, after {after}; the error here was: {error}"
 				));
 			}
 			left
@@ -458,6 +493,7 @@ impl Inspector<'_> {
 			let value = match result {
 				Ok(value) => value,
 				Err(error) => {
+					node.unread |= *part == "derivationAttrPath";
 					node.problems.push(if *part == "derivationAttrPath" {
 						format!("the derivation cannot be evaluated: {error}")
 					} else {
@@ -498,15 +534,35 @@ impl Inspector<'_> {
 						}
 						let mut below = path.to_vec();
 						below.push(name.clone());
-						let child = self.node(output, &below, ifd);
+						let child = self.node(output, &below, ifd, node.here);
 						node.children.push((name, child));
 					}
 				}
 				_ => self.merge(&mut node, output, path, &value, ifd),
 			}
 		}
+		node.finish();
 		node.problems.dedup();
 		node
+	}
+}
+
+impl Node {
+	/// Say what only the whole node tells.
+	fn finish(&mut self) {
+		if self.derivation.is_some() || self.omitted.is_some() || self.unread {
+			return;
+		}
+		if self.earlier {
+			self.problems.push(
+				"`derivation` is from an earlier draft of the format and was not looked at; use `derivationAttrPath`"
+					.into(),
+			);
+		} else if self.is_check {
+			self.problems.push(
+				"`isFlakeCheck` is true, but no `derivationAttrPath` says what to build".into(),
+			);
+		}
 	}
 }
 
@@ -537,7 +593,17 @@ fn inspect(args: &Arguments, evaluate: bool) -> Result<(Report, String), Failure
 		[reference] if !reference.contains('#') => reference.clone(),
 		_ => return Err(Failure::Usage("give one flake, without an output".into())),
 	};
-	let noxi = Noxi::new(args);
+	let mut noxi = Noxi::new(args);
+	noxi.limit = match args.value("time-limit") {
+		None => Some(TIME_LIMIT),
+		Some(text) => {
+			let seconds: u64 = text
+				.parse()
+				.map_err(|_| Failure::Usage(format!("--time-limit takes seconds, not '{text}'")))?;
+			(seconds > 0).then_some(seconds)
+		}
+	}
+	.map(Duration::from_secs);
 	let inspector = Inspector {
 		noxi: &noxi,
 		reference,
@@ -676,7 +742,8 @@ fn schema(inspector: &Inspector, outputs: &[String], name: String) -> Schema {
 	if result.usable && result.present {
 		inspector.runs.set(0);
 		inspector.stopped.set(false);
-		result.root = Some(inspector.node(&result.name, &[], result.ifd));
+		inspector.noxi.timeouts.set(0);
+		result.root = Some(inspector.node(&result.name, &[], result.ifd, true));
 	}
 	result
 }
@@ -709,6 +776,7 @@ fn node_json(node: &Node, checked: bool) -> Value {
 		add("attrPath", json!(derivation.attribute));
 		if checked {
 			add("drvPath", json!(derivation.path));
+			add("system", json!(derivation.system));
 		}
 		add("isFlakeCheck", json!(node.is_check));
 	}
@@ -787,7 +855,8 @@ fn has_problems(report: &Report) -> bool {
 
 pub(super) fn show(args: Arguments) -> Result<ExitCode, Failure> {
 	let (report, system) = inspect(&args, false)?;
-	let reference = args.parsed.operands.first().map_or(".", String::as_str);
+	let reference = seal::reference(args.parsed.operands.first().map_or(".", String::as_str));
+	let reference = reference.text();
 	if args.has("json") {
 		print_json(
 			&args.parsed,
@@ -893,11 +962,13 @@ fn show_row(
 pub(super) fn check(args: Arguments) -> Result<ExitCode, Failure> {
 	let (report, system) = inspect(&args, true)?;
 	let reference = args.parsed.operands.first().map_or(".", String::as_str);
+	// Builds have limits of their own.
 	let noxi = Noxi::new(&args);
+	let settings = BuildSettings::from_settings(&args.parsed.settings);
 	let mut passed: Vec<String> = Vec::new();
 	let mut failed: Vec<(String, String)> = Vec::new();
 	let mut omitted = 0;
-	let mut builds: Vec<(String, bool)> = Vec::new();
+	let mut builds: Vec<(String, Option<String>)> = Vec::new();
 	if let Some(error) = &report.error {
 		failed.push(("schemas".into(), error.clone()));
 	}
@@ -928,15 +999,29 @@ pub(super) fn check(args: Arguments) -> Result<ExitCode, Failure> {
 			{
 				passed.push(format!("{shown}: the derivation evaluates"));
 				if node.is_check {
-					builds.push((flake_edit::attribute_path(&derivation.attribute), node.here));
+					// Why it is not built.
+					let other = |system: &str| {
+						format!("it is for {system}, which this machine does not build")
+					};
+					let reason = match derivation.system.as_deref() {
+						_ if args.has("no-build") => Some("--no-build".to_owned()),
+						_ if !node.here => {
+							Some(format!("the schema says that it is not for {system}"))
+						}
+						None => Some("its `system` is not known".into()),
+						Some("builtin") => None,
+						Some(system) if settings.can_build_platform(system) => None,
+						Some(system) => Some(other(system)),
+					};
+					builds.push((flake_edit::attribute_path(&derivation.attribute), reason));
 				}
 			}
 		});
 	}
-	let mut unbuilt: Vec<String> = Vec::new();
-	for (attribute, here) in builds {
-		if args.has("no-build") || !here {
-			unbuilt.push(attribute);
+	let mut unbuilt: Vec<(String, String)> = Vec::new();
+	for (attribute, reason) in builds {
+		if let Some(reason) = reason {
+			unbuilt.push((attribute, reason));
 			continue;
 		}
 		let ran = noxi.run(
@@ -952,7 +1037,10 @@ pub(super) fn check(args: Arguments) -> Result<ExitCode, Failure> {
 		} else {
 			failed.push((
 				attribute,
-				format!("it does not build: {}", brief(&ran.error())),
+				format!(
+					"it does not build: {}",
+					seal::Secrets::plain_lines(&ran.errors())
+				),
 			));
 		}
 	}
@@ -964,13 +1052,16 @@ pub(super) fn check(args: Arguments) -> Result<ExitCode, Failure> {
 		.map(|schema| schema.name.as_str())
 		.collect();
 	if args.has("json") {
-		let mut value = report_json(&report, reference, &system, true);
+		let mut value = report_json(&report, seal::reference(reference).text(), &system, true);
 		value["passed"] = json!(passed);
 		value["failed"] = failed
 			.iter()
 			.map(|(at, error)| json!({"at": at, "error": error}))
 			.collect();
-		value["notBuilt"] = json!(unbuilt);
+		value["notBuilt"] = unbuilt
+			.iter()
+			.map(|(attribute, reason)| json!({"attribute": attribute, "reason": reason}))
+			.collect();
 		print_json(&args.parsed, &value)?;
 	} else {
 		let mut out = String::new();
@@ -978,10 +1069,10 @@ pub(super) fn check(args: Arguments) -> Result<ExitCode, Failure> {
 			let _ = writeln!(out, "ok      {line}");
 		}
 		for (at, error) in &failed {
-			let _ = writeln!(out, "FAILED  {at}: {}", error.replace('\n', " "));
+			let _ = writeln!(out, "FAILED  {at}: {}", error.replace('\n', "\n        "));
 		}
-		for attribute in &unbuilt {
-			let _ = writeln!(out, "not built: {attribute}");
+		for (attribute, reason) in &unbuilt {
+			let _ = writeln!(out, "not built: {attribute}: {reason}");
 		}
 		if !report.declared {
 			let _ = writeln!(

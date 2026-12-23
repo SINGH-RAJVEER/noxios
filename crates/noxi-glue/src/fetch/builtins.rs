@@ -293,7 +293,7 @@ async fn fetch_tree(
 	};
 	if !store.pure_eval() && !input.is_direct() && settings.flakes {
 		let registries = store.registries().map_err(error)?;
-		let original = input.clone();
+		let original = noxi_eval::ambient::observer().map(|_| input.clone());
 		input = noxi_flakeref::registry::lookup_in_registries(
 			&registries,
 			&input,
@@ -301,7 +301,9 @@ async fn fetch_tree(
 		)
 		.map_err(error)?
 		.0;
-		super::record_registry(&registries, &original, &input, UseRegistries::Limited);
+		if let Some(original) = original {
+			super::record_registry(&registries, &original, &input, UseRegistries::Limited);
+		}
 	}
 	if store.pure_eval() && !input.is_locked(&settings) {
 		if input.get_nar_hash().map_err(error)?.is_some() {
@@ -358,7 +360,7 @@ async fn fetch_tree(
 	if let Some(observer) = noxi_eval::ambient::observer() {
 		observer(noxi_eval::ambient::Ambient::Fetch {
 			what: who,
-			input: &crate::fetch::observe::without_credentials(&input.display()),
+			input: &input.display(),
 			local: input.get_source_path().as_deref(),
 			locked: input.is_locked(&settings),
 			result: Some(&locked.display()),
@@ -541,7 +543,7 @@ async fn fetch_url(
 	if let Some(observer) = noxi_eval::ambient::observer() {
 		observer(noxi_eval::ambient::Ambient::Fetch {
 			what: who,
-			input: &crate::fetch::observe::without_credentials(&input.display()),
+			input: &input.display(),
 			local: input.get_source_path().as_deref(),
 			locked: expected.is_some(),
 			result: Some(&path.to_absolute_path()),

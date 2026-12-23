@@ -191,12 +191,13 @@ where
 					builtins.push(("storeDir", store_dir.into()));
 				}
 				builtins.push(("nixPath", builtins::nix_path_value(&nix_search_path)));
-				if ambient::observer().is_some() {
+				if let Some(observer) = ambient::observer() {
 					let entries: Vec<String> = nix_search_path
 						.entries()
 						.iter()
 						.map(NixSearchPathEntry::text)
 						.collect();
+					observer(ambient::Ambient::LookupPath { entries: &entries });
 					observe_host_builtins(&mut builtins, &entries.join(" "));
 				}
 

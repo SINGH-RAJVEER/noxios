@@ -17,6 +17,7 @@ use serde_json::{Value, json};
 
 use super::super::command_store::{self, print_json};
 use super::liveness::View;
+use super::scratch::{self, Ended, Scratch};
 use super::{Arguments, locations, plural};
 use crate::cli::Failure;
 
@@ -206,9 +207,9 @@ impl<E: Into<Failure>> From<E> for Refused {
 }
 
 fn run(command: &[String], offline: bool, execute: bool) -> Result<Run, Refused> {
-	let directory = tempfile::tempdir()?;
-	let record = directory.path().join("record");
-	fs::File::create(&record)?;
+	// The record names the installables, sources and errors of the command.
+	let directory = Scratch::new()?;
+	let record = directory.file("record")?;
 	let mut child = Command::new(std::env::current_exe()?);
 	child
 		.arg(WORKFLOW)
@@ -222,7 +223,7 @@ fn run(command: &[String], offline: bool, execute: bool) -> Result<Run, Refused>
 	} else {
 		// Files for a shell that is not started go with this directory.
 		child
-			.env("TMPDIR", directory.path())
+			.env("TMPDIR", &*directory)
 			.stdin(Stdio::null())
 			.stdout(Stdio::null())
 			.stderr(Stdio::piped());
@@ -236,8 +237,9 @@ fn run(command: &[String], offline: bool, execute: bool) -> Result<Run, Refused>
 			child.pre_exec(move || leave_network(uids.as_bytes(), gids.as_bytes()));
 		}
 	}
-	let output = match child.spawn() {
-		Ok(child) => child.wait_with_output()?,
+	let output = match scratch::output(&mut child, None) {
+		Ok(Ended::Output(output)) => output,
+		Ok(Ended::TimedOut) => unreachable!("there is no limit"),
 		Err(error) if offline => return Err(Refused::Namespace(error.to_string())),
 		Err(error) => return Err(error.into()),
 	};

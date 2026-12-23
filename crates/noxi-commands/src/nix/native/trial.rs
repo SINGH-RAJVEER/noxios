@@ -1,18 +1,23 @@
 //! What the commands on the inputs of a flake share: the flake and its lock
 //! file as they were read, runs of `noxi` on it, a temporary copy to try an
 //! edit in, and writing a tried edit back.
+use std::cell::{Cell, OnceCell};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::Duration;
 
 use noxi_flakeref::input::FetchSettings;
 use noxi_flakeref::lockfile::{LockFile, ROOT};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use super::Arguments;
+use super::scratch::{self, Ended, Scratch};
+use super::seal;
 use crate::cli::Failure;
 
 /// An input path, such as `home-manager/nixpkgs`.
@@ -22,6 +27,12 @@ pub(super) type InputPath = Vec<String>;
 /// evaluation does, a crash included, ends the report.
 pub(super) struct Noxi {
 	globals: Vec<String>,
+	/// How long each command can take, and how many took longer.
+	pub(super) limit: Option<Duration>,
+	pub(super) timeouts: Cell<usize>,
+	/// For the temporary files of the commands, such as copies of inputs
+	/// that a command which is ended leaves behind.
+	temporary: OnceCell<Scratch>,
 }
 
 pub(super) struct Ran {
@@ -29,11 +40,19 @@ pub(super) struct Ran {
 	pub(super) stdout: String,
 	pub(super) stderr: String,
 	signal: Option<i32>,
+	/// The limit that the command did not end in.
+	pub(super) timed_out: Option<Duration>,
 }
 
 impl Ran {
 	/// The error the command ended with, in one line.
 	pub(super) fn error(&self) -> String {
+		if let Some(limit) = self.timed_out {
+			return format!(
+				"it was ended after {} seconds, the time limit",
+				limit.as_secs()
+			);
+		}
 		if let Some(signal) = self.signal {
 			return format!("the evaluation was ended by signal {signal}");
 		}
@@ -56,25 +75,72 @@ impl Ran {
 			.unwrap_or("the command failed without a message")
 			.into()
 	}
+
+	/// All that the command said about its first error, such as the end of a
+	/// build's log, up to a number of lines.
+	pub(super) fn errors(&self) -> String {
+		const MOST: usize = 25;
+		let lines: Vec<&str> = self
+			.stderr
+			.lines()
+			.skip_while(|line| !line.trim_start().starts_with("error:"))
+			.map(str::trim_end)
+			.filter(|line| !line.is_empty())
+			.collect();
+		if self.timed_out.is_some() || self.signal.is_some() || lines.is_empty() {
+			return self.error();
+		}
+		let mut text = lines[..lines.len().min(MOST)].join("\n");
+		if lines.len() > MOST {
+			text.push_str(&format!("\n({} more lines)", lines.len() - MOST));
+		}
+		match text.trim_start().strip_prefix("error:") {
+			Some(rest) => rest.trim_start().to_owned(),
+			None => text,
+		}
+	}
 }
 
 impl Noxi {
 	pub(super) fn new(args: &Arguments) -> Self {
 		Self {
 			globals: args.globals.clone(),
+			limit: None,
+			timeouts: Cell::new(0),
+			temporary: OnceCell::new(),
 		}
 	}
 
 	/// Run the command `words` with `rest` after the user's global flags.
 	pub(super) fn run<S: AsRef<str>>(&self, words: &[&str], rest: &[S]) -> io::Result<Ran> {
-		let output = Command::new(std::env::current_exe()?)
-			.args(words)
-			.args(&self.globals)
-			.args(rest.iter().map(AsRef::as_ref))
-			.stdin(Stdio::null())
-			.stdout(Stdio::piped())
-			.stderr(Stdio::piped())
-			.output()?;
+		let temporary = match self.temporary.get() {
+			Some(temporary) => temporary,
+			None => {
+				let new = Scratch::new()?;
+				self.temporary.get_or_init(|| new)
+			}
+		};
+		let ended = scratch::output(
+			Command::new(std::env::current_exe()?)
+				.env("TMPDIR", &**temporary)
+				.args(words)
+				.args(&self.globals)
+				.args(rest.iter().map(AsRef::as_ref))
+				.stdin(Stdio::null())
+				.stdout(Stdio::piped())
+				.stderr(Stdio::piped()),
+			self.limit,
+		)?;
+		let Ended::Output(output) = ended else {
+			self.timeouts.set(self.timeouts.get() + 1);
+			return Ok(Ran {
+				ok: false,
+				stdout: String::new(),
+				stderr: String::new(),
+				signal: None,
+				timed_out: self.limit,
+			});
+		};
 		let text = |bytes: &[u8]| {
 			String::from_utf8_lossy(&nix_compat::log::filter_ansi_escapes(bytes, true)).into_owned()
 		};
@@ -83,6 +149,7 @@ impl Noxi {
 			stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
 			stderr: text(&output.stderr),
 			signal: output.status.signal(),
+			timed_out: None,
 		})
 	}
 
@@ -178,7 +245,10 @@ impl LocalFlake {
 				lock_path.display()
 			))
 		})?;
-		let lock = parse_lock(&lock_text, &lock_path.to_string_lossy()).map_err(Failure::Error)?;
+		let lock = parse_lock(&lock_text, &lock_path.to_string_lossy()).map_err(|error| {
+			let secrets = seal::Secrets::of_urls([lock_text.as_str()]);
+			Failure::Error(secrets.plain(&error).text().to_owned())
+		})?;
 		let git = if forced { None } else { git_top(&dir) };
 		let display = dir.to_string_lossy().into_owned();
 		if display.contains(['?', '#', '%']) {
@@ -200,11 +270,11 @@ impl LocalFlake {
 		})
 	}
 
-	/// The files an evaluation of the flake sees, copied.
+	/// The files an evaluation of the flake sees, copied. Links stay links,
+	/// as an evaluation sees them, so nothing may be written through one.
 	pub(super) fn copy(&self) -> Result<Copy, String> {
-		let directory = tempfile::tempdir().map_err(|e| e.to_string())?;
+		let directory = Scratch::new().map_err(|e| e.to_string())?;
 		let root = directory
-			.path()
 			.canonicalize()
 			.map_err(|e| e.to_string())?
 			.join("flake");
@@ -223,14 +293,22 @@ impl LocalFlake {
 						String::from_utf8_lossy(&listed.stderr).trim()
 					));
 				}
+				fs::create_dir(&root).map_err(|e| e.to_string())?;
 				for name in listed.stdout.split(|byte| *byte == 0) {
-					use std::os::unix::ffi::OsStrExt;
 					let name = Path::new(std::ffi::OsStr::from_bytes(name));
-					if name.as_os_str().is_empty() {
+					let to = root.join(name);
+					// A file with a conflict is listed several times.
+					if name.as_os_str().is_empty() || to.symlink_metadata().is_ok() {
 						continue;
 					}
-					copy_entry(&top.join(name), &root.join(name), false)
-						.map_err(|e| format!("copying '{}': {e}", name.display()))?;
+					let fail = |e| format!("copying '{}': {e}", name.display());
+					if let Some(parent) = to.parent() {
+						fs::create_dir_all(parent).map_err(fail)?;
+						if !parent.canonicalize().map_err(fail)?.starts_with(&root) {
+							return Err(format!("'{}' is below a link", name.display()));
+						}
+					}
+					copy_entry(&top.join(name), &to, false).map_err(fail)?;
 				}
 				self.dir
 					.strip_prefix(top)
@@ -244,20 +322,36 @@ impl LocalFlake {
 			}
 		};
 		let dir = root.join(&sub);
-		if !dir.join("flake.nix").is_file() {
+		if dir.join("flake.nix").symlink_metadata().is_err() {
 			return Err("Git does not track flake.nix, so an evaluation does not see it".into());
 		}
-		// The lock file is used even while Git does not know it yet.
-		fs::write(dir.join("flake.lock"), &self.lock_text).map_err(|e| e.to_string())?;
-		let mut reference = format!("path:{}", root.display());
-		if !sub.as_os_str().is_empty() {
-			reference.push_str(&format!("?dir={}", sub.display()));
-		}
-		Ok(Copy {
+		let inside = |path: &Path| {
+			let real = path
+				.canonicalize()
+				.map_err(|e| format!("'{}' in the copy: {e}", path.display()))?;
+			if real.starts_with(&root) {
+				Ok(real)
+			} else {
+				Err(format!(
+					"flake.nix is a link to '{}', which is not one of the files of the flake, and a trial run writes only to its own copy",
+					real.display()
+				))
+			}
+		};
+		let copy = Copy {
+			// What the copy's flake.nix is, if it is a link.
+			source: inside(&dir.join("flake.nix"))?,
+			dir: inside(&dir)?,
+			reference: if sub.as_os_str().is_empty() {
+				format!("path:{}", root.display())
+			} else {
+				format!("path:{}?dir={}", root.display(), sub.display())
+			},
 			_directory: directory,
-			dir,
-			reference,
-		})
+		};
+		// The lock file is used even while Git does not know it yet.
+		copy.write(&self.source, &self.lock_text)?;
+		Ok(copy)
 	}
 
 	/// Write an edit that was tried back, unless a file changed since it was
@@ -265,27 +359,59 @@ impl LocalFlake {
 	pub(super) fn publish(&self, source: &str, lock: &str) -> Result<(), String> {
 		let (flake_path, lock_path) = (self.dir.join("flake.nix"), self.dir.join("flake.lock"));
 		for (path, read) in [(&flake_path, &self.source), (&lock_path, &self.lock_text)] {
-			let now = fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
-			if now != *read {
-				return Err(format!(
-					"{} changed while the edit was tried, so nothing was written; run the command again",
-					path.display()
-				));
+			if fs::read(path).map_err(|e| format!("{}: {e}", path.display()))? != read.as_bytes() {
+				return Err(changed(path));
 			}
 		}
-		replace(&flake_path, source)?;
-		if let Err(error) = replace(&lock_path, lock) {
-			// Put the first file back.
-			replace(&flake_path, &self.source)
-				.map_err(|e| format!("{error}; and flake.nix could not be put back: {e}"))?;
+		replace(&flake_path, &self.source, source, &|| {})?;
+		if let Err(error) = replace(&lock_path, &self.lock_text, lock, &|| {}) {
+			// Put the first file back, unless it was edited since.
+			replace(&flake_path, source, &self.source, &|| {}).map_err(|e| {
+				format!("{error}; flake.nix has the edit, and could not be put back: {e}")
+			})?;
 			return Err(error);
 		}
 		Ok(())
 	}
 }
 
-/// Replace a file, or what a link leads to, in one step, keeping its mode.
-fn replace(path: &Path, text: &str) -> Result<(), String> {
+fn changed(path: &Path) -> String {
+	format!(
+		"{} changed while the edit was tried, so nothing was written to it; run the command again",
+		path.display()
+	)
+}
+
+/// Let two files trade places. `false` if the file system cannot do that.
+fn exchange(a: &Path, b: &Path) -> io::Result<bool> {
+	let path = |path: &Path| std::ffi::CString::new(path.as_os_str().as_bytes());
+	let (a, b) = (path(a)?, path(b)?);
+	// SAFETY: both are NUL-terminated strings that outlive the call.
+	let result = unsafe {
+		libc::syscall(
+			libc::SYS_renameat2,
+			libc::AT_FDCWD,
+			a.as_ptr(),
+			libc::AT_FDCWD,
+			b.as_ptr(),
+			libc::RENAME_EXCHANGE,
+		)
+	};
+	if result == 0 {
+		return Ok(true);
+	}
+	let error = io::Error::last_os_error();
+	match error.raw_os_error() {
+		Some(libc::EINVAL | libc::ENOSYS | libc::EOPNOTSUPP) => Ok(false),
+		_ => Err(error),
+	}
+}
+
+/// Replace a file, or what a link leads to, in one step, keeping its mode,
+/// if it still says `before`. What was replaced is looked at once more when
+/// nobody can edit it there any longer, and an edit goes back. `racing` runs
+/// between the first look and the exchange.
+fn replace(path: &Path, before: &str, text: &str, racing: &dyn Fn()) -> Result<(), String> {
 	use std::io::Write;
 	let fail = |e: io::Error| format!("writing {}: {e}", path.display());
 	let target = fs::canonicalize(path).map_err(fail)?;
@@ -299,8 +425,24 @@ fn replace(path: &Path, text: &str) -> Result<(), String> {
 		.set_permissions(fs::metadata(&target).map_err(fail)?.permissions())
 		.map_err(fail)?;
 	file.as_file().sync_all().map_err(fail)?;
-	file.persist(&target).map_err(|e| fail(e.error))?;
-	Ok(())
+	if fs::read(&target).map_err(fail)? != before.as_bytes() {
+		return Err(changed(path));
+	}
+	racing();
+	if !exchange(file.path(), &target).map_err(fail)? {
+		// This leaves a moment in which an edit is lost, but there is no
+		// better way on such a file system.
+		return file.persist(&target).map(|_| ()).map_err(|e| fail(e.error));
+	}
+	if fs::read(file.path()).map_err(fail)? == before.as_bytes() {
+		return Ok(());
+	}
+	exchange(file.path(), &target).map_err(fail)?;
+	if fs::read(file.path()).map_err(fail)? != text.as_bytes() {
+		// It was edited again in that moment, and the last edit stays.
+		exchange(file.path(), &target).map_err(fail)?;
+	}
+	Err(changed(path))
 }
 
 fn copy_entry(from: &Path, to: &Path, recursive: bool) -> io::Result<()> {
@@ -336,20 +478,38 @@ fn copy_entry(from: &Path, to: &Path, recursive: bool) -> io::Result<()> {
 
 /// A temporary copy of a flake.
 pub(super) struct Copy {
-	_directory: tempfile::TempDir,
+	_directory: Scratch,
+	/// Where flake.lock is, and the file that flake.nix is: both are really
+	/// in the copy.
 	dir: PathBuf,
+	source: PathBuf,
 	pub(super) reference: String,
 }
 
 impl Copy {
+	/// Put `source` in the copy's flake.nix and `lock` beside it.
+	pub(super) fn write(&self, source: &str, lock: &str) -> Result<(), String> {
+		use std::io::Write;
+		let fail = |e: io::Error| format!("writing the copy: {e}");
+		fs::write(&self.source, source).map_err(fail)?;
+		// The lock file can be a link to anywhere. In the copy it is a file.
+		let path = self.dir.join("flake.lock");
+		match fs::remove_file(&path) {
+			Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(fail(e)),
+			_ => {}
+		}
+		fs::OpenOptions::new()
+			.write(true)
+			.create_new(true)
+			.open(&path)
+			.and_then(|mut file| file.write_all(lock.as_bytes()))
+			.map_err(fail)
+	}
+
 	/// Put `source` in the copy's flake.nix and `lock` beside it, let `noxi
 	/// flake lock` complete the lock file, and return that.
 	pub(super) fn relock(&self, noxi: &Noxi, source: &str, lock: &str) -> Result<String, String> {
-		let write = |name: &str, text: &str| {
-			fs::write(self.dir.join(name), text).map_err(|e| format!("writing the copy: {e}"))
-		};
-		write("flake.nix", source)?;
-		write("flake.lock", lock)?;
+		self.write(source, lock)?;
 		let ran = noxi
 			.run(&["flake", "lock"], &[self.reference.as_str()])
 			.map_err(|e| e.to_string())?;
@@ -416,7 +576,8 @@ fn identity(lock: &LockFile, node: usize) -> String {
 	}
 }
 
-/// A function that finds the derivation of an output, or its value.
+/// A function that finds the derivation of an output, or its value. An
+/// application is what it runs.
 pub(super) const OUTPUT: &str = "v: let
 	set = if builtins.isAttrs v then v else { };
 	drv = if set.type or null == \"derivation\" then v
@@ -424,27 +585,119 @@ pub(super) const OUTPUT: &str = "v: let
 		else if set ? config.system.build.toplevel then v.config.system.build.toplevel
 		else null;
 in if drv != null then { drvPath = builtins.unsafeDiscardStringContext drv.drvPath; }
+	else if set.type or null == \"app\" then { program = builtins.unsafeDiscardStringContext \"${set.program}\"; }
 	else { value = v; }";
 
-/// The outputs of a flake worth testing for `system`, as attribute paths.
+/// The outputs of a flake, as attribute paths.
+pub(super) struct Outputs {
+	/// Those worth testing.
+	pub(super) worth: Vec<InputPath>,
+	/// The others, with the reason why not. One path can stand for all that
+	/// is below it.
+	pub(super) others: Vec<(InputPath, String)>,
+}
+
+/// How many packages of `legacyPackages` are looked at: it can be all of
+/// Nixpkgs.
+const MOST_LEGACY: usize = 50;
+
+/// List the outputs of a flake for `system`, or for all systems.
 pub(super) fn default_outputs(
 	noxi: &Noxi,
 	reference: &str,
 	system: &str,
-) -> Result<Vec<InputPath>, String> {
+	all_systems: bool,
+) -> Result<Outputs, String> {
 	let function = format!(
 		"flake: let
+	inherit (builtins) attrNames concatMap elem filter isAttrs length map;
 	outputs = flake.outputs;
-	system = {system:?};
-	names = path: set: if builtins.isAttrs set then map (name: path ++ [ name ]) (builtins.attrNames set) else [ ];
-	perSystem = kind: names [ kind system ] (outputs.${{kind}}.${{system}} or null);
-	plain = kind: names [ kind ] (outputs.${{kind}} or null);
-in perSystem \"packages\" ++ perSystem \"devShells\" ++ perSystem \"checks\"
-	++ (if outputs ? formatter.${{system}} then [ [ \"formatter\" system ] ] else [ ])
-	++ plain \"nixosConfigurations\" ++ plain \"homeConfigurations\""
+	wanted = name: {all_systems} || name == {system:?};
+	names = set: if isAttrs set then attrNames set else [ ];
+	perSystem = [ \"packages\" \"devShells\" \"checks\" \"apps\" ];
+	plain = [ \"nixosConfigurations\" \"homeConfigurations\" \"darwinConfigurations\" ];
+	single = [ \"formatter\" \"devShell\" \"defaultPackage\" \"defaultApp\" ];
+	of = kind:
+		if elem kind perSystem then {{
+			worth = concatMap (s: map (name: [ kind s name ]) (names outputs.${{kind}}.${{s}})) (filter wanted (names outputs.${{kind}}));
+			systems = map (s: [ kind s ]) (filter (s: !(wanted s)) (names outputs.${{kind}}));
+		}} else if elem kind single then {{
+			worth = map (s: [ kind s ]) (filter wanted (names outputs.${{kind}}));
+			systems = map (s: [ kind s ]) (filter (s: !(wanted s)) (names outputs.${{kind}}));
+		}} else if elem kind plain then {{
+			worth = map (name: [ kind name ]) (names outputs.${{kind}});
+		}} else if kind == \"legacyPackages\" then {{
+			legacy = filter wanted (names outputs.${{kind}});
+			systems = map (s: [ kind s ]) (filter (s: !(wanted s)) (names outputs.${{kind}}));
+		}} else {{ other = [ kind ]; }};
+in map of (attrNames outputs)"
 	);
 	let value = noxi.apply(&format!("{reference}#."), &function, &[])?;
-	serde_json::from_value(value).map_err(|e| e.to_string())
+	let mut result = Outputs {
+		worth: Vec::new(),
+		others: Vec::new(),
+	};
+	let paths = |value: &Value| -> Result<Vec<InputPath>, String> {
+		if value.is_null() {
+			return Ok(Vec::new());
+		}
+		serde_json::from_value(value.clone()).map_err(|e| e.to_string())
+	};
+	for kind in value.as_array().into_iter().flatten() {
+		result.worth.extend(paths(&kind["worth"])?);
+		for path in paths(&kind["systems"])? {
+			result
+				.others
+				.push((path, "it is for another system (--all-systems)".into()));
+		}
+		if !kind["other"].is_null() {
+			for path in paths(&json!([kind["other"]]))? {
+				result.others.push((
+					path,
+					"it is not known to have derivations; name one that has".into(),
+				));
+			}
+		}
+		for system in kind["legacy"].as_array().into_iter().flatten() {
+			legacy(noxi, reference, system.as_str().unwrap_or(""), &mut result);
+		}
+	}
+	Ok(result)
+}
+
+/// The derivations that are directly in `legacyPackages`.
+fn legacy(noxi: &Noxi, reference: &str, system: &str, result: &mut Outputs) {
+	let path = vec!["legacyPackages".to_owned(), system.to_owned()];
+	let function = format!(
+		"flake: let
+	set = flake.outputs.legacyPackages.{system:?};
+	names = builtins.attrNames set;
+	is = name: builtins.tryEval (set.${{name}}.type or null == \"derivation\");
+in if builtins.length names > {MOST_LEGACY} then builtins.length names
+	else map (name: [ name (is name).value ]) names"
+	);
+	match noxi.apply(&format!("{reference}#."), &function, &[]) {
+		Ok(Value::Array(found)) => {
+			for item in found {
+				let mut path = path.clone();
+				path.push(item[0].as_str().unwrap_or("").to_owned());
+				if item[1] == true {
+					result.worth.push(path);
+				} else {
+					result
+						.others
+						.push((path, "it is not a derivation, or does not evaluate".into()));
+				}
+			}
+		}
+		Ok(count) => result.others.push((
+			path,
+			format!("it has {count} attributes, too many to test all; name those that matter"),
+		)),
+		Err(error) => result
+			.others
+			.push((path, format!("its packages cannot be listed: {error}"))),
+	}
 }
 
 /// Print a report made of text that partly comes from the inputs. Control
@@ -503,6 +756,45 @@ mod tests {
 		assert_eq!(
 			(read("flake.nix"), read("flake.lock")),
 			("edited".into(), "new lock".into())
+		);
+	}
+
+	#[test]
+	fn an_edit_in_the_last_moment_is_kept() {
+		let directory = tempfile::tempdir().unwrap();
+		let path = directory.path().join("flake.nix");
+		fs::write(&path, "source").unwrap();
+		let error = replace(&path, "source", "edited", &|| {
+			fs::write(&path, "their edit").unwrap();
+		})
+		.unwrap_err();
+		assert!(
+			error.contains("changed while the edit was tried"),
+			"{error}"
+		);
+		assert_eq!(fs::read_to_string(&path).unwrap(), "their edit");
+		// Nothing is left beside it.
+		assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 1);
+	}
+
+	#[test]
+	fn a_failed_build_is_reported_with_its_log() {
+		let ran = |stderr: &str| Ran {
+			ok: false,
+			stdout: String::new(),
+			stderr: stderr.into(),
+			signal: None,
+			timed_out: None,
+		};
+		let text = "building\nerror: Cannot build 'x'.\n       Reason: exit code 1.\n\nerror: Build failed";
+		assert_eq!(
+			ran(text).errors(),
+			"Cannot build 'x'.\n       Reason: exit code 1.\nerror: Build failed"
+		);
+		assert!(
+			ran(&format!("error: {}", "line\n".repeat(100)))
+				.errors()
+				.ends_with("(75 more lines)")
 		);
 	}
 }

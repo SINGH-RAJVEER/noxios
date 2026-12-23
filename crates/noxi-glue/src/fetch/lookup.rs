@@ -48,7 +48,7 @@ fn resolve_tarball(store: &EvaluatorStore, url: &str) -> Result<PathBuf> {
 	if let Some(observer) = noxi_eval::ambient::observer() {
 		observer(noxi_eval::ambient::Ambient::Fetch {
 			what: "lookup path",
-			input: &super::observe::without_credentials(url),
+			input: url,
 			local: input.get_source_path().as_deref(),
 			locked: false,
 			result: Some(&path.to_absolute_path()),

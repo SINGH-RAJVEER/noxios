@@ -84,6 +84,9 @@ let
 					{
 						drvPath = unsafeDiscardStringContext found.value.drvPath;
 						name = unsafeDiscardStringContext found.value.name;
+						# It says itself where it can be built.
+						system =
+							if isString (found.value.system or null) then unsafeDiscardStringContext found.value.system else null;
 					}
 				else
 					{ wrong = typeOf found.value; }

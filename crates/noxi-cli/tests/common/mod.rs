@@ -147,7 +147,8 @@ impl Fixture {
 					.next()
 					.is_some_and(|line| line.is_ok_and(|line| !line.is_empty()))
 				{}
-				let path = request.split(' ').nth(1).unwrap().trim_start_matches('/');
+				let path = request.split([' ', '?']).nth(1).unwrap();
+				let path = path.trim_start_matches('/');
 				let (status, body) = match fs::read(directory.join(path)) {
 					Ok(body) => ("200 OK", body),
 					Err(_) => ("404 Not Found", Vec::new()),

@@ -14,6 +14,7 @@ use bstr::ByteSlice;
 use nix_compat::derivation::{Derivation, OutputHashMode};
 use nix_compat::nixhash::{HashAlgo, NixHash};
 use nix_compat::store_path::{self, StorePath};
+use noxi_eval::ambient::Seen;
 use noxi_eval::{
 	EvalIO, FileType, NixAttrs, NixContext, NixContextElement, NixString, StdIO, Value,
 };
@@ -1379,14 +1380,30 @@ impl StoreIO {
 	}
 }
 
-/// Tell the ambient observer that the evaluation looked at `path`, unless it
-/// is in the store, where its contents are fixed by its name.
-fn note_file(op: &'static str, path: &Path, found: bool) {
-	if let Some(observer) = noxi_eval::ambient::observer()
-		&& !path.starts_with(store_path::store_dir())
-		&& !path.starts_with(COREPKGS_DIR)
-	{
-		observer(noxi_eval::ambient::Ambient::File { op, path, found });
+impl EvaluatorStore {
+	/// Tell the ambient observer what the evaluation saw of `path`: `seen`
+	/// says it of a result, and the error of a failure.
+	pub(crate) fn note_file<T>(
+		&self,
+		op: &'static str,
+		path: &Path,
+		result: &io::Result<T>,
+		seen: impl FnOnce(&T) -> Seen<'_>,
+	) {
+		if let Some(observer) = noxi_eval::ambient::observer()
+			&& !noxi_eval::ambient::searching()
+			&& !path.starts_with(COREPKGS_DIR)
+		{
+			observer(noxi_eval::ambient::Ambient::File {
+				op,
+				path,
+				real: &self.physical_path(path),
+				seen: match result {
+					Ok(value) => seen(value),
+					Err(error) => Seen::error(error),
+				},
+			});
+		}
 	}
 }
 
@@ -1418,6 +1435,116 @@ impl StoreIO {
 				.map_err(|err| self.source_io_error(path, err)),
 		}
 	}
+
+	fn file_type_unobserved(&self, path: &Path) -> io::Result<FileType> {
+		self.store.check_visible_metadata(path)?;
+		match corepkg(path) {
+			Some(Corepkg::Root) => Ok(FileType::Directory),
+			Some(Corepkg::File(_)) => Ok(FileType::Regular),
+			None => StdIO
+				.file_type(&self.store.physical_path(path))
+				.map_err(|err| self.source_io_error(path, err)),
+		}
+	}
+
+	fn read_dir_unobserved(&self, path: &Path) -> io::Result<Vec<(bytes::Bytes, FileType)>> {
+		self.store.check_visible(path)?;
+		// CppNix lists the store directory through the store's accessor,
+		// which serves only store objects.
+		if path == Path::new(store_path::store_dir())
+			&& (self.store.real_store_dir.is_some() || self.store.access_store()?.is_some())
+		{
+			return Err(io::Error::other("path '/' is not a valid store path"));
+		}
+		match corepkg(path) {
+			Some(Corepkg::Root) => Ok(COREPKGS
+				.iter()
+				.map(|(name, _)| {
+					(
+						bytes::Bytes::from_static(name.as_bytes()),
+						FileType::Regular,
+					)
+				})
+				.collect()),
+			_ => {
+				let physical = self.store.physical_path(path);
+				let mut entries = StdIO.read_dir(&physical)?;
+				// The union of both directories when the host and the
+				// diverted store have this one.
+				if let Some(real) = &self.store.real_store_dir
+					&& physical == path
+					&& let Ok(rest) = path.strip_prefix(store_path::store_dir())
+					&& real.join(rest) != physical
+					&& let Ok(stored) = StdIO.read_dir(&real.join(rest))
+				{
+					let names: BTreeSet<_> = entries.iter().map(|(name, _)| name.clone()).collect();
+					entries.extend(stored.into_iter().filter(|(name, _)| !names.contains(name)));
+				}
+				let entries = self.store.visible_entries(path, entries);
+				match self.store.mount_of(path) {
+					Some((
+						Mount {
+							filter: Some(filter),
+							..
+						},
+						rel,
+					)) => Ok(entries
+						.into_iter()
+						.filter(|(name, _)| filter.allows(&rel.join(OsStr::from_bytes(name))))
+						.collect()),
+					_ => Ok(entries),
+				}
+			}
+		}
+	}
+
+	fn import_path_unobserved(&self, path: &Path) -> io::Result<PathBuf> {
+		self.store.check_visible(path)?;
+		let name = import_name(path)?;
+		if let Some(Corepkg::File(contents)) = corepkg(path) {
+			if let Some(store) = &self.store.store {
+				let imported = store
+					.add_to_store_from_dump(
+						&mut contents.as_bytes(),
+						name,
+						FileIngestionMethod::Flat,
+						FileIngestionMethod::NixArchive,
+						HashAlgo::Sha256,
+						&BTreeSet::new(),
+					)
+					.map_err(io::Error::other)?;
+				self.store.allow_store_path(&imported);
+				return Ok(PathBuf::from(imported.to_absolute_path()));
+			}
+			let digest = nar::bytes_nar_sha256(contents.as_bytes())?;
+			let imported = ca_path(name, true, &NixHash::Sha256(digest), path)?;
+			self.store.allow_store_path(&imported);
+			return Ok(PathBuf::from(imported.to_absolute_path()));
+		}
+		// CppNix resolves symlinks in the ancestors only, so a symlink
+		// named directly is copied as a symlink.
+		let resolved = match path.parent() {
+			// A store object is found where it is, not where its parent is.
+			Some(parent) if parent == Path::new(store_path::store_dir()) => {
+				match self.store.mount_of(path) {
+					Some(_) => self.store.physical_path(parent).canonicalize()?.join(name),
+					None => self.store.physical_path(path),
+				}
+			}
+			Some(parent) => self.store.physical_path(parent).canonicalize()?.join(name),
+			None => path.to_owned(),
+		};
+		// Under an allow list the copy holds only what the evaluation may see.
+		let mut visible = |p: &Path, _| Ok(self.store.walk_visible(p));
+		let filter: Option<&mut Filter<'_>> = if self.store.is_restricted() {
+			Some(&mut visible)
+		} else {
+			None
+		};
+		let imported = self.store.import_nar(&resolved, name, filter)?;
+		self.store.allow_store_path(&imported);
+		Ok(PathBuf::from(imported.to_absolute_path()))
+	}
 }
 
 impl EvalIO for StoreIO {
@@ -1431,7 +1558,9 @@ impl EvalIO for StoreIO {
 
 	fn path_exists(&self, path: &Path) -> io::Result<bool> {
 		let result = self.path_exists_unobserved(path);
-		note_file("pathExists", path, matches!(result, Ok(true)));
+		self.store.note_file("pathExists", path, &result, |exists| {
+			if *exists { Seen::Exists } else { Seen::Missing }
+		});
 		result
 	}
 
@@ -1719,121 +1848,30 @@ impl EvalIO for StoreIO {
 
 	fn open(&self, path: &Path) -> io::Result<Box<dyn io::Read>> {
 		let result = self.open_unobserved(path);
-		note_file("read", path, result.is_ok());
+		self.store
+			.note_file("read", path, &result, |_| Seen::Contents);
 		result
 	}
 
 	fn file_type(&self, path: &Path) -> io::Result<FileType> {
-		note_file("stat", path, path.symlink_metadata().is_ok());
-		self.store.check_visible_metadata(path)?;
-		match corepkg(path) {
-			Some(Corepkg::Root) => Ok(FileType::Directory),
-			Some(Corepkg::File(_)) => Ok(FileType::Regular),
-			None => StdIO
-				.file_type(&self.store.physical_path(path))
-				.map_err(|err| self.source_io_error(path, err)),
-		}
+		let result = self.file_type_unobserved(path);
+		self.store
+			.note_file("stat", path, &result, |kind| Seen::Type(kind));
+		result
 	}
 
 	fn read_dir(&self, path: &Path) -> io::Result<Vec<(bytes::Bytes, FileType)>> {
-		note_file("readDir", path, path.exists());
-		self.store.check_visible(path)?;
-		// CppNix lists the store directory through the store's accessor,
-		// which serves only store objects.
-		if path == Path::new(store_path::store_dir())
-			&& (self.store.real_store_dir.is_some() || self.store.access_store()?.is_some())
-		{
-			return Err(io::Error::other("path '/' is not a valid store path"));
-		}
-		match corepkg(path) {
-			Some(Corepkg::Root) => Ok(COREPKGS
-				.iter()
-				.map(|(name, _)| {
-					(
-						bytes::Bytes::from_static(name.as_bytes()),
-						FileType::Regular,
-					)
-				})
-				.collect()),
-			_ => {
-				let physical = self.store.physical_path(path);
-				let mut entries = StdIO.read_dir(&physical)?;
-				// The union of both directories when the host and the
-				// diverted store have this one.
-				if let Some(real) = &self.store.real_store_dir
-					&& physical == path
-					&& let Ok(rest) = path.strip_prefix(store_path::store_dir())
-					&& real.join(rest) != physical
-					&& let Ok(stored) = StdIO.read_dir(&real.join(rest))
-				{
-					let names: BTreeSet<_> = entries.iter().map(|(name, _)| name.clone()).collect();
-					entries.extend(stored.into_iter().filter(|(name, _)| !names.contains(name)));
-				}
-				let entries = self.store.visible_entries(path, entries);
-				match self.store.mount_of(path) {
-					Some((
-						Mount {
-							filter: Some(filter),
-							..
-						},
-						rel,
-					)) => Ok(entries
-						.into_iter()
-						.filter(|(name, _)| filter.allows(&rel.join(OsStr::from_bytes(name))))
-						.collect()),
-					_ => Ok(entries),
-				}
-			}
-		}
+		let result = self.read_dir_unobserved(path);
+		self.store
+			.note_file("readDir", path, &result, |entries| Seen::Entries(entries));
+		result
 	}
 
 	fn import_path(&self, path: &Path) -> io::Result<PathBuf> {
-		note_file("copy", path, path.exists());
-		self.store.check_visible(path)?;
-		let name = import_name(path)?;
-		if let Some(Corepkg::File(contents)) = corepkg(path) {
-			if let Some(store) = &self.store.store {
-				let imported = store
-					.add_to_store_from_dump(
-						&mut contents.as_bytes(),
-						name,
-						FileIngestionMethod::Flat,
-						FileIngestionMethod::NixArchive,
-						HashAlgo::Sha256,
-						&BTreeSet::new(),
-					)
-					.map_err(io::Error::other)?;
-				self.store.allow_store_path(&imported);
-				return Ok(PathBuf::from(imported.to_absolute_path()));
-			}
-			let digest = nar::bytes_nar_sha256(contents.as_bytes())?;
-			let imported = ca_path(name, true, &NixHash::Sha256(digest), path)?;
-			self.store.allow_store_path(&imported);
-			return Ok(PathBuf::from(imported.to_absolute_path()));
-		}
-		// CppNix resolves symlinks in the ancestors only, so a symlink
-		// named directly is copied as a symlink.
-		let resolved = match path.parent() {
-			// A store object is found where it is, not where its parent is.
-			Some(parent) if parent == Path::new(store_path::store_dir()) => {
-				match self.store.mount_of(path) {
-					Some(_) => self.store.physical_path(parent).canonicalize()?.join(name),
-					None => self.store.physical_path(path),
-				}
-			}
-			Some(parent) => self.store.physical_path(parent).canonicalize()?.join(name),
-			None => path.to_owned(),
-		};
-		// Under an allow list the copy holds only what the evaluation may see.
-		let mut visible = |p: &Path, _| Ok(self.store.walk_visible(p));
-		let filter: Option<&mut Filter<'_>> = if self.store.is_restricted() {
-			Some(&mut visible)
-		} else {
-			None
-		};
-		let imported = self.store.import_nar(&resolved, name, filter)?;
-		self.store.allow_store_path(&imported);
-		Ok(PathBuf::from(imported.to_absolute_path()))
+		let result = self.import_path_unobserved(path);
+		self.store
+			.note_file("copy", path, &result, |copy| Seen::Copied(copy));
+		result
 	}
 
 	fn store_dir(&self) -> Option<String> {

@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 use super::super::command_store::print_json;
 use super::duplicates::first_paths;
 use super::trial::{self, Copy, InputPath, LocalFlake, Noxi, OUTPUT, show_path};
-use super::{Arguments, flake_edit};
+use super::{Arguments, flake_edit, seal};
 use crate::cli::Failure;
 use crate::instantiate::nix_string_literal;
 
@@ -22,12 +22,18 @@ pub(super) const USAGE: &str =
 Show which releases of Nixpkgs and Home Manager a flake locks, read from the
 sources themselves and not from the names of branches. With CONFIGURATIONs,
 such as nixosConfigurations.host or homeConfigurations.user, evaluate them and
-show the releases that each one really combines.
+show the releases that each one really combines: that of Home Manager with
+those of the `lib` and the `pkgs` that the modules of each user get, which is
+what Home Manager itself compares. A module that is added for the evaluation
+reads them; it needs the `extendModules` of the configuration, and without it
+the answer is not known.
 
 With --migrate, look for a version of the Home Manager input whose release is
 that of the Nixpkgs the configurations use. Each version is locked in a
 temporary copy of the flake, which can fetch it, its release is read, and the
-configurations are evaluated with it. Nothing is built.
+configurations are evaluated with it. A version with which another
+configuration of the flake no longer evaluates, or no longer matches, is not
+taken. Nothing is built, and other outputs are named as not evaluated.
 
   --change INPUT  change this input instead, such as nixpkgs
   --url URL       try this URL for the input instead of the usual branches
@@ -56,22 +62,43 @@ else if has \"modules/home-environment.nix\" && has \"modules/misc/version.nix\"
 	else { kind = \"home-manager\"; release = null; from = null; }
 else { kind = \"other\"; }";
 
-/// The releases a configuration combines.
-const CONFIGURATION: &str = "c: let
+/// The releases a configuration combines. Home Manager compares its own with
+/// that of `lib` and that of `pkgs`, as its modules get them, and a user can
+/// have others than the system. Only a module can see those.
+const CONFIGURATION: &str = "warnings: c: let
 	text = value: if builtins.isString value then builtins.unsafeDiscardStringContext value else null;
-	pkgs = c.pkgs or c._module.args.pkgs or { };
-	home = user: home: {
+	name = \"noxi-release-probe\";
+	probe = { lib, pkgs, ... }: {
+		options.${name} = lib.mkOption {
+			internal = true;
+			default = {
+				lib = text (lib.trivial.release or null);
+				pkgs = text (pkgs.lib.trivial.release or null);
+			};
+		};
+	};
+	alone = c ? activationPackage;
+	extended = (c.extendModules {
+		modules = [ (if alone then probe else { home-manager.sharedModules = [ probe ]; }) ];
+	}).config;
+	home = user: config: probed: {
 		inherit user;
-		release = text (home.version.release or null);
-		stateVersion = text (home.stateVersion or null);
+		release = text (config.home.version.release or null);
+		stateVersion = text (config.home.stateVersion or null);
+		probed = c ? extendModules;
+		lib = if c ? extendModules then probed.${name}.lib else null;
+		pkgs = if c ? extendModules then probed.${name}.pkgs else null;
+		warned = if warnings && config ? warnings
+			then builtins.any (w: builtins.length (builtins.split \"mismatched versions\" w) > 1) config.warnings
+			else null;
 	};
 	users = c.config.home-manager.users or { };
 in {
-	kind = if c ? activationPackage then \"home\" else if c ? config.system then \"system\" else \"other\";
-	nixpkgs = text (pkgs.lib.trivial.release or null);
+	kind = if alone then \"home\" else if c ? config.system then \"system\" else \"other\";
+	nixpkgs = text ((c.pkgs or c._module.args.pkgs or { }).lib.trivial.release or null);
 	stateVersion = text (c.config.system.stateVersion or null);
-	homes = if c ? activationPackage then [ (home (text (c.config.home.username or null)) c.config.home) ]
-		else map (user: home user users.${user}.home) (builtins.attrNames users);
+	homes = if alone then [ (home (text (c.config.home.username or null)) c.config extended) ]
+		else map (user: home user users.${user} extended.home-manager.users.${user}) (builtins.attrNames users);
 }";
 
 /// An input that is Nixpkgs or Home Manager.
@@ -113,7 +140,7 @@ fn sources(noxi: &Noxi, reference: &str, lock: &LockFile, only: Option<&InputPat
 		if only.is_some_and(|only| *only != path) {
 			continue;
 		}
-		let original = noxi_glue::fetch::without_credentials(&locked.original_ref.to_string());
+		let original = locked.original_ref.to_string();
 		// Looking at a source fetches it, so only those that can be meant by
 		// their address or name are.
 		let about = format!("{original} {}", locked.locked_ref).to_lowercase();
@@ -174,7 +201,7 @@ fn sources(noxi: &Noxi, reference: &str, lock: &LockFile, only: Option<&InputPat
 				release: value["release"].as_str().map(str::to_owned),
 				branch: value["releaseBranch"].as_bool(),
 				from: value["from"].as_str().map(str::to_owned),
-				original,
+				original: seal::reference(&original).text().to_owned(),
 			});
 		}
 	}
@@ -205,8 +232,17 @@ fn configurations(noxi: &Noxi, reference: &str, names: &[String]) -> Configurati
 	names
 		.iter()
 		.map(|name| {
-			let value = noxi
-				.apply(&format!("{reference}#{name}"), CONFIGURATION, &[])
+			let evaluate = |warnings: bool| {
+				noxi.apply(
+					&format!("{reference}#{name}"),
+					&format!("({CONFIGURATION}) {warnings}"),
+					&[],
+				)
+			};
+			// All warnings are evaluated to find the one that matters, and
+			// one of the others can fail.
+			let value = evaluate(true)
+				.or_else(|_| evaluate(false))
 				.and_then(|value| {
 					if value["kind"] == "other" {
 						Err("it is neither a NixOS nor a Home Manager configuration".into())
@@ -219,19 +255,48 @@ fn configurations(noxi: &Noxi, reference: &str, names: &[String]) -> Configurati
 		.collect()
 }
 
-/// The pairs of a configuration: the user and the state of the match.
+/// The users of a configuration and whether their releases match.
 fn homes(configuration: &Value) -> Vec<(&Value, Option<bool>)> {
 	configuration["homes"]
 		.as_array()
 		.into_iter()
 		.flatten()
 		.map(|home| {
-			(
-				home,
-				matches(home["release"].as_str(), configuration["nixpkgs"].as_str()),
-			)
+			let with = |name: &str| matches(home["release"].as_str(), home[name].as_str());
+			// What Home Manager says itself counts too.
+			let states = [with("lib"), with("pkgs"), Some(home["warned"] != true)];
+			(home, all(states))
 		})
 		.collect()
+}
+
+/// Whether all of these hold, as far as it is known.
+fn all(states: impl IntoIterator<Item = Option<bool>>) -> Option<bool> {
+	let mut result = Some(true);
+	for state in states {
+		match state {
+			Some(true) => {}
+			Some(false) => return Some(false),
+			None => result = None,
+		}
+	}
+	result
+}
+
+/// Whether the releases of all users of a configuration match.
+fn state(configuration: &Value) -> Option<bool> {
+	all(homes(configuration).into_iter().map(|(_, state)| state))
+}
+
+/// The Nixpkgs that the modules of a user get.
+fn nixpkgs_of(home: &Value) -> String {
+	let release = |name: &str| home[name].as_str().unwrap_or("(unknown)").to_owned();
+	let (lib, pkgs) = (release("lib"), release("pkgs"));
+	if lib == pkgs {
+		format!("Nixpkgs {lib}")
+	} else {
+		format!("the lib of Nixpkgs {lib} and the pkgs of Nixpkgs {pkgs}")
+	}
 }
 
 /// `text` with every release number, such as `25.11`, replaced.
@@ -320,6 +385,16 @@ struct Chosen {
 	after: Configurations,
 	/// Other inputs that change with it.
 	elsewhere: Vec<InputPath>,
+	/// The configurations that were not named, with it.
+	others: Configurations,
+	not_tested: Vec<(String, String)>,
+}
+
+/// The configurations that were not named, which an edit reaches too.
+struct Others {
+	before: Configurations,
+	/// What is not known to be affected, and why.
+	not_tested: Vec<(String, String)>,
 }
 
 /// The release the changed input should have. A configuration that does not
@@ -345,11 +420,28 @@ fn wanted(kind: &str, before: &Configurations, found: &Sources) -> Result<String
 			continue;
 		}
 		if kind == HOME_MANAGER {
-			releases.push(
-				configuration["nixpkgs"]
-					.as_str()
-					.ok_or_else(|| format!("the Nixpkgs release {name} uses is unknown"))?,
-			);
+			for (home, _) in homes(configuration) {
+				let user = home["user"].as_str().unwrap_or("of no known name");
+				match (home["lib"].as_str(), home["pkgs"].as_str()) {
+					(Some(lib), Some(pkgs)) if lib == pkgs => releases.push(lib),
+					(Some(_), Some(_)) => {
+						return Err(format!(
+							"the user {user} in {name} gets {}, and no release of Home Manager matches both",
+							nixpkgs_of(home)
+						));
+					}
+					_ => {
+						return Err(format!(
+							"the Nixpkgs release that the user {user} in {name} gets is unknown{}",
+							if home["probed"] == true {
+								""
+							} else {
+								", because the configuration has no `extendModules`"
+							}
+						));
+					}
+				}
+			}
 		} else {
 			for (home, _) in homes(configuration) {
 				releases.push(
@@ -381,6 +473,7 @@ fn migrate(
 	flake: &LocalFlake,
 	found: &Sources,
 	before: &Configurations,
+	others: &Others,
 ) -> Result<Migration, String> {
 	let root = |kind: &str| -> Vec<&Source> {
 		found
@@ -434,14 +527,15 @@ fn migrate(
 	};
 	if candidates.is_empty() {
 		return Err(format!(
-			"it is not known how '{from_url}' names its versions; give one with --url"
+			"it is not known how '{}' names its versions; give one with --url",
+			seal::reference(&from_url).text()
 		));
 	}
 	let copy = flake
 		.copy()
 		.map_err(|error| format!("the flake cannot be copied: {error}"))?;
 	for url in candidates {
-		match attempt(noxi, flake, &copy, source, &url, &wanted, before) {
+		match attempt(noxi, flake, &copy, source, &url, &wanted, (before, others)) {
 			Ok(chosen) => {
 				migration.chosen = Some(chosen);
 				break;
@@ -460,7 +554,7 @@ fn attempt(
 	input: &Source,
 	url: &str,
 	wanted: &str,
-	before: &Configurations,
+	(before, others): (&Configurations, &Others),
 ) -> Result<Chosen, String> {
 	let name = &input.path[0];
 	let source = flake_edit::set_url(&flake.source, name, url)?;
@@ -497,9 +591,14 @@ fn attempt(
 			.find(|(_, state)| *state != Some(true))
 		{
 			return Err(format!(
-				"{name} would still combine Home Manager {} with Nixpkgs {}",
+				"{name} would still combine Home Manager {} with {}{}",
 				home["release"].as_str().unwrap_or("(unknown)"),
-				after["nixpkgs"].as_str().unwrap_or("(unknown)")
+				nixpkgs_of(home),
+				if home["warned"] == true {
+					", which Home Manager warns about"
+				} else {
+					""
+				}
 			));
 		}
 		if let Err(error) = noxi.apply(&format!("{}#{name}", copy.reference), OUTPUT, &[]) {
@@ -515,6 +614,41 @@ fn attempt(
 			"the configurations have no Home Manager users that would show the match".into(),
 		);
 	}
+	let names: Vec<String> = others.before.keys().cloned().collect();
+	let others_after = configurations(noxi, &copy.reference, &names);
+	let mut not_tested = others.not_tested.clone();
+	for (name, after) in &others_after {
+		let Some(Ok(before)) = others.before.get(name) else {
+			continue;
+		};
+		let evaluated = after.as_ref().map_err(Clone::clone).and_then(|after| {
+			noxi.apply(&format!("{}#{name}", copy.reference), OUTPUT, &[])
+				.map(|_| after)
+		});
+		match evaluated {
+			Ok(after) if state(after) == Some(true) || state(before) == Some(false) => {}
+			// It was not known before either.
+			Ok(after) if state(after).is_none() && state(before).is_none() => {}
+			Ok(_) => {
+				return Err(format!(
+					"{name}, which was not named, would no longer combine matching releases"
+				));
+			}
+			Err(error) => {
+				let copy = flake.copy()?;
+				let unchanged = noxi.apply(&format!("{}#{name}", copy.reference), OUTPUT, &[]);
+				if unchanged.is_ok() {
+					return Err(format!(
+						"{name}, which was not named, no longer evaluates with it: {error}"
+					));
+				}
+				not_tested.push((
+					name.clone(),
+					format!("it does not evaluate in an unchanged copy either: {error}"),
+				));
+			}
+		}
+	}
 	let (old, new) = (trial::graph(&flake.lock)?, trial::graph(&parsed)?);
 	let elsewhere = new
 		.iter()
@@ -527,6 +661,8 @@ fn attempt(
 		lock,
 		after: configured,
 		elsewhere,
+		others: others_after,
+		not_tested,
 	})
 }
 
@@ -550,7 +686,7 @@ fn blame(noxi: &Noxi, flake: &LocalFlake, name: &str, error: &str) -> String {
 fn available(noxi: &Noxi, reference: &str) -> Result<Vec<String>, String> {
 	let value = noxi.apply(
 		&format!("{reference}#."),
-		"flake: builtins.concatMap (kind: let set = flake.outputs.${kind} or { }; in if builtins.isAttrs set then map (name: [ kind name ]) (builtins.attrNames set) else [ ]) [ \"nixosConfigurations\" \"homeConfigurations\" ]",
+		"flake: builtins.concatMap (kind: let set = flake.outputs.${kind} or { }; in if builtins.isAttrs set then map (name: [ kind name ]) (builtins.attrNames set) else [ ]) [ \"nixosConfigurations\" \"homeConfigurations\" \"darwinConfigurations\" ]",
 		&[],
 	)?;
 	let paths: Vec<InputPath> = serde_json::from_value(value).map_err(|e| e.to_string())?;
@@ -558,6 +694,73 @@ fn available(noxi: &Noxi, reference: &str) -> Result<Vec<String>, String> {
 		.iter()
 		.map(|path| flake_edit::attribute_path(path))
 		.collect())
+}
+
+/// What a migration can affect besides the configurations that were named.
+fn others(
+	noxi: &Noxi,
+	reference: &str,
+	named: &[String],
+	listed: &Result<Vec<String>, String>,
+) -> Others {
+	let mut result = Others {
+		before: Configurations::new(),
+		not_tested: Vec::new(),
+	};
+	let names: Vec<String> = match listed {
+		Ok(names) => names
+			.iter()
+			.filter(|name| {
+				!named
+					.iter()
+					.any(|named| named.trim_start_matches('.') == **name)
+			})
+			.cloned()
+			.collect(),
+		Err(error) => {
+			result.not_tested.push((
+				"every configuration that was not named".into(),
+				format!("they cannot be listed: {error}"),
+			));
+			Vec::new()
+		}
+	};
+	for (name, value) in configurations(noxi, reference, &names) {
+		let value = value.and_then(|value| {
+			noxi.apply(&format!("{reference}#{name}"), OUTPUT, &[])
+				.map(|_| value)
+		});
+		match value {
+			Ok(value) => {
+				result.before.insert(name, Ok(value));
+			}
+			Err(error) => result.not_tested.push((
+				name,
+				format!("it does not evaluate as the flake is now: {error}"),
+			)),
+		}
+	}
+	let outputs = noxi.apply(
+		&format!("{reference}#."),
+		"flake: builtins.filter (name: !(builtins.elem name [ \"nixosConfigurations\" \"homeConfigurations\" \"darwinConfigurations\" ])) (builtins.attrNames flake.outputs)",
+		&[],
+	);
+	match outputs {
+		Ok(Value::Array(outputs)) => {
+			result.not_tested.extend(outputs.iter().map(|name| {
+				(
+					string(name).to_owned(),
+					"it is not a configuration, and was not evaluated".into(),
+				)
+			}));
+		}
+		Ok(_) => {}
+		Err(error) => result.not_tested.push((
+			"the other outputs".into(),
+			format!("they cannot be listed: {error}"),
+		)),
+	}
+	result
 }
 
 pub(super) fn run(args: Arguments) -> Result<ExitCode, Failure> {
@@ -570,7 +773,12 @@ pub(super) fn run(args: Arguments) -> Result<ExitCode, Failure> {
 	let flake = LocalFlake::open(&args)?;
 	let noxi = Noxi::new(&args);
 	let names = &args.parsed.operands;
-	let listed = if names.is_empty() {
+	let secrets = seal::Secrets::of_urls(
+		[flake.source.as_str(), &flake.lock_text]
+			.into_iter()
+			.chain(args.value("url")),
+	);
+	let listed = if names.is_empty() || migrating {
 		available(&noxi, &flake.reference)
 	} else {
 		Ok(Vec::new())
@@ -635,7 +843,8 @@ pub(super) fn run(args: Arguments) -> Result<ExitCode, Failure> {
 		if mismatch == Some(false) && !combined.is_empty() && !args.has("url") {
 			Err("the configurations have no mismatch, so there is nothing to change".to_owned())
 		} else {
-			migrate(&args, &noxi, &flake, &found, &before)
+			let others = others(&noxi, &flake.reference, names, &listed);
+			migrate(&args, &noxi, &flake, &found, &before, &others)
 		}
 	});
 	let applied = match &migration {
@@ -659,6 +868,10 @@ pub(super) fn run(args: Arguments) -> Result<ExitCode, Failure> {
 						"homes": homes(value).into_iter().map(|(home, state)| json!({
 							"user": home["user"],
 							"homeManagerRelease": home["release"],
+							"libRelease": home["lib"],
+							"pkgsRelease": home["pkgs"],
+							"extendable": home["probed"],
+							"homeManagerWarns": home["warned"],
 							"stateVersion": home["stateVersion"],
 							"result": verdict(state),
 						})).collect::<Vec<_>>(),
@@ -669,7 +882,8 @@ pub(super) fn run(args: Arguments) -> Result<ExitCode, Failure> {
 			.collect::<serde_json::Map<_, _>>()
 			.into()
 	};
-	let report = json!({
+	let shown = |url: &str| seal::reference(url).text().to_owned();
+	let mut report = json!({
 		"flake": flake.dir,
 		"sources": found.found.iter().map(|source| json!({
 			"input": show_path(&source.path),
@@ -698,11 +912,16 @@ pub(super) fn run(args: Arguments) -> Result<ExitCode, Failure> {
 			Ok(migration) => json!({
 				"input": migration.input,
 				"kind": migration.kind,
-				"from": migration.from_url,
+				"from": shown(&migration.from_url),
 				"release": migration.wanted,
-				"rejected": migration.rejected.iter().map(|(url, reason)| json!({"url": url, "reason": reason})).collect::<Vec<_>>(),
-				"to": migration.chosen.as_ref().map(|chosen| chosen.url.clone()),
+				"rejected": migration.rejected.iter().map(|(url, reason)| json!({"url": shown(url), "reason": reason})).collect::<Vec<_>>(),
+				"to": migration.chosen.as_ref().map(|chosen| shown(&chosen.url)),
 				"configurations": migration.chosen.as_ref().map(|chosen| configuration_json(&chosen.after)),
+				"otherConfigurations": migration.chosen.as_ref().map(|chosen| configuration_json(&chosen.others)),
+				"notTested": migration.chosen.as_ref().map(|chosen| chosen.not_tested.iter().map(|(output, reason)| json!({
+					"output": output,
+					"reason": reason,
+				})).collect::<Vec<_>>()),
 				"alsoAffects": migration.chosen.iter().flat_map(|chosen| &chosen.elsewhere).map(|path| show_path(path)).collect::<Vec<_>>(),
 			}),
 		}),
@@ -712,6 +931,7 @@ pub(super) fn run(args: Arguments) -> Result<ExitCode, Failure> {
 			Some(Err(error)) => json!({"written": false, "error": error}),
 		},
 	});
+	secrets.seal_report(&mut report);
 	if args.has("json") {
 		print_json(&args.parsed, &report)?;
 	} else {
@@ -752,15 +972,24 @@ fn render_configurations(out: &mut String, configurations: &Value) {
 			let _ = writeln!(out, "    no Home Manager users");
 		}
 		for home in homes {
+			let given = json!({"lib": home["libRelease"], "pkgs": home["pkgsRelease"]});
 			let _ = writeln!(
 				out,
-				"    user {}: Home Manager {}: {}",
+				"    user {}: Home Manager {} with {}: {}{}",
 				string(&home["user"]),
 				string(&home["homeManagerRelease"]),
+				nixpkgs_of(&given),
 				match string(&home["result"]) {
 					"no mismatch" => "the same release",
 					"mismatch" => "MISMATCH, not the release of its Nixpkgs",
+					_ if home["extendable"] != true =>
+						"unknown whether they match, because the configuration has no `extendModules`",
 					_ => "unknown whether they match",
+				},
+				if home["homeManagerWarns"] == true {
+					" (Home Manager warns about it)"
+				} else {
+					""
 				}
 			);
 		}
@@ -914,6 +1143,19 @@ fn render(report: &Value) -> String {
 			"evaluated with it in a temporary copy, without building:"
 		);
 		render_configurations(&mut out, &migration["configurations"]);
+		let others = &migration["otherConfigurations"];
+		if others.as_object().is_some_and(|others| !others.is_empty()) {
+			let _ = writeln!(out, "the configurations that were not named, with it:");
+			render_configurations(&mut out, others);
+		}
+		for item in list(&migration["notTested"]) {
+			let _ = writeln!(
+				out,
+				"  not tested: {}: {}",
+				string(&item["output"]),
+				string(&item["reason"])
+			);
+		}
 		let elsewhere: Vec<&str> = list(&migration["alsoAffects"])
 			.filter_map(Value::as_str)
 			.collect();

@@ -12,10 +12,10 @@ use serde_json::{Value, json};
 
 use super::super::command_store::{self, print_json};
 use super::trial::{self, Copy, Graph, InputPath, LocalFlake, Noxi, OUTPUT, show_path};
-use super::{Arguments, flake_edit, plural, size};
+use super::{Arguments, flake_edit, plural, seal, size};
 use crate::cli::Failure;
 
-pub(super) const USAGE: &str = "Usage: noxi inputs duplicates [--flake DIR] [--json] [--test] [--apply | --apply-changed] [OUTPUT...]
+pub(super) const USAGE: &str = "Usage: noxi inputs duplicates [--flake DIR] [--json] [--test] [--all-systems] [--apply | --apply-changed] [OUTPUT...]
 
 Show the inputs of a flake that flake.lock holds at several revisions, who
 requires each, how large its source is in the store, and which `follows` line
@@ -24,14 +24,24 @@ would make it share another one.
 Whether an input can be shared is only known by trying it. With --test, or
 with OUTPUTs such as `packages.x86_64-linux.default` or
 `nixosConfigurations.host`, each candidate is tested: the outputs are
-evaluated as they are and with the shared revision, and the `follows` line is
-tried in a temporary copy, whose lock file has to give the inputs that were
-tested. --test alone tests the packages, dev shells, checks, formatter and
-NixOS and Home Manager configurations of the current system. Nothing is
-built, so a derivation that changes is not known to build or to work.
+evaluated as they are and in a temporary copy that has the `follows` line.
+Nothing is built, so a derivation that changes is not known to build or to
+work.
 
-  --apply          write the edits after which no derivation changes; the
-                   outputs that --test alone tests are then tested too
+--test alone tests the packages, dev shells, checks, apps, formatter and up
+to 50 derivations of legacyPackages for the current system, and the NixOS,
+Home Manager and nix-darwin configurations. Every other output is named as not
+tested.
+
+An output that uses the source of the flake, such as `${self}` or its
+revision, changes with any edit of flake.nix, also this one. Such outputs are
+found by a comment in the copy and are named. For them, what is compared is
+whether the shared input changes them apart from that.
+
+  --all-systems    test the outputs of every system, not only of this one
+  --apply          write the edits after which no derivation changes, except
+                   those that use the source of the flake; the outputs that
+                   --test alone tests are then tested too
   --apply-changed  also write those that change derivations but evaluate
   --json           print JSON
 
@@ -57,8 +67,18 @@ struct Candidate {
 enum Outcome {
 	NotTested(String),
 	Fails { output: String, error: String },
-	Unchanged,
-	Changed(Vec<String>),
+	Evaluates(Effect),
+}
+
+/// What sharing does to the outputs that evaluate with it.
+#[derive(Clone, Default)]
+struct Effect {
+	/// Those that get another derivation because of the shared input.
+	changed: Vec<String>,
+	/// Those that any edit of the flake changes, and this input does not.
+	source: Vec<String>,
+	/// Those of which it is not known what an edit does to them.
+	unknown: Vec<String>,
 }
 
 impl Outcome {
@@ -66,8 +86,16 @@ impl Outcome {
 		match self {
 			Self::NotTested(_) => "not tested",
 			Self::Fails { .. } => "does not evaluate",
-			Self::Unchanged => "evaluates, derivations unchanged",
-			Self::Changed(_) => "evaluates, derivations change",
+			Self::Evaluates(effect) if !effect.changed.is_empty() => {
+				"evaluates, derivations change"
+			}
+			Self::Evaluates(effect) if !effect.unknown.is_empty() => {
+				"evaluates, not all derivations could be compared"
+			}
+			Self::Evaluates(effect) if !effect.source.is_empty() => {
+				"evaluates, derivations change only with the source of the flake"
+			}
+			Self::Evaluates(_) => "evaluates, derivations unchanged",
 		}
 	}
 	fn json(&self) -> Value {
@@ -76,12 +104,18 @@ impl Outcome {
 			Self::Fails { output, error } => {
 				json!({"result": self.name(), "output": output, "error": error})
 			}
-			Self::Unchanged => json!({"result": self.name()}),
-			Self::Changed(outputs) => json!({"result": self.name(), "changed": outputs}),
+			Self::Evaluates(effect) => json!({
+				"result": self.name(),
+				"changed": effect.changed,
+				"changedByAnyEdit": effect.source,
+				"notComparable": effect.unknown,
+			}),
 		}
 	}
-	fn evaluates(&self) -> bool {
-		matches!(self, Self::Unchanged | Self::Changed(_))
+	/// Whether no derivation is known to change, or could, but for those that
+	/// any edit changes.
+	fn harmless(&self) -> bool {
+		matches!(self, Self::Evaluates(effect) if effect.changed.is_empty() && effect.unknown.is_empty())
 	}
 }
 
@@ -92,14 +126,19 @@ fn text<'a>(attrs: &'a Attrs, name: &str) -> Option<&'a str> {
 	}
 }
 
-/// `https://host/a/b.git` as `host/a/b`.
+/// `https://host/a/b.git` as `host/a/b`, without credentials.
 fn bare_url(url: &str) -> String {
 	let url = url.strip_prefix("git+").unwrap_or(url);
+	let shown = seal::reference(url);
+	let url = match shown.text() {
+		// A password can hold any character, but the last `@` ends it.
+		seal::LEFT_OUT => url.rsplit_once('@').map_or(url, |(_, rest)| rest),
+		shown => shown,
+	};
 	let url = url.split(['?', '#']).next().unwrap_or(url);
-	let url = noxi_glue::fetch::without_credentials(url);
 	let bare = match url.split_once("://") {
-		Some(("file", path)) => path.to_owned(),
-		Some((_, rest)) => rest.to_owned(),
+		Some(("file", path)) => path,
+		Some((_, rest)) => rest.strip_prefix("git@").unwrap_or(rest),
 		None => url,
 	};
 	bare.trim_end_matches('/')
@@ -247,15 +286,14 @@ impl Lock<'_> {
 			.attrs
 	}
 
+	/// The reference as it was written, which can have credentials.
 	fn original(&self, node: usize) -> String {
-		noxi_glue::fetch::without_credentials(
-			&self.lock.nodes[node]
-				.locked
-				.as_ref()
-				.expect("not the root")
-				.original_ref
-				.to_string(),
-		)
+		self.lock.nodes[node]
+			.locked
+			.as_ref()
+			.expect("not the root")
+			.original_ref
+			.to_string()
 	}
 
 	fn groups(&self) -> Vec<Group> {
@@ -314,12 +352,27 @@ impl Lock<'_> {
 /// The result of evaluating an output, or why it does not evaluate.
 type Evaluated = Result<Value, String>;
 
+/// Whether an output has the source of the flake in it.
+#[derive(Clone)]
+enum UsesSource {
+	No,
+	Yes,
+	/// It does not evaluate in a copy with a comment, for this reason.
+	Unknown(String),
+}
+
+/// An output of the flake as it is now.
+struct Baseline {
+	value: Evaluated,
+	uses_source: UsesSource,
+}
+
 struct Tests<'a> {
 	noxi: &'a Noxi,
 	flake: &'a LocalFlake,
 	copy: Result<Copy, String>,
 	outputs: Vec<String>,
-	before: BTreeMap<String, Evaluated>,
+	before: BTreeMap<String, Baseline>,
 	graph: Graph,
 }
 
@@ -332,6 +385,33 @@ struct Edit {
 }
 
 impl Tests<'_> {
+	/// Evaluate an output as it is, and in a copy in which nothing changed
+	/// but the text of flake.nix and flake.lock.
+	fn baseline(&self, output: &str) -> Baseline {
+		let evaluate = |reference: &str| {
+			self.noxi
+				.apply(&format!("{reference}#{output}"), OUTPUT, &[])
+		};
+		let value = evaluate(&self.flake.reference);
+		let uses_source = match (&value, &self.copy) {
+			(Err(_), _) => UsesSource::No,
+			(_, Err(error)) => UsesSource::Unknown(error.clone()),
+			(Ok(value), Ok(copy)) => {
+				let source = format!("# noxi: any edit\n{}", self.flake.source);
+				let lock = format!("{}\n", self.flake.lock_text);
+				match copy
+					.write(&source, &lock)
+					.and_then(|()| evaluate(&copy.reference))
+				{
+					Ok(edited) if edited == *value => UsesSource::No,
+					Ok(_) => UsesSource::Yes,
+					Err(error) => UsesSource::Unknown(error),
+				}
+			}
+		};
+		Baseline { value, uses_source }
+	}
+
 	fn overrides(&self, candidates: &[&Candidate]) -> Vec<String> {
 		let mut result = Vec::new();
 		let mut lock = |input: InputPath, target: &[String]| {
@@ -364,7 +444,7 @@ impl Tests<'_> {
 	/// Evaluate the outputs with the candidates shared and try the edit.
 	fn run(&self, candidates: &[&Candidate]) -> (Outcome, Option<Edit>) {
 		let untested = |reason: String| (Outcome::NotTested(reason), None);
-		if self.before.values().all(Result::is_err) {
+		if self.before.values().all(|before| before.value.is_err()) {
 			return untested(if self.outputs.is_empty() {
 				"the flake has no outputs to test for this system".into()
 			} else {
@@ -396,19 +476,27 @@ impl Tests<'_> {
 			Ok(edit) => edit,
 			Err(error) => return untested(error),
 		};
-		let mut changed = Vec::new();
-		for (output, before) in &self.before {
-			let Ok(before) = before else {
+		let mut effect = Effect::default();
+		for (output, baseline) in &self.before {
+			let Ok(before) = &baseline.value else {
 				continue;
 			};
-			match self.noxi.apply(
-				&format!("{}#{output}", self.flake.reference),
-				OUTPUT,
-				&overrides,
-			) {
-				Ok(after) if after == *before => {}
-				Ok(_) => changed.push(output.clone()),
-				Err(error) => {
+			// The edited copy is what the flake would be. An output with the
+			// source of the flake in it always changes there, so what the
+			// input does to it is seen in the flake as it is.
+			let after = match (&baseline.uses_source, &self.copy) {
+				(UsesSource::No, Ok(copy)) => {
+					self.noxi
+						.apply(&format!("{}#{output}", copy.reference), OUTPUT, &[])
+				}
+				_ => self.noxi.apply(
+					&format!("{}#{output}", self.flake.reference),
+					OUTPUT,
+					&overrides,
+				),
+			};
+			let list = match (after, &baseline.uses_source) {
+				(Err(error), _) => {
 					return (
 						Outcome::Fails {
 							output: output.clone(),
@@ -417,14 +505,14 @@ impl Tests<'_> {
 						Some(edit),
 					);
 				}
-			}
+				(Ok(after), _) if after != *before => &mut effect.changed,
+				(_, UsesSource::No) => continue,
+				(_, UsesSource::Yes) => &mut effect.source,
+				(_, UsesSource::Unknown(_)) => &mut effect.unknown,
+			};
+			list.push(output.clone());
 		}
-		let outcome = if changed.is_empty() {
-			Outcome::Unchanged
-		} else {
-			Outcome::Changed(changed)
-		};
-		(outcome, Some(edit))
+		(Outcome::Evaluates(effect), Some(edit))
 	}
 
 	/// Try the `follows` lines in the copy. They have to lead to the inputs
@@ -508,50 +596,66 @@ pub(super) fn run(args: Arguments) -> Result<ExitCode, Failure> {
 	}
 
 	let system = system(&args);
+	let secrets = seal::Secrets::of_urls([flake.source.as_str(), &flake.lock_text]);
 	let mut outputs = Vec::new();
+	let mut not_tested: Vec<(String, String)> = Vec::new();
 	let mut before = BTreeMap::new();
 	let mut together: Option<(Vec<usize>, Outcome, Option<Edit>)> = None;
 	if test && !candidates.is_empty() {
-		let default_outputs = || -> Result<Vec<String>, Failure> {
-			Ok(trial::default_outputs(&noxi, &flake.reference, &system)
-				.map_err(|error| {
-					Failure::Error(format!(
-						"the outputs of the flake cannot be listed: {error}"
-					))
-				})?
-				.iter()
-				.map(|path| format!(".{}", flake_edit::attribute_path(path)))
-				.collect())
-		};
-		outputs = if args.parsed.operands.is_empty() {
-			default_outputs()?
-		} else {
-			args.parsed.operands.clone()
-		};
-		if apply && !args.parsed.operands.is_empty() {
-			// An edit reaches every output, not only the named ones.
-			let named: BTreeSet<String> = outputs
-				.iter()
-				.map(|output| output.trim_start_matches('.').to_owned())
-				.collect();
-			outputs.extend(
-				default_outputs()?
-					.into_iter()
-					.filter(|output| !named.contains(output.trim_start_matches('.'))),
-			);
+		let named = &args.parsed.operands;
+		let bare = |output: &str| output.trim_start_matches('.').to_owned();
+		let shown = |path: &[String]| format!(".{}", flake_edit::attribute_path(path));
+		outputs.clone_from(named);
+		match trial::default_outputs(&noxi, &flake.reference, &system, args.has("all-systems")) {
+			Ok(all) => {
+				let known: BTreeSet<String> = named.iter().map(|output| bare(output)).collect();
+				let rest = all
+					.worth
+					.iter()
+					.map(|path| shown(path))
+					.filter(|output| !known.contains(&bare(output)));
+				// An edit reaches every output, not only the named ones.
+				if apply || named.is_empty() {
+					outputs.extend(rest);
+				} else {
+					not_tested.extend(rest.map(|output| (output, "it was not named".into())));
+				}
+				not_tested.extend(all.others.iter().map(|(path, reason)| {
+					let below = known
+						.iter()
+						.any(|name| name.starts_with(&format!("{}.", bare(&shown(path)))));
+					let reason = if below {
+						"only what was named below it was tested".to_owned()
+					} else {
+						reason.clone()
+					};
+					(shown(path), reason)
+				}));
+				not_tested.retain(|(output, _)| !known.contains(&bare(output)));
+			}
+			Err(error) if apply || named.is_empty() => {
+				return Err(Failure::Error(format!(
+					"the outputs of the flake cannot be listed: {}",
+					secrets.plain(&error).text()
+				)));
+			}
+			Err(error) => not_tested.push((
+				"every output that was not named".into(),
+				format!("the outputs of the flake cannot be listed: {error}"),
+			)),
 		}
-		for output in &outputs {
-			let value = noxi.apply(&format!("{}#{output}", flake.reference), OUTPUT, &[]);
-			before.insert(output.clone(), value);
-		}
-		let tests = Tests {
+		let mut tests = Tests {
 			noxi: &noxi,
 			flake: &flake,
 			copy: flake.copy(),
 			outputs: outputs.clone(),
-			before: before.clone(),
+			before: BTreeMap::new(),
 			graph: trial::graph(&flake.lock).map_err(Failure::Error)?,
 		};
+		for output in &outputs {
+			let baseline = tests.baseline(output);
+			tests.before.insert(output.clone(), baseline);
+		}
 		let mut edits = Vec::new();
 		for candidate in &mut candidates {
 			let (outcome, edit) = tests.run(&[&*candidate]);
@@ -561,10 +665,11 @@ pub(super) fn run(args: Arguments) -> Result<ExitCode, Failure> {
 		// Those to make at once: an input below another that is replaced
 		// goes with it.
 		let wanted: Vec<usize> = (0..candidates.len())
-			.filter(|index| match &candidates[*index].outcome {
-				Outcome::Unchanged => true,
-				Outcome::Changed(_) => !apply || args.has("apply-changed"),
-				_ => false,
+			.filter(|index| {
+				let outcome = &candidates[*index].outcome;
+				outcome.harmless()
+					|| matches!(outcome, Outcome::Evaluates(_))
+						&& (!apply || args.has("apply-changed"))
 			})
 			.collect();
 		let chosen: Vec<usize> = wanted
@@ -582,11 +687,15 @@ pub(super) fn run(args: Arguments) -> Result<ExitCode, Failure> {
 		together = match chosen.as_slice() {
 			[] => None,
 			[only] => {
-				let outcome = match &candidates[*only].outcome {
-					Outcome::Changed(outputs) => Outcome::Changed(outputs.clone()),
-					_ => Outcome::Unchanged,
+				let effect = match &candidates[*only].outcome {
+					Outcome::Evaluates(effect) => effect.clone(),
+					_ => unreachable!("only those that evaluate were chosen"),
 				};
-				Some((chosen.clone(), outcome, edits[*only].take()))
+				Some((
+					chosen.clone(),
+					Outcome::Evaluates(effect),
+					edits[*only].take(),
+				))
 			}
 			_ => {
 				let selected: Vec<&Candidate> =
@@ -595,16 +704,17 @@ pub(super) fn run(args: Arguments) -> Result<ExitCode, Failure> {
 				Some((chosen.clone(), outcome, edit))
 			}
 		};
+		before = tests.before;
 	}
 
 	let mut applied = None;
 	// An output that was named and does not evaluate cannot tell what an edit
 	// does to it.
-	let untestable = args
-		.parsed
-		.operands
-		.iter()
-		.find(|output| matches!(before.get(*output), Some(Err(_))));
+	let untestable = args.parsed.operands.iter().find(|output| {
+		before
+			.get(*output)
+			.is_some_and(|before| before.value.is_err())
+	});
 	if apply {
 		applied = Some(match &together {
 			_ if let Some(output) = untestable => Err(format!(
@@ -612,8 +722,8 @@ pub(super) fn run(args: Arguments) -> Result<ExitCode, Failure> {
 			)),
 			None => Err("no candidate can be applied".to_owned()),
 			Some((_, outcome, Some(edit)))
-				if matches!(outcome, Outcome::Unchanged)
-					|| outcome.evaluates() && args.has("apply-changed") =>
+				if outcome.harmless()
+					|| matches!(outcome, Outcome::Evaluates(_)) && args.has("apply-changed") =>
 			{
 				flake.publish(&edit.source, &edit.lock)
 			}
@@ -632,7 +742,7 @@ pub(super) fn run(args: Arguments) -> Result<ExitCode, Failure> {
 				let attrs = lock.attrs(*node);
 				json!({
 					"input": show_path(&lock.paths[node]),
-					"original": lock.original(*node),
+					"original": seal::reference(&lock.original(*node)).text(),
 					"rev": revision(attrs),
 					"narHash": text(attrs, "narHash"),
 					"lastModified": date(attrs),
@@ -645,7 +755,7 @@ pub(super) fn run(args: Arguments) -> Result<ExitCode, Failure> {
 			})
 			.collect()
 	};
-	let report = json!({
+	let mut report = json!({
 		"flake": flake.dir,
 		"groups": groups.iter().map(|group| {
 			let versions: BTreeSet<String> = group.nodes.iter().map(|node| version(lock.attrs(*node))).collect();
@@ -666,10 +776,23 @@ pub(super) fn run(args: Arguments) -> Result<ExitCode, Failure> {
 		})).collect::<Vec<_>>(),
 		"tested": test.then(|| json!({
 			"system": system,
-			"outputs": outputs.iter().map(|output| match &before.get(output) {
-				Some(Err(error)) => json!({"output": output, "error": error}),
-				_ => json!({"output": output, "error": null}),
+			"outputs": outputs.iter().map(|output| {
+				let baseline = before.get(output);
+				let (uses_source, reason) = match baseline.map(|before| &before.uses_source) {
+					Some(UsesSource::No) => (Some(false), None),
+					Some(UsesSource::Yes) => (Some(true), None),
+					Some(UsesSource::Unknown(reason)) => (None, Some(reason)),
+					None => (None, None),
+				};
+				match baseline.map(|before| &before.value) {
+					Some(Err(error)) => json!({"output": output, "error": error, "usesSource": null, "reason": null}),
+					_ => json!({"output": output, "error": null, "usesSource": uses_source, "reason": reason}),
+				}
 			}).collect::<Vec<_>>(),
+			"notTested": not_tested.iter().map(|(output, reason)| json!({
+				"output": output,
+				"reason": reason,
+			})).collect::<Vec<_>>(),
 		})),
 		"together": together.as_ref().map(|(chosen, outcome, edit)| json!({
 			"inputs": chosen.iter().map(|index| show_path(&candidates[*index].input)).collect::<Vec<_>>(),
@@ -682,6 +805,7 @@ pub(super) fn run(args: Arguments) -> Result<ExitCode, Failure> {
 			Some(Err(error)) => json!({"written": false, "error": error}),
 		},
 	});
+	secrets.seal_report(&mut report);
 	if args.has("json") {
 		print_json(&args.parsed, &report)?;
 	} else {
@@ -720,6 +844,7 @@ fn string(value: &Value) -> &str {
 }
 
 fn outcome_text(out: &mut String, test: &Value, indent: &str) {
+	let changed = strings(&test["changed"]);
 	let _ = match string(&test["result"]) {
 		"not tested" => writeln!(out, "{indent}not tested: {}", string(&test["reason"])),
 		"does not evaluate" => writeln!(
@@ -728,16 +853,35 @@ fn outcome_text(out: &mut String, test: &Value, indent: &str) {
 			string(&test["output"]),
 			string(&test["error"])
 		),
-		"evaluates, derivations change" => writeln!(
+		_ if !changed.is_empty() => writeln!(
 			out,
 			"{indent}the tested outputs evaluate, and these get another derivation, which was not built: {}",
-			strings(&test["changed"]).join(", ")
+			changed.join(", ")
 		),
-		_ => writeln!(
+		"evaluates, derivations unchanged" => writeln!(
 			out,
 			"{indent}the tested outputs evaluate to the same derivations"
 		),
+		_ => writeln!(
+			out,
+			"{indent}the shared input changes no derivation of the tested outputs"
+		),
 	};
+	for (list, what) in [
+		(
+			&test["changedByAnyEdit"],
+			"these have the source of the flake in them, so this edit changes them, as any edit does",
+		),
+		(
+			&test["notComparable"],
+			"what an edit of the flake does to these is not known (the reason is below)",
+		),
+	] {
+		let outputs = strings(list);
+		if !outputs.is_empty() {
+			let _ = writeln!(out, "{indent}{what}: {}", outputs.join(", "));
+		}
+	}
 }
 
 fn render(report: &Value) -> String {
@@ -835,8 +979,33 @@ fn render(report: &Value) -> String {
 					"  {}: left out, it does not evaluate as the flake is now: {error}",
 					string(&output["output"])
 				),
-				None => writeln!(out, "  {}", string(&output["output"])),
+				None => writeln!(
+					out,
+					"  {}{}",
+					string(&output["output"]),
+					match (output["usesSource"].as_bool(), output["reason"].as_str()) {
+						(Some(true), _) =>
+							", which uses the source of the flake: any edit changes it".into(),
+						(None, Some(reason)) => format!(
+							", but not in a copy whose flake.nix has another comment: {reason}"
+						),
+						_ => String::new(),
+					}
+				),
 			};
+		}
+		let mut reasons: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+		for output in list(&report["tested"]["notTested"]) {
+			reasons
+				.entry(string(&output["reason"]))
+				.or_default()
+				.push(string(&output["output"]));
+		}
+		if !reasons.is_empty() {
+			let _ = writeln!(out, "not tested:");
+		}
+		for (reason, outputs) in reasons {
+			let _ = writeln!(out, "  {}: {reason}", outputs.join(", "));
 		}
 	}
 	let together = &report["together"];

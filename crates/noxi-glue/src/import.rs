@@ -13,6 +13,7 @@ use bstr::ByteSlice;
 use nix_compat::nixhash::{HashAlgo, NixHash};
 use nix_compat::store_path::StorePath;
 use noxi_eval::AddContext;
+use noxi_eval::ambient::Seen;
 use noxi_eval::builtin_macros::builtins;
 use noxi_eval::generators::{self, GenCo};
 use noxi_eval::{
@@ -111,6 +112,50 @@ async fn filtered_entries(
 
 /// Shared by `builtins.path` and `builtins.filterSource`: CppNix's `addPath`.
 async fn add_path(
+	state: &ReadOnlyStore,
+	co: &GenCo,
+	name: &str,
+	path: &Path,
+	has_context: bool,
+	filter: Option<Value>,
+	recursive: bool,
+	expected: Option<NixHash>,
+) -> Result<Value, ErrorKind> {
+	let pinned = expected.is_some();
+	let result = copy_path(
+		state,
+		co,
+		name,
+		path,
+		has_context,
+		filter,
+		recursive,
+		expected,
+	)
+	.await;
+	if noxi_eval::ambient::observer().is_some() {
+		let copied = match &result {
+			Ok(Value::String(copy)) => copy
+				.to_path()
+				.map(Path::to_owned)
+				.map_err(std::io::Error::other),
+			Err(ErrorKind::IO { error, .. }) => Err(error.kind().into()),
+			_ => Err(std::io::Error::other("nothing was copied")),
+		};
+		// A hash in the code says what the contents are.
+		if !(pinned && copied.is_ok()) {
+			state.note_file(
+				"copy",
+				&noxi_eval::canon_path(path.to_owned()),
+				&copied,
+				|copy| Seen::Copied(copy),
+			);
+		}
+	}
+	result
+}
+
+async fn copy_path(
 	state: &ReadOnlyStore,
 	co: &GenCo,
 	name: &str,

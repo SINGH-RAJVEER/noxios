@@ -4,6 +4,7 @@
 mod ambient;
 mod build_load;
 mod builders;
+mod compare;
 mod diff;
 mod duplicates;
 mod flake_edit;
@@ -13,6 +14,8 @@ mod offline;
 mod outputs;
 mod releases;
 mod replay;
+mod scratch;
+mod seal;
 mod trial;
 
 use std::collections::BTreeMap;
@@ -103,10 +106,10 @@ const COMMANDS: &[Native] = &[
 	},
 	Native {
 		words: &["inputs", "compare"],
-		usage: ambient::COMPARE_USAGE,
+		usage: compare::USAGE,
 		flags: &[("json", Takes::Nothing)],
 		installables: false,
-		run: ambient::compare,
+		run: compare::run,
 	},
 	Native {
 		words: &["inputs", "duplicates"],
@@ -115,6 +118,7 @@ const COMMANDS: &[Native] = &[
 			("json", Takes::Nothing),
 			("flake", Takes::Value),
 			("test", Takes::Nothing),
+			("all-systems", Takes::Nothing),
 			("apply", Takes::Nothing),
 			("apply-changed", Takes::Nothing),
 		],
@@ -142,6 +146,7 @@ const COMMANDS: &[Native] = &[
 			("json", Takes::Nothing),
 			("all-systems", Takes::Nothing),
 			("legacy", Takes::Nothing),
+			("time-limit", Takes::Value),
 		],
 		installables: false,
 		run: outputs::show,
@@ -153,6 +158,7 @@ const COMMANDS: &[Native] = &[
 			("json", Takes::Nothing),
 			("all-systems", Takes::Nothing),
 			("legacy", Takes::Nothing),
+			("time-limit", Takes::Value),
 			("no-build", Takes::Nothing),
 		],
 		installables: false,

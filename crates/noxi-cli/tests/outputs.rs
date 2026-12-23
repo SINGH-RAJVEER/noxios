@@ -134,7 +134,7 @@ fn a_schema_says_how_an_output_is_shown_and_checked() {
 	assert_eq!(code, Some(0));
 	assert_eq!(
 		report["notBuilt"],
-		serde_json::json!(["images.x86_64-linux.good.image"])
+		serde_json::json!([{"attribute": "images.x86_64-linux.good.image", "reason": "--no-build"}])
 	);
 	// The other system is only looked at when asked for.
 	let (code, report) = project.json("check", &["--no-build", "--all-systems"]);
@@ -148,7 +148,7 @@ fn a_schema_says_how_an_output_is_shown_and_checked() {
 #[test]
 fn failing_checks_and_builds_fail_the_command() {
 	let project = with_images(
-		"exit 3",
+		"echo this is the reason; exit 3",
 		"images.x86_64-linux.empty = { about = \"\"; size = 0; image = 1; };",
 	);
 	// Two definitions of `images` do not merge below a set, so write it once.
@@ -162,8 +162,82 @@ fn failing_checks_and_builds_fail_the_command() {
 		empty.contains("which is an int and not a derivation"),
 		"{report}"
 	);
+	// With the end of the log, which says why.
+	let build = failure(&report, "images.x86_64-linux.good.image");
+	assert!(build.contains("does not build"), "{report}");
+	assert!(build.contains("exit code 3"), "{report}");
+	assert!(build.contains("this is the reason"), "{report}");
+}
+
+/// Derivations that a check would build, for this system and for others.
+#[test]
+fn only_derivations_for_this_system_are_built() {
+	let build = |system: &str| {
+		format!("derivation {{ name = \"x\"; system = \"{system}\"; builder = \"/none\"; }}")
+	};
+	let node = "{ derivationAttrPath = [ ]; isFlakeCheck = true; }";
+	let project = Project::new(&format!(
+		"things.below.deep.deeper = {};
+		things.other = {};
+		schemas.things = {{ version = 1; doc = \"\"; inventory = _: {{
+			children.below = {{
+				forSystems = [ \"aarch64-linux\" ];
+				children.deep.children.deeper = {node};
+			}};
+			children.other = {node};
+			children.nothing = {{ isFlakeCheck = true; }};
+		}}; }};",
+		build("x86_64-linux"),
+		build("aarch64-linux"),
+	));
+	let (code, report) = project.json("check", &["--all-systems"]);
+	assert_eq!(code, Some(1), "{report}");
+	let not_built = report["notBuilt"].as_array().unwrap();
+	let reason = |attribute: &str| {
+		not_built
+			.iter()
+			.find(|entry| entry["attribute"] == attribute)
+			.unwrap_or_else(|| panic!("{attribute}: {report}"))["reason"]
+			.as_str()
+			.unwrap()
+			.to_owned()
+	};
+	assert!(reason("things.below.deep.deeper").contains("the schema says"));
+	assert!(reason("things.other").contains("it is for aarch64-linux"));
+	// The only failure is the node that does not say what to build.
+	let failed = report["failed"].as_array().unwrap();
+	assert_eq!(failed.len(), 1, "{report}");
 	assert!(
-		failure(&report, "images.x86_64-linux.good.image").contains("does not build"),
+		failure(&report, "things.nothing").contains("no `derivationAttrPath`"),
+		"{report}"
+	);
+}
+
+#[test]
+fn a_check_that_does_not_end_is_ended() {
+	let project = Project::new(
+		"things = 1;
+		schemas.things = { version = 1; doc = \"\"; inventory = _: {
+			evalChecks.fine = true;
+			evalChecks.endless =
+				let
+					items = builtins.genList (x: x) 10000;
+					loop = depth: if depth == 0 then 0 else builtins.foldl' (a: _: a + loop (depth - 1)) 0 items;
+				in
+				loop 5 == 0;
+		}; };",
+	);
+	let (code, report) = project.json("check", &["--time-limit", "10"]);
+	assert_eq!(code, Some(1), "{report}");
+	assert!(
+		failure(&report, "things")
+			.contains("check `endless`: it fails: it was ended after 10 seconds"),
+		"{report}"
+	);
+	assert!(
+		report["passed"]
+			.to_string()
+			.contains("things: `fine` is true"),
 		"{report}"
 	);
 }

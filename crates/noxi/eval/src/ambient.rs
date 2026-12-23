@@ -2,25 +2,83 @@
 //! from its own sources: lookup path entries, environment variables, the
 //! current system and time, registry lookups, unlocked fetches and files
 //! outside the store. `noxi inputs ambient` installs the observer in a child
-//! process. Without one, each hook is a single load of an unset cell, and the
-//! evaluator's own values stay as they are.
+//! process. Without one, each hook is a load of an unset cell: what an event
+//! says is worked out only for an observer, and the evaluator's own values
+//! stay as they are.
 
+use std::cell::Cell;
 use std::ffi::OsStr;
 use std::path::Path;
 use std::sync::OnceLock;
+
+use crate::FileType;
+
+/// What the evaluation saw of a file.
+#[derive(Debug)]
+pub enum Seen<'a> {
+	/// There is no such file, as far as the evaluation can tell.
+	Missing,
+	/// Looking at it failed for another reason, such as its permissions.
+	Failed,
+	/// It exists.
+	Exists,
+	/// It is of this type.
+	Type(&'a FileType),
+	/// Its contents were read.
+	Contents,
+	/// A directory with these entries.
+	Entries(&'a [(bytes::Bytes, FileType)]),
+	/// It was copied to this store path, which its contents determine.
+	Copied(&'a Path),
+}
+
+impl Seen<'_> {
+	/// What an error says about the file.
+	pub fn error(error: &std::io::Error) -> Self {
+		if error.kind() == std::io::ErrorKind::NotFound {
+			Self::Missing
+		} else {
+			Self::Failed
+		}
+	}
+}
+
+thread_local! {
+	static SEARCHING: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Whether a lookup is searching its entries. The files it looks at are not
+/// uses of their own: the event of the lookup says what came of them.
+pub fn searching() -> bool {
+	SEARCHING.get()
+}
+
+/// Run the search of a lookup that is being observed.
+pub(crate) fn search<T>(search: impl FnOnce() -> T) -> T {
+	let before = SEARCHING.replace(true);
+	let result = search();
+	SEARCHING.set(before);
+	result
+}
 
 /// One use of something ambient.
 #[derive(Debug)]
 pub enum Ambient<'a> {
 	/// `<path>` or `builtins.findFile` searched the lookup path. `tried` are
 	/// the entries whose prefix matched, in order; `found` is the entry that
-	/// had the file, and `resolved` where it was.
+	/// had the file, and `resolved` where it was. `tree` is the file or
+	/// directory of that entry that `path` is in.
 	Lookup {
 		path: &'a str,
 		tried: &'a [String],
 		found: Option<&'a str>,
+		tree: Option<&'a Path>,
 		resolved: Result<&'a Path, &'a str>,
+		/// Whether the lookup failed only because no entry has the file.
+		missing: bool,
 	},
+	/// The entries of the lookup path that the evaluation started with.
+	LookupPath { entries: &'a [String] },
 	/// An environment variable was asked for. `hidden` means the
 	/// evaluation's rules answered without looking at the environment.
 	Env {
@@ -30,7 +88,9 @@ pub enum Ambient<'a> {
 	},
 	/// A builtin whose value comes from the host was forced.
 	Builtin { name: &'a str, value: &'a str },
-	/// An indirect flake reference was rewritten through the registries.
+	/// An indirect flake reference was rewritten through the registries. The
+	/// texts of this and of a fetch are as they were given, so they can hold
+	/// credentials.
 	Registry {
 		original: &'a str,
 		resolved: &'a str,
@@ -46,11 +106,14 @@ pub enum Ambient<'a> {
 		locked: bool,
 		result: Option<&'a str>,
 	},
-	/// A file outside the store was looked at. `found` is whether it existed.
+	/// A file was looked at. `real` is where it is on this machine, which is
+	/// another path for the files of a store with another root and for
+	/// fetched sources.
 	File {
 		op: &'static str,
 		path: &'a Path,
-		found: bool,
+		real: &'a Path,
+		seen: Seen<'a>,
 	},
 }
 

@@ -282,17 +282,30 @@ impl NixSearchPath {
 				.map(|(path, _)| path);
 		};
 		let mut tried = Vec::new();
-		let result = self.resolve_observed(io, path, &mut |entry: &NixSearchPathEntry| {
-			tried.push(entry.text());
+		let result = crate::ambient::search(|| {
+			self.resolve_observed(io, path, &mut |entry: &NixSearchPathEntry| {
+				tried.push(entry.text());
+			})
 		});
+		let tree = match &result {
+			// Without a prefix, the entry holds a tree for each name.
+			Ok((_, Some((prefixed, root)))) => Some(match path.split('/').next() {
+				Some(first) if !prefixed => root.join(first),
+				_ => root.clone(),
+			})
+			.map(|tree| io.canonicalize(&tree).unwrap_or(tree)),
+			_ => None,
+		};
 		let message;
 		observer(crate::ambient::Ambient::Lookup {
 			path,
 			tried: &tried,
-			found: match &result {
-				Ok((_, true)) => tried.last().map(String::as_str),
-				_ => None,
-			},
+			found: tree
+				.is_some()
+				.then(|| tried.last().map(String::as_str))
+				.flatten(),
+			tree: tree.as_deref(),
+			missing: matches!(result, Err(LookupError::NotFound(_))),
 			resolved: match &result {
 				Ok((path, _)) => Ok(path.as_path()),
 				Err(error) => {
@@ -305,14 +318,15 @@ impl NixSearchPath {
 	}
 
 	/// [`Self::resolve`], calling `tried` with each entry whose prefix
-	/// matches before it is searched, and saying whether an entry had the
-	/// file rather than the built-in files.
+	/// matches before it is searched, and giving the directory of the entry
+	/// that had the file, if it is not a built-in one, and whether that entry
+	/// has a prefix.
 	fn resolve_observed(
 		&self,
 		io: &dyn EvalIO,
 		path: &str,
 		tried: &mut dyn FnMut(&NixSearchPathEntry),
-	) -> Result<(PathBuf, bool), LookupError> {
+	) -> Result<(PathBuf, Option<(bool, PathBuf)>), LookupError> {
 		for entry in &self.entries {
 			let Some(suffix) = entry.suffix(path) else {
 				continue;
@@ -323,12 +337,12 @@ impl NixSearchPath {
 			};
 			let candidate = root.join(suffix.trim_start_matches('/')).clean();
 			if let Some(found) = existing(io, &candidate) {
-				return Ok((found, true));
+				return Ok((found, Some((!entry.prefix.is_empty(), root))));
 			}
 			check_access(io, &io.canonicalize(&candidate).unwrap_or(candidate))?;
 		}
 		if let (Some(rest), Some(corepkgs)) = (path.strip_prefix("nix/"), &self.corepkgs) {
-			return Ok((corepkgs.join(rest.trim_start_matches('/')).clean(), false));
+			return Ok((corepkgs.join(rest.trim_start_matches('/')).clean(), None));
 		}
 		let message = if self.pure_eval {
 			format!(
