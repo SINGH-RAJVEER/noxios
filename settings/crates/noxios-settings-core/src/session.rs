@@ -130,6 +130,12 @@ pub struct Session {
 	/// The files that stop the running rebuild, because the staged copy and
 	/// the configuration both changed them.
 	conflict: Vec<String>,
+	/// Where the versions of files are that were given up while the edited
+	/// copy was settled, a line for each. They stay after the rebuild that
+	/// follows, until another copy is settled.
+	pub put_aside: Vec<String>,
+	/// The edited copy that `put_aside` is about.
+	settled: Option<String>,
 	/// The nixpkgs of the last successful configuration rebuild, which a
 	/// package can be pinned to.
 	pub last_good: Option<noxios_settings_engine::preflight::LockedNixpkgs>,
@@ -195,6 +201,8 @@ impl Session {
 		self.batch = None;
 		self.errors.clear();
 		self.conflict.clear();
+		self.put_aside.clear();
+		self.settled = None;
 		self.last_good = None;
 		self.history.clear();
 		self.network_retried = false;
@@ -228,6 +236,8 @@ impl Session {
 			held_back: Vec::new(),
 			errors: Vec::new(),
 			conflict: Vec::new(),
+			put_aside: Vec::new(),
+			settled: None,
 			last_good: None,
 			bisect: None,
 			history: Vec::new(),

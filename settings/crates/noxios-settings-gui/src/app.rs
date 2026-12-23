@@ -1715,6 +1715,53 @@ pub(crate) mod tests {
 	}
 
 	#[gpui_kit::test]
+	async fn where_a_version_that_was_given_up_is_can_be_read_in_full(cx: &mut TestAppContext) {
+		let (app, handle, _runtime) = open(
+			cx,
+			Config::default(),
+			Manifest::default(),
+			size(px(720.), px(560.)),
+		);
+		app.update(cx, |app, _| {
+			app.session.put_aside = vec![
+				"flake.nix is kept in /flake.nix".into(),
+				format!(
+					"configuration.nix is kept in /home/someone/.local/state/noxi/candidates/kept/{}/configuration.nix",
+					"20261223-101500-1a2b3c/1/modules/hosts/workstation/hardware/graphics"
+				),
+			];
+			// The rebuild succeeded, so none of its steps is open.
+			let _cancel = app
+				.session
+				.fake_build(Target::NixosSystem, "rebuild NixOS");
+			app.session.on_build_event(BuildEvent::Finished(Ok(())));
+		});
+		cx.update_window(handle.into(), |_, window, cx| {
+			app.update(cx, |app, cx| app.set_page(Page::Build, window, cx));
+			window.render_frame(cx);
+			let place = window.find("put-aside");
+			let short = window.find(("put-aside-file", 0_usize));
+			let long = window.find(("put-aside-file", 1_usize));
+			assert!(short.visible() && long.visible());
+			assert!(long.bounds().right() <= window.viewport_size().width);
+			assert!(
+				long.bounds().size.height >= short.bounds().size.height * 2.,
+				"a path that is too long for a line continues on the next"
+			);
+			assert!(long.bounds().bottom() <= place.bounds().bottom());
+			assert!(
+				window
+					.find(("build-step", StepKind::Prepare as usize))
+					.bounds()
+					.top()
+					>= place.bounds().bottom(),
+				"the steps begin below it"
+			);
+		})
+		.expect("window");
+	}
+
+	#[gpui_kit::test]
 	async fn package_results_appear_replace_and_clear_in_the_window(cx: &mut TestAppContext) {
 		let (app, handle, _runtime) = open_default(cx);
 		let hit = |attr: &str| SearchHit {

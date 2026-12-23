@@ -64,6 +64,9 @@ pub fn render(app: &mut SettingsApp, cx: &mut Context<SettingsApp>) -> AnyElemen
 		.when(!app.session.progress.is_empty(), |page| {
 			page.child(overview(&app.session.progress, cx))
 		})
+		.when(!app.session.put_aside.is_empty(), |page| {
+			page.child(put_aside(&app.session.put_aside, cx))
+		})
 		.child(
 			v_flex()
 				.flex_1()
@@ -207,6 +210,34 @@ fn overview(progress: &BuildProgress, cx: &App) -> impl IntoElement {
 					.child(counts.join("  ·  ")),
 			)
 		})
+}
+
+/// Where the versions of files are that were given up. The steps show one line
+/// each and are closed once the rebuild succeeded, so this has its own place.
+fn put_aside(notes: &[String], cx: &App) -> impl IntoElement {
+	v_flex()
+		.id("put-aside")
+		.flex_shrink_0()
+		.max_h(rems(12.))
+		.overflow_y_scroll()
+		.px_6()
+		.pb_4()
+		.gap_1()
+		.text_sm()
+		.child(
+			div()
+				.font_weight(FontWeight::MEDIUM)
+				.child("Versions that were given up"),
+		)
+		.children(notes.iter().enumerate().map(|(index, note)| {
+			div()
+				.id(("put-aside-file", index))
+				.w_full()
+				.text_color(cx.theme().muted_foreground)
+				.child(note.clone())
+				.test_support()
+		}))
+		.test_support()
 }
 
 /// The steps in order. The open one fills the space left with its log.

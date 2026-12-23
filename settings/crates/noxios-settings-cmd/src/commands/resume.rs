@@ -233,9 +233,15 @@ fn settle(saved: &PersistedState, side: Side, global: &GlobalArgs) -> Result<Exi
 			};
 			state.save()?;
 		}
+		let named = settled.open.join(", ");
+		// Only what the last rebuild named can have changed since.
+		if settled.open.iter().all(|file| files.contains(file)) {
+			anyhow::bail!(
+				"these files changed again and still need a choice: {named}; look at them, then run the command again"
+			);
+		}
 		anyhow::bail!(
-			"these files changed again and still need a choice: {}; look at them, then run the command again",
-			settled.open.join(", ")
+			"the edited copy and your configuration both changed these files, and no choice was made for them yet: {named}; look at them, then run the command again"
 		);
 	}
 	state.last_error = None;
@@ -315,7 +321,11 @@ async fn recover(
 	if !crate::apply::confirm(args.apply.yes, scope, &format!("{}?", remedy.label()))? {
 		return Ok(ExitCode::SUCCESS);
 	}
-	session.apply_remedy(remedy).map_err(anyhow::Error::msg)?;
+	let applied = session.apply_remedy(remedy);
+	for line in &session.put_aside {
+		eprintln!("{line}");
+	}
+	applied.map_err(anyhow::Error::msg)?;
 	let mut exit = ExitCode::SUCCESS;
 	while session.is_building() {
 		let event = tokio::select! {

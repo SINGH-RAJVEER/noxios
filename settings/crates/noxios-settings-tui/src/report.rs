@@ -309,7 +309,7 @@ pub(crate) fn draw(f: &mut Frame, app: &App) {
 
 /// Breaks `text` into rows of at most `width` columns, indented further after
 /// the first. Store paths are longer than a row, so words are split if needed.
-fn wrap(text: &str, indent: &str, width: usize) -> Vec<String> {
+pub(crate) fn wrap(text: &str, indent: &str, width: usize) -> Vec<String> {
 	let mut rows = Vec::new();
 	for line in text.lines() {
 		let deeper = line.len() - line.trim_start().len();

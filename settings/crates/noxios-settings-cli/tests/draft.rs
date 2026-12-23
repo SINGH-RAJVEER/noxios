@@ -351,6 +351,13 @@ fn a_file_changed_on_both_sides_is_settled_without_dropping_the_copy() {
 		&format!("{CONFIGURATION}# first note\n"),
 	);
 
+	// A choice for files that nothing named yet names them first.
+	let first = machine
+		.settings(&["-t", "nixos", "resume", "--keep-staged"])
+		.code(1)
+		.says("no choice was made for them yet: configuration.nix");
+	assert!(!first.text.contains("changed again"), "{}", first.text);
+
 	// Fixing the files by hand cannot help, so the advice is to take a side.
 	machine
 		.settings(&["-t", "nixos", "apply", "--yes"])
@@ -409,6 +416,28 @@ fn a_file_changed_on_both_sides_is_settled_without_dropping_the_copy() {
 	assert_eq!(machine.read("etc/nixos/configuration.nix"), edited);
 	assert_eq!(machine.read("activation.log"), "switch\n");
 	assert_eq!(machine.candidates(), 0);
+
+	// The recovery action says where the other version is as well.
+	machine
+		.settings(&["-t", "nixos", "remove", "hello", "--yes"])
+		.code(3);
+	machine.write(
+		"etc/nixos/configuration.nix",
+		&format!("{edited}# third note\n"),
+	);
+	machine
+		.settings(&["-t", "nixos", "apply", "--yes"])
+		.code(3)
+		.says("configuration.nix");
+	let recovered = machine
+		.settings(&["-t", "nixos", "resume", "--recovery", "1", "--yes"])
+		.code(0);
+	let (_, kept) = recovered
+		.text
+		.split_once("configuration.nix is kept in ")
+		.unwrap();
+	let kept = fs::read_to_string(kept.lines().next().unwrap()).unwrap();
+	assert!(!kept.contains("hello"), "{kept}");
 }
 
 #[test]
@@ -673,7 +702,12 @@ fn a_session_keeps_failed_edits_in_the_copy_until_they_are_undone() {
 			let ended = finish(&mut session, &mut events).await;
 			assert!(matches!(ended, BuildEnded::Succeeded { .. }), "{ended:?}");
 			assert_eq!(read(), edited);
-			assert!(session.log.iter().any(|line| line.contains(" is kept in ")));
+			// The rebuild is over and has cleared its log, but this stays.
+			let [note] = session.put_aside.as_slice() else {
+				panic!("{:?}", session.put_aside);
+			};
+			let (_, kept) = note.split_once("configuration.nix is kept in ").unwrap();
+			assert!(!fs::read_to_string(kept).unwrap().contains("jq"));
 
 			assert!(matches!(
 				session.enqueue(remove("jq")),

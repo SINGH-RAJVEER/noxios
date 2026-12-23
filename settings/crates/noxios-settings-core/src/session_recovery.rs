@@ -248,16 +248,25 @@ impl Session {
 		let Some(draft) = self.engine.config.draft.clone() else {
 			return Err("There is no edited copy to settle.".into());
 		};
-		let settled = draft::settle(&draft, side, files).map_err(|error| format!("{error:#}"))?;
+		let settled = draft::settle(&draft, side, files).map_err(|error| {
+			let error = format!("The choice was not applied: {error:#}");
+			// It names what was put aside before it failed, and a status line
+			// is too short for that.
+			self.last_error = Some(error.clone());
+			error
+		})?;
+		// Whatever happens from here on, the user has to find them.
+		if self.settled.as_ref() != Some(&draft.id) {
+			self.put_aside.clear();
+			self.settled = Some(draft.id.clone());
+		}
+		self.put_aside.extend(settled.kept);
 		// The copy may have the configuration's version now.
 		self.engine
 			.reload()
 			.map_err(|error| format!("Could not read the edited copy: {error:#}"))?;
 		// Files that changed again are reported by the rebuild.
-		let started = self.rebuild_now(scope, format!("rebuild {}", scope.label()));
-		// Starting clears the log, so the notes follow it.
-		self.log.extend(settled.kept);
-		started
+		self.rebuild_now(scope, format!("rebuild {}", scope.label()))
 	}
 
 	/// Puts back every file the failed batch changed and forgets its journal
