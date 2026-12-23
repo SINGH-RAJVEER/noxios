@@ -13,6 +13,7 @@
 //! for controlling how they work.
 #![cfg_attr(docsrs, feature(doc_cfg))]
 
+pub mod ambient;
 pub mod builtins;
 mod chunk;
 mod compiler;
@@ -95,6 +96,33 @@ enum BuilderGlobals {
 	Globals(Rc<GlobalsMap>),
 }
 
+/// Make the builtins whose values come from the host report themselves to
+/// the [ambient](ambient) observer when they are forced.
+///
+/// `search_path` is the text for the list that `nixPath` is.
+fn observe_host_builtins(builtins: &mut [(&'static str, Value)], search_path: &str) {
+	for (name, value) in builtins.iter_mut() {
+		if !matches!(*name, "currentSystem" | "currentTime" | "nixPath") {
+			continue;
+		}
+		let name: &'static str = name;
+		let original = value.clone();
+		let search_path = search_path.to_owned();
+		*value = Value::Thunk(value::Thunk::new_suspended_native(Box::new(move || {
+			if let Some(observer) = ambient::observer() {
+				let text = match &original {
+					Value::String(text) => String::from_utf8_lossy(text.as_bytes()).into_owned(),
+					Value::Integer(number) => number.to_string(),
+					Value::List(_) => search_path.clone(),
+					other => other.type_of().to_owned(),
+				};
+				observer(ambient::Ambient::Builtin { name, value: &text });
+			}
+			Ok(original.clone())
+		})));
+	}
+}
+
 /// Builder for building an [`Evaluation`].
 ///
 /// Construct an [`EvaluationBuilder`] by calling one of:
@@ -163,6 +191,14 @@ where
 					builtins.push(("storeDir", store_dir.into()));
 				}
 				builtins.push(("nixPath", builtins::nix_path_value(&nix_search_path)));
+				if ambient::observer().is_some() {
+					let entries: Vec<String> = nix_search_path
+						.entries()
+						.iter()
+						.map(NixSearchPathEntry::text)
+						.collect();
+					observe_host_builtins(&mut builtins, &entries.join(" "));
+				}
 
 				crate::compiler::prepare_globals(
 					builtins,

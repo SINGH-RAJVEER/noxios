@@ -395,6 +395,7 @@ pub fn fetch_source(
 	let fetched = input.clone();
 	let path = super::mount_input(store, &mut input, &original.input, &mount)
 		.map_err(super::builtins::fetch_error)?;
+	super::record_source(store, "flake", &resolved, &input);
 	if input.scheme == Some(noxi_flakeref::input::Scheme::Git) {
 		let display = if let Some(filter) = &mount.filter {
 			filter.repo.clone()

@@ -265,6 +265,62 @@ impl EvaluatorStore {
 	}
 }
 
+/// Tell the ambient observer that `original` was rewritten to `resolved`,
+/// naming the first registry with a matching entry.
+pub(crate) fn record_registry(
+	registries: &[Registry],
+	original: &Input,
+	resolved: &Input,
+	use_registries: UseRegistries,
+) {
+	let Some(observer) = noxi_eval::ambient::observer() else {
+		return;
+	};
+	let registry = registries
+		.iter()
+		.filter(|registry| {
+			use_registries != UseRegistries::Limited
+				|| matches!(
+					registry.registry_type,
+					RegistryType::Flag | RegistryType::Global
+				)
+		})
+		.find(|registry| {
+			registry.entries.iter().any(|entry| {
+				if entry.exact {
+					entry.from == *original
+				} else {
+					entry.from.contains(original)
+				}
+			})
+		})
+		.map(|registry| match registry.registry_type {
+			RegistryType::Flag => "flag",
+			RegistryType::User => "user",
+			RegistryType::System => "system",
+			RegistryType::Global => "global",
+			RegistryType::Custom => "custom",
+		});
+	observer(noxi_eval::ambient::Ambient::Registry {
+		original: &original.display(),
+		resolved: &observe::without_credentials(&resolved.display()),
+		registry,
+	});
+}
+
+/// Tell the ambient observer that `requested` was fetched as `locked`.
+pub(crate) fn record_source(store: &EvaluatorStore, what: &str, requested: &Input, locked: &Input) {
+	if let Some(observer) = noxi_eval::ambient::observer() {
+		observer(noxi_eval::ambient::Ambient::Fetch {
+			what,
+			input: &observe::without_credentials(&requested.display()),
+			local: requested.get_source_path().as_deref(),
+			locked: requested.is_locked(&store.fetch_settings()),
+			result: Some(&observe::without_credentials(&locked.display())),
+		});
+	}
+}
+
 /// `InputCache::getAccessor`: fetch `original`, resolving it through the
 /// registries if it is indirect, and remember the result.
 pub(crate) fn get_cached(
@@ -297,6 +353,7 @@ pub(crate) fn get_cached(
 				let (res, extra_attrs) =
 					lookup_in_registries(&registries, original, use_registries)?;
 				let resolved = res;
+				record_registry(&registries, original, &resolved, use_registries);
 				let mut fetched = match lookup(&resolved) {
 					Some(fetched) => fetched,
 					None => {

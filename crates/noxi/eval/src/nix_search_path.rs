@@ -20,6 +20,15 @@ pub struct NixSearchPathEntry {
 }
 
 impl NixSearchPathEntry {
+	/// The entry as it is written in `NIX_PATH` or after `-I`.
+	pub(crate) fn text(&self) -> String {
+		if self.prefix.is_empty() {
+			self.path.clone()
+		} else {
+			format!("{}={}", self.prefix, self.path)
+		}
+	}
+
 	/// `LookupPath::Elem::parse`: the prefix ends at the first `=`.
 	pub fn parse(element: &str) -> Self {
 		match element.split_once('=') {
@@ -267,21 +276,59 @@ impl NixSearchPath {
 		IO: AsRef<dyn EvalIO>,
 	{
 		let io = io.as_ref();
+		let Some(observer) = crate::ambient::observer() else {
+			return self
+				.resolve_observed(io, path, &mut |_| ())
+				.map(|(path, _)| path);
+		};
+		let mut tried = Vec::new();
+		let result = self.resolve_observed(io, path, &mut |entry: &NixSearchPathEntry| {
+			tried.push(entry.text());
+		});
+		let message;
+		observer(crate::ambient::Ambient::Lookup {
+			path,
+			tried: &tried,
+			found: match &result {
+				Ok((_, true)) => tried.last().map(String::as_str),
+				_ => None,
+			},
+			resolved: match &result {
+				Ok((path, _)) => Ok(path.as_path()),
+				Err(error) => {
+					message = error.report();
+					Err(message.as_str())
+				}
+			},
+		});
+		result.map(|(path, _)| path)
+	}
+
+	/// [`Self::resolve`], calling `tried` with each entry whose prefix
+	/// matches before it is searched, and saying whether an entry had the
+	/// file rather than the built-in files.
+	fn resolve_observed(
+		&self,
+		io: &dyn EvalIO,
+		path: &str,
+		tried: &mut dyn FnMut(&NixSearchPathEntry),
+	) -> Result<(PathBuf, bool), LookupError> {
 		for entry in &self.entries {
 			let Some(suffix) = entry.suffix(path) else {
 				continue;
 			};
+			tried(entry);
 			let Some(root) = self.resolve_entry(io, &entry.path, false)? else {
 				continue;
 			};
 			let candidate = root.join(suffix.trim_start_matches('/')).clean();
 			if let Some(found) = existing(io, &candidate) {
-				return Ok(found);
+				return Ok((found, true));
 			}
 			check_access(io, &io.canonicalize(&candidate).unwrap_or(candidate))?;
 		}
 		if let (Some(rest), Some(corepkgs)) = (path.strip_prefix("nix/"), &self.corepkgs) {
-			return Ok(corepkgs.join(rest.trim_start_matches('/')).clean());
+			return Ok((corepkgs.join(rest.trim_start_matches('/')).clean(), false));
 		}
 		let message = if self.pure_eval {
 			format!(

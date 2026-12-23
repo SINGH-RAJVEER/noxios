@@ -45,6 +45,15 @@ fn resolve_tarball(store: &EvaluatorStore, url: &str) -> Result<PathBuf> {
 	let input = Input::from_attrs(&store.fetch_settings(), attrs)?;
 	let (mount, _, locked, _) = super::get_cached(store, &input, UseRegistries::No)?;
 	let (path, _) = store.with_hidden_mounts(|| super::add_tree(store, &locked, &mount, None))?;
+	if let Some(observer) = noxi_eval::ambient::observer() {
+		observer(noxi_eval::ambient::Ambient::Fetch {
+			what: "lookup path",
+			input: &super::observe::without_credentials(url),
+			local: input.get_source_path().as_deref(),
+			locked: false,
+			result: Some(&path.to_absolute_path()),
+		});
+	}
 	Ok(path.to_absolute_path().into())
 }
 
@@ -66,8 +75,10 @@ fn resolve_flake(store: &EvaluatorStore, reference: &str) -> Result<PathBuf> {
 			..ParseOptions::default()
 		},
 	)?;
-	let (mount, _, mut locked, _) = super::get_cached(store, &reference.input, UseRegistries::All)?;
+	let (mount, resolved, mut locked, _) =
+		super::get_cached(store, &reference.input, UseRegistries::All)?;
 	let path = super::mount_input(store, &mut locked, &reference.input, &mount)?;
+	super::record_source(store, "lookup path", &resolved, &locked);
 	Ok(path.to_absolute_path().into())
 }
 

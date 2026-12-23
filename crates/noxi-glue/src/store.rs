@@ -1379,16 +1379,19 @@ impl StoreIO {
 	}
 }
 
-impl EvalIO for StoreIO {
-	fn source_display_path(&self, path: &Path) -> PathBuf {
-		self.store.source_display_path(path)
+/// Tell the ambient observer that the evaluation looked at `path`, unless it
+/// is in the store, where its contents are fixed by its name.
+fn note_file(op: &'static str, path: &Path, found: bool) {
+	if let Some(observer) = noxi_eval::ambient::observer()
+		&& !path.starts_with(store_path::store_dir())
+		&& !path.starts_with(COREPKGS_DIR)
+	{
+		observer(noxi_eval::ambient::Ambient::File { op, path, found });
 	}
+}
 
-	fn resolve_lookup_path(&self, value: &str) -> io::Result<Option<PathBuf>> {
-		crate::fetch::lookup::resolve(&self.store, value).map(Some)
-	}
-
-	fn path_exists(&self, path: &Path) -> io::Result<bool> {
+impl StoreIO {
+	fn path_exists_unobserved(&self, path: &Path) -> io::Result<bool> {
 		if self.store.check_visibility(path, false).is_err() {
 			return Ok(false);
 		}
@@ -1404,6 +1407,32 @@ impl EvalIO for StoreIO {
 			return Ok(corepkg(path).is_some());
 		}
 		StdIO.path_exists(&self.store.physical_path(path))
+	}
+
+	fn open_unobserved(&self, path: &Path) -> io::Result<Box<dyn io::Read>> {
+		self.store.check_visible(path)?;
+		match corepkg(path) {
+			Some(Corepkg::File(contents)) => Ok(Box::new(contents.as_bytes())),
+			_ => StdIO
+				.open(&self.store.physical_path(path))
+				.map_err(|err| self.source_io_error(path, err)),
+		}
+	}
+}
+
+impl EvalIO for StoreIO {
+	fn source_display_path(&self, path: &Path) -> PathBuf {
+		self.store.source_display_path(path)
+	}
+
+	fn resolve_lookup_path(&self, value: &str) -> io::Result<Option<PathBuf>> {
+		crate::fetch::lookup::resolve(&self.store, value).map(Some)
+	}
+
+	fn path_exists(&self, path: &Path) -> io::Result<bool> {
+		let result = self.path_exists_unobserved(path);
+		note_file("pathExists", path, matches!(result, Ok(true)));
+		result
 	}
 
 	fn canonicalize(&self, path: &Path) -> io::Result<PathBuf> {
@@ -1689,16 +1718,13 @@ impl EvalIO for StoreIO {
 	}
 
 	fn open(&self, path: &Path) -> io::Result<Box<dyn io::Read>> {
-		self.store.check_visible(path)?;
-		match corepkg(path) {
-			Some(Corepkg::File(contents)) => Ok(Box::new(contents.as_bytes())),
-			_ => StdIO
-				.open(&self.store.physical_path(path))
-				.map_err(|err| self.source_io_error(path, err)),
-		}
+		let result = self.open_unobserved(path);
+		note_file("read", path, result.is_ok());
+		result
 	}
 
 	fn file_type(&self, path: &Path) -> io::Result<FileType> {
+		note_file("stat", path, path.symlink_metadata().is_ok());
 		self.store.check_visible_metadata(path)?;
 		match corepkg(path) {
 			Some(Corepkg::Root) => Ok(FileType::Directory),
@@ -1710,6 +1736,7 @@ impl EvalIO for StoreIO {
 	}
 
 	fn read_dir(&self, path: &Path) -> io::Result<Vec<(bytes::Bytes, FileType)>> {
+		note_file("readDir", path, path.exists());
 		self.store.check_visible(path)?;
 		// CppNix lists the store directory through the store's accessor,
 		// which serves only store objects.
@@ -1761,6 +1788,7 @@ impl EvalIO for StoreIO {
 	}
 
 	fn import_path(&self, path: &Path) -> io::Result<PathBuf> {
+		note_file("copy", path, path.exists());
 		self.store.check_visible(path)?;
 		let name = import_name(path)?;
 		if let Some(Corepkg::File(contents)) = corepkg(path) {
@@ -1813,10 +1841,15 @@ impl EvalIO for StoreIO {
 	}
 
 	fn get_env(&self, key: &OsStr) -> Option<OsString> {
-		if self.store.access.borrow().is_some() {
-			None
-		} else {
-			StdIO.get_env(key)
+		let hidden = self.store.access.borrow().is_some();
+		let value = if hidden { None } else { StdIO.get_env(key) };
+		if let Some(observer) = noxi_eval::ambient::observer() {
+			observer(noxi_eval::ambient::Ambient::Env {
+				name: key,
+				value: value.as_deref(),
+				hidden,
+			});
 		}
+		value
 	}
 }

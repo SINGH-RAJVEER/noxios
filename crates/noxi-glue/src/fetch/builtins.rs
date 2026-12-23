@@ -292,13 +292,16 @@ async fn fetch_tree(
 		}
 	};
 	if !store.pure_eval() && !input.is_direct() && settings.flakes {
+		let registries = store.registries().map_err(error)?;
+		let original = input.clone();
 		input = noxi_flakeref::registry::lookup_in_registries(
-			&store.registries().map_err(error)?,
+			&registries,
 			&input,
 			UseRegistries::Limited,
 		)
 		.map_err(error)?
 		.0;
+		super::record_registry(&registries, &original, &input, UseRegistries::Limited);
 	}
 	if store.pure_eval() && !input.is_locked(&settings) {
 		if input.get_nar_hash().map_err(error)?.is_some() {
@@ -352,6 +355,15 @@ async fn fetch_tree(
 	let (mount, _, mut locked, _) =
 		super::get_cached(store, &input, UseRegistries::No).map_err(fetch_error)?;
 	let path = super::mount_input(store, &mut locked, &input, &mount).map_err(fetch_error)?;
+	if let Some(observer) = noxi_eval::ambient::observer() {
+		observer(noxi_eval::ambient::Ambient::Fetch {
+			what: who,
+			input: &crate::fetch::observe::without_credentials(&input.display()),
+			local: input.get_source_path().as_deref(),
+			locked: input.is_locked(&settings),
+			result: Some(&locked.display()),
+		});
+	}
 	tree_attrs(&path, &locked, git)
 }
 
@@ -525,6 +537,16 @@ async fn fetch_url(
 		store.allow_store_path(&path);
 		path
 	};
+	// The store path says what the contents were.
+	if let Some(observer) = noxi_eval::ambient::observer() {
+		observer(noxi_eval::ambient::Ambient::Fetch {
+			what: who,
+			input: &crate::fetch::observe::without_credentials(&input.display()),
+			local: input.get_source_path().as_deref(),
+			locked: expected.is_some(),
+			result: Some(&path.to_absolute_path()),
+		});
+	}
 	Ok(path_value(&path))
 }
 
