@@ -27,18 +27,29 @@ pub enum Origin {
 	NotTraced,
 	/// It differs with the earlier lock file too.
 	Configuration,
-	/// One of these inputs; a single one is certain.
-	Inputs(Vec<String>),
-	/// One of these inputs, and the configuration as well: with the earlier
-	/// lock file it still differs from the running system.
-	Both(Vec<String>),
+	/// These inputs.
+	Inputs(Inputs),
+	/// These inputs, and the configuration as well: with the earlier lock
+	/// file it still differs from the running system.
+	Both(Inputs),
 	Unknown(String),
 }
 
-fn inputs_text(inputs: &[String]) -> String {
-	match inputs {
-		[input] => format!("flake input {input}"),
-		inputs => format!("one of the flake inputs {}", inputs.join(", ")),
+/// Flake inputs that changed a derivation.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Inputs {
+	pub names: Vec<String>,
+	/// Each of them did, rather than at least one of them.
+	pub each: bool,
+}
+
+impl Inputs {
+	fn text(&self) -> String {
+		match &self.names[..] {
+			[input] => format!("flake input {input}"),
+			names if self.each => format!("the flake inputs {}", names.join(" and ")),
+			names => format!("at least one of the flake inputs {}", names.join(", ")),
+		}
 	}
 }
 
@@ -47,12 +58,9 @@ impl Origin {
 		Some(match self {
 			Origin::NotTraced => return None,
 			Origin::Configuration => "changed by the configuration".to_owned(),
-			Origin::Inputs(inputs) => format!("changed by {}", inputs_text(inputs)),
+			Origin::Inputs(inputs) => format!("changed by {}", inputs.text()),
 			Origin::Both(inputs) => {
-				format!(
-					"changed by {} and by the configuration",
-					inputs_text(inputs)
-				)
+				format!("changed by {} and by the configuration", inputs.text())
 			}
 			Origin::Unknown(reason) => {
 				format!("whether the configuration or an input changed it is not known: {reason}")
@@ -64,8 +72,12 @@ impl Origin {
 		match self {
 			Origin::NotTraced => Value::Null,
 			Origin::Configuration => json!({ "kind": "configuration" }),
-			Origin::Inputs(inputs) => json!({ "kind": "inputs", "inputs": inputs }),
-			Origin::Both(inputs) => json!({ "kind": "both", "inputs": inputs }),
+			Origin::Inputs(inputs) => {
+				json!({ "kind": "inputs", "inputs": inputs.names, "each": inputs.each })
+			}
+			Origin::Both(inputs) => {
+				json!({ "kind": "both", "inputs": inputs.names, "each": inputs.each })
+			}
 			Origin::Unknown(reason) => json!({ "kind": "unknown", "reason": reason }),
 		}
 	}
@@ -119,6 +131,7 @@ pub struct Trace {
 /// Fill in the origin and the option of each root cause.
 pub(crate) fn trace(
 	request: &BuildRequest,
+	include: &[String],
 	settings: &Settings,
 	trace: &Trace,
 	target: &Target,
@@ -135,7 +148,7 @@ pub(crate) fn trace(
 		.iter()
 		.map(|build| build.derivation.clone())
 		.collect();
-	let evaluated = |lock: &Value| -> Result<StorePath, String> {
+	let with_lock = |lock: &Value| -> Result<(tempfile::NamedTempFile, Overrides), String> {
 		let file = tempfile::NamedTempFile::new().map_err(|e| e.to_string())?;
 		std::fs::write(file.path(), lock.to_string()).map_err(|e| e.to_string())?;
 		let overrides = Overrides {
@@ -143,10 +156,36 @@ pub(crate) fn trace(
 			no_write_lock_file: true,
 			include: Vec::new(),
 		};
-		let (other, _) = quietly(trace.owns_stderr, || evaluate(request, &overrides));
+		Ok((file, overrides))
+	};
+	// Where flake.nix asks for something else than the lock file has, the
+	// evaluation resolves that anew, and says nothing about the lock file.
+	let is_used = |lock: &Value| -> Result<(), String> {
+		let (_file, overrides) = with_lock(lock)?;
+		let (locked, _) = quietly(trace.owns_stderr, || {
+			target::uses_lock_file(settings.clone(), &request.source, &overrides)
+		});
+		match locked {
+			Ok(true) => Ok(()),
+			Ok(false) => Err(
+				"flake.nix asks for other inputs than the lock file of the running system has"
+					.to_owned(),
+			),
+			Err(_) => Err(
+				"the lock file of the running system cannot be compared with flake.nix".to_owned(),
+			),
+		}
+	};
+	let evaluated = |lock: &Value| -> Result<StorePath, String> {
+		let (_file, overrides) = with_lock(lock)?;
+		let (other, output) = quietly(trace.owns_stderr, || evaluate(request, &overrides));
 		other.map(|other| other.drv).map_err(|_| {
-			"the configuration does not evaluate with the lock file of the running system"
-				.to_owned()
+			let failed =
+				"the configuration does not evaluate with the lock file of the running system";
+			match last_error(&output) {
+				Some(cause) => format!("{failed}: {cause}"),
+				None => failed.to_owned(),
+			}
 		})
 	};
 	let changed_with = |lock: &Value| -> Result<BTreeSet<String>, String> {
@@ -165,14 +204,20 @@ pub(crate) fn trace(
 		.as_deref()
 		.and_then(|path| StorePath::from_absolute_path(path.as_bytes()).ok());
 	let changed_by_inputs = |lock: &Value| -> Result<(BTreeSet<String>, BTreeSet<String>), String> {
+		is_used(lock)?;
 		let old = evaluated(lock)?;
 		let store = target.store.as_ref();
 		let (changed, pairs) = compare_against(store, &target.drv, &old, &names);
 		let Some(baseline) = &baseline else {
 			return Ok((changed, BTreeSet::new()));
 		};
-		let counterparts: BTreeSet<String> =
-			pairs.values().map(|drv| drv.to_absolute_path()).collect();
+		// A build that is the same with both lock files is its own
+		// counterpart, and explains itself rather than what needs it.
+		let counterparts: BTreeSet<String> = pairs
+			.values()
+			.map(|drv| drv.to_absolute_path())
+			.chain(names.iter().cloned())
+			.collect();
 		let configured = changed_against(store, &old, baseline, &counterparts);
 		let both = changed
 			.iter()
@@ -200,7 +245,10 @@ pub(crate) fn trace(
 				})
 				.collect();
 			if inputs.is_empty() {
-				Box::new(|_| Origin::Configuration)
+				match is_used(&locks.old) {
+					Ok(()) => Box::new(|_| Origin::Configuration),
+					Err(reason) => Box::new(move |_| Origin::Unknown(reason.clone())),
+				}
 			} else {
 				match changed_by_inputs(&locks.old) {
 					Err(reason) => Box::new(move |_| Origin::Unknown(reason.clone())),
@@ -227,9 +275,15 @@ pub(crate) fn trace(
 								.map(|(input, _)| input.clone())
 								.collect();
 							let found = if found.is_empty() {
-								inputs.iter().cloned().collect()
+								Inputs {
+									names: inputs.iter().cloned().collect(),
+									each: inputs.len() == 1,
+								}
 							} else {
-								found
+								Inputs {
+									names: found,
+									each: true,
+								}
 							};
 							if both.contains(name) {
 								Origin::Both(found)
@@ -253,7 +307,7 @@ pub(crate) fn trace(
 	}
 	let asked: Vec<&Query> = queries.iter().map(|(_, query)| query).collect();
 	let (files, _) = quietly(trace.owns_stderr, || {
-		defining_files(request, settings, &asked)
+		defining_files(request, include, settings, &asked)
 	});
 	for (position, (index, query)) in queries.into_iter().enumerate() {
 		explanation.builds[index].option = Some(OptionSource {
@@ -264,6 +318,25 @@ pub(crate) fn trace(
 				.unwrap_or_default(),
 		});
 	}
+}
+
+/// The last error in the evaluator's report `output`, which is the cause of
+/// those before it.
+fn last_error(output: &str) -> Option<String> {
+	let plain = nix_compat::log::filter_ansi_escapes(output.as_bytes(), true);
+	let plain = String::from_utf8_lossy(&plain).into_owned();
+	let error = plain
+		.lines()
+		.rev()
+		.find_map(|line| line.trim().strip_prefix("error:"))
+		.map(str::trim)
+		.filter(|error| !error.is_empty())?;
+	let shown = error.split(' ').map(|word| {
+		let url = word.trim_start_matches(['\'', '"', '(', '<']);
+		let quote = &word[..word.len() - url.len()];
+		format!("{quote}{}", noxi_glue::fetch::without_credentials(url))
+	});
+	Some(shown.collect::<Vec<_>>().join(" "))
 }
 
 /// `lock` with the root input `input` as `old` has it.
@@ -390,6 +463,7 @@ impl Query {
 /// module system's `options` has none.
 fn defining_files(
 	request: &BuildRequest,
+	include: &[String],
 	settings: &Settings,
 	queries: &[&Query],
 ) -> Option<Vec<Vec<String>>> {
@@ -434,6 +508,7 @@ in map (query: unique (files query)) queries"#;
 	};
 	let overrides = Overrides {
 		no_write_lock_file: true,
+		include: include.to_vec(),
 		..Overrides::default()
 	};
 	let text = target::eval_json(settings.clone(), &configuration, &overrides, &apply)
@@ -445,6 +520,16 @@ in map (query: unique (files query)) queries"#;
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn the_cause_is_the_last_error_without_credentials() {
+		let output = "error:\n       … while fetching\n\n       \u{1b}[31merror:\u{1b}[0m unable to download 'https://user:secret@host/x'\n       note: y\n";
+		assert_eq!(
+			last_error(output).as_deref(),
+			Some("unable to download 'https://host/x'")
+		);
+		assert_eq!(last_error("warning: x"), None);
+	}
 
 	#[test]
 	fn one_input_is_reverted_with_what_it_brings() {

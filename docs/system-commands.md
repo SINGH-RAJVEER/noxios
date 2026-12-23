@@ -44,6 +44,8 @@ These are the exact differences:
 | `--flake PATH[#HOST]` | Build `nixosConfigurations."HOST"` of the flake. A local directory, `path:` or `git+file://` reference has its `flake.lock` reported and recorded. Any other reference is passed through unchanged. |
 | `--file PATH` | Build from a Nix file, a directory, or `<lookup-path>`. |
 | `--attr ATTR` | Build `ATTR.config.system.build.toplevel` of `--file`. |
+| `-I PATH`, `--include PATH` | Add an entry to the lookup path of `--file`, before those of `NIX_PATH`. A flake has no lookup path, so it is refused there. |
+| `--nixos-config PATH` | Use this file as `<nixos-config>`, as `-I nixos-config=PATH` does. |
 | `--update [INPUT...]` | Before evaluation, re-lock the named inputs of a local flake, or all inputs when none are named. This uses [`noxi flake update`](flakes.md#native-noxi-flake-update). A failed update stops the run before any build. |
 | `--profile-name NAME` | Use `/nix/var/nix/profiles/system-profiles/NAME`. `system` names the default profile. |
 | `--profile PATH` | Use an explicit profile path. |
@@ -52,8 +54,8 @@ These are the exact differences:
 | `--json` | Print one JSON object on standard output instead of the text report. |
 | `--events` | Write one JSON object per line to standard error instead of status lines. See [Events](#events). |
 | `--print-build-logs`, `-L` | Show the builds' own output, each line prefixed with its build. |
-| `--store-path PATH` | Use this system, which is already built and in the store, instead of evaluating and building one. With `--expect-derivation`, the configuration is still evaluated, not built, and must give that derivation, so the lock file recorded in the snapshot is the one the system was built from. |
-| `--expect-derivation DRV` | Fail in the evaluate phase with `E0002` unless the configuration evaluates to this derivation. |
+| `--store-path PATH` | Use this system, which is already built and in the store, instead of evaluating and building one. With `--expect-derivation`, the configuration is still evaluated, not built, and must give that derivation, and the derivation must build this system, so the lock file recorded in the snapshot is the one the system was built from. Both are checked before a generation is registered. |
+| `--expect-derivation DRV` | Fail in the evaluate phase with `E0002` unless the configuration evaluates to this derivation. The message names what differs when the store still has the expected derivation. |
 | `--out-link PATH` | `build` only. The result link; `./result` by default. |
 | `--to GENERATION` | `rollback` only. The generation to select; by default, the newest one older than the current. |
 
@@ -171,10 +173,10 @@ The JSON report repeats these facts in `outcome`: `code`, `step`, `units`, `requ
 | `R0002` | `update` | The lock operation failed |
 | `E0001` | `evaluate` | The configuration failed to evaluate, or did not produce exactly one derivation. Flakes and files are both evaluated before anything is built, so this is never reported as a build failure. |
 | `R0003` | `resolve` | The configuration changed since the candidate was copied |
-| `R0004` | `resolve` | The files of a candidate could not be saved; the old ones are back unless the message names them |
+| `R0004` | `resolve` | The files of a candidate could not be saved. The message says which files are back, which are not, and where the versions of those are |
 | `R0005` | `resolve` | The candidate does not exist, is not built, or cannot be used |
-| `E0002` | `evaluate` | The configuration evaluates to another derivation than `--expect-derivation` |
-| `F0001` | `evaluate`, `build` | A flake input, or a source a derivation downloads, could not be fetched |
+| `E0002` | `evaluate` | The configuration evaluates to another derivation than `--expect-derivation`, or that derivation does not build `--store-path` |
+| `F0001` | `evaluate`, `build` | A flake input, or a source a derivation downloads, could not be fetched. A fetch by the evaluator is recognised with `--events`; without it the evaluator prints its own report, and the code is `E0001` |
 | `S0001` | `build` | A path a cache offers could not be copied |
 | `B0001` | `build` | A derivation failed to build |
 | `B0002` | `build` | The temporary directory or the out-link could not be created |
@@ -232,7 +234,8 @@ Why it is needed: the derivation is compared with the one in the graph of the ru
 
 `preview` also says where a cause comes from:
 
-- The lock file of the running system is the copy in its latest snapshot record, or the one given with `--baseline-lock`. If inputs changed since, the configuration is evaluated once more with that lock file. A build that no longer differs then was changed by an input, and any other by the configuration. With several changed inputs the report names all of them, and `--trace-inputs` evaluates once per input to tell which. A build that an input changed is compared once more: if, with that lock file, it still differs from the running system, the configuration changed it too, and the report says "changed by flake input pkgs and by the configuration" (`"kind": "both"` in JSON).
+- The lock file of the running system is the copy in its latest snapshot record, or the one given with `--baseline-lock`. If inputs changed since, the configuration is evaluated once more with that lock file. A build that no longer differs then was changed by an input, and any other by the configuration. With several changed inputs the report says "at least one of the flake inputs a, b", and `--trace-inputs` evaluates once per input to tell which; in JSON, `each` is true when every named input made a difference. A build that an input changed is compared once more: if, with that lock file, it still differs from the running system, the configuration changed it too, and the report says "changed by flake input pkgs and by the configuration" (`"kind": "both"` in JSON). Only the build's own attributes, sources and inputs count for that, not a change further down that is listed as a cause of its own.
+- When this cannot be established, the report says that it is not known and why (`"kind": "unknown"`), rather than name a side: `flake.nix` asks for other inputs than the earlier lock file has, for example after an input's URL changed without a lock update, or the configuration does not evaluate with that lock file.
 - For the derivations NixOS generates from an option, namely units, unit scripts, `/etc` files, `system-path`, `nix.conf` and the user database, the report names the option and the files that define it.
 
 Limits: substituters that a flake sets in its own `nixConfig` are not asked, and with a remote or daemon store the client's `trusted-public-keys` decide what counts as signed.
@@ -273,23 +276,38 @@ $ noxi system candidate publish 19b43f0a2c8-1f4a
 |---|---|
 | `new [--flake PATH[#HOST] \| --file PATH [--attr ATTR] [--nixos-config PATH]]` | Copies the configuration and records the SHA-256 digest of every file |
 | `build CANDIDATE [--attr ATTR]` | Evaluates and builds the copy, with the report of [`noxi system preview`](#preview), and keeps the result. `--attr` builds another output of the flake, such as `homeConfigurations.user.activationPackage`, next to the system |
-| `publish CANDIDATE` | Replaces the original files, evaluates them again, and prints the command that activates the result |
-| `refresh CANDIDATE [--keep-staged \| --keep-original]` | Takes over the files that changed in the original. A file that changed on both sides is a conflict and stays as it is (`R0003`, naming the files); `--keep-staged` settles conflicts in favour of the copy and `--keep-original` in favour of the original, and both keep the other staged edits |
+| `publish CANDIDATE` | Replaces the original files, evaluates them again, and prints the command that activates the result. It has the derivation to expect and, for a file, the lookup path as `-I` entries, so it means the same for another user such as root |
+| `refresh CANDIDATE [--keep-staged \| --keep-original] [FILE...]` | Takes over the files that changed in the original. A file that changed on both sides is a conflict and stays as it is (`R0003`, naming the files). `--keep-staged` settles conflicts in favour of the copy and `--keep-original` in favour of the original, and both keep the other staged edits: see [conflicts](#conflicts) |
 | `show CANDIDATE`, `list` | Shows candidates with their changes and conflicts |
 | `discard CANDIDATE` | Removes the copy |
 
 Every command takes `--json`. `build` and `publish` take `--events`, with the [events](#events) of the other commands. Candidates are kept in `$XDG_STATE_HOME/noxi/candidates`, or the directory in `NOXI_CANDIDATE_DIR`. None of these commands activates anything or needs root, except where the original can only be written by root.
 
-What is copied: for a flake in a Git repository the files Git knows, with a repository of its own at the same commit and with the same index, so that the revision, the dirty state and untracked files mean the same as in the original. For a `path:` flake, a jj repository without Git, and a configuration file, everything in the directory, except that `.git` and `.jj` of a `path:` flake are copied again before each build because they are part of its hash. A main file that is a link is edited where it leads to, unless that is in the store.
+What is copied: for a flake in a Git repository the files Git knows, with a repository of its own at the same commit and with the same index, so that the revision, the dirty state and untracked files mean the same as in the original. For a `path:` flake, a jj repository without Git, and a configuration file, everything in the directory, except that `.git` and `.jj` of a `path:` flake are copied again before each build because they are part of its hash. A main file that is a link is edited where it leads to, unless that is in the store. A link to a file outside the configuration is copied as that file, so that it can be edited, and a link to a file inside it leads to the copy of that file. Deleting a link in the copy deletes the link, not the file it leads to.
 
-`publish` refuses, without changing a file, when a file differs from what was copied (`R0003`, naming the files) or the copy was edited after it was built (`R0005`). The files are then replaced one by one under a lock, each by a rename that keeps its mode and owner, and each only if it still has the content that was checked; otherwise the files already replaced are put back (`R0003`). A journal has the old content. An interrupted publish is undone by the next `new`, `build`, `refresh`, `publish` or `discard` of a candidate of the same configuration; `show` and `list` do not change files, and `noxi system build` or `switch` on the original read it as it is. If the saved configuration evaluates to another derivation than the one built, the old files are put back (`E0002`). A file that someone else edited in that moment is left alone and named.
+`publish` refuses, without changing a file, when a file differs from what was copied (`R0003`, naming the files) or the copy was edited after it was built (`R0005`). The files are then replaced one by one under a lock, each by a rename that keeps its mode and owner, and each only if it still has the content that was checked and, for a link, still leads where it did; otherwise the files already replaced are put back (`R0003`). A journal has the old content. When a file cannot be put back, or someone edited it after it was replaced, it is left alone, and the message names it and where its earlier version is. An interrupted publish is undone by the next `new`, `build`, `refresh`, `publish` or `discard` of a candidate of the same configuration; `show` and `list` do not change files, and `noxi system build` or `switch` on the original read it as it is. If the saved configuration evaluates to another derivation than the one built, the old files are put back (`E0002`), and the message names what differs. A candidate that cannot be read, because it is damaged or from a newer noxi, does not keep the others from being used; if it has an unfinished publish, commands that would change the same configuration stop and name it.
 
-The JSON has `candidate`, `report` (the [JSON report](#json-output) of the build), `summary` (the lines of the comparison) and `outcome`. `candidate` has `id`, `source` (the copy), `entry` and `nixos_config` (its main files), `changes` and `conflicts` as `path` and `kind`, `built`, `derivation`, `closure`, `builds` (one per `--attr`), and `published`.
+### Conflicts
+
+No version of a file is lost when a conflict is settled. The one that is given up is put aside in the `kept` directory next to the candidates, and the command names it. It stays there when the candidate is discarded; nothing removes it. `--keep-staged` and `--keep-original` settle only what an earlier command reported, in the versions it reported: a file that changed again since, or a new conflict, is reported and left for another decision. With `FILE` arguments, only these files are settled.
+
+```console
+$ noxi system candidate refresh 19b43f0a2c8-1f4a
+error[R0003]: both the staged copy and the configuration changed these files
+  note: configuration.nix
+$ noxi system candidate refresh 19b43f0a2c8-1f4a --keep-staged configuration.nix
+kept: configuration.nix is kept in /home/user/.local/state/noxi/candidates/kept/19b43f0a2c8-1f4a/1/configuration.nix
+```
+
+### Candidate JSON and limits
+
+The JSON has `candidate`, `report` (the [JSON report](#json-output) of the build), `summary` (the lines of the comparison) and `outcome`. `candidate` has `id`, `source` (the copy), `entry` and `nixos_config` (its main files), `changes` and `conflicts` as `path` and `kind`, `built`, `derivation`, `closure`, `builds` (one per `--attr`), `lookup_path` (for a file, the entries it is evaluated with), and `published`. `outcome` has the `files` a failure is about, and `kept`, a list of `path` and `file`, for the versions of files that were put aside.
 
 Limits:
 
 - Publishing several files is a journaled sequence, not one atomic step: a program that reads the configuration in that moment can see some of the new files with some of the old ones.
-- Directory links that lead out of the configuration are kept as links and are not staged. Submodules are not copied, so a flake with `?submodules=1` does not work as a candidate.
+- An edit in the moment in which a file is replaced is noticed and kept, because the old file is exchanged for the new one and looked at again. This needs `renameat2`, which a few file systems do not have, and it does not cover a program that keeps the file open and goes on writing to it in place.
+- Directory links that lead out of the configuration are kept as links and are not staged. In a flake, so are links with an absolute target. Submodules are not copied, so a flake with `?submodules=1` does not work as a candidate.
 - For a configuration file, the evaluator's trace names files in the copy.
 - A `path:` flake whose system depends on its whole source is refused with `E0002` when its Git or jj state changes between the build and the publish.
 

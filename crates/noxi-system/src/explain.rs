@@ -769,10 +769,10 @@ impl Explanation {
 	}
 }
 
-impl Build {
+impl Cause {
 	/// Why it is needed, in one line.
-	pub fn reason(&self) -> String {
-		match &self.cause {
+	pub fn text(&self) -> String {
+		match self {
 			Cause::Changed {
 				attributes,
 				sources,
@@ -801,6 +801,13 @@ impl Build {
 			}
 			Cause::Unknown => "the cause is not known".to_owned(),
 		}
+	}
+}
+
+impl Build {
+	/// Why it is needed, in one line.
+	pub fn reason(&self) -> String {
+		self.cause.text()
 	}
 
 	fn cause_json(&self) -> Value {
@@ -1213,6 +1220,62 @@ fn refuse(
 	}
 }
 
+/// Where two systems differ that should be the same: the derivations of
+/// `new` that have attributes, sources or inputs of their own that `old` has
+/// not, the nearest to the system first.
+pub fn differing(store: &dyn Store, new: &StorePath, old: &StorePath) -> Vec<String> {
+	const NAMED: usize = 3;
+	let graph = Graph::new(store);
+	let mut found = Vec::new();
+	let mut seen = BTreeSet::new();
+	let mut queue = VecDeque::from([(new.clone(), old.clone())]);
+	while let Some((new, old)) = queue.pop_front()
+		&& found.len() < NAMED
+	{
+		if !seen.insert(new.clone()) {
+			continue;
+		}
+		let (Some(node), Some(before)) = (graph.node(&new), graph.node(&old)) else {
+			continue;
+		};
+		let difference = differences(&graph, &node, &before);
+		let version =
+			|drv: &StorePath| DrvName::new(drv.name().strip_suffix(".drv").unwrap_or(drv.name()));
+		let mut inputs = Vec::new();
+		for removed in &difference.removed {
+			let name = version(removed);
+			inputs.push(InputChange {
+				name: name.name,
+				old: Some(name.version),
+				new: None,
+			});
+		}
+		for (input, before) in difference.changed {
+			match before {
+				Some(before) => queue.push_back((input, before)),
+				None => {
+					let name = version(&input);
+					inputs.push(InputChange {
+						name: name.name,
+						old: None,
+						new: Some(name.version),
+					});
+				}
+			}
+		}
+		if !difference.keys.is_empty() || !difference.sources.is_empty() || !inputs.is_empty() {
+			let cause = Cause::Changed {
+				attributes: difference.keys,
+				sources: difference.sources,
+				inputs,
+			};
+			let name = short_name(&new.to_absolute_path());
+			found.push(format!("{name}: {}", cause.text()));
+		}
+	}
+	found
+}
+
 /// Which of `builds` differ from their predecessor in the graph of `other`,
 /// a system evaluated in another way. Used to tell a change of the
 /// configuration from a change of its inputs.
@@ -1237,8 +1300,15 @@ pub fn compare_against(
 	let mut changed = BTreeSet::new();
 	let mut pairs = BTreeMap::new();
 	let mut seen = BTreeSet::new();
-	let mut queue = VecDeque::from([(top.clone(), Some(other.clone()))]);
-	while let Some((drv, old)) = queue.pop_front() {
+	// As in `Walk::run`, those with a predecessor come first: one that
+	// something new needs too is still compared.
+	let mut paired = VecDeque::from([(top.clone(), other.clone())]);
+	let mut added = VecDeque::new();
+	while let Some((drv, old)) = paired
+		.pop_front()
+		.map(|(drv, old)| (drv, Some(old)))
+		.or_else(|| added.pop_front().map(|drv| (drv, None)))
+	{
 		if !seen.insert(drv.clone()) {
 			continue;
 		}
@@ -1252,8 +1322,9 @@ pub fn compare_against(
 		let (Some(node), old) = (graph.node(&drv), old.and_then(|old| graph.node(&old))) else {
 			continue;
 		};
+		let mut inputs = Vec::new();
 		match old {
-			Some(old) if old.outputs == node.outputs => {}
+			Some(old) if old.outputs == node.outputs => inputs = pair_inputs(&graph, &node, &old).0,
 			Some(old) => {
 				let difference = differences(&graph, &node, &old);
 				let is_build = |input: &StorePath| builds.contains(&input.to_absolute_path());
@@ -1264,11 +1335,19 @@ pub fn compare_against(
 				{
 					changed.insert(name);
 				}
-				queue.extend(difference.changed);
+				inputs = difference.changed;
+				let same = difference.same.into_iter();
+				inputs.extend(same.map(|input| (input.clone(), Some(input))));
 			}
 			None => {
 				changed.insert(name);
-				queue.extend(node.inputs.iter().map(|(input, _)| (input.clone(), None)));
+				added.extend(node.inputs.iter().map(|(input, _)| input.clone()));
+			}
+		}
+		for (input, old) in inputs {
+			match old {
+				Some(old) => paired.push_back((input, old)),
+				None => added.push_back(input),
 			}
 		}
 	}

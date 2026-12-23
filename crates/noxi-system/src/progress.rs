@@ -15,7 +15,7 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-use nix_compat::log::logger::{LogField, LogSink};
+use nix_compat::log::logger::{BuildEnd, LogField, LogSink};
 use nix_compat::log::{ActivityType, ResultType, VerbosityLevel};
 use noxi_events::event::new_operation_id;
 use noxi_events::status::{plural, timed};
@@ -153,6 +153,11 @@ struct EngineState {
 	copies: Option<u64>,
 	build_outcomes: Outcomes,
 	copy_outcomes: Outcomes,
+	/// How the builds of this process ended, which a daemon does not say.
+	/// Once one is known, the counters are not needed for builds: they also
+	/// count failures that no activity belongs to.
+	ended: HashMap<u64, ActivityOutcome>,
+	knows_ends: bool,
 	/// Derivations that download a source, reported as fetches.
 	fetches: BTreeSet<String>,
 	/// The derivations of the running builds, and the first that failed.
@@ -358,6 +363,11 @@ impl LogSink for EngineSink {
 			return;
 		};
 		let outcomes = match kind {
+			ActivityType::Build if state.knows_ends => {
+				let outcome = state.ended.remove(&id);
+				drop(state);
+				return self.finish(activity, outcome.unwrap_or(ActivityOutcome::Cancelled));
+			}
 			ActivityType::Build => &mut state.build_outcomes,
 			ActivityType::Substitute => &mut state.copy_outcomes,
 			ActivityType::PostBuildHook => {
@@ -374,9 +384,23 @@ impl LogSink for EngineSink {
 		self.finish(activity, outcome);
 	}
 
+	fn build_ended(&self, id: u64, end: BuildEnd) {
+		let outcome = match end {
+			BuildEnd::Succeeded => ActivityOutcome::Succeeded,
+			BuildEnd::Failed => ActivityOutcome::Failed,
+			BuildEnd::Stopped => ActivityOutcome::Cancelled,
+		};
+		let mut state = lock(&self.state);
+		state.knows_ends = true;
+		state.ended.insert(id, outcome);
+	}
+
 	fn result(&self, id: u64, kind: ResultType, fields: &[LogField]) {
 		let mut state = lock(&self.state);
 		if kind == ResultType::Progress && (state.builds == Some(id) || state.copies == Some(id)) {
+			if state.builds == Some(id) && state.knows_ends {
+				return;
+			}
 			let outcomes = if state.builds == Some(id) {
 				&mut state.build_outcomes
 			} else {
@@ -1149,6 +1173,43 @@ mod tests {
 			err.contains("      Failed hello-2.12 in buildPhase after "),
 			"{err}"
 		);
+	}
+
+	#[test]
+	fn a_stopped_build_is_not_the_one_that_failed() {
+		let other = "/nix/store/00000000000000000000000000000002-other-1.0.drv";
+		let third = "/nix/store/00000000000000000000000000000003-third-1.0.drv";
+		// The one that failed stops first, or last; and before either, one
+		// that never started was counted as failed.
+		for order in [[2, 3], [3, 2]] {
+			let mut err = Vec::new();
+			let mut console = Console::new(&mut err, Styling::PLAIN, Format::Text);
+			let sink = EngineSink::new(console.emitter());
+			sink.start_activity(1, VerbosityLevel::Error, ActivityType::Builds, "", &[], 0);
+			build(&sink, 2, DRV);
+			build(&sink, 3, other);
+			build(&sink, 4, third);
+			progress(&sink, 1, 0, 1);
+			for id in order {
+				let failed = id == 2;
+				sink.build_ended(
+					id,
+					if failed {
+						BuildEnd::Failed
+					} else {
+						BuildEnd::Stopped
+					},
+				);
+				progress(&sink, 1, 0, 1 + u64::from(failed));
+				sink.stop_activity(id);
+			}
+			sink.stop_activity(4);
+			assert_eq!(sink.failed_derivation().as_deref(), Some(DRV));
+			console.drain();
+			let failures = console.failures();
+			assert_eq!(failures.len(), 1, "{order:?}");
+			assert_eq!(failures[0].name, "hello-2.12");
+		}
 	}
 
 	#[test]

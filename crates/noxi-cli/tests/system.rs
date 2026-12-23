@@ -1044,3 +1044,371 @@ fn a_jj_repository_without_git_is_published() {
 	publishes_a_whole_flake(&machine);
 	assert_eq!(jj(&["diff", "--name-only"]), "new.nix\npackages.nix\n");
 }
+
+/// A configuration that is a file, whose module `mod.nix` is a link to
+/// `out/mod.nix`.
+fn linked(machine: &Machine) -> String {
+	machine.write(
+		"etc/nixos/default.nix",
+		"let lib = import ./lib.nix; path = ./mod.nix; in { config.system.build.toplevel = lib.system (if builtins.pathExists path then { extra.v = import path; } else { }); }",
+	);
+	machine.write("out/mod.nix", "\"one\"\n");
+	std::os::unix::fs::symlink(
+		machine.path("out/mod.nix"),
+		machine.path("etc/nixos/mod.nix"),
+	)
+	.unwrap();
+	machine
+		.path("etc/nixos/default.nix")
+		.to_str()
+		.unwrap()
+		.to_owned()
+}
+
+#[test]
+fn a_link_that_changed_after_staging_does_not_cost_the_file_it_led_to() {
+	let staged = |machine: &Machine, file: &str| {
+		let new = candidate(machine, &["new", "--file", file])
+			.success()
+			.json();
+		(
+			text(&new["candidate"], "id").to_owned(),
+			std::path::PathBuf::from(text(&new["candidate"], "source")),
+		)
+	};
+	let (module, precious) = ("etc/nixos/mod.nix", "\"precious\"\n");
+
+	// The link became a file. Its old target belongs to nobody here now.
+	let machine = Machine::new();
+	let file = linked(&machine);
+	let (id, source) = staged(&machine, &file);
+	fs::write(source.join("mod.nix"), "\"staged\"\n").unwrap();
+	candidate(&machine, &["build", &id]).success();
+	fs::remove_file(machine.path(module)).unwrap();
+	machine.write(module, "\"one\"\n");
+	machine.write("out/mod.nix", precious);
+	let published = candidate(&machine, &["publish", &id]);
+	let saved = published.code == Some(0);
+	assert_eq!(machine.read("out/mod.nix"), precious);
+	assert_eq!(
+		machine.read(module),
+		if saved { "\"staged\"\n" } else { "\"one\"\n" }
+	);
+	candidate(&machine, &["refresh", &id, "--keep-staged"]).success();
+	candidate(&machine, &["build", &id]).success();
+	candidate(&machine, &["publish", &id]).success();
+	assert_eq!(machine.read("out/mod.nix"), precious);
+	assert_eq!(machine.read(module), "\"staged\"\n");
+
+	// Deleting a link in the copy deletes the link, not what it leads to,
+	// and what follows still works.
+	let machine = Machine::new();
+	let file = linked(&machine);
+	let (id, source) = staged(&machine, &file);
+	fs::remove_file(source.join("mod.nix")).unwrap();
+	candidate(&machine, &["build", &id]).success();
+	candidate(&machine, &["publish", &id]).success();
+	assert_eq!(machine.read("out/mod.nix"), "\"one\"\n");
+	assert_eq!(machine.list("etc/nixos"), ["default.nix", "lib.nix"]);
+	candidate(&machine, &["refresh", &id]).success();
+	candidate(&machine, &["discard", &id]).success();
+	staged(&machine, &file);
+}
+
+#[test]
+fn only_what_failed_is_reported_and_not_what_was_stopped_with_it() {
+	let mut machine = Machine::new();
+	machine.config = "max-jobs = 3\nfiletransfer-retry-attempts = 1".to_owned();
+	let run = |builds: &str, url: Option<&str>| {
+		let source = url.map_or_else(String::new, |url| {
+			format!(
+				"extra.source = derivation {{ name = \"src.tar\"; system = \"builtin\"; builder = \"builtin:fetchurl\"; url = \"{url}\"; urls = [ \"{url}\" ]; outputHashAlgo = \"sha256\"; outputHashMode = \"flat\"; outputHash = \"sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\"; preferLocalBuild = true; unpack = false; executable = false; }};"
+			)
+		});
+		machine.flake(&format!(
+			"let slow = name: lib.run name \"$b sleep 6; echo > $out\" {{ }}; in lib.system {{ packages = [ {builds} ]; {source} }}"
+		));
+		let run = machine
+			.run(&["system", "build", "--flake", &machine.reference(), "--json"])
+			.failure();
+		let outcome = run.json()["outcome"].clone();
+		let failures: Vec<String> = outcome["failures"]
+			.as_array()
+			.unwrap()
+			.iter()
+			.map(|failure| text(failure, "name").to_owned())
+			.collect();
+		// The last line is about the whole run.
+		assert!(!run.err.contains("Failed slow-"), "{}", run.err);
+		(text(&outcome, "code").to_owned(), failures, run.err)
+	};
+
+	// A download fails while two builds run.
+	let (code, failures, err) = run(
+		"(slow \"slow-1\") (slow \"slow-2\")",
+		Some("http://127.0.0.1:1/src.tar"),
+	);
+	assert_eq!(
+		(code.as_str(), &failures[..]),
+		("F0001", &["src.tar".to_owned()][..]),
+		"{err}"
+	);
+	// A build fails while two others run.
+	let crash = "(lib.run \"crash-1\" \"$b sleep 1; exit 3\" { })";
+	let (code, failures, err) = run(
+		&format!("(slow \"slow-1\") {crash} (slow \"slow-2\")"),
+		None,
+	);
+	assert_eq!(
+		(code.as_str(), &failures[..]),
+		("B0001", &["crash-1".to_owned()][..]),
+		"{err}"
+	);
+	// A build fails while a download waits for its server.
+	let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+	let url = format!("http://{}/src.tar", server.local_addr().unwrap());
+	let (code, failures, err) = run(&format!("(slow \"slow-1\") {crash}"), Some(&url));
+	assert_eq!(
+		(code.as_str(), &failures[..]),
+		("B0001", &["crash-1".to_owned()][..]),
+		"{err}"
+	);
+}
+
+#[test]
+fn a_repository_that_cannot_be_reached_is_a_fetch_failure() {
+	let mut machine = Machine::new();
+	machine.config = "filetransfer-retry-attempts = 1".to_owned();
+	machine.write(
+		"etc/nixos/default.nix",
+		"let lib = import ./lib.nix; in { config.system.build.toplevel = lib.system { extra.source = builtins.fetchGit { url = \"http://127.0.0.1:1/r.git\"; }; }; }",
+	);
+	let file = machine.path("etc/nixos/default.nix");
+	let report = machine
+		.run(&[
+			"system",
+			"build",
+			"--file",
+			file.to_str().unwrap(),
+			"--json",
+			"--events",
+		])
+		.failure()
+		.json();
+	assert_eq!(report["outcome"]["code"], "F0001", "{report:#}");
+	assert_eq!(
+		report["outcome"]["failures"][0]["artifact"],
+		"http://127.0.0.1:1/r.git"
+	);
+}
+
+/// The configuration `system`, which can use the flake input `pkgs` from
+/// the directory `input` and its version `v`.
+fn with_input(machine: &Machine, input: &str, system: &str) {
+	machine.write(
+		"etc/nixos/flake.nix",
+		&format!(
+			"{{ inputs.pkgs = {{ url = \"path:{}\"; flake = false; }}; outputs = {{ self, pkgs }}: let lib = import ./lib.nix; v = import \"${{pkgs}}/version.nix\"; in {{ nixosConfigurations.host.config.system.build.toplevel = {system}; }}; }}",
+			machine.path(input).display()
+		),
+	);
+}
+
+#[test]
+fn a_change_is_blamed_only_on_what_caused_it() {
+	// Boots `before`, then updates the input and previews `after`.
+	let origins = |before: &str, after: &str, input: &str, update: bool, names: &[&str]| {
+		let machine = Machine::new();
+		machine.write("pkgs/version.nix", "\"1.0\"");
+		machine.write("other/version.nix", "\"2.0\"");
+		with_input(&machine, "pkgs", before);
+		machine.boot();
+		machine.write("pkgs/version.nix", "\"1.1\"");
+		with_input(&machine, input, after);
+		if update {
+			machine
+				.run(&[
+					"flake",
+					"update",
+					"--flake",
+					machine.path("etc/nixos").to_str().unwrap(),
+				])
+				.success();
+		}
+		let report = machine
+			.run(&[
+				"system",
+				"preview",
+				"--no-build",
+				"--json",
+				"--flake",
+				&machine.reference(),
+			])
+			.success()
+			.json();
+		names
+			.iter()
+			.map(|name| text(&build(&report, name)["origin"], "kind").to_owned())
+			.collect::<Vec<_>>()
+	};
+
+	// The input changed `tool`, and the configuration only what it uses.
+	let tool = |setting: u8| {
+		format!(
+			"let c = lib.package \"c-1.0\" {{ cfg = \"{setting}\"; }}; in lib.system {{ packages = [ (lib.package \"tool-1.0\" {{ inherit c v; }}) ]; }}"
+		)
+	};
+	assert_eq!(
+		origins(&tool(1), &tool(2), "pkgs", true, &["tool-1.0", "c-1.0"]),
+		["inputs", "configuration"]
+	);
+	// The input changed `hello`, for which the configuration has a new use.
+	let hello = |extra: &str| {
+		format!(
+			"let hello = lib.package \"hello-1.0\" {{ inherit v; }}; in lib.system {{ packages = [ (lib.package \"deep-1\" {{ inherit hello; }}) ]; {extra} }}"
+		)
+	};
+	assert_eq!(
+		origins(
+			&hello(""),
+			&hello("extra.new = lib.package \"new-1\" { inherit hello; };"),
+			"pkgs",
+			true,
+			&["hello-1.0", "new-1"]
+		),
+		["inputs", "configuration"]
+	);
+	// The configuration changed `c`, for which the input has a new use.
+	let used = |setting: u8| {
+		format!(
+			"let c = lib.package \"c-1.0\" {{ cfg = \"{setting}\"; }}; in lib.system ({{ packages = [ (lib.package \"deep-1\" {{ inherit c; }}) ]; }} // (if v == \"1.0\" then {{ }} else {{ extra.new = lib.package \"new-1\" {{ inherit c; }}; }}))"
+		)
+	};
+	assert_eq!(
+		origins(&used(1), &used(2), "pkgs", true, &["c-1.0"]),
+		["configuration"]
+	);
+	// The input comes from elsewhere, so the earlier lock file says nothing
+	// about it, whether the new one was written or not.
+	let version = "lib.system { packages = [ (lib.package \"a-${v}\" { }) ]; }";
+	assert_eq!(
+		origins(version, version, "other", true, &["a-2.0"]),
+		["unknown"]
+	);
+	assert_eq!(
+		origins(version, version, "other", false, &["a-2.0"]),
+		["unknown"]
+	);
+}
+
+#[test]
+fn a_system_is_activated_only_with_the_derivation_that_builds_it() {
+	let machine = Machine::new();
+	let build = |version: &str| {
+		machine.flake(&format!(
+			"lib.system {{ packages = [ (lib.package \"hello-{version}\" {{ }}) ]; }}"
+		));
+		let report = machine
+			.run(&["system", "build", "--flake", &machine.reference(), "--json"])
+			.success()
+			.json();
+		(
+			text(&report, "closure").to_owned(),
+			text(&report, "derivation").to_owned(),
+		)
+	};
+	let old = build("1.0");
+	let new = build("2.0");
+	let program = machine.activation(&new.0, "");
+	let switch = |closure: &str, derivation: &str| {
+		machine.finish(
+			machine
+				.command()
+				.env("NOXI_ACTIVATION_PROGRAM", &program)
+				.args(["system", "switch", "--flake", &machine.reference()])
+				.args(["--store-path", closure])
+				.args(["--expect-derivation", derivation])
+				.arg("--json"),
+		)
+	};
+	// The path and the derivation have to belong together, and the
+	// derivation to the configuration.
+	let run = switch(&old.0, &new.1).failure();
+	assert_eq!(run.json()["outcome"]["code"], "E0002");
+	assert!(run.err.contains("was not built from"), "{}", run.err);
+	let run = switch(&old.0, &old.1).failure();
+	assert_eq!(run.json()["outcome"]["code"], "E0002");
+	assert!(run.err.contains("what differs: "), "{}", run.err);
+	assert!(run.err.contains("hello"), "{}", run.err);
+	assert!(!machine.path("activation.log").exists());
+	assert_eq!(machine.list("profiles"), Vec::<String>::new());
+	switch(&new.0, &new.1).success();
+	assert_eq!(machine.read("activation.log"), "switch\n");
+}
+
+#[test]
+fn a_published_channel_configuration_is_activated_by_another_user() {
+	let machine = Machine::new();
+	channel(&machine, "let lib = import ./lib.nix; in lib.system { }\n");
+	// The channel is the user's own.
+	fs::create_dir_all(machine.path("home/.nix-defexpr/channels")).unwrap();
+	fs::rename(
+		machine.path("nixpkgs"),
+		machine.path("home/.nix-defexpr/channels/nixpkgs"),
+	)
+	.unwrap();
+	let config = machine.path("etc/nixos/configuration.nix");
+	let new = candidate(
+		&machine,
+		&[
+			"new",
+			"--file",
+			"<nixpkgs/nixos>",
+			"--nixos-config",
+			config.to_str().unwrap(),
+		],
+	)
+	.success()
+	.json();
+	let id = text(&new["candidate"], "id");
+	fs::write(
+		text(&new["candidate"], "nixos_config"),
+		"let lib = import ./lib.nix; in lib.system { packages = [ (lib.package \"hello-1.0\" { }) ]; }\n",
+	)
+	.unwrap();
+	candidate(&machine, &["build", id]).success();
+	let run = machine
+		.finish(
+			machine
+				.command()
+				.env("NOXI_CANDIDATE_DIR", machine.path("candidates"))
+				.args(["system", "candidate", "publish", id]),
+		)
+		.success();
+	let line = run
+		.out
+		.lines()
+		.find_map(|line| line.strip_prefix("activate: noxi "))
+		.unwrap();
+	assert!(line.contains(" --expect-derivation "), "{line}");
+	// As written, by a user with another home.
+	let closure = run
+		.out
+		.lines()
+		.find_map(|line| line.strip_prefix("closure: "))
+		.unwrap();
+	let program = machine.activation(closure, "");
+	let noxi = machine.command();
+	let mut shell = std::process::Command::new("sh");
+	shell.arg("-c").arg(format!("exec \"$NOXI\" {line}"));
+	shell.current_dir(machine.path("tmp")).env_clear();
+	for (name, value) in noxi.get_envs() {
+		shell.env(name, value.unwrap());
+	}
+	shell
+		.env("NOXI", noxi.get_program())
+		.env("HOME", machine.path("root"))
+		.env("NOXI_ACTIVATION_PROGRAM", &program);
+	machine.finish(&mut shell).success();
+	assert_eq!(machine.read("activation.log"), "switch\n");
+}

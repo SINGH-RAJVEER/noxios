@@ -159,6 +159,20 @@ pub(crate) fn evaluate(
 	})
 }
 
+/// Where `target` differs from the derivation `expected`, as the end of a
+/// sentence; empty when the store does not have that.
+pub(crate) fn differing(target: &Target, expected: &str) -> String {
+	let Ok(expected) = StorePath::from_absolute_path(expected.as_bytes()) else {
+		return String::new();
+	};
+	let found = explain::differing(target.store.as_ref(), &target.drv, &expected);
+	if found.is_empty() {
+		String::new()
+	} else {
+		format!("; what differs: {}", found.join(", "))
+	}
+}
+
 /// The derivations among `missing` that download a source: their output is
 /// fixed by a hash.
 fn source_fetches(store: &dyn Store, missing: &Missing) -> BTreeSet<String> {
@@ -274,13 +288,22 @@ fn realise_here(
 	{
 		return Err(BuildError::new(
 			Phase::Evaluate,
-			format!("the configuration evaluates to {derivation}, not to the expected {expected}"),
+			format!(
+				"the configuration evaluates to {derivation}, not to the expected {expected}{}",
+				differing(&target, expected)
+			),
 		)
 		.with_code(codes::DERIVATION_MISMATCH));
 	}
 	if options.evaluate_only {
+		// Where it is, or would be, once it is built.
+		let output = target
+			.store
+			.deep_query_partial_derivation_output_map(&target.drv)
+			.ok()
+			.and_then(|mut outputs| outputs.remove(&target.output).flatten());
 		return Ok(Realised {
-			closure: None,
+			closure: output.map(|output| PathBuf::from(output.to_absolute_path())),
 			derivation: Some(derivation),
 			plan: None,
 		});
@@ -306,7 +329,15 @@ fn realise_here(
 				running_system(running),
 			);
 			if let Some(trace) = &options.trace {
-				origin::trace(request, &settings, trace, &target, &mut explanation);
+				let include = &options.overrides.include;
+				origin::trace(
+					request,
+					include,
+					&settings,
+					trace,
+					&target,
+					&mut explanation,
+				);
 			}
 			explanation
 		}

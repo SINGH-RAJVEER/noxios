@@ -42,7 +42,7 @@ use crate::snapshot::{
 };
 use crate::units::ActiveUnits;
 
-pub const USAGE: &str = "usage: noxi system {build|test|boot|switch|dry-activate} [--flake PATH[#HOST] | --file PATH [--attr ATTR]] [--update [INPUT...]] [--profile-name NAME | --profile PATH] [--install-bootloader] [--no-snapshot] [--json] [--events] [--print-build-logs] [--out-link PATH] [--store-path PATH] [--expect-derivation DRV]\n       noxi system preview [--flake PATH[#HOST] | --file PATH [--attr ATTR]] [--no-build] [--baseline-lock PATH] [--trace-inputs] [--json] [--events] [--print-build-logs] [--store-path PATH] [--expect-derivation DRV]\n       noxi system candidate new|build|publish|refresh|show|list|discard ...\n       noxi system rollback [--to GENERATION] [--profile-name NAME | --profile PATH] [--no-snapshot] [--json] [--events]";
+pub const USAGE: &str = "usage: noxi system {build|test|boot|switch|dry-activate} [--flake PATH[#HOST] | --file PATH [--attr ATTR] [-I PATH] [--nixos-config PATH]] [--update [INPUT...]] [--profile-name NAME | --profile PATH] [--install-bootloader] [--no-snapshot] [--json] [--events] [--print-build-logs] [--out-link PATH] [--store-path PATH] [--expect-derivation DRV]\n       noxi system preview [--flake PATH[#HOST] | --file PATH [--attr ATTR] [-I PATH] [--nixos-config PATH]] [--no-build] [--baseline-lock PATH] [--trace-inputs] [--json] [--events] [--print-build-logs] [--store-path PATH] [--expect-derivation DRV]\n       noxi system candidate new|build|publish|refresh|show|list|discard ...\n       noxi system rollback [--to GENERATION] [--profile-name NAME | --profile PATH] [--no-snapshot] [--json] [--events]";
 
 /// Environment variable naming an explicit system profile path.
 pub const PROFILE_ENV: &str = "NOXI_SYSTEM_PROFILE";
@@ -347,6 +347,8 @@ pub fn parse(
 	let mut display = Display::default();
 	let mut store_path = None;
 	let mut expect_derivation = None;
+	let mut include = Vec::new();
+	let mut nixos_config = None;
 	let value = |flag: &str, args: &mut dyn Iterator<Item = String>| {
 		args.next()
 			.ok_or_else(|| format!("flag '{flag}' requires an argument"))
@@ -382,6 +384,8 @@ pub fn parse(
 			"--flake" if !rollback => flake = Some(value(&arg, &mut args)?),
 			"--file" | "-f" if !rollback => file = Some(value(&arg, &mut args)?),
 			"--attr" | "-A" if !rollback => attribute = Some(value(&arg, &mut args)?),
+			"--include" | "-I" if !rollback => include.push(value(&arg, &mut args)?),
+			"--nixos-config" if !rollback => nixos_config = Some(value(&arg, &mut args)?),
 			"--install-bootloader" if !rollback && !previewing => install_bootloader = true,
 			"--out-link" | "-o" if action == Action::Build && !previewing => {
 				out_link = Some(PathBuf::from(value(&arg, &mut args)?))
@@ -454,6 +458,16 @@ pub fn parse(
 		(None, Some(path), attribute) => SourceChoice::File { path, attribute },
 		(None, None, None) => SourceChoice::Default,
 	};
+	// As `-I nixos-config=PATH`, ahead of the others.
+	if let Some(config) = nixos_config {
+		include.insert(0, format!("nixos-config={config}"));
+	}
+	if !include.is_empty() && matches!(source, SourceChoice::Flake(_)) {
+		return Err(
+			"'-I' and '--nixos-config' are for a '--file' source; a flake has no lookup path"
+				.to_owned(),
+		);
+	}
 	if update.is_some() && matches!(source, SourceChoice::File { .. }) {
 		return Err("'--update' re-locks flake inputs and needs a flake source".to_owned());
 	}
@@ -468,7 +482,7 @@ pub fn parse(
 	Ok(Invocation::Rebuild(Box::new(RebuildOptions {
 		preview: previewing.then_some(preview),
 		attribute: None,
-		include: Vec::new(),
+		include,
 		action,
 		source,
 		update,
@@ -809,18 +823,21 @@ impl Report {
 	}
 
 	/// The failed activity a diagnostic is about: the first one that is not
-	/// the activation itself. A source fetch that failed while the
-	/// evaluation went on is the cause only when nothing else failed.
+	/// the activation itself. A source that the evaluator could not fetch
+	/// while the evaluation went on is the cause only when nothing else
+	/// failed; one that a derivation fetches is a failure like any other.
 	fn culprit(&self) -> Option<&FailedActivity> {
 		let activities = &self.failure.activities;
+		let evaluators = |activity: &FailedActivity| {
+			activity.kind == ActivityKind::Fetch
+				&& !activity
+					.artifact
+					.as_ref()
+					.is_some_and(|artifact| artifact.ends_with(".drv"))
+		};
 		activities
 			.iter()
-			.find(|activity| {
-				!matches!(
-					activity.kind,
-					ActivityKind::Activation | ActivityKind::Fetch
-				)
-			})
+			.find(|activity| activity.kind != ActivityKind::Activation && !evaluators(activity))
 			.or_else(|| {
 				activities
 					.iter()
@@ -1432,6 +1449,16 @@ pub(crate) fn perform(options: &RebuildOptions, console: &mut Console<'_>) -> Re
 			return report;
 		}
 	};
+	if !options.include.is_empty() && resolved.kind == SourceKind::Flake {
+		report.outcome = Outcome::failed(
+			Phase::Resolve,
+			format!("'{}' is a flake, which has no lookup path", resolved.source),
+		);
+		report.hint =
+			Some("leave out '-I' and '--nixos-config', or name a file with '--file'".to_owned());
+		report.snapshot_note = Some("failed before recording".to_owned());
+		return report;
+	}
 	if options.update.is_some() && resolved.flake_dir.is_none() {
 		report.outcome = Outcome::failed(
 			Phase::Resolve,
@@ -1589,6 +1616,31 @@ pub(crate) fn perform(options: &RebuildOptions, console: &mut Console<'_>) -> Re
 	report
 }
 
+/// The derivation of an evaluated configuration, whose output has to be the
+/// system at `path`.
+fn confirm(evaluated: Realised, path: &Path) -> Result<String, BuildError> {
+	let mismatch = |message: String| {
+		BuildError::new(Phase::Evaluate, message).with_code(codes::DERIVATION_MISMATCH)
+	};
+	let Some(derivation) = evaluated.derivation else {
+		return Err(mismatch(
+			"this builder cannot confirm the derivation of the configuration".to_owned(),
+		));
+	};
+	match evaluated.closure {
+		Some(output) if output == path => Ok(derivation),
+		Some(output) => Err(mismatch(format!(
+			"{} was not built from {derivation}, which builds {}",
+			path.display(),
+			output.display()
+		))),
+		None => Err(mismatch(format!(
+			"the store does not know what {derivation} builds, so {} cannot be confirmed",
+			path.display()
+		))),
+	}
+}
+
 /// Update, evaluate, build, prepare activation, activate and verify,
 /// returning the outcome. The report collects what each phase found.
 fn run_phases(
@@ -1744,14 +1796,7 @@ fn run_phases(
 					options
 						.builder
 						.realise(&request, &only, console)
-						.and_then(|evaluated| match evaluated.derivation {
-							Some(derivation) => Ok(Some(derivation)),
-							None => Err(BuildError::new(
-								Phase::Evaluate,
-								"this builder cannot confirm the derivation of the configuration",
-							)
-							.with_code(codes::DERIVATION_MISMATCH)),
-						})
+						.and_then(|evaluated| confirm(evaluated, path).map(Some))
 				}
 				None => Ok(None),
 			};
@@ -1789,8 +1834,12 @@ fn run_phases(
 			report.failure.log = e.log;
 			report.failure.required_by = e.required_by;
 			report.hint = Some(
-				"fix the error reported above and run the command again; nothing was activated"
-					.to_owned(),
+				if e.code == Some(codes::DERIVATION_MISMATCH) {
+					"the configuration was edited since, or it reads something that is different here, such as <nixpkgs> for another user or the source's own directory; `noxi system build` builds what it is now. Nothing was activated"
+				} else {
+					"fix the error reported above and run the command again; nothing was activated"
+				}
+				.to_owned(),
 			);
 			let mut message = e.message;
 			if e.phase == Phase::Build
