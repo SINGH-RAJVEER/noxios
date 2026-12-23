@@ -567,7 +567,9 @@ pub struct Console<'a> {
 	/// Builds expected and finished in this operation.
 	expected_builds: usize,
 	plan: Option<serde_json::Value>,
-	finished_builds: usize,
+	/// The derivations that are finished. One that is built on another
+	/// machine has an activity here and one there.
+	finished_builds: BTreeSet<String>,
 	failures: Vec<FailedActivity>,
 	/// What the last source fetch failed with, if it did.
 	last_fetch_error: Option<String>,
@@ -595,7 +597,7 @@ impl<'a> Console<'a> {
 			substituted: Substituted::default(),
 			expected_builds: 0,
 			plan: None,
-			finished_builds: 0,
+			finished_builds: BTreeSet::new(),
 			failures: Vec::new(),
 			last_fetch_error: None,
 			area: None,
@@ -663,7 +665,7 @@ impl<'a> Console<'a> {
 			return self.clear();
 		}
 		let counts = if self.expected_builds > 0 {
-			format!("[{}/{}] ", self.finished_builds, self.expected_builds)
+			format!("[{}/{}] ", self.finished_builds.len(), self.expected_builds)
 		} else {
 			String::new()
 		};
@@ -1034,8 +1036,11 @@ impl<'a> Console<'a> {
 			.artifact
 			.as_ref()
 			.is_some_and(|artifact| artifact.ends_with(".drv"));
-		if derivation && outcome == ActivityOutcome::Succeeded {
-			self.finished_builds += 1;
+		let mut again = false;
+		if let Some(artifact) = running.artifact.as_ref().filter(|_| derivation)
+			&& outcome == ActivityOutcome::Succeeded
+		{
+			again = !self.finished_builds.insert(artifact.clone());
 		}
 		match outcome {
 			ActivityOutcome::Succeeded | ActivityOutcome::Cached => {
@@ -1043,9 +1048,9 @@ impl<'a> Console<'a> {
 					self.substituted.paths += 1;
 					self.substituted.bytes += running.bytes;
 					self.substituted.hosts.extend(running.host);
-				} else if built {
+				} else if built && !again {
 					let count = if self.expected_builds > 0 {
-						format!(" [{}/{}]", self.finished_builds, self.expected_builds)
+						format!(" [{}/{}]", self.finished_builds.len(), self.expected_builds)
 					} else {
 						String::new()
 					};
@@ -1068,7 +1073,7 @@ impl<'a> Console<'a> {
 						&format!("{}{step} after {}", running.name, format_duration(elapsed)),
 					);
 				}
-				self.failures.push(FailedActivity {
+				let failed = FailedActivity {
 					kind: running.kind,
 					name: running.name,
 					artifact: running.artifact,
@@ -1077,7 +1082,28 @@ impl<'a> Console<'a> {
 					elapsed,
 					tail_start: running.lines - running.tail.len() + 1,
 					tail: running.tail.into(),
+				};
+				// A build on another machine has an activity here and one
+				// there. They are one failure, and either has the log.
+				let same = self.failures.iter_mut().find(|other| {
+					derivation && other.kind == failed.kind && other.artifact == failed.artifact
 				});
+				match same {
+					Some(other) => {
+						let (more, less) = if other.tail.is_empty() {
+							(failed, &*other)
+						} else {
+							(other.clone(), &failed)
+						};
+						*other = FailedActivity {
+							step: more.step.clone().or_else(|| less.step.clone()),
+							host: more.host.clone().or_else(|| less.host.clone()),
+							elapsed: more.elapsed.max(less.elapsed),
+							..more
+						};
+					}
+					None => self.failures.push(failed),
+				}
 			}
 			ActivityOutcome::Cancelled => {}
 		}
@@ -1107,6 +1133,50 @@ mod tests {
 			ResultType::Progress,
 			&[done.into(), 2.into(), 0.into(), failed.into()],
 		);
+	}
+
+	#[test]
+	fn a_build_on_another_machine_is_one_build() {
+		let mut err = Vec::new();
+		let mut console = Console::new(&mut err, Styling::PLAIN, Format::Text);
+		let sink = EngineSink::new(console.emitter());
+		let other = DRV.replace("hello", "other");
+		// The inner activity has the log, and either can end first.
+		for (id, drv, outer_first) in [(10, DRV, false), (20, other.as_str(), true)] {
+			build(&sink, id, drv);
+			build(&sink, id + 1, drv);
+			sink.result(id + 1, ResultType::BuildLogLine, &["broken".into()]);
+			let ends = if outer_first {
+				[id, id + 1]
+			} else {
+				[id + 1, id]
+			};
+			for id in ends {
+				sink.build_ended(id, BuildEnd::Failed);
+				sink.stop_activity(id);
+			}
+		}
+		let good = DRV.replace("hello", "good");
+		for id in [30, 31] {
+			build(&sink, id, &good);
+			sink.build_ended(id, BuildEnd::Succeeded);
+			sink.stop_activity(id);
+		}
+		console.drain();
+		let failures: Vec<_> = console
+			.failures()
+			.iter()
+			.map(|failure| (failure.name.as_str(), failure.tail.join(" ")))
+			.collect();
+		let broken = "broken".to_owned();
+		assert_eq!(
+			failures,
+			[("hello-2.12", broken.clone()), ("other-2.12", broken)]
+		);
+		assert_eq!(console.finished_builds.len(), 1);
+		drop(console);
+		let shown = String::from_utf8(err).unwrap();
+		assert_eq!(shown.matches("Completed").count(), 1, "{shown}");
 	}
 
 	/// A build's outcome comes from the worker's counters, which change

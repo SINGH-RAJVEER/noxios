@@ -7,7 +7,8 @@
 //! known for the derivations NixOS itself generates, by their names, and
 //! the module system says which files define it.
 
-use std::collections::BTreeSet;
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet};
 
 use nix_compat::nixcpp::settings::Settings;
 use nix_compat::store_path::StorePath;
@@ -39,8 +40,11 @@ pub enum Origin {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Inputs {
 	pub names: Vec<String>,
-	/// Each of them did, rather than at least one of them.
+	/// Each of them did, and no other, rather than at least one of them.
 	pub each: bool,
+	/// Those that could not be told apart from the others, because the
+	/// configuration does not evaluate when only that one is the earlier one.
+	pub untested: Vec<String>,
 }
 
 impl Inputs {
@@ -48,7 +52,58 @@ impl Inputs {
 		match &self.names[..] {
 			[input] => format!("flake input {input}"),
 			names if self.each => format!("the flake inputs {}", names.join(" and ")),
-			names => format!("at least one of the flake inputs {}", names.join(", ")),
+			names => {
+				let untested = if self.untested.is_empty() {
+					String::new()
+				} else {
+					format!(" ({} could not be tested alone)", self.untested.join(", "))
+				};
+				format!(
+					"at least one of the flake inputs {}{untested}",
+					names.join(", ")
+				)
+			}
+		}
+	}
+
+	/// Which of `inputs`, which together changed a build, did so. `alone`
+	/// says for each whether the build changes when only that one is reverted,
+	/// if that was asked and could be tested, and `without` whether it does
+	/// when all but the given ones are. An input is only named for certain
+	/// when all were tested, and when it and the others that are named are all
+	/// it takes: a change that any of several inputs is enough for does not
+	/// show when one of them is reverted.
+	fn blamed(
+		inputs: &BTreeSet<String>,
+		alone: &[(String, Option<bool>)],
+		without: impl FnOnce(&BTreeSet<String>) -> Option<bool>,
+	) -> Self {
+		let all = |untested| Inputs {
+			names: inputs.iter().cloned().collect(),
+			each: inputs.len() == 1,
+			untested,
+		};
+		let which = |result: Option<bool>| -> BTreeSet<String> {
+			alone
+				.iter()
+				.filter(|(_, changed)| *changed == result)
+				.map(|(input, _)| input.clone())
+				.collect()
+		};
+		let (found, untested) = (which(Some(true)), which(None));
+		if found.is_empty() || !untested.is_empty() {
+			return all(untested.into_iter().collect());
+		}
+		// A single other one was tested already.
+		let complete = inputs.len() - found.len() < 2 || without(&found) == Some(false);
+		if complete {
+			Inputs {
+				names: found.into_iter().collect(),
+				each: true,
+				untested: Vec::new(),
+			}
+		} else {
+			all(Vec::new())
 		}
 	}
 }
@@ -73,10 +128,10 @@ impl Origin {
 			Origin::NotTraced => Value::Null,
 			Origin::Configuration => json!({ "kind": "configuration" }),
 			Origin::Inputs(inputs) => {
-				json!({ "kind": "inputs", "inputs": inputs.names, "each": inputs.each })
+				json!({ "kind": "inputs", "inputs": inputs.names, "each": inputs.each, "untested": inputs.untested })
 			}
 			Origin::Both(inputs) => {
-				json!({ "kind": "both", "inputs": inputs.names, "each": inputs.each })
+				json!({ "kind": "both", "inputs": inputs.names, "each": inputs.each, "untested": inputs.untested })
 			}
 			Origin::Unknown(reason) => json!({ "kind": "unknown", "reason": reason }),
 		}
@@ -253,38 +308,41 @@ pub(crate) fn trace(
 				match changed_by_inputs(&locks.old) {
 					Err(reason) => Box::new(move |_| Origin::Unknown(reason.clone())),
 					Ok((changed, both)) => {
+						// The builds that change when these inputs are reverted.
+						let reverted = |inputs: &mut dyn Iterator<Item = &String>| {
+							let mut lock = locks.new.clone();
+							for input in inputs {
+								lock = revert(&lock, &locks.old, input)?;
+							}
+							changed_with(&lock).ok()
+						};
 						let mut single = Vec::new();
 						if trace.each_input && inputs.len() > 1 {
 							for input in &inputs {
-								let changed = revert(&locks.new, &locks.old, input)
-									.and_then(|lock| changed_with(&lock).ok());
+								let changed = reverted(&mut std::iter::once(input));
 								single.push((input.clone(), changed));
 							}
 						}
+						// By the inputs that are not reverted: most builds have
+						// the same ones.
+						let others = RefCell::new(BTreeMap::new());
 						Box::new(move |name| {
 							if !changed.contains(name) {
 								return Origin::Configuration;
 							}
-							let found: Vec<String> = single
-								.iter()
-								.filter(|(_, changed)| {
-									changed
-										.as_ref()
-										.is_some_and(|changed| changed.contains(name))
-								})
-								.map(|(input, _)| input.clone())
-								.collect();
-							let found = if found.is_empty() {
-								Inputs {
-									names: inputs.iter().cloned().collect(),
-									each: inputs.len() == 1,
-								}
-							} else {
-								Inputs {
-									names: found,
-									each: true,
-								}
+							let has = |changed: &Option<BTreeSet<String>>| {
+								changed.as_ref().map(|changed| changed.contains(name))
 							};
+							let alone: Vec<_> = single
+								.iter()
+								.map(|(input, changed)| (input.clone(), has(changed)))
+								.collect();
+							let found = Inputs::blamed(&inputs, &alone, |found| {
+								has(others
+									.borrow_mut()
+									.entry(found.clone())
+									.or_insert_with(|| reverted(&mut inputs.difference(found))))
+							});
 							if both.contains(name) {
 								Origin::Both(found)
 							} else {
@@ -529,6 +587,50 @@ mod tests {
 			Some("unable to download 'https://host/x'")
 		);
 		assert_eq!(last_error("warning: x"), None);
+	}
+
+	#[test]
+	fn an_input_is_only_named_when_it_explains_the_whole_change() {
+		let set = |names: &str| -> BTreeSet<String> {
+			names.split_terminator(' ').map(str::to_owned).collect()
+		};
+		let blamed = |inputs: &str, found: &str, untested: &str, without: Option<bool>| {
+			let (inputs, found, untested) = (set(inputs), set(found), set(untested));
+			let alone: Vec<_> = inputs
+				.iter()
+				.map(|input| {
+					let changed = found.contains(input);
+					(
+						input.clone(),
+						(!untested.contains(input)).then_some(changed),
+					)
+				})
+				.collect();
+			Inputs::blamed(&inputs, &alone, |_| without).text()
+		};
+		assert_eq!(blamed("a b", "a b", "", None), "the flake inputs a and b");
+		assert_eq!(blamed("a b", "b", "", None), "flake input b");
+		assert_eq!(blamed("a b c", "c", "", Some(false)), "flake input c");
+		// Either of the others is enough for the rest of the change.
+		for without in [Some(true), None] {
+			assert_eq!(
+				blamed("a b c", "c", "", without),
+				"at least one of the flake inputs a, b, c"
+			);
+		}
+		assert_eq!(
+			blamed("a b", "b", "a", Some(false)),
+			"at least one of the flake inputs a, b (a could not be tested alone)"
+		);
+		assert_eq!(
+			blamed("a b", "", "", None),
+			"at least one of the flake inputs a, b"
+		);
+		let untraced = Inputs::blamed(&set("a"), &[], |_| None);
+		assert_eq!(
+			(untraced.text().as_str(), untraced.each),
+			("flake input a", true)
+		);
 	}
 
 	#[test]

@@ -1302,6 +1302,91 @@ fn a_change_is_blamed_only_on_what_caused_it() {
 }
 
 #[test]
+fn a_traced_input_is_only_named_when_it_explains_the_change() {
+	// Boots with the first version of three inputs, updates them, and traces
+	// where the changes come from.
+	let traced = |check: &str| {
+		let machine = Machine::new();
+		for input in ["a", "b", "c"] {
+			machine.write(&format!("{input}/version.nix"), "\"1.0\"");
+		}
+		let input = |name: &str| {
+			format!(
+				"inputs.{name} = {{ url = \"path:{}\"; flake = false; }};",
+				machine.path(name).display()
+			)
+		};
+		machine.write(
+			"etc/nixos/flake.nix",
+			&format!(
+				"{{ {} {} {} outputs = {{ self, a, b, c }}: let lib = import ./lib.nix; read = input: import \"${{input}}/version.nix\"; va = read a; vb = read b; vc = read c; in {{ nixosConfigurations.host.config.system.build.toplevel = {check} lib.system {{ packages = [ (lib.package \"both-1.0\" {{ inherit va vb; }}) (lib.package \"only-1.0\" {{ inherit vc; }}) (lib.package \"either-1.0\" {{ inherit vc; new = va != \"1.0\" || vb != \"1.0\"; }}) ]; }}; }}; }}",
+				input("a"),
+				input("b"),
+				input("c")
+			),
+		);
+		machine.boot();
+		for input in ["a", "b", "c"] {
+			machine.write(&format!("{input}/version.nix"), "\"1.1\"");
+		}
+		let flake = machine.path("etc/nixos");
+		machine
+			.run(&["flake", "update", "--flake", flake.to_str().unwrap()])
+			.success();
+		let reference = machine.reference();
+		let args = [
+			"system",
+			"preview",
+			"--no-build",
+			"--trace-inputs",
+			"--flake",
+			&reference,
+		];
+		let shown = machine.run(&args).success().out;
+		let report = machine.run(&[&args[..], &["--json"]].concat()).success();
+		(shown, report.json())
+	};
+	let named = |report: &serde_json::Value, name: &str| {
+		let origin = &build(report, name)["origin"];
+		assert_eq!(origin["kind"], "inputs", "{origin}");
+		(
+			origin["inputs"].to_string(),
+			origin["each"].as_bool().unwrap(),
+			origin["untested"].to_string(),
+		)
+	};
+	let some =
+		|inputs: &str, each: bool, untested: &str| (inputs.to_owned(), each, untested.to_owned());
+
+	let (shown, report) = traced("");
+	assert_eq!(named(&report, "both-1.0"), some(r#"["a","b"]"#, true, "[]"));
+	assert_eq!(named(&report, "only-1.0"), some(r#"["c"]"#, true, "[]"));
+	// Reverting `a` or `b` alone does not change it, and `c` is not all.
+	assert_eq!(
+		named(&report, "either-1.0"),
+		some(r#"["a","b","c"]"#, false, "[]")
+	);
+	assert!(
+		shown.contains("changed by the flake inputs a and b\n"),
+		"{shown}"
+	);
+	assert!(shown.contains("changed by flake input c\n"), "{shown}");
+
+	// The earlier `a` does not evaluate with the new `b`.
+	let (shown, report) = traced("if va == \"1.0\" && vb != \"1.0\" then throw \"too old\" else");
+	assert_eq!(
+		named(&report, "both-1.0"),
+		some(r#"["a","b","c"]"#, false, r#"["a"]"#)
+	);
+	assert!(
+		shown.contains(
+			"changed by at least one of the flake inputs a, b, c (a could not be tested alone)\n"
+		),
+		"{shown}"
+	);
+}
+
+#[test]
 fn a_system_is_activated_only_with_the_derivation_that_builds_it() {
 	let machine = Machine::new();
 	let build = |version: &str| {

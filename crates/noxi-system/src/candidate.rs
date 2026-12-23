@@ -170,6 +170,20 @@ fn raw(path: &Path) -> io::Result<Option<String>> {
 	}
 }
 
+/// [`raw`], for telling versions of a file apart: one that nobody may read,
+/// or that is no file, is a version too, and not one that was recorded.
+fn version(path: &Path) -> io::Result<Option<String>> {
+	match raw(path) {
+		Ok(None) if path.symlink_metadata().is_ok() => Ok(Some("special".to_owned())),
+		Err(e)
+			if e.kind() == io::ErrorKind::PermissionDenied && path.symlink_metadata().is_ok() =>
+		{
+			Ok(Some("unreadable".to_owned()))
+		}
+		version => version,
+	}
+}
+
 /// What is at `relative` below `root`; `None` for nothing. Links in
 /// `follow` count as the file they lead to, while they lead to one.
 fn entry(
@@ -201,6 +215,21 @@ fn is_regular(entry: &str) -> bool {
 /// Whether version control keeps its own state there.
 fn is_vcs(name: &OsStr) -> bool {
 	name == ".git" || name == ".jj"
+}
+
+/// The outermost link among the directories above `name` below `root`.
+fn link_above(root: &Path, name: &str) -> Option<String> {
+	let mut above: Vec<&str> = Path::new(name)
+		.ancestors()
+		.skip(1)
+		.filter_map(Path::to_str)
+		.filter(|dir| !dir.is_empty())
+		.collect();
+	above.reverse();
+	above
+		.into_iter()
+		.find(|dir| root.join(dir).is_symlink())
+		.map(str::to_owned)
 }
 
 /// Every path below `root` except version-control directories.
@@ -408,6 +437,10 @@ struct Journal {
 	/// --stage -z` has them.
 	#[serde(default)]
 	untracked: String,
+	/// Edits that an earlier publish of the candidate left beside the files,
+	/// and has reported.
+	#[serde(default)]
+	edits: Vec<PathBuf>,
 }
 
 /// How the staged copy differs from what it was copied from.
@@ -531,10 +564,11 @@ fn rename_with(from: &Path, to: &Path, flags: libc::c_uint) -> io::Result<Option
 
 /// Put the finished file `swap` at `to`, unless `to` is not `before` then:
 /// `false`. What is replaced is looked at once more when nobody can edit it
-/// there any longer. An edit goes back, or stays at `swap` if yet another one
-/// was made meanwhile.
+/// there any longer. `swap` is only deleted when it was found to be `before`
+/// or `after`; an edit goes back, or stays there if yet another one was made
+/// meanwhile.
 fn put(swap: &Path, to: &Path, before: Option<&str>, after: &str) -> io::Result<bool> {
-	if raw(to)?.as_deref() != before {
+	if version(to)?.as_deref() != before {
 		fs::remove_file(swap)?;
 		return Ok(false);
 	}
@@ -553,31 +587,55 @@ fn put(swap: &Path, to: &Path, before: Option<&str>, after: &str) -> io::Result<
 		Err(e) => return Err(e),
 	}
 	step()?;
+	racing(to);
 	if before.is_none() {
 		return Ok(true);
 	}
-	let same = raw(swap)?.as_deref() == before;
-	if !same {
-		rename_with(swap, to, libc::RENAME_EXCHANGE)?;
+	if version(swap)?.as_deref() == before {
+		return fs::remove_file(swap).map(|()| true);
 	}
-	if same || raw(swap)?.as_deref() == Some(after) {
+	give_back(swap, to, after)?;
+	if version(swap)?.as_deref() == Some(after) {
 		fs::remove_file(swap)?;
 	}
-	Ok(same)
+	Ok(false)
+}
+
+/// Exchange the edit at `swap` for `ours`, which took its place at `to`. If
+/// someone saved another one there meanwhile, that is the one that stays, and
+/// the earlier is at `swap` again.
+fn give_back(swap: &Path, to: &Path, ours: &str) -> io::Result<()> {
+	for _ in 0..2 {
+		match rename_with(swap, to, libc::RENAME_EXCHANGE) {
+			// Someone removed it: that is an edit as well.
+			Err(e) if is_missing(&e) => return Ok(()),
+			exchanged => exchanged?,
+		};
+		step()?;
+		racing(to);
+		if version(swap)?.as_deref() == Some(ours) {
+			break;
+		}
+	}
+	Ok(())
 }
 
 /// Remove `path`, unless it is not `expected` then: `false`. As with
 /// [`put`], it is looked at once more under the name `swap`.
 fn take(path: &Path, expected: Option<&str>, swap: &Path) -> io::Result<bool> {
-	if raw(path)?.as_deref() != expected {
+	if version(path)?.as_deref() != expected {
 		return Ok(false);
 	}
 	racing(path);
-	if rename_with(path, swap, libc::RENAME_NOREPLACE)?.is_none() {
-		return fs::remove_file(path).map(|()| true);
+	match rename_with(path, swap, libc::RENAME_NOREPLACE) {
+		Ok(Some(())) => {}
+		Ok(None) => return fs::remove_file(path).map(|()| true),
+		Err(e) if is_missing(&e) => return Ok(false),
+		Err(e) => return Err(e),
 	}
 	step()?;
-	if raw(swap)?.as_deref() == expected {
+	racing(path);
+	if version(swap)?.as_deref() == expected {
 		return fs::remove_file(swap).map(|()| true);
 	}
 	match rename_with(swap, path, libc::RENAME_NOREPLACE) {
@@ -588,9 +646,10 @@ fn take(path: &Path, expected: Option<&str>, swap: &Path) -> io::Result<bool> {
 
 /// Put the file or link at `from`, whose entry is `after`, at `to` in one
 /// step, unless `to` is not `before` when it is replaced: then `false`. The
-/// owner stays that of the file it replaces, or of the directory. `prefix`
-/// names the file while it is written, and `swap` is its name once it is
-/// complete. `mode` is for a file that has to get the mode it once had.
+/// owner stays that of the file it replaces, or of the directory. It is an
+/// error if `from` is not what was recorded any more. `prefix` names the file
+/// while it is written, and `swap` is its name once it is complete. `mode` is
+/// for a file that has to get the mode it once had.
 fn replace(
 	from: &Path,
 	to: &Path,
@@ -615,7 +674,8 @@ fn replace(
 		}
 		Ok(())
 	};
-	let metadata = from.symlink_metadata()?;
+	let named = |e: io::Error| io::Error::new(e.kind(), format!("{}: {e}", from.display()));
+	let metadata = from.symlink_metadata().map_err(named)?;
 	if metadata.is_symlink() {
 		let mut link = from.read_link()?;
 		// A link into the copy stands for one into the original.
@@ -634,7 +694,7 @@ fn replace(
 			.map_err(|e| e.error)?;
 	} else {
 		let mut temporary = tempfile::Builder::new().prefix(prefix).tempfile_in(dir)?;
-		io::copy(&mut File::open(from)?, &mut temporary)?;
+		io::copy(&mut File::open(from).map_err(named)?, &mut temporary)?;
 		own(temporary.path())?;
 		// A file that is replaced keeps its mode but for what the content
 		// says about it: whether it can be executed.
@@ -644,7 +704,7 @@ fn replace(
 			(None, Ok(old)) if old.is_file() => {
 				let old = old.permissions().mode();
 				match (new & 0o111 != 0, old & 0o111 != 0) {
-					(true, false) => old | (old & 0o444) >> 2,
+					(true, false) => old | (old & 0o444) >> 2 | 0o100,
 					(false, true) => old & !0o111,
 					_ => old,
 				}
@@ -658,6 +718,12 @@ fn replace(
 			temporary.as_file().set_modified(modified)?;
 		}
 		temporary.as_file().sync_all()?;
+		if raw(temporary.path())?.as_deref() != Some(after) {
+			return Err(io::Error::other(format!(
+				"{} was changed or damaged since it was recorded",
+				from.display()
+			)));
+		}
 		temporary.persist_noclobber(swap).map_err(|e| e.error)?;
 	}
 	let done = put(swap, to, before, after)?;
@@ -702,6 +768,7 @@ impl Aside {
 			let dir = self.base.join(number.to_string());
 			match fs::create_dir(&dir) {
 				Ok(()) => {
+					sync_dir(&self.base);
 					self.dir = Some(dir.clone());
 					return Ok(dir);
 				}
@@ -714,32 +781,64 @@ impl Aside {
 
 	/// Put a copy of `from`, the file `name` whose entry is `expected`,
 	/// aside. A link counts as the file it leads to when that is expected.
+	/// Nothing that is there already is replaced.
 	fn keep(&mut self, name: &str, from: &Path, expected: &str) -> Result<()> {
-		let to = self.dir()?.join(name);
-		let parent = to.parent().unwrap_or(&self.base).to_owned();
-		fs::create_dir_all(&parent).map_err(during("create", &parent))?;
-		if is_regular(expected) {
-			copy_file(from, &to)
-				.and_then(|()| File::open(&to)?.sync_all())
-				.map_err(during("keep", from))?;
-			if raw(&to).map_err(during("read", &to))?.as_deref() != Some(expected) {
-				return Err(Error::new(
-					codes::SOURCE_CHANGED,
-					format!("{} was edited while it was put aside", from.display()),
-				)
-				.files(vec![name.to_owned()])
-				.help("run the command again"));
+		let mut fresh = self.dir.is_none();
+		let to = loop {
+			let to = self.dir()?.join(name);
+			match keep_copy(from, &to, expected) {
+				Ok(true) => break to,
+				Ok(false) => {
+					return Err(Error::new(
+						codes::SOURCE_CHANGED,
+						format!("{} was edited while it was put aside", from.display()),
+					)
+					.files(vec![name.to_owned()])
+					.help("run the command again"));
+				}
+				// Another version has this name, or the name of a directory
+				// above it.
+				Err(e)
+					if !fresh
+						&& matches!(
+							e.kind(),
+							io::ErrorKind::AlreadyExists
+								| io::ErrorKind::NotADirectory
+								| io::ErrorKind::IsADirectory
+						) =>
+				{
+					self.dir = None;
+					fresh = true;
+				}
+				Err(e) => return Err(during("keep", from)(e)),
 			}
-			sync_dir(&parent);
-		} else {
-			copy_entry(from, &to).map_err(during("keep", from))?;
-		}
+		};
 		self.kept.push(Kept {
 			path: name.to_owned(),
 			file: to,
 		});
 		Ok(())
 	}
+}
+
+/// Copy `from`, whose entry is `expected`, to the new file `to` in one step.
+/// `false` if it is something else.
+fn keep_copy(from: &Path, to: &Path, expected: &str) -> io::Result<bool> {
+	let parent = to.parent().unwrap_or(Path::new("."));
+	fs::create_dir_all(parent)?;
+	if is_regular(expected) {
+		let copy = tempfile::NamedTempFile::new_in(parent)?;
+		copy_file(from, copy.path())?;
+		copy.as_file().sync_all()?;
+		if raw(copy.path())?.as_deref() != Some(expected) {
+			return Ok(false);
+		}
+		copy.persist_noclobber(to).map_err(|e| e.error)?;
+		sync_dir(parent);
+	} else {
+		copy_entry(from, to)?;
+	}
+	Ok(true)
 }
 
 // Undoing a publish.
@@ -769,7 +868,7 @@ struct Publish {
 }
 
 /// What became of the original files.
-#[derive(Default)]
+#[derive(Debug, Default)]
 struct Undone {
 	/// Something had been written, and was undone.
 	restored: bool,
@@ -777,8 +876,10 @@ struct Undone {
 	edited: Vec<String>,
 	/// Files that could not be put back, and why.
 	failed: Vec<(String, String)>,
-	/// Where the original version of each of these is.
+	/// Where the versions of these are that are not in their place.
 	kept: Vec<Kept>,
+	/// The journal, which is still there when something failed.
+	journal: PathBuf,
 }
 
 impl Undone {
@@ -790,10 +891,10 @@ impl Undone {
 	fn tell(self, mut error: Error) -> Error {
 		let what = if !self.failed.is_empty() {
 			error.code = codes::PUBLISH;
-			error.help = Some(
-				"once the cause is removed, any `noxi system candidate` command for this configuration restores them"
-					.to_owned(),
-			);
+			error.help = Some(format!(
+				"once the cause is removed, any `noxi system candidate` command for this configuration restores them; to leave everything as it is now instead, remove {}",
+				self.journal.display()
+			));
 			format!(
 				"some of the original files could not be restored: {}",
 				self.failed
@@ -1017,10 +1118,14 @@ impl Publish {
 	/// with one file, the others are restored; the journal stays until all
 	/// are.
 	fn restore(&self) -> Undone {
-		let mut undone = Undone::default();
+		let mut undone = Undone {
+			journal: self.dir.join(JOURNAL),
+			..Undone::default()
+		};
 		let mut aside = Aside::new(&self.dir);
 		let journal = &self.journal;
-		undone.edited.extend(self.clean(&mut aside));
+		// What cannot be settled yet is tried again, and reported, at the end.
+		self.settle(&mut undone);
 		// What the publish added goes first, so that a directory or a file
 		// can return to its place.
 		let (added, replaced): (Vec<_>, Vec<_>) =
@@ -1028,7 +1133,7 @@ impl Publish {
 		for file in added {
 			let target = self.target(file);
 			let mut remove = || -> io::Result<bool> {
-				let current = raw(&target)?;
+				let current = self.current(file)?;
 				if current == file.after {
 					step()?;
 					let taken = take(&target, file.after.as_deref(), &self.swap(file))?;
@@ -1068,11 +1173,12 @@ impl Publish {
 			let Some(before) = &file.before else { continue };
 			let (target, backup) = (self.target(file), self.backup(file));
 			let mut put_back = || -> Result<bool> {
-				let current = raw(&target).map_err(during("read", &target))?;
+				let current = self.current(file).map_err(during("read", &target))?;
 				if current.as_ref() == Some(before) {
 					return Ok(true);
 				}
 				let written = current == file.after
+					&& link_above(&self.root, &file.path).is_none()
 					&& step()
 						.and_then(|()| {
 							replace(
@@ -1098,20 +1204,28 @@ impl Publish {
 				Ok(false) => undone.edited.push(file.path.clone()),
 				Err(e) => {
 					undone.failed.push((file.path.clone(), e.message));
-					undone.kept.push(Kept {
-						path: file.path.clone(),
-						file: backup,
-					});
+					if raw(&backup).is_ok_and(|entry| entry.as_ref() == Some(before)) {
+						undone.kept.push(Kept {
+							path: file.path.clone(),
+							file: backup,
+						});
+					}
 				}
 			}
 		}
 		if let Err(e) = self.restore_index() {
 			undone.failed.push(("the index of Git".to_owned(), e));
 		}
-		undone.edited.extend(self.clean(&mut aside));
+		let unsettled = self.settle(&mut undone);
+		undone.failed.extend(unsettled);
+		undone.kept.extend(aside.kept);
+		// Also those that a process renamed that was killed before it said so.
+		for kept in self.journal.files.iter().flat_map(|file| self.edits(file)) {
+			undone.edited.push(kept.path.clone());
+			undone.kept.push(kept);
+		}
 		undone.edited.sort();
 		undone.edited.dedup();
-		undone.kept.extend(aside.kept);
 		if undone.failed.is_empty() {
 			let path = self.dir.join(JOURNAL);
 			if let Err(e) = step().and_then(|()| fs::remove_file(&path)) {
@@ -1121,12 +1235,24 @@ impl Publish {
 		undone
 	}
 
-	/// Make Git forget the files it was told about and that are gone again.
+	/// Make Git forget the files it was told about and that are gone again,
+	/// and know those again that gave way to them. Its index is only written
+	/// if it was changed.
 	fn restore_index(&self) -> std::result::Result<(), String> {
-		let forgotten: Vec<&String> = self
-			.journal
+		let journal = &self.journal;
+		if journal.tracked.is_empty() && journal.untracked.is_empty() {
+			return Ok(());
+		}
+		let listed = run(git(&self.root).args(["ls-files", "--stage", "-z"]))?;
+		let listed: BTreeSet<String> = names(&listed).into_iter().collect();
+		let known: BTreeSet<&str> = listed
+			.iter()
+			.filter_map(|entry| Some(entry.split_once('\t')?.1))
+			.collect();
+		let forgotten: Vec<&String> = journal
 			.tracked
 			.iter()
+			.filter(|name| known.contains(name.as_str()))
 			.filter(|name| raw(&self.root.join(name)).is_ok_and(|entry| entry.is_none()))
 			.collect();
 		if !forgotten.is_empty() {
@@ -1135,53 +1261,56 @@ impl Publish {
 				.args(["update-index", "--force-remove", "--"])
 				.args(&forgotten))?;
 		}
-		if !self.journal.untracked.is_empty() {
+		if names(journal.untracked.as_bytes())
+			.iter()
+			.any(|entry| !listed.contains(entry))
+		{
 			run_with(
 				git(&self.root).args(["update-index", "-z", "--index-info"]),
-				self.journal.untracked.as_bytes(),
+				journal.untracked.as_bytes(),
 			)?;
 		}
 		Ok(())
 	}
 
-	/// Remove the temporary files that an error or a killed process left. An
-	/// edit that was exchanged for the new version just before goes back to
-	/// its place. If something else is there by now, it is put aside, and the
-	/// names of such files are returned.
-	fn clean(&self, aside: &mut Aside) -> Vec<String> {
-		let mut edited = Vec::new();
+	/// What is in the place of `file` now. Behind a link that took the place
+	/// of a directory, there is nothing that was written.
+	fn current(&self, file: &Replacement) -> io::Result<Option<String>> {
+		let target = self.target(file);
+		if target.starts_with(&self.root) && link_above(&self.root, &file.path).is_some() {
+			return Ok(None);
+		}
+		version(&target)
+	}
+
+	/// Whether `found`, which is in the swap file of `file`, is not needed
+	/// there: it is the published version, or the original, which is in its
+	/// place or kept.
+	fn is_spare(&self, file: &Replacement, found: &str) -> bool {
+		let found = Some(found.to_owned());
+		found == file.after
+			|| found == file.before
+				&& [self.target(file), self.backup(file)]
+					.iter()
+					.any(|path| version(path).is_ok_and(|there| there == found))
+	}
+
+	/// Empty the swap files that an edit, an error or a killed process left,
+	/// and remove the temporary files. Returns the files for which that is
+	/// not possible, and why.
+	fn settle(&self, undone: &mut Undone) -> Vec<(String, String)> {
+		let mut failed = Vec::new();
 		for file in &self.journal.files {
-			let swap = self.swap(file);
-			let Ok(Some(left)) = raw(&swap) else { continue };
-			if Some(&left) == file.before.as_ref() || Some(&left) == file.after.as_ref() {
-				continue;
-			}
-			let target = self.target(file);
-			let back = match raw(&target) {
-				Ok(None) => rename_with(&swap, &target, libc::RENAME_NOREPLACE),
-				Ok(current) if current == file.after => {
-					rename_with(&swap, &target, libc::RENAME_EXCHANGE)
-				}
-				_ => Ok(None),
-			};
-			// The published version may be in its place now, and is removed
-			// below.
-			if matches!(back, Ok(Some(()))) {
-				continue;
-			}
-			edited.push(file.path.clone());
-			if aside.keep(&file.path, &swap, &left).is_err() {
-				// It stays where it is, under another name.
-				let name = format!("{}.edited", swap.display()).replace(&self.prefix(), "noxi-");
-				if rename_with(&swap, Path::new(&name), libc::RENAME_NOREPLACE).is_ok() {
-					aside.kept.push(Kept {
-						path: file.path.clone(),
-						file: name.into(),
-					});
-				}
+			if let Err(e) = self.settle_one(file, undone) {
+				let swap = self.swap(file);
+				failed.push((
+					file.path.clone(),
+					format!("an edit of it is still in {}: {e}", swap.display()),
+				));
 			}
 		}
-		let prefix = self.prefix();
+		// Those of files that were not complete yet. Nobody edits these.
+		let (prefix, swap) = (self.prefix(), format!("{}swap-", self.prefix()));
 		let dirs: BTreeSet<PathBuf> = self
 			.journal
 			.files
@@ -1192,14 +1321,106 @@ impl Publish {
 			.iter()
 			.filter_map(|dir| fs::read_dir(dir).ok())
 			.flatten()
+			.flatten()
 		{
-			if let Ok(entry) = entry
-				&& entry.file_name().to_string_lossy().starts_with(&prefix)
-			{
+			let name = entry.file_name();
+			let name = name.to_string_lossy();
+			if name.starts_with(&prefix) && !name.starts_with(&swap) {
 				let _ = fs::remove_file(entry.path());
 			}
 		}
-		edited
+		failed
+	}
+
+	/// Empty the swap file of `file`. It is only deleted when it was found to
+	/// be spare. Anything else was in the place of `file` when that was
+	/// replaced, and goes back there. If something else is there by now, it
+	/// stays where it is, under a name of its own.
+	fn settle_one(&self, file: &Replacement, undone: &mut Undone) -> io::Result<()> {
+		let (swap, target) = (self.swap(file), self.target(file));
+		let Some(left) = version(&swap)? else {
+			return Ok(());
+		};
+		if !self.is_spare(file, &left) {
+			let there = version(&target)?;
+			step()?;
+			racing(&target);
+			match &there {
+				None => match rename_with(&swap, &target, libc::RENAME_NOREPLACE) {
+					Err(e) if e.kind() != io::ErrorKind::AlreadyExists => return Err(e),
+					_ => {}
+				},
+				Some(ours) if there == file.after => give_back(&swap, &target, ours)?,
+				Some(_) => {}
+			}
+			if Some(&left) != file.before.as_ref() {
+				undone.edited.push(file.path.clone());
+			} else if version(&target)? == file.before {
+				undone.restored = true;
+			}
+		}
+		// The exchange can have brought another edit here.
+		let Some(left) = version(&swap)? else {
+			return Ok(());
+		};
+		step()?;
+		if self.is_spare(file, &left) {
+			return fs::remove_file(&swap);
+		}
+		for number in 1.. {
+			let name = target.with_file_name(format!("{}{number}", self.edit_prefix(&target)));
+			match rename_with(&swap, &name, libc::RENAME_NOREPLACE) {
+				Ok(Some(())) => break,
+				Ok(None) => return Err(io::ErrorKind::Unsupported.into()),
+				Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+				Err(e) => return Err(e),
+			}
+		}
+		sync_dir(target.parent().unwrap_or(Path::new(".")));
+		step()
+	}
+
+	/// What the names start with that edits of `target` get which cannot go
+	/// back to their place. They end in a number, so that nothing which reads
+	/// every `.nix` file of a directory takes them for modules.
+	fn edit_prefix(&self, target: &Path) -> String {
+		format!(
+			"{}.noxi-edited-{}-",
+			target.file_name().unwrap_or_default().to_string_lossy(),
+			self.dir.file_name().unwrap_or_default().to_string_lossy()
+		)
+	}
+
+	/// The edits of `file` that this publish left beside it.
+	fn edits(&self, file: &Replacement) -> Vec<Kept> {
+		let mut found = self.edits_beside(&self.target(file));
+		found.retain(|path| !self.journal.edits.contains(path));
+		let swap = self.swap(file);
+		if version(&swap).is_ok_and(|left| left.is_some_and(|left| !self.is_spare(file, &left))) {
+			found.push(swap);
+		}
+		found
+			.into_iter()
+			.map(|path| Kept {
+				path: file.path.clone(),
+				file: path,
+			})
+			.collect()
+	}
+
+	fn edits_beside(&self, target: &Path) -> Vec<PathBuf> {
+		let prefix = self.edit_prefix(target);
+		let mut found: Vec<PathBuf> = target
+			.parent()
+			.and_then(|dir| fs::read_dir(dir).ok())
+			.into_iter()
+			.flatten()
+			.flatten()
+			.filter(|entry| entry.file_name().to_string_lossy().starts_with(&prefix))
+			.map(|entry| entry.path())
+			.collect();
+		found.sort();
+		found
 	}
 }
 
@@ -1463,6 +1684,16 @@ fn default_nixos_config() -> Result<PathBuf> {
 		.map_or_else(|| "/etc/nixos/configuration.nix".into(), PathBuf::from))
 }
 
+/// A locked file, which is unlocked when this goes. Closing it is not enough:
+/// a process that another thread is just starting has it open as well.
+struct Held(File);
+
+impl Drop for Held {
+	fn drop(&mut self) {
+		let _ = lock_file(&self.0, LockType::None, false);
+	}
+}
+
 impl Candidate {
 	pub fn id(&self) -> &str {
 		&self.record.id
@@ -1505,6 +1736,7 @@ impl Candidate {
 			))
 			.help("try again when it has finished"));
 		}
+		let _held = Held(file);
 		work(self)
 	}
 
@@ -1534,6 +1766,10 @@ impl Candidate {
 	fn entries(&self, dir: &Path, follow: &BTreeMap<String, PathBuf>) -> Result<Manifest> {
 		let mut manifest = Manifest::new();
 		for name in self.names(dir)? {
+			// Git still knows the files of a directory that a link replaced.
+			if self.record.layout == Layout::GitFlake && link_above(dir, &name).is_some() {
+				continue;
+			}
 			match entry(dir, &name, follow) {
 				Ok(Some(entry)) => {
 					manifest.insert(name, entry);
@@ -1707,15 +1943,22 @@ impl Candidate {
 		if metadata.is_symlink() {
 			if !self.record.followed.contains_key(name) {
 				let link = from.read_link().map_err(during("copy", &from))?;
-				return self
-					.link(name, link)
-					.and_then(|link| symlink(link, &to))
+				let link = self.link(name, link).map_err(during("copy", &from))?;
+				return tempfile::Builder::new()
+					.make_in(&self.dir, |path| symlink(&link, path))
+					.and_then(|copy| copy.into_temp_path().persist(&to).map_err(|e| e.error))
 					.map_err(during("copy", &from));
 			}
 		} else if !metadata.is_file() {
 			return Ok(());
 		}
-		match copy_file(&from, &to) {
+		// What is there stays until the new version is complete. That is not
+		// written in the copy, where it would be left if this is killed.
+		let copied = tempfile::NamedTempFile::new_in(&self.dir).and_then(|copy| {
+			copy_file(&from, copy.path())?;
+			copy.persist(&to).map_err(|e| e.error)
+		});
+		match copied.map(drop) {
 			Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
 				self.record.unreadable.push(name.to_owned());
 				Ok(())
@@ -1928,110 +2171,127 @@ impl Candidate {
 			// First what is given up is put aside, then it is replaced.
 			let mut aside = Aside::new(&candidate.dir);
 			let mut dropped = BTreeSet::new();
-			for (name, take) in &takes {
-				match take {
-					Take::Staged => {
-						if let Some(entry) = file(&now, name) {
-							aside.keep(name, &root.join(name), &entry)?;
+			let mut refresh = || -> Result<Vec<String>> {
+				for (name, take) in &takes {
+					match take {
+						Take::Staged => {
+							if let Some(entry) = file(&now, name) {
+								aside.keep(name, &root.join(name), &entry)?;
+							}
 						}
-					}
-					Take::Original => {
-						dropped.extend(file(&staged, name).map(|_| name.clone()));
-						if file(&now, name).is_some() {
-							dropped.extend(in_the_way(&takes, name));
+						Take::Original => {
+							dropped.extend(file(&staged, name).map(|_| name.clone()));
+							if file(&now, name).is_some() {
+								dropped.extend(in_the_way(&takes, name));
+							}
 						}
-					}
-					_ => {}
-				}
-			}
-			for name in &dropped {
-				if let Some(entry) = file(&staged, name) {
-					aside.keep(name, &source.join(name), &entry)?;
-				}
-			}
-			let taken = || {
-				takes
-					.iter()
-					.filter(|(_, take)| matches!(take, Take::Edit | Take::Original))
-					.map(|(name, _)| name)
-			};
-			for name in taken().chain(&dropped) {
-				if file(&staged, name).is_some() {
-					let path = source.join(name);
-					match fs::remove_file(&path) {
-						Err(e) if !is_missing(&e) => return Err(during("replace", &path)(e)),
 						_ => {}
 					}
 				}
-			}
-			let is_dir = |manifest: &Manifest, name: &str| {
-				manifest.get(name).is_some_and(|entry| entry == "d")
-			};
-			for name in base.keys().rev() {
-				if is_dir(&base, name) && !is_dir(&now, name) {
-					// Unless the copy has something else in it.
-					let _ = fs::remove_dir(source.join(name));
+				for name in &dropped {
+					if let Some(entry) = file(&staged, name) {
+						aside.keep(name, &source.join(name), &entry)?;
+					}
 				}
-			}
-			for name in now.keys() {
-				if is_dir(&now, name) && !is_dir(&base, name) {
-					// A file of the copy in its place is a conflict.
-					let _ = fs::create_dir_all(source.join(name));
-				}
-			}
-			for name in taken().filter(|name| file(&now, name).is_some()) {
-				remove_empty(&source.join(name));
-				candidate.copy_one(name)?;
-			}
-			if candidate.record.layout == Layout::GitFlake {
-				borrow_repository(&root, &source).map_err(Error::unusable)?;
-			}
-			let copied = candidate.manifest(&source, true)?;
-			let edited: Vec<String> = taken()
-				.filter(|name| {
-					file(&copied, name) != file(&now, name)
-						&& !candidate.record.unreadable.contains(name)
-				})
-				.cloned()
-				.collect();
-			if !edited.is_empty() {
-				return Err(Error::new(
-					codes::SOURCE_CHANGED,
-					format!("{} was edited while it was copied", root.display()),
-				)
-				.files(edited)
-				.help("run the command again"));
-			}
-
-			let record = &mut candidate.record;
-			record.base.retain(|_, entry| entry != "d");
-			record.conflicts.clear();
-			for (name, take) in takes {
-				if take == Take::Conflict {
-					let versions = Conflict {
-						staged: file(&staged, &name),
-						original: file(&now, &name),
-					};
-					record.conflicts.insert(name, versions);
-					continue;
-				}
-				match file(&now, &name) {
-					Some(entry) => record.base.insert(name, entry),
-					None => record.base.remove(&name),
+				let taken = || {
+					takes
+						.iter()
+						.filter(|(_, take)| matches!(take, Take::Edit | Take::Original))
+						.map(|(name, _)| name)
 				};
+				// A file that gets another version is replaced when that is there.
+				let replaced = |name: &String| {
+					file(&now, name).is_some()
+						&& matches!(takes.get(name), Some(Take::Edit | Take::Original))
+				};
+				for name in taken().chain(&dropped).filter(|name| !replaced(name)) {
+					if file(&staged, name).is_some() {
+						let path = source.join(name);
+						step().map_err(during("replace", &path))?;
+						match fs::remove_file(&path) {
+							Err(e) if !is_missing(&e) => return Err(during("replace", &path)(e)),
+							_ => {}
+						}
+					}
+				}
+				let is_dir = |manifest: &Manifest, name: &str| {
+					manifest.get(name).is_some_and(|entry| entry == "d")
+				};
+				for name in base.keys().rev() {
+					if is_dir(&base, name) && !is_dir(&now, name) {
+						// Unless the copy has something else in it.
+						let _ = fs::remove_dir(source.join(name));
+					}
+				}
+				for name in now.keys() {
+					if is_dir(&now, name) && !is_dir(&base, name) {
+						// A file of the copy in its place is a conflict.
+						let _ = fs::create_dir_all(source.join(name));
+					}
+				}
+				for name in taken().filter(|name| file(&now, name).is_some()) {
+					step().map_err(during("copy", &root.join(name)))?;
+					remove_empty(&source.join(name));
+					candidate.copy_one(name)?;
+				}
+				if candidate.record.layout == Layout::GitFlake {
+					step().map_err(during("read", &root))?;
+					borrow_repository(&root, &source).map_err(Error::unusable)?;
+				}
+				let copied = candidate.manifest(&source, true)?;
+				let edited: Vec<String> = taken()
+					.filter(|name| file(&copied, name) != file(&now, name))
+					.cloned()
+					.collect();
+				if !edited.is_empty() {
+					return Err(Error::new(
+						codes::SOURCE_CHANGED,
+						format!("{} was edited while it was copied", root.display()),
+					)
+					.files(edited)
+					.help("run the command again"));
+				}
+
+				let record = &mut candidate.record;
+				record.base.retain(|_, entry| entry != "d");
+				record.conflicts.clear();
+				for (name, take) in &takes {
+					if *take == Take::Conflict {
+						let versions = Conflict {
+							staged: file(&staged, name),
+							original: file(&now, name),
+						};
+						record.conflicts.insert(name.clone(), versions);
+						continue;
+					}
+					match file(&now, name) {
+						Some(entry) => record.base.insert(name.clone(), entry),
+						None => record.base.remove(name),
+					};
+				}
+				for (name, entry) in now.iter().filter(|(_, entry)| *entry == "d") {
+					record
+						.base
+						.entry(name.clone())
+						.or_insert_with(|| entry.clone());
+				}
+				candidate.record.published = false;
+				step().map_err(during("write", &candidate.dir))?;
+				candidate.save()?;
+				Ok(candidate.record.conflicts.keys().cloned().collect())
+			};
+			// Whatever goes wrong, it says where the versions are that are
+			// not in the copy or the configuration any more.
+			match refresh() {
+				Ok(conflicts) => Ok(Refreshed {
+					conflicts,
+					kept: aside.kept,
+				}),
+				Err(mut e) => {
+					e.kept.extend(aside.kept);
+					Err(e)
+				}
 			}
-			for (name, entry) in now.iter().filter(|(_, entry)| *entry == "d") {
-				record
-					.base
-					.entry(name.clone())
-					.or_insert_with(|| entry.clone());
-			}
-			candidate.record.published = false;
-			candidate.save()?;
-			Ok(Refreshed {
-				conflicts: candidate.record.conflicts.keys().cloned().collect(),
-				kept: aside.kept,
-			})
 		})
 	}
 
@@ -2081,15 +2341,19 @@ impl Candidate {
 			.iter()
 			.filter(|change| change.kind == "added")
 			.filter(|change| {
-				Path::new(&change.path)
-					.ancestors()
+				// The outermost one decides: what is behind a link that goes
+				// is not in the way.
+				let mut paths: Vec<&Path> = Path::new(&change.path).ancestors().collect();
+				paths.reverse();
+				paths
+					.into_iter()
 					.filter(|path| *path != Path::new(""))
-					.any(|path| {
+					.find(|path| {
 						root.join(path)
 							.symlink_metadata()
 							.is_ok_and(|metadata| !metadata.is_dir())
-							&& !path.to_str().is_some_and(|path| removed.contains(path))
 					})
+					.is_some_and(|path| !path.to_str().is_some_and(|path| removed.contains(path)))
 			})
 			.map(|change| change.path.clone())
 			.collect();
@@ -2168,7 +2432,12 @@ impl Candidate {
 					expected = raw(&target).map_err(during("read", &target))?;
 				}
 			}
-			let mut before = raw(&target).map_err(during("read", &target))?;
+			let mut before = match link_above(root, name) {
+				// It goes first, and what it leads to is left alone.
+				Some(link) if removed.contains(link.as_str()) => None,
+				Some(_) => return Err(edited(name)),
+				None => raw(&target).map_err(during("read", &target))?,
+			};
 			if before.as_deref() == Some("d") {
 				gone.insert(name.clone());
 				let below = walk(&target).map_err(during("read", &target))?;
@@ -2266,14 +2535,37 @@ impl Candidate {
 				journal.untracked = String::from_utf8_lossy(&entries).into_owned();
 			}
 		}
-		sync_dir(&backup);
-		let path = self.dir.join(JOURNAL);
-		write_json(&path, &journal).map_err(during("write", &path))?;
-		Ok(Publish {
+		let mut publish = Publish {
 			dir: self.dir.clone(),
 			root: root.clone(),
 			journal,
-		})
+		};
+		for file in &publish.journal.files {
+			// Only if someone removed the journal of an unfinished publish.
+			let swap = publish.swap(file);
+			if swap.symlink_metadata().is_ok() {
+				return Err(Error::new(
+					codes::PUBLISH,
+					format!(
+						"an earlier publish left {}, which can be an edit of {}; nothing was written",
+						swap.display(),
+						file.path
+					),
+				)
+				.files(vec![file.path.clone()])
+				.help("look at it, and move it away"));
+			}
+		}
+		publish.journal.edits = publish
+			.journal
+			.files
+			.iter()
+			.flat_map(|file| publish.edits_beside(&publish.target(file)))
+			.collect();
+		sync_dir(&backup);
+		let path = self.dir.join(JOURNAL);
+		write_json(&path, &publish.journal).map_err(during("write", &path))?;
+		Ok(publish)
 	}
 
 	fn json(&self) -> Value {
@@ -3184,7 +3476,7 @@ fn list(args: &Arguments, out: &mut dyn Write, err: &mut dyn Write) -> ExitCode 
 
 #[cfg(test)]
 mod tests {
-	use std::cell::Cell;
+	use std::cell::{Cell, RefCell};
 	use std::panic::{AssertUnwindSafe, catch_unwind};
 
 	use super::*;
@@ -3212,24 +3504,60 @@ mod tests {
 		}
 	}
 
+	/// An edit that is saved while a file is being replaced.
+	#[derive(Clone, Copy, Debug)]
+	struct Edit {
+		file: &'static str,
+		/// How many moments in which it can be saved pass before it is.
+		after: usize,
+		text: &'static str,
+		/// Nobody is allowed to read it.
+		private: bool,
+	}
+
+	#[derive(Default)]
+	struct Race {
+		moments: usize,
+		edits: Vec<Edit>,
+		/// Versions of the file that nobody has replaced on purpose.
+		versions: Vec<String>,
+	}
+
 	thread_local! {
-		/// Edits to make when a file is about to be replaced: its name, how
-		/// often that happened before, and the new text.
-		static RACE: Cell<Option<(&'static str, usize, &'static str)>> = const { Cell::new(None) };
+		static RACE: RefCell<Race> = RefCell::default();
 	}
 
 	pub(super) fn racing(file: &Path) {
-		match RACE.get() {
-			Some((name, left, text)) if file.ends_with(name) => {
-				if left == 0 {
-					RACE.set(None);
-					fs::write(file, text).unwrap();
-				} else {
-					RACE.set(Some((name, left - 1, text)));
-				}
+		RACE.with_borrow_mut(|race| {
+			let Some(next) = race.edits.first().copied() else {
+				return;
+			};
+			if !file.ends_with(next.file) {
+				return;
 			}
-			_ => {}
-		}
+			race.moments += 1;
+			if next.after < race.moments {
+				race.edits.remove(0);
+				// Whoever saves a file has seen what it replaces.
+				if let Some(seen) = read_any(file) {
+					race.versions.retain(|version| *version != seen);
+				}
+				let new = file.with_file_name("saved~");
+				fs::write(&new, next.text).unwrap();
+				if next.private {
+					fs::set_permissions(&new, fs::Permissions::from_mode(0o000)).unwrap();
+				}
+				fs::rename(&new, file).unwrap();
+				race.versions.push(next.text.to_owned());
+			}
+		});
+	}
+
+	/// What is in a file, whoever may read it.
+	fn read_any(file: &Path) -> Option<String> {
+		let mode = file.symlink_metadata().ok()?.permissions().mode();
+		fs::set_permissions(file, fs::Permissions::from_mode(mode | 0o600)).unwrap();
+		fs::read_to_string(file).ok()
 	}
 
 	impl Candidate {
@@ -3548,62 +3876,508 @@ mod tests {
 		assert!(!candidate.dir.join(JOURNAL).exists());
 	}
 
-	#[test]
-	fn an_edit_between_the_last_check_and_the_replacement_is_not_lost() {
-		// Files that are replaced, removed, and written through a link.
-		for name in ["etc/a.nix", "etc/gone.nix", "out/mod.nix"] {
-			let (fixture, candidate) = changed_in_every_way(false);
-			let _ = fs::set_permissions(
-				fixture.path("etc/gone.nix"),
-				fs::Permissions::from_mode(0o640),
-			);
-			let short = name.rsplit('/').next().unwrap();
-			let staged = candidate.manifest(&candidate.source(), true).unwrap();
-			let changed = candidate.changes().unwrap();
-			RACE.set(Some((name, 0, "mine")));
-			let e = candidate.write(&changed, &staged).unwrap_err();
-			assert!(RACE.take().is_none());
-			assert_eq!(
-				(e.code, e.files.as_slice()),
-				(codes::SOURCE_CHANGED, &[short.to_owned()][..]),
-				"{e:?}"
-			);
-			assert_eq!(fixture.read(name).unwrap(), "mine");
-
-			// The same while a publish is undone.
-			let (fixture, candidate) = changed_in_every_way(false);
-			let publish = candidate.publish_all().unwrap();
-			if name == "etc/gone.nix" {
-				continue;
-			}
-			RACE.set(Some((name, 0, "mine")));
-			let undone = publish.restore();
-			assert!(RACE.take().is_none());
-			assert_eq!(undone.edited, [short]);
-			assert_eq!(contents(&undone.kept), [(short, "old".to_owned())]);
-			assert_eq!(fixture.read(name).unwrap(), "mine");
+	/// A candidate that replaces, removes, adds and writes through a link one
+	/// file each, where names that an edit could be given are taken.
+	fn changed_once_each() -> (Fixture, Candidate) {
+		let files = ["etc/a.nix", "etc/gone.nix", "out/mod.nix"];
+		let fixture = Fixture::new(false, &files.map(|name| (name, "old")));
+		fixture.link("mod.nix", "out/mod.nix");
+		let candidate = fixture.stage().unwrap();
+		for name in ["a.nix", "mod.nix", "new.nix"] {
+			fs::write(candidate.source().join(name), "new").unwrap();
 		}
+		fs::remove_file(candidate.source().join("gone.nix")).unwrap();
+		for name in taken(&candidate) {
+			fixture.write(&name, "taken");
+		}
+		(fixture, candidate)
+	}
 
-		// The process ends when the edit was exchanged for the new version.
-		for stop in 0.. {
-			let (fixture, mut candidate) = changed_in_every_way(false);
+	fn taken(candidate: &Candidate) -> Vec<String> {
+		["etc", "out"]
+			.iter()
+			.flat_map(|dir| {
+				let numbered = (0..4).map(move |number| format!("{dir}/noxi-swap-{number}.edited"));
+				let id = candidate.id().to_owned();
+				let named = FILES.iter().map(move |file| {
+					let name = file.rsplit('/').next().unwrap();
+					format!("{dir}/{name}.noxi-edited-{id}-1")
+				});
+				numbered.chain(named)
+			})
+			.collect()
+	}
+
+	const FILES: [&str; 4] = ["etc/a.nix", "etc/gone.nix", "etc/new.nix", "out/mod.nix"];
+
+	/// Begin to save `edits` when their moment comes.
+	fn race(edits: &[Edit]) {
+		RACE.with_borrow_mut(|race| {
+			race.moments = 0;
+			race.edits = edits.to_vec();
+		});
+	}
+
+	/// Whether every edit was saved.
+	fn raced() -> bool {
+		RACE.with_borrow(|race| race.edits.is_empty())
+	}
+
+	/// Expect every version of `file` in its place or where the message says,
+	/// and no other files than those.
+	fn nothing_is_lost(
+		fixture: &Fixture,
+		candidate: &Candidate,
+		file: &str,
+		kept: &[Kept],
+		what: &str,
+	) {
+		let named: BTreeSet<&PathBuf> = kept.iter().map(|kept| &kept.file).collect();
+		assert_eq!(
+			named.len(),
+			kept.len(),
+			"{what}: two versions in one place: {kept:?}"
+		);
+		let short = file.rsplit('/').next().unwrap();
+		let mut found: Vec<String> = kept
+			.iter()
+			.filter(|kept| kept.path == short)
+			.map(|kept| {
+				read_any(&kept.file).unwrap_or_else(|| panic!("{what}: {kept:?} is not there"))
+			})
+			.collect();
+		found.extend(read_any(&fixture.path(file)));
+		RACE.with_borrow(|race| {
+			for version in &race.versions {
+				assert!(
+					found.contains(version),
+					"{what}: '{version}' is lost, only {found:?} is left; {kept:?}"
+				);
+			}
+		});
+		let taken = taken(candidate);
+		for name in &taken {
+			assert_eq!(
+				fixture.read(name).as_deref(),
+				Some("taken"),
+				"{what}: {name}"
+			);
+		}
+		for dir in ["etc", "out"] {
+			for name in walk(&fixture.path(dir)).unwrap() {
+				let path = fixture.path(dir).join(&name);
+				assert!(
+					!name.contains("noxi-")
+						|| taken.contains(&format!("{dir}/{name}"))
+						|| named.contains(&path),
+					"{what}: {name} is left and not named"
+				);
+			}
+		}
+	}
+
+	/// Publish a change of `file`, and with `undoing` undo that, while one and
+	/// two edits are saved at each moment.
+	fn raced_at_every_moment(file: &'static str, undoing: bool, sealed: bool) {
+		let edit = |after, text, private| Edit {
+			file,
+			after,
+			text,
+			private,
+		};
+		// Whether the edits were saved, so that later moments are tried.
+		let run = |edits: &[Edit]| -> bool {
+			let what = format!("undoing {undoing}, {edits:?}");
+			let (fixture, mut candidate) = changed_once_each();
+			RACE.take();
 			let staged = candidate.manifest(&candidate.source(), true).unwrap();
-			let changed = candidate.changes().unwrap();
-			RACE.set(Some(("etc/a.nix", 0, "mine")));
+			let publish = candidate
+				.begin(&candidate.changes().unwrap(), &staged)
+				.unwrap();
+			let kept = fixture.path("candidates/kept");
+			let seal = |mode| {
+				if sealed {
+					fs::create_dir_all(&kept).unwrap();
+					fs::set_permissions(&kept, fs::Permissions::from_mode(mode)).unwrap();
+				}
+			};
+			seal(0o500);
+			if file != "etc/new.nix" {
+				RACE.with_borrow_mut(|race| race.versions.push("old".to_owned()));
+			}
+			if undoing {
+				publish.apply(&candidate.source()).unwrap();
+			}
+			race(edits);
+			let ended = if undoing {
+				Ok(())
+			} else {
+				publish.apply(&candidate.source())
+			};
+			let e = publish.undo(
+				ended
+					.err()
+					.unwrap_or_else(|| Error::new(codes::DERIVATION_MISMATCH, "it differs")),
+			);
+			if !raced() {
+				race(&[]);
+				seal(0o700);
+				return false;
+			}
+			let last = edits.last().unwrap().text;
+			nothing_is_lost(&fixture, &candidate, file, &e.kept, &what);
+			assert_eq!(fixture.read(file).as_deref(), Some(last), "{what}: {e:?}");
+			let journal = candidate.dir.join(JOURNAL);
+			if journal.exists() {
+				assert!(sealed, "{what}: {e:?}");
+				assert_eq!(e.code, codes::PUBLISH, "{what}");
+				seal(0o700);
+				let kept = candidate.with_lock(Candidate::recover).map_err(|e| e.kept);
+				nothing_is_lost(
+					&fixture,
+					&candidate,
+					file,
+					&kept.err().unwrap_or_default(),
+					&what,
+				);
+				assert!(!journal.exists(), "{what}");
+			}
+			seal(0o700);
+			true
+		};
+		for (first, second) in [(false, false), (true, false), (false, true)] {
+			for after in 0.. {
+				if !run(&[edit(after, "one", first)]) {
+					assert!(after > 1);
+					break;
+				}
+				for later in after + 1.. {
+					if !run(&[edit(after, "one", first), edit(later, "two", second)]) {
+						break;
+					}
+				}
+			}
+		}
+	}
+
+	#[test]
+	fn an_edit_at_any_moment_of_a_replacement_is_kept() {
+		raced_at_every_moment("etc/a.nix", false, false);
+	}
+
+	#[test]
+	fn an_edit_at_any_moment_of_a_replacement_through_a_link_is_kept() {
+		raced_at_every_moment("out/mod.nix", false, false);
+	}
+
+	#[test]
+	fn an_edit_at_any_moment_of_a_removal_is_kept() {
+		raced_at_every_moment("etc/gone.nix", false, false);
+	}
+
+	#[test]
+	fn an_edit_at_any_moment_of_an_addition_is_kept() {
+		raced_at_every_moment("etc/new.nix", false, false);
+	}
+
+	#[test]
+	fn an_edit_at_any_moment_of_an_undoing_is_kept() {
+		for file in FILES {
+			raced_at_every_moment(file, true, false);
+		}
+	}
+
+	#[test]
+	fn an_edit_is_kept_when_nothing_can_be_put_aside() {
+		for undoing in [false, true] {
+			raced_at_every_moment("etc/a.nix", undoing, true);
+		}
+	}
+
+	/// Kill a publish of `file` at every step after an edit was saved, and
+	/// recover while another one is saved, or not.
+	fn killed_at_every_step(file: &'static str, private: bool) {
+		let edit = |after, text| Edit {
+			file,
+			after,
+			text,
+			private,
+		};
+		let mut killed = 0;
+		for after in 0..3 {
+			for stop in 0.. {
+				let mut ended = false;
+				// None, then at the first moment, and so on.
+				for later in 0.. {
+					let what = format!(
+						"{file}, private {private}, edit {after}, step {stop}, later {later}"
+					);
+					let (fixture, mut candidate) = changed_once_each();
+					RACE.take();
+					if file != "etc/new.nix" {
+						RACE.with_borrow_mut(|race| race.versions.push("old".to_owned()));
+					}
+					race(&[edit(after, "one")]);
+					let staged = candidate.manifest(&candidate.source(), true).unwrap();
+					let publish = candidate
+						.begin(&candidate.changes().unwrap(), &staged)
+						.unwrap();
+					STOP.set(Some((stop, true)));
+					let run = catch_unwind(AssertUnwindSafe(|| {
+						publish
+							.apply(&candidate.source())
+							.map_err(|e| publish.undo(e))
+					}));
+					if STOP.take().is_some() {
+						run.unwrap().ok();
+						ended = true;
+						break;
+					}
+					if !raced() {
+						// It was killed before the edit.
+						break;
+					}
+					killed += 1;
+					if later > 0 {
+						race(&[edit(later - 1, "two")]);
+					}
+					let e = candidate.with_lock(Candidate::recover).err();
+					let missed = !raced();
+					race(&[]);
+					let kept = e.map(|e| e.kept).unwrap_or_default();
+					nothing_is_lost(&fixture, &candidate, file, &kept, &what);
+					assert!(!candidate.dir.join(JOURNAL).exists(), "{what}");
+					if missed {
+						break;
+					}
+				}
+				if ended {
+					break;
+				}
+			}
+		}
+		assert!(killed > 3, "{killed}");
+	}
+
+	#[test]
+	fn an_edit_during_a_killed_replacement_and_its_recovery_is_kept() {
+		killed_at_every_step("etc/a.nix", false);
+	}
+
+	#[test]
+	fn an_unreadable_edit_during_a_killed_replacement_is_kept() {
+		killed_at_every_step("etc/a.nix", true);
+	}
+
+	#[test]
+	fn an_edit_during_a_killed_removal_and_its_recovery_is_kept() {
+		killed_at_every_step("etc/gone.nix", false);
+	}
+
+	#[test]
+	fn an_edit_during_a_killed_addition_and_its_recovery_is_kept() {
+		killed_at_every_step("etc/new.nix", false);
+	}
+
+	#[test]
+	fn an_edit_during_a_killed_replacement_through_a_link_is_kept() {
+		killed_at_every_step("out/mod.nix", false);
+	}
+
+	#[test]
+	fn an_edit_during_a_recovery_that_is_killed_is_kept() {
+		for stop in 0.. {
+			let (fixture, mut candidate) = changed_once_each();
+			RACE.take();
+			RACE.with_borrow_mut(|race| race.versions.push("old".to_owned()));
+			race(&[Edit {
+				file: "etc/a.nix",
+				after: 0,
+				text: "one",
+				private: false,
+			}]);
+			let staged = candidate.manifest(&candidate.source(), true).unwrap();
+			let publish = candidate
+				.begin(&candidate.changes().unwrap(), &staged)
+				.unwrap();
+			// Until the edit is in the swap file.
+			for kill in 0.. {
+				STOP.set(Some((kill, true)));
+				let _ = catch_unwind(AssertUnwindSafe(|| publish.apply(&candidate.source())));
+				STOP.set(None);
+				let number = publish
+					.journal
+					.files
+					.iter()
+					.position(|file| file.path == "a.nix");
+				let swap = publish.swap(&publish.journal.files[number.unwrap()]);
+				if read_any(&swap).as_deref() == Some("one") {
+					break;
+				}
+				let first = publish.restore();
+				assert!(first.is_clean() && !raced(), "{first:?}");
+				write_json(&candidate.dir.join(JOURNAL), &publish.journal).unwrap();
+			}
+			race(&[Edit {
+				file: "etc/a.nix",
+				after: 0,
+				text: "two",
+				private: false,
+			}]);
 			STOP.set(Some((stop, true)));
-			let ended = catch_unwind(AssertUnwindSafe(|| candidate.write(&changed, &staged)));
-			STOP.set(None);
-			let raced = RACE.take().is_none();
-			let recovered = candidate.with_lock(Candidate::recover);
-			if raced {
-				assert!(ended.is_err());
-				let e = recovered.unwrap_err();
-				assert_eq!(e.files, ["a.nix"]);
-				assert_eq!(contents(&e.kept), [("a.nix", "old".to_owned())]);
-				assert_eq!(fixture.read("etc/a.nix").unwrap(), "mine");
+			let recovered =
+				catch_unwind(AssertUnwindSafe(|| candidate.with_lock(Candidate::recover)));
+			let ended = STOP.take().is_some();
+			let kept = if ended {
+				recovered.unwrap()
+			} else {
+				race(&[]);
+				candidate.with_lock(Candidate::recover)
+			};
+			let kept = kept.err().map(|e| e.kept).unwrap_or_default();
+			nothing_is_lost(
+				&fixture,
+				&candidate,
+				"etc/a.nix",
+				&kept,
+				&format!("step {stop}"),
+			);
+			if ended {
+				assert!(stop > 3);
 				break;
 			}
-			recovered.unwrap();
+		}
+	}
+
+	#[test]
+	fn versions_of_the_same_name_are_put_aside_apart() {
+		let fixture = Fixture::new(false, &[]);
+		let mut aside = Aside::new(&fixture.path("candidates/x"));
+		for (name, text) in [("dir", "one"), ("dir/c.nix", "two"), ("dir", "three")] {
+			fixture.write("version", text);
+			let version = fixture.path("version");
+			let entry = raw(&version).unwrap().unwrap();
+			aside.keep(name, &version, &entry).unwrap();
+		}
+		let texts = ["one", "two", "three"].map(str::to_owned);
+		assert_eq!(
+			contents(&aside.kept)
+				.into_iter()
+				.map(|(_, text)| text)
+				.collect::<Vec<_>>(),
+			texts
+		);
+	}
+
+	#[test]
+	fn a_refresh_that_fails_says_where_the_version_it_replaced_is() {
+		for git in [false, true] {
+			for stop in 0.. {
+				let fixture = Fixture::new(git, &[("etc/a.nix", "old"), ("etc/b.nix", "old")]);
+				let mut candidate = fixture.stage().unwrap();
+				for name in ["a.nix", "b.nix"] {
+					fs::write(candidate.source().join(name), "staged").unwrap();
+					fixture.write(&format!("etc/{name}"), "mine");
+				}
+				candidate.refresh(Settle::Report, &[]).unwrap();
+				STOP.set(Some((stop, false)));
+				let refreshed = candidate.refresh(Settle::Original, &[]);
+				let ended = STOP.take().is_some();
+				let kept = match &refreshed {
+					Ok(refreshed) => &refreshed.kept,
+					Err(e) => &e.kept,
+				};
+				assert_eq!(refreshed.is_ok(), ended, "step {stop}");
+				let both = ["a.nix", "b.nix"].map(|name| (name, "staged".to_owned()));
+				assert_eq!(contents(kept), both, "step {stop}");
+				// Neither a file that is missing nor a part of one.
+				for name in ["a.nix", "b.nix"] {
+					let text =
+						fs::read_to_string(candidate.source().join(name)).unwrap_or_default();
+					assert!(
+						["mine", "staged"].contains(&text.as_str()),
+						"step {stop}: {name} is '{text}'"
+					);
+				}
+				if ended {
+					assert!(stop > 1);
+					break;
+				}
+				// The same command goes on where it stopped.
+				let mut candidate = Candidates::at(fixture.path("candidates"))
+					.get(candidate.id())
+					.unwrap();
+				candidate.refresh(Settle::Original, &[]).unwrap();
+				assert_eq!(
+					fs::read_to_string(candidate.source().join("a.nix")).unwrap(),
+					"mine"
+				);
+			}
+		}
+	}
+
+	#[test]
+	fn a_damaged_backup_is_not_restored() {
+		let (fixture, mut candidate) = changed_once_each();
+		let publish = candidate.publish_all().unwrap();
+		let files = &publish.journal.files;
+		let backup = publish.backup(files.iter().find(|file| file.path == "a.nix").unwrap());
+		let shown = backup.display().to_string();
+		fs::write(&backup, "damaged").unwrap();
+		let e = publish.undo(Error::new(codes::DERIVATION_MISMATCH, "it differs"));
+		assert_eq!(
+			(e.code, e.files.as_slice()),
+			(codes::PUBLISH, &["a.nix".to_owned()][..])
+		);
+		assert!(e.message.contains(&shown), "{}", e.message);
+		assert!(e.kept.is_empty(), "{:?}", e.kept);
+		assert_eq!(fixture.read("etc/a.nix").unwrap(), "new");
+		assert_eq!(fixture.read("out/mod.nix").unwrap(), "old");
+		fs::write(&backup, "old").unwrap();
+		candidate.with_lock(Candidate::recover).unwrap();
+		assert_eq!(fixture.read("etc/a.nix").unwrap(), "old");
+	}
+
+	#[test]
+	fn an_index_that_git_could_not_change_needs_no_restoring() {
+		let fixture = Fixture::new(true, &[]);
+		let candidate = fixture.stage().unwrap();
+		fs::write(candidate.source().join("new.nix"), "new").unwrap();
+		let before = fixture.tree();
+		fixture.write("etc/.git/index.lock", "");
+		let staged = candidate.manifest(&candidate.source(), true).unwrap();
+		let e = candidate
+			.write(&candidate.changes().unwrap(), &staged)
+			.unwrap_err();
+		assert!(e.message.starts_with("git add: "), "{}", e.message);
+		assert!(
+			e.message.ends_with("; the original files were restored"),
+			"{}",
+			e.message
+		);
+		assert_eq!(fixture.tree(), before);
+	}
+
+	#[test]
+	fn a_directory_that_became_a_link_is_replaced_and_not_followed() {
+		for git in [false, true] {
+			let fixture = Fixture::new(git, &[("etc/dir/c.nix", "old")]);
+			let mut candidate = fixture.stage().unwrap();
+			fs::write(candidate.source().join("dir/c.nix"), "staged").unwrap();
+			fixture.write("elsewhere/c.nix", "old");
+			fs::remove_dir_all(fixture.path("etc/dir")).unwrap();
+			fixture.link("dir", "elsewhere");
+			let reported = candidate.refresh(Settle::Report, &[]).unwrap().conflicts;
+			assert_eq!(reported, ["dir", "dir/c.nix"], "git {git}");
+			let settled = candidate.refresh(Settle::Staged, &[]).unwrap();
+			assert!(settled.conflicts.is_empty(), "git {git}");
+			let before = fixture.tree();
+			let publish = candidate.publish_all().unwrap();
+			assert!(!fixture.path("etc/dir").is_symlink());
+			assert_eq!(fixture.read("etc/dir/c.nix").unwrap(), "staged");
+			assert!(publish.restore().is_clean());
+			assert_eq!(fixture.tree(), before, "git {git}");
+			assert_eq!(fixture.read("elsewhere/c.nix").unwrap(), "old");
 		}
 	}
 
@@ -3630,7 +4404,9 @@ mod tests {
 			"{}",
 			e.message
 		);
-		assert_eq!(e.kept[0].file, backup("a.nix"));
+		// The message names where the original should be, not that it is there.
+		let shown = backup("a.nix").display().to_string();
+		assert!(e.message.contains(&shown) && e.kept.is_empty(), "{e:?}");
 		assert_eq!(fixture.read("out/mod.nix").unwrap(), "old");
 		// Nothing goes on, and nothing is thrown away, until it is restored.
 		assert_eq!(fixture.stage().unwrap_err().code, codes::PUBLISH);
