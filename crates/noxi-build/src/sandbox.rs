@@ -416,17 +416,79 @@ pub fn run_cancellable(
 	}
 	// `unprepareBuild`: with the log closed the builder is presumed to have
 	// terminated, but it may only have closed its end of the terminal, so
-	// it is killed, with its process group or PID namespace, to be sure. A
-	// builder that is already exiting keeps its status: a process's files
-	// close after its exit status is set.
+	// it is killed, with its process group or PID namespace, to be sure.
+	// A program can close its output before it exits: GNU coreutils close
+	// standard output and error in an `atexit` handler, and bash runs the
+	// last command of `-c` in its own process. Killed in that window, a
+	// successful builder fails with signal 9, as CppNix's sometimes do
+	// under load. So the builder first gets a moment to exit by itself;
+	// one that keeps running is killed as before.
 	let mut builder = builder;
 	let pid = builder.0.take().expect("builder is running");
-	// SAFETY: signalling our own child and its process group.
+	exits_within(pid, EXIT_GRACE);
+	// SAFETY: signalling our own child and its process group. An exited
+	// builder stays a zombie until it is reaped, so its PID is not reused.
 	unsafe {
 		libc::kill(-pid, libc::SIGKILL);
 		libc::kill(pid, libc::SIGKILL);
 	}
-	Ok(ExitStatus(wait_pid(pid)?))
+	let (status, _) = wait_pid_usage(pid)?;
+	Ok(ExitStatus(status))
+}
+
+/// How long a builder whose log has closed has to exit by itself before
+/// it is killed.
+const EXIT_GRACE: Duration = Duration::from_millis(500);
+
+/// Whether the child `pid` exits within `grace`. It is not reaped.
+fn exits_within(pid: libc::pid_t, grace: Duration) -> bool {
+	let deadline = Instant::now() + grace;
+	let mut pause = Duration::from_micros(100);
+	loop {
+		// SAFETY: `info` is plain data that waitid fills in.
+		let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+		// SAFETY: `info` is writable; WNOWAIT leaves the child waitable.
+		let ret = unsafe {
+			libc::waitid(
+				libc::P_PID,
+				pid as libc::id_t,
+				&mut info,
+				libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+			)
+		};
+		// SAFETY: waitid filled in a SIGCHLD record or left it zeroed.
+		if ret == 0 && unsafe { info.si_pid() } == pid {
+			return true;
+		}
+		if ret == -1 && io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
+			return false;
+		}
+		if Instant::now() >= deadline {
+			return false;
+		}
+		std::thread::sleep(pause);
+		pause = (pause * 2).min(Duration::from_millis(10));
+	}
+}
+
+/// Reap `pid`, returning its status and the largest resident set, in
+/// bytes, of it or of a descendant it waited for.
+fn wait_pid_usage(pid: libc::pid_t) -> io::Result<(libc::c_int, u64)> {
+	let mut status = 0;
+	loop {
+		// SAFETY: `usage` is plain data that wait4 fills in.
+		let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
+		// SAFETY: `status` and `usage` are writable.
+		let ret = unsafe { libc::wait4(pid, &mut status, libc::__WALL, &mut usage) };
+		if ret == pid {
+			// Linux reports `ru_maxrss` in kilobytes.
+			return Ok((status, usage.ru_maxrss.max(0) as u64 * 1024));
+		}
+		let error = io::Error::last_os_error();
+		if error.raw_os_error() != Some(libc::EINTR) {
+			return Err(error);
+		}
+	}
 }
 
 /// The started builder. Dropping it before [`Builder::wait`] kills and
@@ -871,6 +933,10 @@ fn child_main(sync_read: RawFd, spec: &SandboxSpec<'_>, plan: &ChildPlan) -> i32
 			if let Some(builtin) = spec.builtin {
 				return run_builtin(builtin);
 			}
+			// This process ignores SIGPIPE, as Rust programs do, and an
+			// ignored signal stays ignored across exec. CppNix's builders
+			// start with the default actions and no signal blocked.
+			restore_signals();
 			if spec.external.is_some() {
 				// SAFETY: the argument array is a NUL-terminated pointer
 				// list that outlives the call; the environment is ours.
@@ -982,6 +1048,26 @@ fn child_setup(sync_read: RawFd, spec: &SandboxSpec<'_>, plan: &ChildPlan) -> io
 		crate::replay::attach_terminal()?;
 	}
 	Ok(())
+}
+
+/// Give every signal its default action and unblock all of them, for the
+/// program this process is about to execute.
+fn restore_signals() {
+	// SAFETY: sigaction and sigprocmask are async-signal-safe; for a
+	// signal that cannot be changed the call only fails.
+	unsafe {
+		let mut action: libc::sigaction = std::mem::zeroed();
+		action.sa_sigaction = libc::SIG_DFL;
+		libc::sigemptyset(&mut action.sa_mask);
+		for signal in 1..=libc::SIGRTMAX() {
+			if signal != libc::SIGKILL && signal != libc::SIGSTOP {
+				libc::sigaction(signal, &action, std::ptr::null_mut());
+			}
+		}
+		let mut set: libc::sigset_t = std::mem::zeroed();
+		libc::sigemptyset(&mut set);
+		libc::sigprocmask(libc::SIG_SETMASK, &set, std::ptr::null_mut());
+	}
 }
 
 fn close_extra_fds() {

@@ -1,6 +1,7 @@
-//! A builder that closes its log compared with CppNix 2.35.2: the build
-//! ends at once, the builder and the processes it started are killed, and
-//! the failure is reported as the reference reports it.
+//! A builder that closes its log compared with CppNix 2.35.2: unless it
+//! finishes by itself at once, the build ends, the builder and the processes
+//! it started are killed, and the failure is reported as the reference
+//! reports it.
 //!
 //! The reference comes from `NOXI_REFERENCE_BIN`, else
 //! `target/nix-reference/bin`; without it the test prints a notice and
@@ -29,6 +30,13 @@ fn candidate_dir() -> &'static Path {
 
 /// `timeout.nix`'s `closeLog`, which also records the PID of a process it
 /// leaves running.
+const CLOSE_LOG: &str = "touch $out; sleep 1000 > /dev/null 2>&1 & echo $! > $pidFile; exec > /dev/null 2>&1; sleep 1000";
+
+/// A builder that finishes shortly after it closed its log, as programs do
+/// that close their output on exit.
+const CLOSE_LOG_AND_FINISH: &str =
+	"touch $out; echo $$ > $pidFile; exec > /dev/null 2>&1; sleep 0.05";
+
 const EXPR: &str = r#"
 derivation {
 	name = "close-log";
@@ -36,13 +44,13 @@ derivation {
 	builder = "/bin/sh";
 	PATH = "/run/current-system/sw/bin:/usr/bin:/bin";
 	pidFile = builtins.getEnv "PID_FILE";
-	args = [ "-c" "touch $out; sleep 1000 > /dev/null 2>&1 & echo $! > $pidFile; exec > /dev/null 2>&1; sleep 1000" ];
+	args = [ "-c" (builtins.getEnv "SCRIPT") ];
 }
 "#;
 
-/// Build the derivation with one engine and return the exit status, the
+/// Build a derivation that runs `script` with one engine and return the exit status, the
 /// error lines, and whether either process it started is still alive.
-fn build(bin: &Path, root: &Path) -> (Option<i32>, Vec<String>, bool) {
+fn build(bin: &Path, root: &Path, script: &str) -> (Option<i32>, Vec<String>, bool) {
 	noxi_test_support::remove_tree(root).unwrap();
 	fs::create_dir_all(root.join("etc")).unwrap();
 	fs::write(
@@ -58,6 +66,7 @@ fn build(bin: &Path, root: &Path) -> (Option<i32>, Vec<String>, bool) {
 		.env_clear()
 		.env("HOME", root.join("home"))
 		.env("PID_FILE", &pid_file)
+		.env("SCRIPT", script)
 		.env(
 			"PATH",
 			format!("{}:/run/current-system/sw/bin:/usr/bin:/bin", bin.display()),
@@ -105,8 +114,8 @@ fn builders_that_close_their_log_are_killed_like_the_reference() {
 	};
 	let dir = noxi_test_support::tempdir().unwrap();
 	let root = dir.path().join("engine");
-	let expected = build(&reference, &root);
-	let actual = build(candidate_dir(), &root);
+	let expected = build(&reference, &root, CLOSE_LOG);
+	let actual = build(candidate_dir(), &root, CLOSE_LOG);
 	let normalize = |(code, errors, alive): (Option<i32>, Vec<String>, bool)| {
 		let errors: Vec<String> = errors
 			.iter()
@@ -118,4 +127,16 @@ fn builders_that_close_their_log_are_killed_like_the_reference() {
 	assert_eq!(actual, expected);
 	assert_eq!(expected.0, Some(100), "{expected:?}");
 	assert!(!expected.2, "the reference left a process running");
+}
+
+/// The reference may kill such a builder, and does so more often on a loaded
+/// host, so only noxi's build is checked.
+#[test]
+fn builders_that_finish_after_closing_their_log_succeed() {
+	let dir = noxi_test_support::tempdir().unwrap();
+	let root = dir.path().join("engine");
+	let (code, errors, alive) = build(candidate_dir(), &root, CLOSE_LOG_AND_FINISH);
+	assert_eq!(code, Some(0), "{errors:?}");
+	assert!(errors.is_empty(), "{errors:?}");
+	assert!(!alive);
 }

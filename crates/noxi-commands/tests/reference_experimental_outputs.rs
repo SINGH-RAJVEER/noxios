@@ -26,6 +26,18 @@ fn candidate_dir() -> &'static Path {
 	Path::new(env!("CARGO_BIN_EXE_nix")).parent().unwrap()
 }
 
+/// The `yes` of the test busybox, which writes for ever when SIGPIPE is
+/// ignored, or without it the one in `PATH`, which stops at the failed write.
+fn yes_command() -> String {
+	let dir = std::env::var_os("NOXI_TEST_BUSYBOX")
+		.map(PathBuf::from)
+		.unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/test-busybox"));
+	match dir.join("bin/busybox").canonicalize() {
+		Ok(busybox) => format!("{} yes", busybox.display()),
+		Err(_) => "yes".to_owned(),
+	}
+}
+
 const FEATURES: &str =
 	"nix-command ca-derivations impure-derivations dynamic-derivations git-hashing";
 
@@ -44,6 +56,8 @@ let
 	fixed = mode: hash: { outputHashMode = mode; outputHashAlgo = "sha256"; outputHash = hash; };
 in rec {
 	leaf = mk { name = "leaf"; args = script "echo leaf > $out"; };
+	signals = mk { name = "signals"; args = script "grep -E '^Sig(Blk|Ign)' /proc/$$/status > $out"; };
+	pipe = mk { name = "pipe"; args = script "${builtins.getEnv "YES"} 13 | head -c 20000 > $out"; };
 	text = mk ({ name = "text"; args = script "echo text > $out"; } // ca "text");
 	textRef = mk ({ name = "text-ref"; args = script "echo ${leaf} ${text} > $out"; } // ca "text");
 	textExec = mk ({ name = "text-exec"; args = script "echo text > $out; chmod +x $out"; } // ca "text");
@@ -102,13 +116,14 @@ in rec {
 "#;
 
 /// Run the shell commands `steps` with one engine in a fresh diverted store,
-/// returning each step's exit status, standard output and error lines.
+/// returning each step's exit status, standard output and error lines. Steps of
+/// the reference get another attempt when it killed a builder that was done.
 fn session(
 	bin: &Path,
 	root: &Path,
 	features: &str,
 	steps: &[&str],
-	retry_signal_9: bool,
+	reference: bool,
 ) -> Vec<String> {
 	noxi_test_support::remove_tree(root).unwrap();
 	fs::create_dir_all(root.join("etc")).unwrap();
@@ -122,29 +137,9 @@ fn session(
 	fs::write(root.join("x.nix"), EXPR).unwrap();
 	fs::write(root.join("data"), "one\n").unwrap();
 	fs::write(root.join("counter"), "0\n").unwrap();
-	let checkpoint = retry_signal_9.then(|| noxi_test_support::tempdir().unwrap());
-	let copy_tree = |source: &Path, destination: &Path| {
-		let output = Command::new("cp")
-			.arg("-a")
-			.arg(source)
-			.arg(destination)
-			.output()
-			.unwrap();
-		assert!(
-			output.status.success(),
-			"{}",
-			String::from_utf8_lossy(&output.stderr)
-		);
-	};
 	steps
 		.iter()
 		.map(|step| {
-			let backup = checkpoint.as_ref().map(|dir| {
-				let backup = dir.path().join("engine");
-				noxi_test_support::remove_tree(&backup).unwrap();
-				copy_tree(root, &backup);
-				backup
-			});
 			let mut command = Command::new("bash");
 			command
 				.args(["-c", step])
@@ -152,6 +147,7 @@ fn session(
 				.env_clear()
 				.env("HOME", root.join("home"))
 				.env("ROOT", root)
+				.env("YES", yes_command())
 				.env(
 					"PATH",
 					format!("{}:/run/current-system/sw/bin:/usr/bin:/bin", bin.display()),
@@ -161,22 +157,12 @@ fn session(
 				.env("NIX_LOG_DIR", root.join("log"))
 				.env("NIX_CONF_DIR", root.join("etc"))
 				.env("NIX_REMOTE", "");
-			let mut output = command.output().unwrap();
-			// A killed reference builder can leave partial store state behind.
-			// Retry the same step from its checkpoint only for signal 9.
-			if let Some(backup) = backup {
-				for _ in 0..2 {
-					if ![&output.stderr, &output.stdout].iter().any(|stream| {
-						String::from_utf8_lossy(stream).contains("builder failed due to signal 9")
-					}) {
-						break;
-					}
-					noxi_test_support::remove_tree(root).unwrap();
-					copy_tree(&backup, root);
-					eprintln!("retrying reference step after builder signal 9: {step}");
-					output = command.output().unwrap();
-				}
+			let output = if reference {
+				noxi_test_support::reference_output(&mut command, root)
+			} else {
+				command.output()
 			}
+			.unwrap();
 			let errors: String = String::from_utf8_lossy(&output.stderr)
 				.lines()
 				.filter(|line| !line.starts_with("warning: you don't have Internet access"))
@@ -192,16 +178,12 @@ fn session(
 }
 
 fn same(features: &str, steps: &[&str]) -> Vec<String> {
-	same_with_reference_retry(features, steps, false)
-}
-
-fn same_with_reference_retry(features: &str, steps: &[&str], retry_signal_9: bool) -> Vec<String> {
 	let Some(reference) = reference_dir() else {
 		return Vec::new();
 	};
 	let dir = noxi_test_support::tempdir().unwrap();
 	let root = dir.path().join("engine");
-	let expected = session(&reference, &root, features, steps, retry_signal_9);
+	let expected = session(&reference, &root, features, steps, true);
 	let actual = session(candidate_dir(), &root, features, steps, false);
 	let different: Vec<String> = expected
 		.iter()
@@ -243,6 +225,33 @@ fn text_outputs_match_the_reference() {
 		if let Some(output) = steps.get(step) {
 			assert!(output.contains(message), "{output}");
 		}
+	}
+}
+
+/// Builders start as CppNix starts them, with SIGPIPE neither blocked nor
+/// ignored, so a writer to a closed pipe stops. The shell blocks and ignores
+/// others of its own, the same under both.
+#[test]
+fn builders_start_with_the_default_signal_actions() {
+	let steps = same(
+		FEATURES,
+		&[
+			"nix-build x.nix -A signals --no-out-link; cat store/*-signals",
+			"nix-build x.nix -A pipe --no-out-link --option timeout 20; wc -c < store/*-pipe",
+		],
+	);
+	if let Some(output) = steps.first() {
+		for field in ["SigBlk:", "SigIgn:"] {
+			let mask = output
+				.lines()
+				.find_map(|line| line.strip_prefix(field))
+				.and_then(|mask| u64::from_str_radix(mask.trim(), 16).ok())
+				.expect(output);
+			assert_eq!(mask & 1 << (libc::SIGPIPE - 1), 0, "{output}");
+		}
+	}
+	if let Some(output) = steps.get(1) {
+		assert!(output.contains("\n20000\n"), "{output}");
 	}
 }
 
@@ -330,7 +339,7 @@ fn impure_outputs_match_the_reference() {
 
 #[test]
 fn dynamic_derivations_match_the_reference() {
-	let steps = same_with_reference_retry(
+	let steps = same(
 		FEATURES,
 		&[
 			"for a in wrapper both dynFixed dynCa; do cat $(nix-instantiate x.nix -A $a 2> /dev/null); echo; done",
@@ -355,7 +364,6 @@ fn dynamic_derivations_match_the_reference() {
 			"nix-build x.nix -A caFails --no-out-link",
 			"nix-store --verify --check-contents; ls store | grep -v lock",
 		],
-		true,
 	);
 	for (step, message) in [
 		(7, "hash mismatch in fixed-output derivation"),

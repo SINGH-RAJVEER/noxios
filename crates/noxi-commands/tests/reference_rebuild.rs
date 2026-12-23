@@ -56,8 +56,15 @@ in rec {
 "#;
 
 /// Run the shell commands `steps` with one engine in a fresh diverted store,
-/// returning each step's exit status, standard output and error lines.
-fn session(bin: &Path, root: &Path, features: &str, steps: &[&str]) -> Vec<String> {
+/// returning each step's exit status, standard output and error lines. Steps of
+/// the reference get another attempt when it killed a builder that was done.
+fn session(
+	bin: &Path,
+	root: &Path,
+	features: &str,
+	steps: &[&str],
+	reference: bool,
+) -> Vec<String> {
 	noxi_test_support::remove_tree(root).unwrap();
 	fs::create_dir_all(root.join("etc")).unwrap();
 	fs::write(
@@ -72,7 +79,8 @@ fn session(bin: &Path, root: &Path, features: &str, steps: &[&str]) -> Vec<Strin
 	steps
 		.iter()
 		.map(|step| {
-			let output = Command::new("bash")
+			let mut command = Command::new("bash");
+			command
 				.args(["-c", step])
 				.current_dir(root)
 				.env_clear()
@@ -86,9 +94,13 @@ fn session(bin: &Path, root: &Path, features: &str, steps: &[&str]) -> Vec<Strin
 				.env("NIX_STATE_DIR", root.join("var"))
 				.env("NIX_LOG_DIR", root.join("log"))
 				.env("NIX_CONF_DIR", root.join("etc"))
-				.env("NIX_REMOTE", "")
-				.output()
-				.unwrap();
+				.env("NIX_REMOTE", "");
+			let output = if reference {
+				noxi_test_support::reference_output(&mut command, root)
+			} else {
+				command.output()
+			}
+			.unwrap();
 			let errors: String = String::from_utf8_lossy(&output.stderr)
 				.lines()
 				.filter(|line| {
@@ -116,8 +128,8 @@ fn same_with(features: &str, steps: &[&str]) {
 	};
 	let dir = noxi_test_support::tempdir().unwrap();
 	let root = dir.path().join("engine");
-	let expected = session(&reference, &root, features, steps);
-	let actual = session(candidate_dir(), &root, features, steps);
+	let expected = session(&reference, &root, features, steps, true);
+	let actual = session(candidate_dir(), &root, features, steps, false);
 	let different: Vec<String> = expected
 		.iter()
 		.zip(&actual)
@@ -178,6 +190,7 @@ fn nondeterministic_outputs_are_shown_to_the_diff_hook() {
 			"nix-build x.nix -A stateful --no-out-link --check --run-diff-hook --diff-hook $PWD/hook",
 			"printf '#!/bin/sh\\nexit 3\\n' > hook; nix-build x.nix -A stateful --no-out-link --check --run-diff-hook --diff-hook $PWD/hook",
 		],
+		false,
 	);
 	assert!(!steps[1].contains("hook stateful"), "{}", steps[1]);
 	assert!(

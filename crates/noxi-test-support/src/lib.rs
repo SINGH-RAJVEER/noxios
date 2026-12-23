@@ -11,6 +11,7 @@ use std::io;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
 use std::sync::Mutex;
 
 /// A temporary directory removed on drop, also while unwinding from a panic,
@@ -99,6 +100,46 @@ pub fn remove_tree(root: &Path) -> io::Result<()> {
 		Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
 		Err(error) => Err(error),
 	}
+}
+
+/// Run `command`, a step of a reference engine whose stores are below `root`,
+/// again when one of its builders was killed by signal 9, at most four times.
+///
+/// CppNix kills a builder once its log is closed, which on a loaded host can
+/// come before a finished builder has exited. `root` is put back as it was
+/// before each new attempt, because a killed builder leaves outputs behind.
+/// Only for the reference: noxi waits for such a builder, and a test must show
+/// it when it does not.
+pub fn reference_output(command: &mut Command, root: &Path) -> io::Result<Output> {
+	let copy = |source: &Path, target: &Path| -> io::Result<()> {
+		let output = Command::new("cp")
+			.arg("-a")
+			.arg(source)
+			.arg(target)
+			.output()?;
+		if !output.status.success() {
+			return Err(io::Error::other(
+				String::from_utf8_lossy(&output.stderr).into_owned(),
+			));
+		}
+		Ok(())
+	};
+	let dir = tempdir()?;
+	let backup = dir.path().join("root");
+	copy(root, &backup)?;
+	let mut output = command.output()?;
+	for _ in 0..4 {
+		if ![&output.stdout, &output.stderr].iter().any(|stream| {
+			String::from_utf8_lossy(stream).contains("builder failed due to signal 9")
+		}) {
+			break;
+		}
+		eprintln!("a builder of the reference was killed by signal 9; running {command:?} again");
+		remove_tree(root)?;
+		copy(&backup, root)?;
+		output = command.output()?;
+	}
+	Ok(output)
 }
 
 /// Give the owner full access to the directories at and below `root`, so that
