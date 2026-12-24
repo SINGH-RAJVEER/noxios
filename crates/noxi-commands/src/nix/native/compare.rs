@@ -22,8 +22,8 @@ directory and the settings are compared too.
 
 What settles that an input is the same: the NAR hash and the path below it for
 a lookup in the store, the built-in file for <nix/...>, the keyed digest of
-what was read for files outside the store and for values, and the revision or
-hash for a fetch. The revision that a Nixpkgs tree states is only shown, since
+everything that was read of a lookup or file outside the store and of a value,
+and the revision or hash for a fetch. The revision that a Nixpkgs tree states is only shown, since
 a changed tree keeps it. Without --key-file on both reports, values, outside
 files and texts that were left out are not comparable.
 
@@ -212,10 +212,13 @@ impl Check {
 			}
 			"builtin" if *name == "nixPath" => self.texts(&what, field("resolved")?),
 			"builtin" | "registry" => self.text(&what, field("resolved")?),
-			"fetch" => match field("resolved")? {
-				Value::Null => Ok(()),
-				value => self.text(&what, value),
-			},
+			"fetch" => {
+				bool_field("pinned")?;
+				match field("resolved")? {
+					Value::Null => Ok(()),
+					value => self.text(&what, value),
+				}
+			}
 			_ => {
 				let ops = self.object(&format!("the uses of {what}"), field("ops")?)?;
 				if ops.is_empty() {
@@ -472,11 +475,21 @@ impl Compare {
 				return Differs(show(a), show(b));
 			}
 		}
+		// The digest of a lookup path does not depend on the user's name, and
+		// so is not the one of the variable itself.
+		let same_use = a["via"] == b["via"];
+		if same_use && self.same_key && a["digest"].is_string() && b["digest"].is_string() {
+			return self.digests("", "digest", &a["digest"], &b["digest"]);
+		}
 		match (&a["value"], &b["value"]) {
 			(Value::String(a), Value::String(b)) if a == b => Same("value"),
 			(Value::String(a), Value::String(b)) => {
 				Differs(format!("set to {a:?}"), format!("set to {b:?}"))
 			}
+			_ if !same_use => Unknown(
+				"one evaluation read the variable itself, and the other only looked files up in it"
+					.into(),
+			),
 			_ => self.digests(
 				"it is set in both, and a report has no digest of the value",
 				"digest",
@@ -491,17 +504,8 @@ impl Compare {
 		if x.is_null() || y.is_null() {
 			return Unknown("a report does not say what was fetched".into());
 		}
-		let versioned = |value: &Value| {
-			let text = seal::text(value);
-			["narHash=", "/store/"].iter().any(|part| text.contains(part))
-				|| text.split(['?', '&']).any(|part| part.starts_with("rev="))
-				// A revision in the path of `github:` and the like.
-				|| text
-					.split(['/', '?', '&'])
-					.any(|part| part.len() == 40 && part.bytes().all(|c| c.is_ascii_hexdigit()))
-		};
 		match self.texts("revision or hash", x, y) {
-			Same("revision or hash") if !versioned(x) => {
+			Same(_) if a["pinned"] != true || b["pinned"] != true => {
 				Unknown("what was fetched has no revision or hash".into())
 			}
 			verdict => verdict,
@@ -940,6 +944,35 @@ mod tests {
 		let two = json!([stored("0", "a"), stored("1", "a")]);
 		assert_eq!(results(two.clone(), json!([stored("0", "a")])), ["differs"]);
 		assert!(results(two.clone(), two).is_empty());
+	}
+
+	#[test]
+	fn fetches_are_the_same_only_if_what_was_fetched_is_known() {
+		let fetch = |pinned: bool| json!([{"kind": "fetch", "name": "a", "resolved": "https://h/a", "pinned": pinned}]);
+		assert!(results(fetch(true), fetch(true)).is_empty());
+		assert_eq!(results(fetch(false), fetch(false)), ["not comparable"]);
+		assert_eq!(results(fetch(true), fetch(false)), ["not comparable"]);
+	}
+
+	#[test]
+	fn a_lookup_path_is_compared_apart_from_the_variable() {
+		let entry = |digit: &str, value: &str, via: Value| json!([{"kind": "env", "name": "NIX_PATH", "set": true, "digest": digest(digit), "value": value, "via": via}]);
+		// The home directories differ, and their entries are the same.
+		let via = || json!("lookup path");
+		assert!(
+			results(
+				entry("0", "x=/home/a/x", via()),
+				entry("0", "x=/home/b/x", via())
+			)
+			.is_empty()
+		);
+		assert_eq!(
+			results(entry("0", "x=/a", via()), entry("1", "x=/b", via())),
+			["differs"]
+		);
+		let mut own = entry("1", "", Value::Null);
+		own[0].as_object_mut().unwrap().remove("value");
+		assert_eq!(results(entry("0", "x=/a", via()), own), ["not comparable"]);
 	}
 
 	#[test]

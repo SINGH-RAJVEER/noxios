@@ -1,13 +1,59 @@
-//! What a report may show. A text that could hold a secret is left out as a
-//! whole, with the reason, instead of being searched for patterns to blank:
-//! URLs are taken apart and shown from the parts that are known to be
-//! harmless, and a text that an evaluation made is shown only if none of the
-//! values it could be made of are in it and its words are in the sources.
-use std::cell::RefCell;
-use std::collections::{BTreeSet, HashSet};
+//! What a report may show.
+//!
+//! The rule: a text goes into a report only if it is known where it comes
+//! from, and that nothing from there is a secret. Everything else is left out
+//! as a whole, with the reason. A text is never searched for a secret to
+//! blank, because an evaluation can cut, encode or hash one first.
+//!
+//! What an evaluation makes is known to be harmless in two ways:
+//!
+//! - By the order of events. The evaluator is asked for every use as it
+//!   happens, so what it asks for before it got anything from outside is made
+//!   of the sources alone. "Anything from outside" is all but a short list in
+//!   `ambient::harmless`: Nix code of the project that was imported, whether a
+//!   file exists and of what type it is, a variable that is not set. A copy
+//!   and a fetch, also a locked one, are from outside, and so is every file of
+//!   the store that is not a copy of the project. Code and arguments on the
+//!   command line are from outside from the start.
+//! - By its text, after that. The whole text is a literal of the project's
+//!   Nix code, or two of them that make a path. In code of others and on the
+//!   command line, only what names something counts: a path, a `<name>`, the
+//!   argument of `getEnv`. A few names that Nixpkgs always asks for are known
+//!   to [`super::known`]. A text that is also a piece of a value or of a small
+//!   file that was read is left out nevertheless.
+//!
+//! Where texts enter a report, and what lets them in:
+//!
+//! | Text | Shown |
+//! | --- | --- |
+//! | names of variables, paths, lookups, references of an evaluation | by the rule above, [`Origin::Clean`] or [`Origin::Evaluated`] |
+//! | messages: errors, traces, warnings, logs of builds and fetchers | only if nothing came from outside at all, [`Secrets::message`] |
+//! | words of the command | flags, paths and names; values and code never |
+//! | lookup path, registries, settings | as they are configured, references without credentials, [`Origin::Given`] |
+//! | where a link or a lookup leads | if the link or the lookup is shown |
+//! | what a fetch led to | if the request is shown, with the revision that the fetcher added, [`fetched`] |
+//! | hashes of contents, store paths made of them | not, as a small file can be guessed from its hash; with a key, as a keyed digest |
+//! | release and revision of a Nixpkgs tree | if they have the form of one |
+//! | values of variables, contents of files | never; with a key, as a keyed digest |
+//!
+//! `inputs duplicates`, `inputs releases` and `outputs` show messages of
+//! evaluations too, since these say why something cannot be done. They leave
+//! them out if the evaluation is impure or if a URL of the flake has
+//! credentials. A pure evaluation can still quote its locked inputs.
+//!
+//! The raw texts are in temporary files too: the record of an evaluation and
+//! the copy of a flake. Both are in a directory that only the user can enter,
+//! see [`super::scratch`].
+//!
+//! Not covered: a project that has a secret in its own code, and code that is
+//! written to give one away by which of its literals it uses.
+use std::collections::HashSet;
 use std::path::Path;
 
+use nix_compat::store_path::store_dir;
 use serde_json::{Value, json};
+
+use super::known::{Known, percent_decoded};
 
 /// Stands for what was left out of a text.
 pub(super) const LEFT_OUT: &str = "<left out>";
@@ -23,7 +69,7 @@ const SHORT_VALUE: usize = 4;
 
 /// Parameters of flake references and URLs that say which version of a source
 /// is meant, and so are no secrets.
-const PARAMETERS: &[&str] = &[
+pub(super) const PARAMETERS: &[&str] = &[
 	"allRefs",
 	"dir",
 	"dirtyRev",
@@ -129,7 +175,15 @@ pub(super) fn text(value: &Value) -> String {
 
 const CREDENTIALS: &str = "it can hold credentials";
 
-const NOT_IN_SOURCES: &str = "the evaluation made it of something that is not in the sources";
+const NOT_IN_SOURCES: &str =
+	"the evaluation can have made it of something that is not in the sources";
+
+pub(super) const CONTENT_HASH: &str =
+	"it has a hash of the contents, from which small contents can be guessed";
+
+/// Why a message is left out once something came from outside.
+pub(super) const QUOTES: &str =
+	"it can quote what the evaluation read; run the command itself to see it";
 
 fn only(text: &str, more: &str) -> bool {
 	text.chars()
@@ -233,7 +287,10 @@ fn entry(text: &str) -> Shown {
 		Some(_) => return Shown::withheld(CREDENTIALS),
 		None => (String::new(), text),
 	};
-	let shown = if value.starts_with(['/', '~'])
+	let shown = if value.starts_with("//") {
+		// What `git+https://` leaves of an address.
+		Shown::withheld(CREDENTIALS)
+	} else if value.starts_with(['/', '~'])
 		|| matches!(value, "." | "..")
 		|| value.starts_with("./")
 		|| value.starts_with("../")
@@ -259,25 +316,47 @@ fn entry(text: &str) -> Shown {
 	shown.after(&prefix)
 }
 
-/// The entries of a lookup path. What follows a piece that can end in the
-/// middle of a URL can be the rest of that URL, up to the next prefix.
+/// The entries of a lookup path, which was split at its colons, also at
+/// those of a URL. A password can have any character, so nothing after a URL
+/// is shown until it is certain that the URL has ended.
 pub(super) fn entries(texts: &[String]) -> Vec<Shown> {
-	let mut torn = false;
+	#[derive(PartialEq)]
+	enum Open {
+		No,
+		/// Up to the last `@`, which ends the password.
+		User,
+		/// A parameter can go on in all that follows.
+		Query,
+	}
+	let last_user = texts.iter().rposition(|text| text.contains('@'));
+	let mut open = Open::No;
 	texts
 		.iter()
-		.map(|text| {
-			let prefixed = text
-				.split_once('=')
-				.is_some_and(|(prefix, _)| only(prefix, "._/+-"));
-			torn &= !prefixed;
-			let shown = if torn {
-				Shown::withheld(CREDENTIALS)
-			} else {
-				entry(text)
+		.enumerate()
+		.map(|(index, text)| {
+			let (prefixed, value) = match text.split_once('=') {
+				Some((prefix, value)) => (only(prefix, "._/+-"), value),
+				None => (false, text.as_str()),
 			};
-			torn |= text
-				.split_once("://")
-				.is_some_and(|(_, rest)| !rest.contains('/') || !shown.is_whole());
+			let path = value.starts_with(['/', '~', '.']) && !value.starts_with("//");
+			if open == Open::No && !path && last_user.is_some_and(|last| last > index) {
+				open = Open::User;
+			}
+			match open {
+				Open::No => {}
+				Open::User if prefixed && path && last_user.is_none_or(|last| last < index) => {
+					open = Open::No;
+				}
+				_ => return Shown::withheld(CREDENTIALS),
+			}
+			let shown = entry(text);
+			if !path && !shown.is_whole() {
+				open = if value.contains(['?', '#']) {
+					Open::Query
+				} else {
+					Open::User
+				};
+			}
 			shown
 		})
 		.collect()
@@ -335,23 +414,6 @@ fn credentials(text: &str) -> Vec<String> {
 	result
 }
 
-/// `text` with `%XX` replaced by what it stands for.
-fn percent_decoded(text: &str) -> String {
-	let bytes = text.as_bytes();
-	let mut result = Vec::with_capacity(bytes.len());
-	let mut at = 0;
-	while at < bytes.len() {
-		let digits = bytes
-			.get(at + 1..at + 3)
-			.filter(|_| bytes[at] == b'%')
-			.and_then(|digits| std::str::from_utf8(digits).ok())
-			.and_then(|digits| u8::from_str_radix(digits, 16).ok());
-		result.push(digits.unwrap_or(bytes[at]));
-		at += if digits.is_some() { 3 } else { 1 };
-	}
-	String::from_utf8_lossy(&result).into_owned()
-}
-
 /// The words of a text, in lower case.
 fn words(text: &str) -> impl Iterator<Item = String> + '_ {
 	text.split(|c: char| !c.is_alphanumeric())
@@ -378,43 +440,97 @@ struct Secret {
 	words: HashSet<String>,
 }
 
-/// Where a text of an evaluation comes from.
+/// Where a text comes from.
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum Origin {
 	/// The command line, the configuration or the machine.
 	Given,
+	/// The evaluation, before anything came in that is not in its sources.
+	Clean,
 	/// The evaluation, which can make it from any value it has read.
 	Evaluated,
-	/// A fetcher, which added revisions and hashes to what was asked for.
-	Fetched,
+}
+
+/// What a text of an evaluation is, which says how its parts are looked up.
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Kind {
+	Path,
+	Lookup,
+	Reference,
+	Entry,
 }
 
 /// The values that a report must not show.
 #[derive(Default)]
 pub(super) struct Secrets {
 	secrets: Vec<Secret>,
-	/// Whether the evaluation read anything that is not in its sources.
-	tainted: bool,
-	/// The words of the sources, once they are known. Until then the words
-	/// that are looked for are collected.
-	known: Option<HashSet<String>>,
-	asked: RefCell<BTreeSet<String>>,
+	/// Why messages are left out: what they could quote.
+	quotes: Option<String>,
+	known: Known,
+}
+
+/// The strings of some code or of a JSON file.
+pub(super) fn strings(text: &str) -> Vec<String> {
+	fn visit(value: Value, result: &mut Vec<String>) {
+		match value {
+			Value::String(text) => result.push(text),
+			Value::Array(items) => items.into_iter().for_each(|item| visit(item, result)),
+			Value::Object(fields) => fields.into_values().for_each(|field| visit(field, result)),
+			_ => {}
+		}
+	}
+	let mut result = Vec::new();
+	match serde_json::from_str(text) {
+		Ok(value) => visit(value, &mut result),
+		Err(_) => super::known::literals(text, &mut result),
+	}
+	result
 }
 
 impl Secrets {
-	/// The credentials in the URLs of these texts.
-	pub(super) fn of_urls<'a>(texts: impl IntoIterator<Item = &'a str>) -> Self {
+	/// The credentials in these references. A string of another kind has none
+	/// if it does not look like a URL or reference.
+	pub(super) fn of_references<'a>(texts: impl IntoIterator<Item = &'a str>) -> Self {
 		let mut secrets = Self::default();
-		for value in texts.into_iter().flat_map(credentials) {
-			secrets.add("a URL", value.as_bytes());
+		for text in texts {
+			let found = credentials(text);
+			let odd = text.contains('@')
+				&& text.contains(':')
+				&& !text.contains(char::is_whitespace)
+				&& !reference(text).is_whole();
+			if odd || !found.is_empty() {
+				secrets.quote("it can quote the credentials of a URL");
+			}
+			if odd && found.is_empty() {
+				// What is not an address can be anything.
+				let rest = text.split_once(':').map_or(text, |(_, rest)| rest);
+				secrets.add("a URL", rest.as_bytes());
+			}
+			for value in found {
+				secrets.add("a URL", value.as_bytes());
+			}
 		}
 		secrets
+	}
+
+	pub(super) fn with(known: Known) -> Self {
+		Self {
+			known,
+			..Self::default()
+		}
+	}
+
+	/// Messages can quote something that is not to be shown.
+	pub(super) fn quote(&mut self, why: &str) {
+		self.quotes.get_or_insert_with(|| why.to_owned());
 	}
 
 	/// Values that the evaluation can have read, by a name to show for them.
 	pub(super) fn add(&mut self, name: impl Into<String>, value: &[u8]) {
 		let text = String::from_utf8_lossy(value).into_owned();
-		self.tainted |= !text.is_empty();
+		if !text.is_empty() {
+			self.quote(QUOTES);
+		}
 		let letters = letters(&text);
 		if letters.is_empty() {
 			return;
@@ -438,7 +554,9 @@ impl Secrets {
 	pub(super) fn add_variable(&mut self, variable: &str, name: String, value: &[u8]) {
 		let mut only = Self::default();
 		only.add(name, value);
-		self.tainted |= only.tainted;
+		if let Some(why) = &only.quotes {
+			self.quote(why);
+		}
 		for mut secret in only.secrets {
 			secret.variable = Some(variable.to_owned());
 			self.secrets.push(secret);
@@ -452,30 +570,19 @@ impl Secrets {
 			.sort_by_key(|secret| std::cmp::Reverse(secret.path.as_ref().map_or(0, String::len)));
 	}
 
-	/// The evaluation read something whose contents are not known here.
-	pub(super) fn taint(&mut self) {
-		self.tainted = true;
-	}
-
-	/// The words that texts of the evaluation were made of, so far.
-	pub(super) fn asked(&self) -> BTreeSet<String> {
-		self.asked.take()
-	}
-
-	pub(super) fn learn(&mut self, known: HashSet<String>) {
-		self.known = Some(known);
-	}
-
 	/// The name of an environment variable. The evaluation knew it before it
 	/// had the value, so the name is not made of that one, only of others.
-	pub(super) fn seal_variable(&self, name: &str) -> Shown {
-		if let Some(why) = self.holds(name, Some(name)) {
-			return Shown::withheld(why);
+	pub(super) fn seal_variable(&self, name: &str, origin: Origin) -> Shown {
+		if origin == Origin::Clean {
+			return Shown::whole(name);
 		}
-		if self.tainted && !self.in_sources(name, Origin::Evaluated) {
+		if !self.known.variable(name) {
 			return Shown::withheld(NOT_IN_SOURCES);
 		}
-		Shown::whole(name)
+		match self.holds(name, Some(name)) {
+			Some(why) => Shown::withheld(why),
+			None => Shown::whole(name),
+		}
 	}
 
 	/// Why `text` cannot be shown, if it holds a value of another variable
@@ -500,17 +607,9 @@ impl Secrets {
 			.map(|secret| format!("it can hold the value of {}", secret.name))
 	}
 
-	/// `shown`, unless a value can be in it.
-	pub(super) fn seal(&self, shown: Shown, origin: Origin) -> Shown {
-		let Shown {
-			text: Some(text),
-			why,
-		} = shown
-		else {
-			return shown;
-		};
-		// The text around paths that are values, and their names.
-		let mut pieces: Vec<(String, Option<&str>)> = vec![(text, None)];
+	/// The text around paths that are values, and the names of those values.
+	fn pieces(&self, text: &str) -> Vec<(String, Option<&str>)> {
+		let mut pieces: Vec<(String, Option<&str>)> = vec![(text.to_owned(), None)];
 		for secret in &self.secrets {
 			let Some(path) = secret.path.as_ref().filter(|path| !path.is_empty()) else {
 				continue;
@@ -543,15 +642,45 @@ impl Secrets {
 				})
 				.collect();
 		}
-		for (text, name) in &pieces {
-			if name.is_some() {
-				continue;
-			}
-			if let Some(why) = self.holds(text, None) {
-				return Shown::withheld(why);
-			}
-			if self.tainted && origin != Origin::Given && !self.in_sources(text, origin) {
+		pieces
+	}
+
+	/// `shown` stands for `raw`, unless a value can be in that.
+	pub(super) fn seal(&self, shown: Shown, raw: &str, kind: Kind, origin: Origin) -> Shown {
+		if origin == Origin::Clean {
+			return shown;
+		}
+		let Shown {
+			text: Some(text),
+			why,
+		} = shown
+		else {
+			return shown;
+		};
+		let pieces = self.pieces(&text);
+		if origin == Origin::Evaluated {
+			let known = match kind {
+				Kind::Path => {
+					self.known.path(raw)
+						// After the value of a variable, a literal.
+						|| pieces.len() > 1
+							&& pieces
+								.iter()
+								.all(|(text, name)| name.is_some() || self.known.below(text))
+				}
+				Kind::Lookup => self.known.lookup(raw),
+				Kind::Reference => self.known.reference(raw),
+				Kind::Entry => self.known.entry(raw),
+			};
+			if !known {
 				return Shown::withheld(NOT_IN_SOURCES);
+			}
+		}
+		for (text, name) in &pieces {
+			if name.is_none()
+				&& let Some(why) = self.holds(text, None)
+			{
+				return Shown::withheld(why);
 			}
 		}
 		let replaced = pieces
@@ -564,42 +693,28 @@ impl Secrets {
 		}
 	}
 
-	fn in_sources(&self, text: &str, origin: Origin) -> bool {
-		let decoded = match origin {
-			// Only the fetcher makes these.
-			Origin::Fetched => without_versions(text),
-			_ => percent_decoded(text),
-		};
-		let mut needed = words(&decoded).filter(|word| {
-			origin != Origin::Fetched
-				|| !(matches!(word.len(), 40 | 64) && word.chars().all(|c| c.is_ascii_hexdigit())
-					|| word.len() == 32)
-		});
-		match &self.known {
-			None => {
-				self.asked.borrow_mut().extend(needed);
-				true
-			}
-			Some(known) => needed.all(|word| known.contains(&word)),
-		}
+	/// The directory above a path that is not known, if that is.
+	pub(super) fn above<'p>(&self, raw: &'p str) -> Option<&'p str> {
+		self.known
+			.above(raw)
+			.filter(|above| self.holds(above, None).is_none())
 	}
 
-	/// A message, which can quote anything: shown only if nothing was read
+	pub(super) fn known(&self) -> &Known {
+		&self.known
+	}
+
+	/// A message, which can quote anything: shown only if there was nothing
 	/// that it could quote, and if its URLs are harmless.
 	pub(super) fn message(&self, text: &str) -> Shown {
-		if text.is_empty() {
-			return Shown::whole(text);
+		match &self.quotes {
+			Some(why) if !text.is_empty() => Shown::withheld(why.as_str()),
+			_ => self.plain(text),
 		}
-		if self.tainted {
-			return Shown::withheld(
-				"it can quote what the evaluation read; run the command itself to see it",
-			);
-		}
-		self.plain(text)
 	}
 
 	/// A message of a command that read nothing secret but these values.
-	pub(super) fn plain(&self, text: &str) -> Shown {
+	fn plain(&self, text: &str) -> Shown {
 		if !plain_urls(text) {
 			return Shown::withheld("it names a URL that can hold credentials");
 		}
@@ -634,7 +749,7 @@ impl Secrets {
 			Value::String(text) => {
 				let looked_at = text.replace(LEFT_OUT, &GAP.to_string());
 				let why = if matches!(name, "error" | "reason" | "problems") {
-					self.plain(&looked_at).why
+					self.message(&looked_at).why
 				} else {
 					(!plain_urls(&looked_at)).then(|| CREDENTIALS.to_owned())
 				};
@@ -653,44 +768,90 @@ impl Secrets {
 	}
 }
 
-/// A reference without the parameters that the fetcher adds.
-fn without_versions(text: &str) -> String {
-	let Some((base, query)) = text.split_once('?') else {
-		return percent_decoded(text);
+/// What a fetch of `asked` led to: an address, or a path of the store. Only
+/// what the fetcher is known to add is shown, and hashes of the contents only
+/// if those are `public`.
+pub(super) fn fetched(asked: &str, result: &str, public: bool) -> Shown {
+	if let Some(path) = result.strip_prefix(store_dir()) {
+		return if public {
+			Shown::whole(result)
+		} else if path.starts_with('/') {
+			Shown::part(format!("{}/{LEFT_OUT}", store_dir()), CONTENT_HASH)
+		} else {
+			Shown::withheld(NOT_IN_SOURCES)
+		};
+	}
+	let hexadecimal = |text: &str, lengths: &[usize]| {
+		lengths.contains(&text.len()) && text.bytes().all(|c| c.is_ascii_hexdigit())
 	};
-	let query: Vec<String> = query
-		.split('&')
-		.filter(|part| {
-			![
-				"narHash=",
-				"lastModified=",
-				"revCount=",
-				"dirtyRev=",
-				"dirtyShortRev=",
-			]
-			.iter()
-			.any(|name| part.starts_with(name))
+	let digits = |text: &str| !text.is_empty() && text.bytes().all(|c| c.is_ascii_digit());
+	let split = |text: &str| -> (String, Vec<String>) {
+		let (base, query) = text.split_once('?').unwrap_or((text, ""));
+		let parts = query.split('&').filter(|part| !part.is_empty());
+		(base.to_owned(), parts.map(str::to_owned).collect())
+	};
+	let ((asked, before), (base, parts)) = (split(asked), split(result));
+	// `github:owner/name/branch` becomes `github:owner/name/revision`.
+	let repository = |text: &str| -> Option<(String, String)> {
+		let (scheme, names) = text.split_once(':')?;
+		let names: Vec<&str> = names.split('/').collect();
+		(["github", "gitlab", "sourcehut"].contains(&scheme) && names.len() >= 2).then(|| {
+			(
+				format!("{scheme}:{}/{}", names[0], names[1]),
+				names[2..].join("/"),
+			)
 		})
-		// The names are not made by an evaluation either.
-		.map(|part| match part.split_once('=') {
-			Some((name, value)) if PARAMETERS.contains(&name) => percent_decoded(value),
-			_ => percent_decoded(part),
-		})
-		.collect();
-	format!("{} {}", percent_decoded(base), query.join(" "))
-}
-
-/// Those of `asked` that are words of `text`.
-pub(super) fn find_words(text: &str, asked: &mut BTreeSet<String>, known: &mut HashSet<String>) {
-	for word in words(text) {
-		if let Some(word) = asked.take(&word) {
-			known.insert(word);
+	};
+	let forge = repository(&asked)
+		.zip(repository(&base))
+		.is_some_and(|(asked, base)| asked.0 == base.0 && hexadecimal(&base.1, &[40, 64]));
+	if !(base == asked || forge || base.starts_with("https://releases.nixos.org/")) {
+		return Shown::withheld("it is an address that the server gave");
+	}
+	let revision = forge || parts.iter().any(|part| part.starts_with("rev="));
+	let mut why = None;
+	let mut kept = Vec::new();
+	for part in parts {
+		let (name, value) = part.split_once('=').unwrap_or((&part, ""));
+		let value = percent_decoded(value);
+		let hash = matches!(name, "narHash" | "treeHash");
+		let harmless = match name {
+			_ if hash => public,
+			_ if before.contains(&part) => true,
+			"rev" => hexadecimal(&value, &[40, 64]),
+			"dirtyRev" => hexadecimal(value.trim_end_matches("-dirty"), &[40, 64]),
+			"dirtyShortRev" => hexadecimal(value.trim_end_matches("-dirty"), &[7, 12]),
+			"lastModified" | "revCount" => digits(&value),
+			"ref" => ["HEAD", "main", "master"]
+				.contains(&value.strip_prefix("refs/heads/").unwrap_or(&value)),
+			_ => false,
+		};
+		if harmless {
+			kept.push(part);
+		} else if !(hash && revision) {
+			// With a revision, the hash says nothing more.
+			why.get_or_insert(if hash { CONTENT_HASH } else { NOT_IN_SOURCES });
+			kept.push(if PARAMETERS.contains(&name) {
+				format!("{name}={GAP}")
+			} else {
+				GAP.to_string()
+			});
 		}
+	}
+	let mut text = base;
+	if !kept.is_empty() {
+		text = format!("{text}?{}", kept.join("&"));
+	}
+	let shown = reference(&text);
+	Shown {
+		text: shown.text.map(|text| text.replace(GAP, LEFT_OUT)),
+		why: shown.why.or(why.map(str::to_owned)),
 	}
 }
 
 #[cfg(test)]
 mod tests {
+	use super::super::known::Code;
 	use super::*;
 
 	fn shown(text: &str) -> String {
@@ -753,6 +914,17 @@ mod tests {
 			show(&["x=http://me", "/pw@h/x", "a=/b"]),
 			[LEFT_OUT, LEFT_OUT, "a=/b"]
 		);
+		// Passwords that look like entries: `k=v:/pw`, `k=/v:pw`, and one with
+		// an `@`; and a scheme that is torn off.
+		for torn in [
+			["x=http://me", "k=v", "/pw@h/x"],
+			["x=http://me", "k=/v", "pw@h/x"],
+			["x=http://me", "/a@b", "k=/pw@h/x"],
+			["x=flake:git+https", "//me", "/pw@h/x"],
+			["x=git+https", "//me", "pw@h/x"],
+		] {
+			assert_eq!(show(&torn), [LEFT_OUT; 3], "{torn:?}");
+		}
 		assert_eq!(
 			show(&["x=http://h/x?a=b", "/c", "/d"]),
 			["x=http://h/x?a=<left out>", LEFT_OUT, LEFT_OUT]
@@ -775,54 +947,71 @@ mod tests {
 		);
 	}
 
-	fn secrets(value: &[u8]) -> Secrets {
-		let mut secrets = Secrets::default();
+	/// Secrets with a value, and with code that has these literals.
+	fn secrets(value: &[u8], literals: &[&str]) -> Secrets {
+		let known = Known::new(None, Vec::new());
+		known.learn(
+			&json!(literals).to_string().replace(',', " "),
+			Code::Own,
+			Path::new("/"),
+		);
+		let mut secrets = Secrets::with(known);
 		secrets.add("$PW", value);
-		secrets.learn(["srv", "x", "pw", "prod"].map(str::to_owned).into());
 		secrets
 	}
 
 	#[test]
 	fn a_variable_is_named_though_its_value_is_like_its_name() {
-		let mut secrets = Secrets::default();
+		let mut secrets = secrets(b"", &["MY_TOKEN", "KIND", "DEPLOY_KEY"]);
 		secrets.add_variable("MY_TOKEN", "$MY_TOKEN".into(), b"my-token-1");
 		secrets.add_variable("KIND", "$KIND".into(), b"DEPLOY_KEY");
-		secrets.learn(["my", "token", "kind"].map(str::to_owned).into());
-		assert_eq!(secrets.seal_variable("MY_TOKEN"), Shown::whole("MY_TOKEN"));
-		assert_eq!(secrets.seal_variable("KIND"), Shown::whole("KIND"));
-		// Names that were made of the value of another one, or of something.
-		assert!(!secrets.seal_variable("DEPLOY_KEY").is_whole());
-		assert!(!secrets.seal_variable("OTHER_TOKEN").is_whole());
-		assert!(!secrets.seal_variable("unknown").is_whole());
+		let seal = |name: &str, origin| secrets.seal_variable(name, origin).is_whole();
+		assert!(seal("MY_TOKEN", Origin::Evaluated) && seal("KIND", Origin::Evaluated));
+		// Names that can be made of the value of another one, or of something.
+		for name in ["DEPLOY_KEY", "OTHER_TOKEN", "unknown"] {
+			assert!(!seal(name, Origin::Evaluated), "{name}");
+			assert!(seal(name, Origin::Clean), "{name}");
+		}
 		// Elsewhere the value is looked for in every text.
-		let path = Shown::whole("/srv/my-token-1");
-		assert!(!secrets.seal(path, Origin::Given).is_whole());
+		let path = "/srv/my-token-1";
+		assert!(
+			!secrets
+				.seal(Shown::whole(path), path, Kind::Path, Origin::Given)
+				.is_whole()
+		);
 	}
 
 	#[test]
 	fn a_text_that_can_hold_a_value_is_left_out() {
 		let value = b"correct horse+battery/\"staple\"";
-		let secrets = secrets(value);
-		let seal = |text: &str| secrets.seal(Shown::whole(text), Origin::Evaluated);
+		let known = ["/srv/x", "/srv/battery", "/srv/CORRECT-HORSE"];
+		let secrets = secrets(value, &known);
+		let seal =
+			|text: &str| secrets.seal(Shown::whole(text), text, Kind::Path, Origin::Evaluated);
 		assert_eq!(seal("/srv/x"), Shown::whole("/srv/x"));
 		for text in [
 			"/srv/correct horse+battery/\"staple\"/x",
 			"/srv/correct%20horse%2Bbattery%2F%22staple%22",
+			// The code has these, but the value is in them all the same.
 			"/srv/CORRECT-HORSE",
 			"/srv/battery",
 			// A hash, or anything else that was made of it.
 			"/srv/5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843",
 			"/srv/corr",
 		] {
-			assert!(!seal(text).is_whole(), "{text}");
-			assert_eq!(seal(text).text(), LEFT_OUT);
+			assert_eq!(seal(text).text(), LEFT_OUT, "{text}");
+			assert!(!seal(text).is_whole());
 		}
 		assert!(secrets.message("anything").text.is_none());
 		// A value that is not UTF-8, and one of several lines.
-		let secrets = self::secrets(b"\xff\xfeabc");
+		let secrets = self::secrets(b"\xff\xfeabc", &[]);
 		let text = String::from_utf8_lossy(b"/srv/\xff\xfe").into_owned();
-		assert!(!secrets.seal(Shown::whole(text), Origin::Given).is_whole());
-		let secrets = self::secrets(b"BEGIN\nMIIEvQ\nEND");
+		assert!(
+			!secrets
+				.seal(Shown::whole(&*text), &text, Kind::Path, Origin::Given)
+				.is_whole()
+		);
+		let secrets = self::secrets(b"BEGIN\nMIIEvQ\nEND", &[]);
 		assert!(
 			!secrets
 				.plain("bad\n    BEGIN\n    MIIEvQ\n    END")
@@ -833,12 +1022,65 @@ mod tests {
 
 	#[test]
 	fn paths_are_shown_relative_to_a_value_that_is_a_path() {
-		let secrets = secrets(b"/tmp");
-		let shown = secrets.seal(Shown::whole("/tmp/srv/x"), Origin::Evaluated);
-		assert_eq!(shown.text(), "<value of $PW>/srv/x");
-		assert!(!shown.is_whole());
-		let other = secrets.seal(Shown::whole("/tmpsrv/x"), Origin::Evaluated);
-		assert_eq!(other.text(), LEFT_OUT);
+		let secrets = secrets(b"/tmp", &["/srv/x"]);
+		let seal =
+			|text: &str| secrets.seal(Shown::whole(text), text, Kind::Path, Origin::Evaluated);
+		assert_eq!(seal("/tmp/srv/x").text(), "<value of $PW>/srv/x");
+		assert!(!seal("/tmp/srv/x").is_whole());
+		assert_eq!(seal("/tmpsrv/x").text(), LEFT_OUT);
+	}
+
+	#[test]
+	fn a_fetch_shows_what_the_fetcher_added() {
+		let rev = "0123456789abcdef0123456789abcdef01234567";
+		let see = |asked: &str, result: &str| fetched(asked, result, false).text().to_owned();
+		assert_eq!(
+			see(
+				"git+file:///a?ref=main",
+				&format!("git+file:///a?lastModified=1&narHash=sha256-AA=&ref=main&rev={rev}")
+			),
+			format!("git+file:///a?lastModified=1&ref=main&rev={rev}")
+		);
+		assert_eq!(
+			see("github:a/b/main", &format!("github:a/b/{rev}")),
+			format!("github:a/b/{rev}")
+		);
+		// Nothing else tells what it was, so its place is held.
+		assert_eq!(
+			see("path:/a", "path:/a?narHash=sha256-AA="),
+			"path:/a?narHash=<left out>"
+		);
+		assert_eq!(
+			fetched("path:/a", "path:/a?narHash=sha256-AA=", true).text(),
+			"path:/a?narHash=sha256-AA="
+		);
+		// A branch that was not asked for, and an address the server chose.
+		assert_eq!(
+			see("git+file:///a", "git+file:///a?ref=tok3n"),
+			"git+file:///a?ref=<left out>"
+		);
+		assert_eq!(see("https://h/a", "https://h/tok3n"), LEFT_OUT);
+		assert_eq!(
+			see("https://h/a", "/nix/store/x-tok3n"),
+			"/nix/store/<left out>"
+		);
+	}
+
+	#[test]
+	fn a_reference_that_is_not_shown_whole_leaves_messages_out() {
+		for reference in [
+			"github:a/PWLEAK@x",
+			"https://me:PWLEAK@h/x",
+			"https://h/x?t=PWLEAK",
+		] {
+			let secrets = Secrets::of_references([reference]);
+			assert!(
+				!secrets.message("'PWLEAK@x' is no name").is_whole(),
+				"{reference}"
+			);
+		}
+		let secrets = Secrets::of_references(["github:NixOS/nixpkgs", "a text: with an @ sign"]);
+		assert!(secrets.message("not found").is_whole());
 	}
 
 	#[test]

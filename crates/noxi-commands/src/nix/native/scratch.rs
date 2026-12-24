@@ -1,11 +1,12 @@
 //! Temporary directories that only the user can read, and runs of commands
 //! that use them. Both end with this process, also if a signal ends it: a
-//! copy of a flake or a record of an evaluation can hold secrets.
+//! copy of a flake or a record of an evaluation can hold secrets. What a
+//! killed process left is removed by the next one that needs a directory.
 use std::fs;
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::ops::Deref;
-use std::os::fd::RawFd;
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::fd::{AsRawFd, RawFd};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output};
 use std::sync::atomic::{AtomicI32, Ordering};
@@ -16,21 +17,113 @@ use std::time::{Duration, Instant};
 struct Live {
 	directories: Vec<PathBuf>,
 	children: Vec<u32>,
+	/// What was done for good, to say if a signal ends the process.
+	done: Option<String>,
 }
 
 static LIVE: Mutex<Live> = Mutex::new(Live {
 	directories: Vec::new(),
 	children: Vec::new(),
+	done: None,
 });
 
 fn live() -> MutexGuard<'static, Live> {
 	LIVE.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// While this lives, a signal does not end the process. What is done
+/// meanwhile is done as a whole, and nothing is created after the temporary
+/// directories were removed. It must be dropped before a [`Scratch`] is
+/// created or dropped and before [`output`] is called.
+pub(super) struct Hold(MutexGuard<'static, Live>);
+
+pub(super) fn hold() -> Hold {
+	Hold(live())
+}
+
+impl Hold {
+	/// Something that stays was done, and is said if a signal waits.
+	pub(super) fn done(&mut self, what: String) {
+		self.0.done = Some(what);
+	}
+}
+
+/// The names of the directories begin with this.
+const PREFIX: &str = "noxi-inputs-";
+
+/// Whether `path` is a temporary directory of this or another process.
+pub(super) fn is_temporary(path: &Path) -> bool {
+	path.file_name()
+		.is_some_and(|name| name.to_string_lossy().starts_with(PREFIX))
+		&& path
+			.parent()
+			.and_then(|parent| fs::canonicalize(parent).ok())
+			.is_some_and(|parent| {
+				fs::canonicalize(std::env::temp_dir()).is_ok_and(|temporary| temporary == parent)
+			})
+}
+
+/// Lock a directory for as long as the returned file is open. `None` if
+/// another process has the lock, or if there are no locks here.
+fn try_lock(directory: &Path) -> Option<fs::File> {
+	let file = fs::File::open(directory).ok()?;
+	// SAFETY: flock only takes the descriptor, which is open.
+	let result = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+	(result == 0).then_some(file)
+}
+
+/// Remove a directory. A child of a child can still write to it, and a
+/// directory in it can be read-only.
+fn remove(directory: &Path) -> io::Result<()> {
+	fn open_all(directory: &Path) {
+		let _ = fs::set_permissions(directory, fs::Permissions::from_mode(0o700));
+		for entry in fs::read_dir(directory).into_iter().flatten().flatten() {
+			if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+				open_all(&entry.path());
+			}
+		}
+	}
+	let mut result = Ok(());
+	for attempt in 0..5 {
+		if attempt > 0 {
+			std::thread::sleep(Duration::from_millis(20 << attempt));
+			open_all(directory);
+		}
+		result = match fs::remove_dir_all(directory) {
+			Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+			result => result,
+		};
+		if result.is_ok() {
+			break;
+		}
+	}
+	result
+}
+
+/// Remove the directories of processes that were killed: those that nobody
+/// has locked, although they are older than `new`.
+pub(super) fn sweep(temporary: &Path, new: Duration) {
+	for entry in fs::read_dir(temporary).into_iter().flatten().flatten() {
+		// SAFETY: geteuid has no conditions.
+		let mine =
+			|found: &fs::Metadata| found.is_dir() && found.uid() == unsafe { libc::geteuid() };
+		let old = entry.file_name().to_string_lossy().starts_with(PREFIX)
+			&& entry.metadata().is_ok_and(|found| {
+				mine(&found)
+					&& found
+						.modified()
+						.is_ok_and(|then| then.elapsed().is_ok_and(|age| age > new))
+			});
+		if old && let Some(_lock) = try_lock(&entry.path()) {
+			let _ = remove(&entry.path());
+		}
+	}
+}
+
 /// Where the signal handler writes the number of the signal.
 static SIGNALS: AtomicI32 = AtomicI32::new(-1);
 
-const ENDING: [libc::c_int; 3] = [libc::SIGINT, libc::SIGTERM, libc::SIGHUP];
+const ENDING: [libc::c_int; 4] = [libc::SIGINT, libc::SIGTERM, libc::SIGHUP, libc::SIGQUIT];
 
 extern "C" fn note_signal(signal: libc::c_int) {
 	let byte = signal as u8;
@@ -91,10 +184,23 @@ fn watch_signals() -> io::Result<()> {
 			// SAFETY: `byte` has room for the one byte that is read.
 			while unsafe { libc::read(read, std::ptr::from_mut(&mut byte).cast(), 1) } != 1 {}
 			let signal = libc::c_int::from(byte);
+			// Kept until the process is gone, so that nothing is created after
+			// this and no child is started.
 			let live = live();
 			end(&live.children, signal);
+			let mut said = Vec::new();
 			for directory in &live.directories {
-				let _ = fs::remove_dir_all(directory);
+				if let Err(error) = remove(directory) {
+					said.push(format!(
+						"the temporary directory '{}' could not be removed: {error}",
+						directory.display()
+					));
+				}
+			}
+			said.extend(live.done.clone());
+			for line in said {
+				// Nobody may be there to read it.
+				let _ = writeln!(io::stderr(), "{}", super::plain(&line));
 			}
 			// SAFETY: this puts the default action back and ends the process
 			// with the signal it got.
@@ -102,6 +208,10 @@ fn watch_signals() -> io::Result<()> {
 				libc::signal(signal, libc::SIG_DFL);
 				libc::kill(libc::getpid(), signal);
 			}
+			std::thread::sleep(Duration::from_secs(1));
+			// SAFETY: the signal did not end the process, as in a container
+			// whose first process this is.
+			unsafe { libc::_exit(128 + signal) };
 		})?;
 	for signal in ENDING {
 		// SAFETY: both structures are plain data that sigaction fills in and
@@ -122,7 +232,11 @@ fn watch_signals() -> io::Result<()> {
 }
 
 /// A temporary directory that only the user can enter.
-pub(super) struct Scratch(tempfile::TempDir);
+pub(super) struct Scratch {
+	directory: tempfile::TempDir,
+	/// It says that this process uses the directory.
+	_lock: Option<fs::File>,
+}
 
 impl Scratch {
 	pub(super) fn new() -> io::Result<Self> {
@@ -130,19 +244,25 @@ impl Scratch {
 		let mut watching = Ok(());
 		WATCH.call_once(|| watching = watch_signals());
 		watching?;
+		static SWEEP: Once = Once::new();
+		SWEEP.call_once(|| sweep(&std::env::temp_dir(), Duration::from_secs(60)));
 		// Registered under the lock, so that a signal finds it.
 		let mut live = live();
 		let directory = tempfile::Builder::new()
-			.prefix("noxi-")
+			.prefix(PREFIX)
 			.permissions(fs::Permissions::from_mode(0o700))
 			.tempdir()?;
 		live.directories.push(directory.path().to_owned());
-		Ok(Self(directory))
+		Ok(Self {
+			_lock: try_lock(directory.path()),
+			directory,
+		})
 	}
 
 	/// Create the empty file `name`, which only the user can read.
 	pub(super) fn file(&self, name: &str) -> io::Result<PathBuf> {
-		let path = self.0.path().join(name);
+		let path = self.join(name);
+		let _hold = hold();
 		fs::OpenOptions::new()
 			.write(true)
 			.create_new(true)
@@ -155,15 +275,15 @@ impl Scratch {
 impl Deref for Scratch {
 	type Target = Path;
 	fn deref(&self) -> &Path {
-		self.0.path()
+		self.directory.path()
 	}
 }
 
 impl Drop for Scratch {
 	fn drop(&mut self) {
 		// Forgotten only once it is gone.
-		let _ = fs::remove_dir_all(self.0.path());
-		live().directories.retain(|path| path != self.0.path());
+		let _ = remove(self);
+		live().directories.retain(|path| **path != **self);
 	}
 }
 
@@ -239,6 +359,26 @@ mod tests {
 		let path = scratch.to_owned();
 		drop(scratch);
 		assert!(!path.exists());
+	}
+
+	#[test]
+	fn only_what_nobody_uses_is_swept() {
+		let temporary = tempfile::tempdir().unwrap();
+		let make = |name: &str| {
+			let path = temporary.path().join(name);
+			fs::create_dir(&path).unwrap();
+			path
+		};
+		let (dead, live) = (make("noxi-inputs-a"), make("noxi-inputs-b"));
+		let other = make("noxi-c");
+		fs::create_dir(dead.join("sub")).unwrap();
+		fs::write(dead.join("sub/file"), "").unwrap();
+		fs::set_permissions(dead.join("sub"), fs::Permissions::from_mode(0o500)).unwrap();
+		let _lock = try_lock(&live).unwrap();
+		sweep(temporary.path(), Duration::from_secs(60));
+		assert!(dead.exists());
+		sweep(temporary.path(), Duration::ZERO);
+		assert!(!dead.exists() && live.exists() && other.exists());
 	}
 
 	#[test]

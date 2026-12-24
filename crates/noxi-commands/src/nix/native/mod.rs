@@ -25,9 +25,13 @@ mod diff;
 mod duplicates;
 mod flake_edit;
 mod fod;
+#[cfg(test)]
+mod held;
+mod known;
 mod liveness;
 mod offline;
 mod outputs;
+mod publish;
 mod releases;
 mod replay;
 mod scratch;

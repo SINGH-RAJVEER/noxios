@@ -19,7 +19,7 @@ The evaluator reports each use as it happens, so an input that is only mentioned
 - Environment variables read by `builtins.getEnv`, and `NIX_PATH` if one of its entries was searched or `builtins.nixPath` was used.
 - `builtins.currentSystem` and `builtins.currentTime`.
 - Fetches that name no revision or hash, including flakes given on the command line, with the locked reference they led to.
-- Files outside the project and the store, with what the evaluation did with each (read it, listed it, copied it with `builtins.path`, `builtins.filterSource` or a path in a string, asked for its type or whether it exists) and what it saw. The project is the closest directory with `.git` or `.jj`, or the current directory; `--project DIR` names another. A link in the project that leads out of it is reported by its target, which is shown if the link is one that the sources name. A copy that the code pins with `sha256` is not listed.
+- Files outside the project and the store, with what the evaluation did with each (read it, listed it, copied it with `builtins.path`, `builtins.filterSource` or a path in a string, asked for its type or whether it exists) and what it saw. The project is the closest directory above that is a Git or Jujutsu work tree, or the current directory; `--project DIR` names another. A work tree that holds more than the project, such as one of the whole home directory, makes all of its Nix code count as the project's own, so name the project then. A link in the project that leads out of it is reported by its target, which is shown if the link is one that the sources name. A copy that the code pins with `sha256` is not listed.
 
 Variables that pure evaluation hides are listed apart: `builtins.getEnv` gives an empty string for them on every machine. The settings that shape an evaluation (`system`, `nix-path`, `pure-eval`, `allow-import-from-derivation` and others) are listed if they were set, by a file or a flag, whether or not they had an influence. The system is always listed, because it selects the outputs of a flake. Each entry says how to pin the input.
 
@@ -27,17 +27,29 @@ Not traced: what builders and import-from-derivation builds read, settings that 
 
 ## What is left out
 
-Without `--show-values`, a report leaves out every text that could hold a value or a credential, as a whole. It does not search a text for a value and blank it, because the evaluation can have changed the value first. In text form `<left out>` takes its place. In JSON it is an object with what can be shown (`shown`), the reason (`withheld`) and, with a key, a digest (`digest`).
+A text is in a report only if it is known where it comes from and that nothing from there is a secret. Everything else is left out as a whole. No text is searched for a value to blank, because the evaluation can have cut, encoded or hashed it first. In text form `<left out>` takes its place. In JSON it is an object with what can be shown (`shown`), the reason (`withheld`) and, with a key, a digest (`digest`).
 
-- Values of environment variables are never shown.
-- URLs and flake references are put together again from the parts that are known to be harmless. User names, passwords, parameters whose meaning is not known (all but `ref`, `rev`, `dir`, `narHash` and the like) and odd fragments are left out. A reference that cannot be taken apart with certainty is left out completely. `NIX_PATH` is split at colons, also at those of a URL, so an entry that can be a piece of a URL is left out.
+What the evaluation names, such as a path, a variable, a lookup or the address of a fetch, is shown in two cases:
+
+- The evaluation had got nothing from outside when it asked for it, so the name is made of the sources alone. The sources are the `.nix` files of the project that were imported. Whether a file exists, its type, and that a variable is not set do not count as something from outside. Everything else does: a variable that is set, any file outside the project, a file of the project that is not Nix code, a copy into the store, a fetch (also a locked one), and files of the store and of the lookup path.
+- Afterwards, the name is written as a whole in the code: any literal in the project's own code, or two that make a path. In the code of others and on the command line only what names something counts: a path, a `<name>`, the argument of `getEnv`; for the command line also the address of a fetch. Names that Nixpkgs always asks for, such as `NIXPKGS_ALLOW_UNFREE` or `~/.config/nixpkgs/config.nix`, are known. A name that is also a piece of a value or of a small file that was read is left out nevertheless. Of a path, the longest directory above it that is known is shown.
+
+The rest follows from this:
+
+- Values of environment variables and contents of files are never shown.
+- A message, such as an error, is shown only if nothing at all came from outside, no fetch of something else and no build was started, and there is no code or withheld argument on the command line. This holds for errors of the project's own code, for example. In most evaluations that use Nixpkgs the message is left out if they fail. Run the command itself to see it.
+- URLs and flake references are put together again from the parts that are known to be harmless. User names, passwords, parameters whose meaning is not known (all but `ref`, `rev`, `dir`, `narHash` and the like) and odd fragments are left out. A reference that cannot be taken apart with certainty is left out completely. `NIX_PATH` is split at colons, also at those of a URL, so an entry that can be a piece of a URL is left out, up to the last one with an `@` or, after unknown parameters, to the end.
+- What a fetch led to is shown only if its address is, with the revision, date and count that the fetcher added. If there is no revision, the NAR hash is left out, since something small can be guessed from its hash. The same holds for the store path of a fetch. Nixpkgs trees are public, so theirs are shown.
 - Of the command, the subcommand, known flags, paths, references, attribute paths and the settings listed above are shown. Values of `--argstr`, `--arg` and of any other flag or setting, code given with `--expr` or `--apply`, and everything after an unknown flag are left out.
-- An error message is shown only if the evaluation read no variable and no outside file, since it can quote what was read. Run the command itself to see it.
-- A path or name that the evaluation made is shown only if it has nothing of a value in it, also not percent-encoded, and once the evaluation read a variable or an outside file only if all of its words are in the sources of the project, in the code of the command or in its configuration. A value that is the path of a file that exists is shown as `<value of $NAME>` with the rest of the path. The name of a variable may look like the value of that variable, but not like other values.
+- A value that is the path of a file that exists is shown as `<value of $NAME>` with the rest of the path, if that is known. The name of a variable may look like the value of that variable, but not like other values.
 
-With `--show-values`, everything is shown but the credentials of URLs, so do not pass such a report on. A file is taken as a source if it is in the project or the store, or if it is a `.nix` file that an entry of the configured lookup path leads to. A secret that is written there can therefore be shown, as part of a path for example. The contents of other files are not known to the report as values: a path that the evaluation made of one is shown if all of its words are also in the sources, as with a password that is an ordinary word there.
+This leaves out more than the secrets. The entries of `NIX_PATH`, the tree and revision of `<nixpkgs>`, the variables that Nixpkgs reads and the files that the project names are shown in ordinary use. Left out are names that code computes from what it read, for example the files of a directory that was listed. With `--key-file` these have digests, so they can be compared.
 
-The record of an evaluation, which has the raw texts, is in a directory that only the user can enter and in a file that only the user can read. It is removed at the end, also if the command is interrupted.
+Two things are not covered. The literals of the project's own code are shown, so a secret that is written there can be. And code can be written to give a secret away by which of its literals it uses.
+
+With `--show-values`, everything is shown but the credentials of URLs, so do not pass such a report on.
+
+The record of an evaluation, which has the raw texts, is in a directory that only the user can enter and in a file that only the user can read. It is removed at the end, also if the command is interrupted. If the process is killed (SIGKILL), the next one removes it, once it is a minute old.
 
 To compare values without showing them, give the same `--key-file` on both machines, for example one made with `head -c 32 /dev/urandom`. The report then has an HMAC-SHA-256 of each value, of each outside file that was read and of each text that was left out. A plain hash, or one with a salt in the report, would let anyone with the report try likely values until one fits, and many variables have few likely values. The key is not in the report, only an identifier derived from it, so it has to be passed on by another way than the report and kept secret for as long as the values are.
 
@@ -49,7 +61,7 @@ To compare values without showing them, give the same `--key-file` on both machi
 | --- | --- |
 | Lookup in the store | The NAR hash of the store path and the path below it are the same |
 | `<nix/...>` | The built-in file is the same |
-| Lookup outside the store | What the evaluation read below the entry has the same digests |
+| Lookup outside the store | Everything that the evaluation did below the entry, also in the project, had the same result: contents, listings, copies, types, missing files, and fetches with a revision or hash. If one of these has no digest, or could not be read, the lookup is not comparable |
 | Variable | Both are unset, or the digests or shown values are the same |
 | Fetch, registry entry | The locked reference, with its revision or hash, is the same |
 | Outside file | The same was done with it, with the same type, contents, listing or copy |
@@ -59,4 +71,4 @@ The revision that a Nixpkgs tree states does not count, because a changed tree k
 
 The report names what was the same and by what that is known. With `--json`, `same` has these, `findings` everything else, and `notCompared` what no report covers: besides what is not traced, the files of the project itself, which are left to version control, and paths as such. `complete` says whether everything in the reports was compared. A report that lacks a field, has a value of the wrong type or names an input twice is refused, and so is one of another format version: make both with the same noxi.
 
-Paths below the home directory are written with `~`, so that reports of two users can agree.
+Paths below the home directory are written with `~`, also in the digests of paths and of `NIX_PATH`, so that reports of two users can agree. `HOME` itself differs between them, and evaluating Nixpkgs reads it: `differs env HOME` is then expected and does not hide other differences.

@@ -52,6 +52,7 @@ fn resolve_tarball(store: &EvaluatorStore, url: &str) -> Result<PathBuf> {
 			local: input.get_source_path().as_deref(),
 			locked: false,
 			result: Some(&path.to_absolute_path()),
+			tree: std::path::Path::new(&path.to_absolute_path()),
 		});
 	}
 	Ok(path.to_absolute_path().into())
@@ -78,7 +79,7 @@ fn resolve_flake(store: &EvaluatorStore, reference: &str) -> Result<PathBuf> {
 	let (mount, resolved, mut locked, _) =
 		super::get_cached(store, &reference.input, UseRegistries::All)?;
 	let path = super::mount_input(store, &mut locked, &reference.input, &mount)?;
-	super::record_source(store, "lookup path", &resolved, &locked);
+	super::record_source(store, "lookup path", &resolved, &locked, &path);
 	Ok(path.to_absolute_path().into())
 }
 

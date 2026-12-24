@@ -773,11 +773,7 @@ pub(super) fn run(args: Arguments) -> Result<ExitCode, Failure> {
 	let flake = LocalFlake::open(&args)?;
 	let noxi = Noxi::new(&args);
 	let names = &args.parsed.operands;
-	let secrets = seal::Secrets::of_urls(
-		[flake.source.as_str(), &flake.lock_text]
-			.into_iter()
-			.chain(args.value("url")),
-	);
+	let secrets = flake.secrets(args.value("url"));
 	let listed = if names.is_empty() || migrating {
 		available(&noxi, &flake.reference)
 	} else {

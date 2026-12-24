@@ -2,6 +2,7 @@
 //! machine rather than from its sources, found out by running it with the
 //! evaluator's ambient observer. [`super::compare`] compares two of its
 //! reports.
+use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
 use std::io::{self, Write};
@@ -18,8 +19,9 @@ use serde_json::{Value, json};
 
 use super::super::args;
 use super::super::command_store::{self, print_json};
+use super::known::{Code, Known, Source};
 use super::scratch::{self, Ended, Scratch};
-use super::seal::{self, Origin, Secrets, Shown};
+use super::seal::{self, Kind, Origin, Secrets, Shown};
 use super::{Arguments, plural, trial};
 use crate::cli::Failure;
 
@@ -35,13 +37,15 @@ after `noxi`. build runs with --dry-run, flake check with --no-build, and no
 lock files are written.
 
 Values of environment variables are never shown unless --show-values is
-given. A text that could hold a value or a credential is left out as a whole:
-error messages once the evaluation read a variable or an outside file, code
-and arguments of the command, user names, passwords and unknown parameters of
-URLs, and paths that the evaluation made of something else than its sources.
---json says why each was left out. With --key-file, each value, outside file
-and left out text gets a keyed digest (HMAC-SHA-256), so that reports made
-with the same key on two machines can be compared without showing them.
+given. A text is shown only if it is known where it comes from and that this
+is harmless. Left out as a whole are error messages, once the evaluation got
+anything that is not Nix code of the project; code and arguments of the
+command; user names, passwords and unknown parameters of URLs; and names and
+paths that the evaluation made after it got something from outside, unless
+the code has them as they are. --json says why each was left out. With
+--key-file, each value, outside file and left out text gets a keyed digest
+(HMAC-SHA-256), so that reports made with the same key on two machines can be
+compared without showing them.
 
   --json          print the report as JSON, for `noxi inputs compare`
   --key-file F    the secret key for digests; use the same file on both machines
@@ -106,7 +110,7 @@ const REFERENCE_FLAGS: &[&str] = &[
 const CODE_FLAGS: &[&str] = &["apply", "expr"];
 
 /// The report's format version.
-pub(super) const VERSION: u64 = 2;
+pub(super) const VERSION: u64 = 3;
 
 /// The version of the evaluator.
 const NOXI: &str = env!("CARGO_PKG_VERSION");
@@ -118,6 +122,9 @@ const NOT_TRACED: &[&str] = &[
 	"what fetchers use besides the sources, such as Git's configuration, credentials and proxies",
 	"files whose contents the command line passes on, as with --arg-from-file",
 ];
+
+/// Larger files are not looked at to see whether a text is a piece of them.
+const SMALL: u64 = 64 * 1024;
 
 /// How many entries a list has without `--json`.
 const SHORT: usize = 20;
@@ -203,6 +210,10 @@ fn lossy(path: &Path) -> String {
 	path.to_string_lossy().into_owned()
 }
 
+fn canonical(path: &Path) -> String {
+	fs::canonicalize(path).map_or_else(|_| lossy(path), |path| lossy(&path))
+}
+
 impl Recorder {
 	fn write(&self, value: Value) {
 		let line = value.to_string();
@@ -220,33 +231,52 @@ impl Recorder {
 		self.key.as_ref().map(|key| key.digest(role, value))
 	}
 
-	/// The path to report for a file, unless it is in the project or the
-	/// store. A link in the project can lead out of it.
-	fn outside(&self, path: &Path, real: &Path) -> Option<PathBuf> {
-		if path.starts_with(store_dir()) {
-			return None;
+	/// Where a path of the project or the store leads on this machine, if a
+	/// link there leads out of both.
+	fn leaves(&self, path: &Path, real: &Path) -> Option<PathBuf> {
+		let target = fs::canonicalize(real).ok()?;
+		let mut inside = vec![PathBuf::from(store_dir())];
+		if let Ok(below) = path.strip_prefix(store_dir()) {
+			let mut names = below.components();
+			let name = names.next()?;
+			// The top of the store path, which a store with another root and
+			// a fetched source have elsewhere.
+			let below = names.as_path();
+			if !real.ends_with(below) {
+				return None;
+			}
+			let top = real.ancestors().nth(below.components().count())?;
+			if top.file_name() == Some(name.as_os_str()) {
+				inside.extend(top.parent().and_then(|store| fs::canonicalize(store).ok()));
+			}
+			if !top.is_symlink() {
+				inside.extend(fs::canonicalize(top).ok());
+			}
+		} else {
+			inside.push(self.project.clone());
 		}
-		if !path.starts_with(&self.project) {
-			return Some(path.to_owned());
-		}
-		fs::canonicalize(real)
-			.ok()
-			.filter(|target| !target.starts_with(&self.project) && !target.starts_with(store_dir()))
+		(!inside.iter().any(|inside| target.starts_with(inside))).then_some(target)
 	}
 
 	fn file(&self, op: &str, given: &Path, real: &Path, seen: &Seen<'_>) {
-		let Some(path) = self.outside(given, real) else {
-			// The words of the sources tell which texts are made of them.
-			if matches!(seen, Seen::Contents | Seen::Entries(_)) {
-				self.write(json!({"event": "source", "path": lossy(given), "real": lossy(real)}));
-			}
-			return;
-		};
+		let in_store = given.starts_with(store_dir());
+		let own = in_store || given.starts_with(&self.project);
+		let left = own.then(|| self.leaves(given, real)).flatten();
+		let outside = !own || left.is_some();
 		let (state, digest) = match seen {
 			Seen::Missing => ("missing".to_owned(), None),
 			Seen::Failed => ("failed".into(), None),
 			Seen::Exists => ("exists".into(), None),
 			Seen::Type(kind) => (kind.to_string(), None),
+			// The hash of a store path says what its files are.
+			_ if in_store && !outside => {
+				let state = match seen {
+					Seen::Contents => "contents",
+					Seen::Entries(_) => "entries",
+					_ => "copied",
+				};
+				(state.into(), None)
+			}
 			Seen::Contents => (
 				"contents".into(),
 				// Anything else, such as a pipe, cannot be read again.
@@ -273,12 +303,17 @@ impl Recorder {
 				self.digest("copy", copy.as_os_str().as_bytes()),
 			),
 		};
+		// Where the contents are, which can be another file than the name says.
+		let contents = (state == "contents")
+			.then(|| fs::canonicalize(real).map_or_else(|_| lossy(real), |real| lossy(&real)));
 		self.write(json!({
-			"event": "file",
+			// Those of the project and the store are sources of a kind.
+			"event": if outside { "file" } else { "source" },
 			"op": op,
-			// The link in the project that led there.
-			"link": (path != given).then(|| lossy(given)),
-			"path": lossy(&path),
+			// The link in the project or the store that led there.
+			"link": left.is_some().then(|| lossy(given)),
+			"path": lossy(left.as_deref().unwrap_or(given)),
+			"contents": contents,
 			"state": state,
 			"digest": digest,
 		}));
@@ -345,13 +380,20 @@ impl Recorder {
 				local,
 				locked,
 				result,
+				tree,
 			} => json!({
 				"event": "fetch",
 				"what": what,
 				"input": input,
-				"local": local.map(lossy),
+				"local": local.map(canonical),
 				"locked": locked,
 				"result": result,
+				"tree": lossy(tree),
+			}),
+			Ambient::Begins { what, local } => json!({
+				"event": "begins",
+				"what": what,
+				"local": local.map(canonical),
 			}),
 			Ambient::File {
 				op,
@@ -478,9 +520,14 @@ fn project_root(given: Option<&str>) -> Result<PathBuf, Failure> {
 	if given.is_some() {
 		return Ok(start);
 	}
+	// Code of the project is trusted, so a directory that only has the name of
+	// a repository does not make all that is below it one.
 	Ok(start
 		.ancestors()
-		.find(|dir| dir.join(".git").exists() || dir.join(".jj").exists())
+		.find(|dir| {
+			let git = dir.join(".git");
+			git.is_file() || git.join("HEAD").exists() || dir.join(".jj/repo").exists()
+		})
 		.unwrap_or(&start)
 		.to_owned())
 }
@@ -541,6 +588,8 @@ struct Words {
 	values: Vec<(String, String)>,
 	/// Nix code.
 	code: Vec<String>,
+	/// Whether an argument has the contents of a file.
+	files: bool,
 }
 
 /// What a report shows of the command: its own words, flags that are known,
@@ -629,9 +678,15 @@ fn command_words(given: &[String]) -> Words {
 				}
 				// The name of an argument.
 				"arg" | "argstr" | "arg-from-file" | "arg-from-stdin" if index == 0 => {
-					Shown::whole(value.as_str())
+					result.files |= flag.name == "arg-from-stdin";
+					add(value, Shown::whole(value.as_str()));
+					continue;
 				}
-				"arg-from-file" => Shown::whole(portable(value)),
+				"arg-from-file" => {
+					result.files = true;
+					add(value, Shown::whole(portable(value)));
+					continue;
+				}
 				name if setting(name).is_some() => {
 					show_setting(setting(name).unwrap_or_default(), value)
 				}
@@ -651,6 +706,105 @@ fn command_words(given: &[String]) -> Words {
 	result
 }
 
+/// The revision or hash that a fetch led to, which settles what it was.
+fn version(result: &str) -> Option<String> {
+	if result.starts_with(store_dir()) {
+		return Some(result.to_owned());
+	}
+	let (base, query) = result.split_once('?').unwrap_or((result, ""));
+	let part = |name: &str| query.split('&').find(|part| part.starts_with(name));
+	let forge = ["github:", "gitlab:", "sourcehut:"]
+		.iter()
+		.any(|scheme| base.starts_with(scheme));
+	part("narHash=")
+		.or_else(|| part("rev="))
+		.map(str::to_owned)
+		.or_else(|| {
+			base.rsplit('/')
+				.next()
+				.filter(|last| {
+					forge && last.len() == 40 && last.bytes().all(|c| c.is_ascii_hexdigit())
+				})
+				.map(str::to_owned)
+		})
+}
+
+/// Whether nothing came into the evaluation with this event that is not in
+/// the sources. An event that is not named here did bring something in.
+///
+/// `copies` are the paths of the store that are copies of the project so far,
+/// and `lookups` the trees that lookups led to.
+fn harmless(event: &Value, copies: &BTreeSet<String>, lookups: &[&str], project: &Path) -> bool {
+	let text = |name: &str| event[name].as_str().unwrap_or("");
+	match text("event") {
+		// What these say is configured, and is shown as it is configured.
+		"lookup" | "lookup path" | "registry" | "builtin" | "settings" => true,
+		// Pure evaluation gives an empty string, as for one that is not set.
+		"env" => event["hidden"] == true || event["set"] == false,
+		// The flake itself. Its hash is one of all of its files.
+		"fetch" => {
+			text("what") == "flake"
+				&& copies.is_empty()
+				&& Path::new(text("local")).starts_with(project)
+		}
+		"source" | "file" if matches!(text("state"), "missing" | "exists" | "failed") => {
+			// A copy can fail because of its hash, which the error names.
+			text("op") != "copy"
+		}
+		"source" | "file"
+			if matches!(
+				text("state"),
+				"regular" | "directory" | "symlink" | "unknown"
+			) =>
+		{
+			true
+		}
+		"source" if text("state") == "contents" => own_code(event, copies, lookups, project),
+		_ => false,
+	}
+}
+
+/// Whether what was read is Nix code of the project. Other files there can
+/// be anything, such as a password, and so can what the lookup path leads to.
+fn own_code(event: &Value, copies: &BTreeSet<String>, lookups: &[&str], project: &Path) -> bool {
+	let (path, file) = (
+		event["path"].as_str().unwrap_or(""),
+		event["contents"].as_str().unwrap_or(""),
+	);
+	let copy =
+		split_store_path(path).is_some_and(|(top, _)| copies.contains(&top.to_absolute_path()));
+	file.ends_with(".nix")
+		&& (copy || Path::new(path).starts_with(project) && Path::new(file).starts_with(project))
+		&& !lookups
+			.iter()
+			.any(|tree| !project.starts_with(tree) && below(path, tree).is_some())
+}
+
+/// The tree of a lookup, by the name the lookup gave it and by where it is.
+struct Tree {
+	names: Vec<String>,
+}
+
+impl Tree {
+	fn new(tree: &str) -> Self {
+		let mut names = vec![tree.to_owned(), canonical(Path::new(tree))];
+		names.dedup();
+		Self { names }
+	}
+
+	/// Where in the tree a file or a fetch was, if it was there: by a link
+	/// that led there, by its own path, or by the place it was copied from.
+	/// All that decides what belongs to a lookup asks this, so that a use is
+	/// either in the digest of the lookup or an entry of its own.
+	fn below(&self, event: &Value) -> Option<String> {
+		["link", "path", "local"]
+			.iter()
+			.filter_map(|name| event[name].as_str())
+			.find_map(|path| self.names.iter().find_map(|tree| below(path, tree)))
+			.map(lossy)
+	}
+}
+
 /// What a report is made from.
 struct Run<'a> {
 	command: &'a [String],
@@ -662,6 +816,9 @@ struct Run<'a> {
 	/// Whether to show everything but the credentials of URLs.
 	values: bool,
 	store: Option<&'a crate::store::OpenStore>,
+	/// The index of the first event that brought something in from outside.
+	/// What was asked for until then was made of the sources.
+	foreign: OnceCell<usize>,
 }
 
 /// Where the contents of something in the store are described.
@@ -683,18 +840,59 @@ impl Run<'_> {
 	}
 
 	/// A text for the report, with a digest of `raw` if it is left out.
-	fn show(&self, secrets: &Secrets, shown: Shown, raw: &str, origin: Origin) -> Value {
+	fn show(
+		&self,
+		secrets: &Secrets,
+		shown: Shown,
+		raw: &str,
+		kind: Kind,
+		origin: Origin,
+	) -> Value {
 		if self.values {
 			return json!(shown.text());
 		}
-		secrets
-			.seal(shown, origin)
-			.json(|| Some(self.key?.digest("text", raw.as_bytes())))
+		self.sealed(secrets.seal(shown, raw, kind, origin), raw)
+	}
+
+	fn sealed(&self, shown: Shown, raw: &str) -> Value {
+		shown.json(|| Some(self.key?.digest("text", portable_entry(raw).as_bytes())))
+	}
+
+	/// A text that the user or the machine is the origin of.
+	fn given(&self, secrets: &Secrets, shown: Shown, raw: &str) -> Value {
+		self.show(secrets, shown, raw, Kind::Path, Origin::Given)
 	}
 
 	fn show_path(&self, secrets: &Secrets, path: &str, origin: Origin) -> Value {
-		let path = portable(path);
-		self.show(secrets, Shown::whole(path.as_str()), &path, origin)
+		let shown = self.show(
+			secrets,
+			Shown::whole(portable(path)),
+			path,
+			Kind::Path,
+			origin,
+		);
+		if !shown["shown"].is_null() || shown.is_string() {
+			return shown;
+		}
+		// The directory says at least where to look.
+		match secrets.above(path) {
+			Some(above) => {
+				let mut shown = shown;
+				shown["shown"] = json!(format!("{}/{}", portable(above), seal::LEFT_OUT));
+				shown
+			}
+			None => shown,
+		}
+	}
+
+	/// Where the text of an event of the evaluation comes from.
+	fn origin(&self, event: &Value) -> Origin {
+		let at = event["at"].as_u64().map_or(usize::MAX, |at| at as usize);
+		if at <= *self.foreign.get().unwrap_or(&0) {
+			Origin::Clean
+		} else {
+			Origin::Evaluated
+		}
 	}
 
 	/// Where a file of the store is on this machine.
@@ -712,32 +910,128 @@ impl Run<'_> {
 	/// something to compare: a patched tree keeps the revision.
 	fn nixpkgs(&self, root: &str) -> Value {
 		let root = self.real(root);
-		let read = |name: &str| {
+		// The files can have anything in them.
+		let read = |name: &str, form: fn(&str) -> bool| {
 			fs::read_to_string(root.join(name))
 				.ok()
 				.map(|text| text.trim().to_owned())
-				.filter(|text| {
-					(1..=64).contains(&text.len())
-						&& text
-							.chars()
-							.all(|c| c.is_ascii_alphanumeric() || ".-_".contains(c))
-				})
+				.filter(|text| form(text))
+		};
+		let release = |text: &str| {
+			text.split_once('.').is_some_and(|(year, month)| {
+				[year, month]
+					.iter()
+					.all(|part| part.len() == 2 && part.bytes().all(|c| c.is_ascii_digit()))
+			})
 		};
 		if !root.join("lib/.version").is_file() || !root.join("pkgs/top-level").is_dir() {
 			return Value::Null;
 		}
 		json!({
-			"release": read("lib/.version"),
-			"revision": read(".git-revision"),
-			"versionSuffix": read(".version-suffix"),
+			"release": read("lib/.version", release),
+			"revision": read(".git-revision", |text| {
+				text.len() == 40 && text.bytes().all(|c| c.is_ascii_hexdigit())
+			}),
+			// `pre1234.0123456789ab`, or `.1234.0123456789ab` after a release.
+			"versionSuffix": read(".version-suffix", |text| {
+				text.trim_start_matches("pre")
+					.trim_start_matches('.')
+					.split_once('.')
+					.is_some_and(|(count, revision)| {
+						count.len() <= 8
+							&& count.bytes().all(|c| c.is_ascii_digit())
+							&& revision.len() == 12
+							&& revision.bytes().all(|c| c.is_ascii_hexdigit())
+					})
+			}),
 		})
 	}
 
-	/// The values the evaluation read, and those it was given.
+	/// The paths of the store that hold copies of the project.
+	fn copies(&self) -> BTreeSet<String> {
+		self.of("fetch")
+			.filter(|event| self.in_project(event))
+			.filter_map(|event| event["tree"].as_str().map(str::to_owned))
+			.collect()
+	}
+
+	/// Whether what was fetched is in the project.
+	fn in_project(&self, fetch: &Value) -> bool {
+		fetch["local"]
+			.as_str()
+			.is_some_and(|path| Path::new(path).starts_with(self.project))
+	}
+
+	/// The trees that lookups led to.
+	fn lookups(&self) -> Vec<&str> {
+		self.of("lookup")
+			.filter_map(|event| event["tree"].as_str())
+			.collect()
+	}
+
+	/// The first event that brought in something from outside, and whether
+	/// anything could have that a message quotes, such as a failed fetch.
+	fn first_foreign(&self, command: &Words) -> (usize, bool) {
+		let settings = self.of("settings").any(|event| {
+			["allowed-uris", "flake-registry"].iter().any(|name| {
+				event["settings"][name]
+					.as_str()
+					.is_some_and(|value| !show_setting(name, value).is_whole())
+			})
+		});
+		let given = settings
+			|| !command.code.is_empty()
+			|| !command.values.is_empty()
+			|| command.files
+			|| self.configured().values().any(|entry| !entry.is_whole())
+			|| self.of("registry").any(|event| {
+				["original", "resolved"].iter().any(|name| {
+					event[name]
+						.as_str()
+						.is_some_and(|text| !seal::reference(text).is_whole())
+				})
+			});
+		if given {
+			// The first event is the one of the settings.
+			return (0, true);
+		}
+		let lookups = self.lookups();
+		let mut copies = BTreeSet::new();
+		let mut attempted = false;
+		for (index, event) in self.events.iter().enumerate() {
+			if event["event"] == "begins" && event["what"] != "filter" {
+				// Only a message can say something of it until it has ended.
+				attempted |= !self.in_project(event);
+				continue;
+			}
+			if !harmless(event, &copies, &lookups, self.project) {
+				return (index, true);
+			}
+			if event["event"] == "fetch" {
+				copies.extend(event["tree"].as_str().map(str::to_owned));
+			}
+		}
+		(usize::MAX, attempted)
+	}
+
+	/// What the evaluation could make a text of, and what it could not have
+	/// got from anywhere else.
 	fn secrets(&self, command: &Words) -> Secrets {
-		let mut secrets = Secrets::default();
 		if self.values {
-			return secrets;
+			return Secrets::default();
+		}
+		let (foreign, quotes) = self.first_foreign(command);
+		let _ = self.foreign.set(foreign);
+		let mut secrets = Secrets::with(self.known(command));
+		if quotes {
+			secrets.quote(if command.code.is_empty() {
+				seal::QUOTES
+			} else {
+				"it can quote the code of the command, and what the evaluation read; run the command itself to see it"
+			});
+		} else if self.command.first().is_some_and(|word| word == "build") {
+			secrets
+				.quote("it can quote what the substituters said; run the command itself to see it");
 		}
 		let read: BTreeMap<&str, Vec<u8>> = self
 			.of("env")
@@ -748,107 +1042,106 @@ impl Run<'_> {
 		for (name, value) in &read {
 			// Its entries are what the report is about.
 			if *name == "NIX_PATH" {
-				secrets.taint();
 				continue;
 			}
 			// A name can be the value of another variable.
-			let derived = read.iter().any(|(other, value)| {
-				let value = String::from_utf8_lossy(value).to_lowercase();
-				other != name && !value.is_empty() && name.to_lowercase().contains(&value)
-			});
-			let label = if derived {
-				"a variable".to_owned()
-			} else {
+			let clean = self
+				.of("env")
+				.any(|event| event["name"] == *name && self.origin(event) == Origin::Clean);
+			let label = if clean || secrets.known().variable(name) {
 				format!("${name}")
+			} else {
+				"a variable".to_owned()
 			};
 			secrets.add_variable(name, label, value);
 		}
 		for (flag, value) in &command.values {
 			secrets.add(flag.as_str(), value.as_bytes());
 		}
-		// Credentials of a URL can be anywhere in a message about it.
-		let credentials = |text: &Value| {
-			text.as_str()
-				.is_some_and(|text| !seal::reference(text).is_whole())
-		};
-		if self.configured().values().any(|entry| !entry.is_whole())
-			|| self.of("fetch").any(|event| credentials(&event["input"]))
-			|| self
-				.of("registry")
-				.any(|event| credentials(&event["original"]) || credentials(&event["resolved"]))
-		{
-			secrets.taint();
-		}
-		// The contents of other files are not known to be harmless either.
-		if self
-			.of("file")
-			.any(|event| matches!(event["state"].as_str(), Some("contents" | "entries")))
-		{
-			secrets.taint();
-		}
 		secrets
 	}
 
-	/// Those of the words `asked` that are in the sources.
-	fn source_words(&self, mut asked: BTreeSet<String>, command: &Words) -> HashSet<String> {
-		// Parts of references, and what the evaluator adds to a path.
-		const COMMON: &str = "default nix flake lock path file git http https ssh tarball indirect github gitlab sourcehut com ref rev dir url value of";
-		let mut known = HashSet::new();
-		let mut learn = |text: &str, asked: &mut BTreeSet<String>| {
-			seal::find_words(text, asked, &mut known);
+	/// The texts that are known to be harmless wherever they are.
+	fn known(&self, command: &Words) -> Known {
+		let home = std::env::var("HOME")
+			.ok()
+			.map(|home| home.trim_end_matches('/').to_owned())
+			.filter(|home| !home.is_empty());
+		let (lookups, copies) = (self.lookups(), self.copies());
+		let read = |event: &&Value| {
+			matches!(event["event"].as_str(), Some("source" | "file"))
+				&& event["state"] == "contents"
 		};
-		learn(COMMON, &mut asked);
-		learn(&lossy(self.project), &mut asked);
-		learn(
-			&std::env::current_dir().map_or(String::new(), |dir| lossy(&dir)),
-			&mut asked,
-		);
-		for code in &command.code {
-			learn(code, &mut asked);
-		}
-		for (_, shown) in &command.words {
-			learn(shown.text(), &mut asked);
-		}
-		for entry in self.configured().values() {
-			learn(entry.text(), &mut asked);
-		}
-		for event in self.of("builtin") {
-			learn(event["value"].as_str().unwrap_or(""), &mut asked);
-		}
-		let flake = ["flake.nix", "flake.lock"].map(|name| self.project.join(name));
-		let sources = self
-			.of("source")
-			.filter_map(|event| event["real"].as_str().map(PathBuf::from));
-		// The code that the configured lookup path names is a source too.
-		// Other files there can be anything, such as a password.
-		let configured = self.configured();
-		let trees: Vec<&str> = self
-			.of("lookup")
-			.filter(|event| {
-				event["entry"]
-					.as_str()
-					.is_some_and(|entry| configured.contains_key(entry))
+		// Nixpkgs is large, and what it asks for is known.
+		let mut trees: BTreeMap<String, bool> = BTreeMap::new();
+		let mut nixpkgs = |path: &str| {
+			let tree = lookups
+				.iter()
+				.find(|tree| below(path, tree).is_some())
+				.map(|tree| (*tree).to_owned())
+				.or_else(|| split_store_path(path).map(|(top, _)| top.to_absolute_path()));
+			tree.is_some_and(|tree| {
+				*trees
+					.entry(tree)
+					.or_insert_with_key(|tree| !self.nixpkgs(tree).is_null())
 			})
-			.filter_map(|event| event["tree"].as_str())
-			.collect();
-		let code = self
-			.of("file")
-			.filter(|event| event["state"] == "contents")
-			.filter_map(|event| event["path"].as_str())
-			.filter(|path| {
-				path.ends_with(".nix") && trees.iter().any(|tree| below(path, tree).is_some())
-			})
-			.map(PathBuf::from);
-		for source in flake.into_iter().chain(sources).chain(code) {
-			if asked.is_empty() {
-				break;
+		};
+		let (mut own, mut others, mut data) = (Vec::new(), Vec::new(), Vec::new());
+		for event in self.events.iter().filter(read) {
+			let (Some(path), Some(file)) = (event["path"].as_str(), event["contents"].as_str())
+			else {
+				continue;
+			};
+			let source = |code| Source {
+				code,
+				file: PathBuf::from(file),
+				base: Path::new(path)
+					.parent()
+					.map(Path::to_owned)
+					.unwrap_or_default(),
+			};
+			if event["event"] == "source" && own_code(event, &copies, &lookups, self.project) {
+				own.push(source(Code::Own));
+			} else if nixpkgs(path) {
+			} else if file.ends_with(".nix") {
+				others.push(source(Code::Other));
+			} else if fs::metadata(file).is_ok_and(|file| file.is_file() && file.len() <= SMALL) {
+				data.extend(fs::read(file).map(|text| String::from_utf8_lossy(&text).into_owned()));
 			}
-			if source.is_dir() {
-				for entry in fs::read_dir(&source).into_iter().flatten().flatten() {
-					learn(&entry.file_name().to_string_lossy(), &mut asked);
-				}
-			} else if let Ok(text) = fs::read(&source) {
-				learn(&String::from_utf8_lossy(&text), &mut asked);
+		}
+		let known = Known::new(home, data);
+		let here = std::env::current_dir().unwrap_or_default();
+		for (word, shown) in &command.words {
+			if shown.is_whole() {
+				known.add(word, &here);
+			}
+		}
+		for code in &command.code {
+			known.learn(code, Code::Typed, &here);
+		}
+		for (entry, shown) in self.configured() {
+			let value = entry
+				.split_once('=')
+				.map_or(entry.as_str(), |(_, value)| value);
+			if shown.is_whole() {
+				known.add(value, &here);
+			}
+		}
+		let lock = fs::read_to_string(self.project.join("flake.lock")).unwrap_or_default();
+		for text in seal::strings(&lock).iter().filter(|text| text.len() > 2) {
+			known.add(text, self.project);
+		}
+		for source in own.into_iter().chain(others) {
+			known.learn_later(source);
+		}
+		for event in self.of("registry") {
+			let (original, resolved) = (
+				event["original"].as_str().unwrap_or(""),
+				event["resolved"].as_str().unwrap_or(""),
+			);
+			// The rest of what it leads to is written in the registry.
+			if self.origin(event) == Origin::Clean || known.reference(original) {
+				known.add(resolved, &here);
 			}
 		}
 		known
@@ -873,44 +1166,64 @@ impl Run<'_> {
 
 	fn report(&self) -> Value {
 		let command = command_words(self.command);
-		let mut secrets = self.secrets(&command);
-		// The first pass finds out which words the texts are made of.
-		self.build(&command, &secrets);
-		let known = self.source_words(secrets.asked(), &command);
-		secrets.learn(known);
+		let secrets = self.secrets(&command);
 		self.build(&command, &secrets)
 	}
 
+	/// The NAR hash of a path of the store, and the path below that.
+	fn stored(&self, path: &str) -> Option<(Option<String>, String)> {
+		let (path, below) = split_store_path(path)?;
+		let hash = self
+			.store
+			.and_then(|store| store.store.query_path_info(&path).ok()?)
+			.map(|info| format!("sha256:{}", hex(&info.nar_hash)));
+		Some((hash, below))
+	}
+
 	/// What tells the contents of a lookup result apart from others.
-	fn contents(&self, event: &Value, trees: &BTreeMap<String, Vec<&Value>>) -> Value {
+	fn contents(&self, event: &Value) -> Value {
 		if let Some(hash) = event["builtin"].as_str() {
 			return json!({"kind": "built in", "sha256": hash});
 		}
 		let resolved = event["resolved"].as_str().unwrap_or("");
-		if let Some((path, below)) = split_store_path(resolved) {
-			let hash = self
-				.store
-				.and_then(|store| store.store.query_path_info(&path).ok()?)
-				.map(|info| format!("sha256:{}", hex(&info.nar_hash)));
+		if let Some((hash, below)) = self.stored(resolved) {
 			return json!({"kind": "store", "narHash": hash, "below": below});
 		}
-		// What the evaluation saw of the tree is all that it depends on.
+		// What the evaluation saw of the tree is all that it depends on, so
+		// each use of something there is a line, also of a file that belongs
+		// to the project or that is reached through a link. One that does not
+		// say what was seen makes the lookup as a whole unknown.
 		let tree = event["tree"].as_str().unwrap_or(resolved);
 		let mut lines: Vec<String> = Vec::new();
 		let mut complete = self.key.is_some();
-		for file in trees.get(tree).into_iter().flatten() {
-			let state = file["state"].as_str().unwrap_or("");
-			let read = matches!(state, "contents" | "entries" | "copied");
-			complete &= state != "failed" && (!read || file["digest"].is_string());
-			lines.push(
-				json!([
-					file["op"],
-					below(file["path"].as_str().unwrap_or(""), tree).map(lossy),
-					state,
-					file["digest"]
-				])
-				.to_string(),
-			);
+		let below_tree = Tree::new(tree);
+		for event in self.events {
+			let text = |name: &str| event[name].as_str().unwrap_or("");
+			match text("event") {
+				"file" | "source" => {
+					let Some(name) = below_tree.below(event) else {
+						continue;
+					};
+					let settled = match text("state") {
+						"contents" | "entries" | "copied" => event["digest"].is_string(),
+						"failed" => false,
+						_ => true,
+					};
+					complete &= settled;
+					lines.push(
+						json!([text("op"), name, text("state"), event["digest"]]).to_string(),
+					);
+				}
+				"fetch" => {
+					let Some(name) = below_tree.below(event) else {
+						continue;
+					};
+					let version = version(text("result"));
+					complete &= version.is_some();
+					lines.push(json!(["fetch", name, version]).to_string());
+				}
+				_ => {}
+			}
 		}
 		lines.sort();
 		lines.dedup();
@@ -929,41 +1242,45 @@ impl Run<'_> {
 		secrets: &Secrets,
 		event: &Value,
 		configured: &BTreeMap<String, Shown>,
-		trees: &BTreeMap<String, Vec<&Value>>,
 	) -> Value {
 		let path = event["path"].as_str().unwrap_or("");
-		let name = self.show(secrets, Shown::whole(path), path, Origin::Evaluated);
+		let origin = self.origin(event);
+		let name = self.show(secrets, Shown::whole(path), path, Kind::Lookup, origin);
 		let entry = |text: &str| match configured.get(text) {
-			Some(shown) => self.show(secrets, shown.clone(), text, Origin::Given),
+			Some(shown) => self.given(secrets, shown.clone(), text),
 			None => {
-				let raw = portable_entry(text);
-				let shown = seal::entries(std::slice::from_ref(&raw)).remove(0);
-				self.show(secrets, shown, &raw, Origin::Evaluated)
+				let shown = seal::entries(&[portable_entry(text)]).remove(0);
+				self.show(secrets, shown, text, Kind::Entry, origin)
 			}
 		};
 		let from = event["entry"].as_str();
 		let builtin = event["builtin"].is_string();
+		let tree = event["tree"].as_str();
+		let identity = tree.map_or(Value::Null, |tree| self.nixpkgs(tree));
+		// The evaluation fetched it, and its name is made of its contents.
+		let fetched = event["resolved"].as_str().is_some_and(|resolved| {
+			self.of("fetch").any(|event| {
+				event["tree"]
+					.as_str()
+					.is_some_and(|tree| below(resolved, tree).is_some())
+			})
+		});
 		let resolved = event["resolved"].as_str().map(|resolved| {
+			if fetched && identity.is_null() && !self.values {
+				return self.sealed(Shown::withheld(seal::CONTENT_HASH), resolved);
+			}
 			let given = name.is_string()
 				&& (builtin || from.is_some_and(|from| configured.contains_key(from)));
 			self.show_path(
 				secrets,
 				resolved,
-				if given {
-					Origin::Given
-				} else {
-					Origin::Evaluated
-				},
+				if given { Origin::Given } else { origin },
 			)
 		});
 		let shown = resolved.as_ref().is_some_and(Value::is_string);
-		let tree = event["tree"].as_str();
-		let identity = match tree {
-			Some(tree) if shown => self.nixpkgs(tree),
-			_ => Value::Null,
-		};
+		let identity = if shown { identity } else { Value::Null };
 		let mut contents = match &resolved {
-			Some(_) => self.contents(event, trees),
+			Some(_) => self.contents(event),
 			None => Value::Null,
 		};
 		if resolved.is_some() && !shown && contents["kind"] == "store" {
@@ -988,12 +1305,13 @@ impl Run<'_> {
 				"use a locked source instead of <{label}>: a flake input, or `fetchTarball {{ url = ...; sha256 = ...; }}`; the revision of this tree is unknown"
 			)
 		};
-		let read = tree.map_or(0, |tree| {
+		let read = tree.map(Tree::new).map_or(0, |tree| {
 			self.events
 				.iter()
 				.filter(|event| {
-					(event["event"] == "source" || event["state"] == "contents")
-						&& below(event["path"].as_str().unwrap_or(""), tree).is_some()
+					(event["event"] == "source" || event["event"] == "file")
+						&& event["state"] == "contents"
+						&& tree.below(event).is_some()
 				})
 				.count()
 		});
@@ -1033,42 +1351,32 @@ impl Run<'_> {
 		let mut uses: Vec<Value> = Vec::new();
 		let mut settings: BTreeMap<&str, Value> = BTreeMap::new();
 
-		// Which files belong to which lookup: those of the innermost tree.
-		let mut trees: BTreeMap<String, Vec<&Value>> = self
-			.of("lookup")
-			.filter_map(|event| event["tree"].as_str())
+		// Files that belong to a lookup are not inputs of their own.
+		let trees: Vec<Tree> = self
+			.lookups()
+			.into_iter()
 			.filter(|tree| !tree.starts_with(store_dir()))
-			.map(|tree| (tree.to_owned(), Vec::new()))
+			.collect::<BTreeSet<_>>()
+			.into_iter()
+			.map(Tree::new)
 			.collect();
-		let mut files: BTreeMap<&str, BTreeMap<&str, Vec<&Value>>> = BTreeMap::new();
+		let mut files: BTreeMap<&str, Vec<&Value>> = BTreeMap::new();
 		for event in self.of("file") {
 			let path = event["path"].as_str().unwrap_or("");
-			let tree = Path::new(path)
-				.ancestors()
-				.map(lossy)
-				.find(|above| trees.contains_key(above));
-			match tree.and_then(|tree| trees.get_mut(&tree)) {
-				Some(tree) => tree.push(event),
-				None => files
-					.entry(path)
-					.or_default()
-					.entry(event["op"].as_str().unwrap_or(""))
-					.or_default()
-					.push(event),
+			if !trees.iter().any(|tree| tree.below(event).is_some()) {
+				files.entry(path).or_default().push(event);
 			}
 		}
 
 		for event in self.of("lookup") {
-			uses.push(self.lookup(secrets, event, &configured, &trees));
+			uses.push(self.lookup(secrets, event, &configured));
 		}
 		for event in self.of("env").filter(|event| event["hidden"] != true) {
 			let raw = event["name"].as_str().unwrap_or("");
 			let name = if self.values {
 				json!(raw)
 			} else {
-				secrets
-					.seal_variable(raw)
-					.json(|| Some(self.key?.digest("text", raw.as_bytes())))
+				self.sealed(secrets.seal_variable(raw, self.origin(event)), raw)
 			};
 			let mut entry = json!({
 				"kind": "env",
@@ -1105,18 +1413,19 @@ impl Run<'_> {
 				"resolved": if name == "nixPath" {
 					self.of("lookup path")
 						.flat_map(|event| strings(&event["entries"]))
-						.map(|raw| self.show(secrets, configured[&raw].clone(), &raw, Origin::Given))
+						.map(|raw| self.given(secrets, configured[&raw].clone(), &raw))
 						.collect::<Vec<_>>()
 						.into()
 				} else {
-					self.show(secrets, show_setting(name, value), value, Origin::Given)
+					self.given(secrets, show_setting(name, value), value)
 				},
 				"pin": pin,
 			}));
 		}
 		for event in self.of("registry") {
 			let raw = event["original"].as_str().unwrap_or("");
-			let name = self.show(secrets, seal::reference(raw), raw, Origin::Evaluated);
+			let origin = self.origin(event);
+			let name = self.show(secrets, seal::reference(raw), raw, Kind::Reference, origin);
 			let resolved = event["resolved"].as_str().unwrap_or("");
 			uses.push(json!({
 				"kind": "registry",
@@ -1125,6 +1434,7 @@ impl Run<'_> {
 					secrets,
 					seal::reference(resolved),
 					resolved,
+					Kind::Reference,
 					if name.is_string() { Origin::Given } else { Origin::Evaluated },
 				),
 				"registry": event["registry"],
@@ -1137,32 +1447,60 @@ impl Run<'_> {
 		}
 		for event in self.of("fetch") {
 			// The project itself is a source, not an ambient input.
-			if event["locked"] == true
-				|| event["local"]
-					.as_str()
-					.is_some_and(|path| Path::new(path).starts_with(self.project))
-			{
+			if event["locked"] == true || self.in_project(event) {
 				continue;
 			}
 			let raw = event["input"].as_str().unwrap_or("");
+			let origin = self.origin(event);
+			let name = self.show(secrets, seal::reference(raw), raw, Kind::Reference, origin);
+			let public = event["tree"]
+				.as_str()
+				.is_some_and(|tree| !self.nixpkgs(tree).is_null());
 			uses.push(json!({
 				"kind": "fetch",
-				"name": self.show(secrets, seal::reference(raw), raw, Origin::Evaluated),
 				"what": event["what"],
 				"resolved": event["result"].as_str().map(|result| {
-					self.show(secrets, seal::reference(result), result, Origin::Fetched)
+					if self.values {
+						return json!(seal::reference(result).text());
+					}
+					let shown = if name.is_string() || name["shown"].is_string() {
+						seal::fetched(raw, result, public)
+					} else {
+						// It says again what was asked for.
+						Shown::withheld("what was asked for is left out")
+					};
+					self.sealed(shown, result)
 				}),
+				"name": name,
+				// Whether the result names a revision or hash.
+				"pinned": event["result"].as_str().and_then(version).is_some(),
 				"pin": "give the fetch a hash (sha256 or narHash) or a revision, or make it a locked flake input",
 			}));
 		}
-		for (path, ops) in &files {
+		for (path, events) in &files {
 			// Where a link leads is written in the project, if the evaluation
 			// did not choose the link.
-			let linked = ops.values().flatten().any(|event| {
-				event["link"].as_str().is_some_and(|link| {
-					self.show_path(secrets, link, Origin::Evaluated).is_string()
+			let origin = events
+				.iter()
+				.map(|event| match event["link"].as_str() {
+					Some(link)
+						if self
+							.show_path(secrets, link, self.origin(event))
+							.is_string() =>
+					{
+						Origin::Given
+					}
+					Some(_) => Origin::Evaluated,
+					None => self.origin(event),
 				})
-			});
+				.find(|origin| *origin != Origin::Evaluated)
+				.unwrap_or(Origin::Evaluated);
+			let mut ops: BTreeMap<&str, Vec<&Value>> = BTreeMap::new();
+			for event in events {
+				ops.entry(event["op"].as_str().unwrap_or(""))
+					.or_default()
+					.push(event);
+			}
 			let ops: BTreeMap<&str, Value> =
 				ops.iter()
 					.map(|(op, events)| {
@@ -1179,11 +1517,7 @@ impl Run<'_> {
 					.collect();
 			uses.push(json!({
 				"kind": "file",
-				"name": self.show_path(
-					secrets,
-					path,
-					if linked { Origin::Given } else { Origin::Evaluated },
-				),
+				"name": self.show_path(secrets, path, origin),
 				"ops": ops,
 				"pin": "move the file into the project, or make it an input",
 			}));
@@ -1200,18 +1534,22 @@ impl Run<'_> {
 		});
 		if let Some(event) = self.of("settings").last() {
 			for name in SETTINGS {
-				let value = event["settings"][name].as_str().map(|value| {
-					self.show(secrets, show_setting(name, value), value, Origin::Given)
-				});
+				let value = event["settings"][name]
+					.as_str()
+					.map(|value| self.given(secrets, show_setting(name, value), value));
 				settings.insert(name, json!(value));
 			}
 		}
 		let hidden: BTreeSet<String> = self
 			.of("env")
 			.filter(|event| event["hidden"] == true)
-			.filter_map(|event| event["name"].as_str())
-			.map(|name| {
-				seal::text(&self.show(secrets, Shown::whole(name), name, Origin::Evaluated))
+			.filter_map(|event| Some((event["name"].as_str()?, self.origin(event))))
+			.map(|(name, origin)| {
+				if self.values {
+					name.to_owned()
+				} else {
+					secrets.seal_variable(name, origin).text().to_owned()
+				}
 			})
 			.collect();
 		let shown: Vec<Value> = command
@@ -1221,7 +1559,7 @@ impl Run<'_> {
 				if self.values {
 					json!(raw)
 				} else {
-					self.show(secrets, shown.clone(), raw, Origin::Given)
+					self.given(secrets, shown.clone(), raw)
 				}
 			})
 			.collect();
@@ -1264,10 +1602,12 @@ impl Run<'_> {
 				"kind": "env",
 				"name": "NIX_PATH",
 				"set": set.is_some(),
-				"digest": self
-					.key
-					.zip(set.as_ref())
-					.map(|(key, value)| key.digest("env:NIX_PATH", value.as_bytes())),
+				// The home directory of another user has another name.
+				"digest": self.key.filter(|_| set.is_some()).map(|key| {
+					let entries: Vec<String> =
+						entries.iter().map(|entry| portable_entry(entry)).collect();
+					key.digest("NIX_PATH", entries.join("\n").as_bytes())
+				}),
 				"value": set
 					.filter(|_| self.values)
 					.map(|value| String::from_utf8_lossy(value.as_bytes()).into_owned()),
@@ -1322,8 +1662,13 @@ pub(super) fn record(args: Arguments) -> Result<ExitCode, Failure> {
 	};
 	let events = fs::read_to_string(&record)?
 		.lines()
-		.map(serde_json::from_str)
-		.collect::<Result<Vec<Value>, _>>()
+		.enumerate()
+		.map(|(index, line)| {
+			let mut event: Value = serde_json::from_str(line)?;
+			event["at"] = json!(index);
+			Ok(event)
+		})
+		.collect::<Result<Vec<Value>, serde_json::Error>>()
 		.map_err(|e| Failure::Error(format!("reading the record of the command: {e}")))?;
 	let errors =
 		String::from_utf8_lossy(&nix_compat::log::filter_ansi_escapes(&output.stderr, true))
@@ -1339,6 +1684,7 @@ pub(super) fn record(args: Arguments) -> Result<ExitCode, Failure> {
 		key: key.as_ref(),
 		values: args.has("show-values"),
 		store: store.as_ref(),
+		foreign: OnceCell::new(),
 	}
 	.report();
 	if args.has("json") {

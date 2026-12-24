@@ -132,7 +132,11 @@ fn bare_url(url: &str) -> String {
 	let shown = seal::reference(url);
 	let url = match shown.text() {
 		// A password can hold any character, but the last `@` ends it.
-		seal::LEFT_OUT => url.rsplit_once('@').map_or(url, |(_, rest)| rest),
+		seal::LEFT_OUT => url
+			.rsplit_once('@')
+			.map(|(_, rest)| rest)
+			.filter(|rest| seal::reference(rest).is_whole())
+			.unwrap_or(seal::LEFT_OUT),
 		shown => shown,
 	};
 	let url = url.split(['?', '#']).next().unwrap_or(url);
@@ -596,7 +600,7 @@ pub(super) fn run(args: Arguments) -> Result<ExitCode, Failure> {
 	}
 
 	let system = system(&args);
-	let secrets = seal::Secrets::of_urls([flake.source.as_str(), &flake.lock_text]);
+	let secrets = flake.secrets(None);
 	let mut outputs = Vec::new();
 	let mut not_tested: Vec<(String, String)> = Vec::new();
 	let mut before = BTreeMap::new();
@@ -636,7 +640,7 @@ pub(super) fn run(args: Arguments) -> Result<ExitCode, Failure> {
 			Err(error) if apply || named.is_empty() => {
 				return Err(Failure::Error(format!(
 					"the outputs of the flake cannot be listed: {}",
-					secrets.plain(&error).text()
+					secrets.message(&error).text()
 				)));
 			}
 			Err(error) => not_tested.push((

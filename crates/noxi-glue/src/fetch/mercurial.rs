@@ -403,6 +403,7 @@ pub(crate) mod mercurial_builtins {
 				.map_err(fetch_error)?;
 		let path =
 			super::super::mount_input(&state, &mut locked, &input, &mount).map_err(fetch_error)?;
+		super::super::record_source(&state, "fetchMercurial", &input, &locked, &path);
 		let rev = locked
 			.get_rev()
 			.map_err(fetch_error)?

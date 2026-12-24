@@ -364,6 +364,7 @@ async fn fetch_tree(
 			local: input.get_source_path().as_deref(),
 			locked: input.is_locked(&settings),
 			result: Some(&locked.display()),
+			tree: std::path::Path::new(&path.to_absolute_path()),
 		});
 	}
 	tree_attrs(&path, &locked, git)
@@ -558,6 +559,7 @@ async fn fetch_url(
 			local: input.get_source_path().as_deref(),
 			locked: expected.is_some(),
 			result: Some(&path.to_absolute_path()),
+			tree: std::path::Path::new(&path.to_absolute_path()),
 		});
 	}
 	Ok(path_value(&path))

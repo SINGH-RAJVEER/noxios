@@ -301,10 +301,10 @@ fn registries_and_unlocked_fetches_are_ambient() {
 		&format!("path:{}", fixture.path("thing").display()),
 	)
 	.unwrap_or_else(|| panic!("{report}"));
-	assert!(
-		fetch["resolved"].as_str().unwrap().contains("narHash="),
-		"{fetch}"
-	);
+	// Something small can be guessed from its hash.
+	let shown = fetch["resolved"]["shown"].as_str().unwrap();
+	assert!(shown.ends_with("&narHash=<left out>"), "{fetch}");
+	assert_eq!(fetch["pinned"], true);
 }
 
 #[test]
@@ -435,7 +435,19 @@ fn a_failed_command_gives_a_partial_report() {
 	assert!(used(&report, "env", "NOXI_TEST_NEVER").is_none());
 	let output = ambient(&fixture, &[], &[], &command);
 	assert!(text(&output.stdout).contains("the command failed"));
-	assert!(text(&output.stdout).contains("error: no"), "{output:?}");
+	// Its code is left out, so what quotes that is, too.
+	assert!(!text(&output.stdout).contains("error: no"), "{output:?}");
+
+	// An error of the project's own code is shown.
+	write(
+		&fixture.path("project/default.nix"),
+		"if builtins.pathExists ./absent then 1 else throw \"it is absent\"",
+	);
+	let output = ambient(&fixture, &[], &[], EVAL);
+	assert!(
+		text(&output.stdout).contains("error: it is absent"),
+		"{output:?}"
+	);
 
 	// An error can repeat the value of a variable in any form, so it is left
 	// out as a whole.
@@ -445,10 +457,7 @@ fn a_failed_command_gives_a_partial_report() {
 		let output = ambient(&fixture, &[("NOXI_TEST_SECRET", SECRET)], flags, &command);
 		let shown = text(&output.stdout) + &text(&output.stderr);
 		assert!(!shown.contains(SECRET), "{shown}");
-		assert!(
-			shown.contains("it can quote what the evaluation read"),
-			"{shown}"
-		);
+		assert!(shown.contains("it can quote the code"), "{shown}");
 	}
 
 	let error = fails(ambient(&fixture, &[], &[], &["--", "run", "x"]));
@@ -839,6 +848,103 @@ fn temporary_files_are_private_and_removed() {
 	});
 	assert_eq!(modes, 0o700);
 	assert_eq!(left, 0);
+}
+
+#[test]
+fn an_interrupted_copy_is_removed() {
+	let flake = Duplicates::new();
+	for index in 0..3000 {
+		write(
+			&flake.project().join(format!("many/{}/{index}", index % 50)),
+			"",
+		);
+	}
+	let args = [
+		"inputs",
+		"duplicates",
+		"--flake",
+		"path:.",
+		"packages.x86_64-linux.idle",
+	];
+	let ((), left) = interrupted(&flake.fixture, &[], &args, |dir| {
+		dir.join("flake/many").exists().then_some(())
+	});
+	assert_eq!(left, 0);
+}
+
+#[test]
+fn an_interrupted_edit_is_in_both_files_or_in_neither() {
+	let flake = Duplicates::new();
+	let files = ["flake.nix", "flake.lock"];
+	let before = files.map(|name| flake.read(name));
+	let project = flake.project();
+	let args = [
+		"inputs",
+		"duplicates",
+		"--apply",
+		"packages.x86_64-linux.idle",
+	];
+	let ((), left) = interrupted(&flake.fixture, &[], &args, |_| {
+		(fs::read_to_string(project.join("flake.nix")).unwrap() != before[0]).then_some(())
+	});
+	assert_eq!(left, 0);
+	let after = files.map(|name| flake.read(name));
+	assert!(before[0] != after[0] && before[1] != after[1]);
+	ok(flake
+		.fixture
+		.noxi(&["flake", "lock", "--no-update-lock-file"]));
+	let mut names: Vec<String> = fs::read_dir(&project)
+		.unwrap()
+		.map(|entry| entry.unwrap().file_name().into_string().unwrap())
+		.filter(|name| name != ".git")
+		.collect();
+	names.sort();
+	assert_eq!(names, ["flake.lock", "flake.nix"]);
+}
+
+/// The copy of a flake is made in the temporary directory, which can be in
+/// the flake.
+#[test]
+fn a_flake_is_not_copied_into_itself() {
+	let flake = Duplicates::new();
+	let temporary = flake.project().join("tmp");
+	fs::create_dir(&temporary).unwrap();
+	write(&temporary.join("kept"), "");
+	let output = flake
+		.fixture
+		.command(Path::new(env!("CARGO_BIN_EXE_noxi")))
+		.env("TMPDIR", &temporary)
+		.args([
+			"inputs",
+			"duplicates",
+			"--json",
+			"--flake",
+			"path:.",
+			"packages.x86_64-linux.idle",
+		])
+		.output()
+		.unwrap();
+	let report = parse(&output);
+	assert!(
+		candidate(&report, "idle/base")["test"]["result"]
+			.as_str()
+			.is_some_and(|result| result.starts_with("evaluates")),
+		"{report}"
+	);
+	assert_eq!(fs::read_dir(&temporary).unwrap().count(), 1);
+}
+
+#[test]
+fn an_edit_of_a_read_only_flake_is_tested_and_written() {
+	let flake = Duplicates::new();
+	let path = flake.project().join("flake.nix");
+	fs::set_permissions(&path, fs::Permissions::from_mode(0o444)).unwrap();
+	let before = flake.read("flake.nix");
+	let (code, report) = flake.report(&["--apply", "packages.x86_64-linux.idle"]);
+	assert_eq!(code, Some(0), "{report}");
+	assert_eq!(report["applied"]["written"], true, "{report}");
+	assert_ne!(flake.read("flake.nix"), before);
+	assert_eq!(mode(&path), 0o444);
 }
 
 #[test]
@@ -1262,6 +1368,23 @@ fn credentials_of_a_migration_are_not_shown() {
 	);
 }
 
+/// A reference without `://` can have a password too. Its host is this one.
+#[test]
+fn a_reference_that_is_left_out_is_not_in_the_reason() {
+	let flake = Releases::new("release-25.05");
+	let host = flake.fixture.serve().replace("http://", "");
+	let url = format!("gitlab:a/PWLEAK2@x?host={host}");
+	for flags in [&["--migrate"][..], &["--json", "--migrate"]] {
+		let mut all = vec!["inputs", "releases", "--flake", "path:."];
+		all.extend(flags);
+		all.extend(["--url", &url, HOST]);
+		let output = flake.fixture.noxi(&all);
+		let shown = text(&output.stdout) + &text(&output.stderr);
+		assert!(!shown.contains("PWLEAK2"), "{shown}");
+		assert!(shown.contains("<left out"), "{shown}");
+	}
+}
+
 #[test]
 fn every_command_that_is_accepted_can_be_reported_on() {
 	let fixture = Fixture::new();
@@ -1534,6 +1657,7 @@ fn no_secret_is_in_a_report() {
 
 	// A URL in NIX_PATH is split at its colons.
 	for path in [
+		"x=http://me:k=v:/hunter2@host.invalid/x",
 		"x=http://user:hunter2@host.invalid/x",
 		"x=http://user:/hunter2@host.invalid/x",
 		"x=http://host.invalid/x?token=hunter2",
@@ -1546,6 +1670,376 @@ fn no_secret_is_in_a_report() {
 		assert!(!shown.contains("hunter2"), "{path}: {shown}");
 		assert!(shown.contains("<x>"), "{shown}");
 	}
+}
+
+/// Prepares a place outside the project that holds a token in every way the
+/// expressions of [`SOURCES`] read it.
+fn hide(fixture: &Fixture, token: &str) -> String {
+	write(&fixture.path("project/.git/HEAD"), "ref: refs/heads/main\n");
+	write(&fixture.path("project/own.nix"), "1");
+	write(&fixture.path("project/password"), token);
+	let ext = fixture.path("ext");
+	for (name, text) in [
+		("token", token.to_owned()),
+		("token.nix", format!("\"{token}\"")),
+		("token.json", format!("{{ \"a\": \"{token}\" }}")),
+		(&format!("names/{token}"), String::new()),
+		(
+			"flake/flake.nix",
+			format!("{{ outputs = _: {{ token = \"{token}\"; }}; }}"),
+		),
+		("tar/top/token", token.to_owned()),
+	] {
+		write(&ext.join(name), &text);
+	}
+	symlink(ext.join("token"), fixture.path("project/link")).unwrap();
+	symlink(&ext, fixture.path("project/linked")).unwrap();
+	Repo::new(fixture, "repository").commit(&[("token", token)]);
+	Repo::new(fixture, &format!("named/{token}")).commit(&[("a", "")]);
+	ok(Command::new("tar")
+		.arg("-czf")
+		.arg(ext.join("token.tar.gz"))
+		.arg("-C")
+		.arg(ext.join("tar"))
+		.arg("top")
+		.output()
+		.unwrap());
+	ext.display().to_string()
+}
+
+/// Expressions that get a token from outside, or a hash of it. `EXT` is the
+/// place that [`hide`] prepares, `URL` a server for it.
+const SOURCES: &[(&str, &str)] = &[
+	("read", "readFile EXT/token"),
+	("copy", "readFile \"${EXT/token}\""),
+	(
+		"path",
+		"readFile (path { path = EXT/token; name = \"t\"; })",
+	),
+	("directory", "readFile (path { path = EXT; } + \"/token\")"),
+	(
+		"filter",
+		"readFile (path { path = EXT; name = \"t\"; filter = _: _: true; } + \"/token\")",
+	),
+	(
+		"filterSource",
+		"readFile (filterSource (_: _: true) EXT + \"/token\")",
+	),
+	("link", "readFile ./link"),
+	("linked", "readFile ./linked/token"),
+	("copied link", "readFile \"${./linked}/token\""),
+	("own data", "readFile ./password"),
+	("own data copied", "readFile \"${./.}/password\""),
+	(
+		"tree",
+		"readFile (fetchTree { type = \"path\"; path = \"EXT\"; } + \"/token\")",
+	),
+	("file", "readFile (fetchurl \"file://EXT/token\")"),
+	("download", "readFile (fetchurl \"URL/ext/token\")"),
+	(
+		"locked",
+		"readFile (fetchurl { url = \"file://EXT/token\"; sha256 = hashFile \"sha256\" EXT/token; })",
+	),
+	(
+		"tarball",
+		"readFile (fetchTarball \"file://EXT/token.tar.gz\" + \"/token\")",
+	),
+	(
+		"git",
+		"readFile (fetchGit { url = \"file://EXT/../repository\"; ref = \"refs/heads/main\"; shallow = 1 == 1; } + \"/token\")",
+	),
+	("import", "import EXT/token.nix"),
+	("scoped", "scopedImport { } EXT/token.nix"),
+	("json", "(fromJSON (readFile \"${EXT/token.json}\")).a"),
+	("names", "head (attrNames (readDir EXT/names))"),
+	(
+		"copied names",
+		"head (attrNames (readDir \"${EXT/names}\"))",
+	),
+	("flake", "(getFlake \"path:EXT/flake\").token"),
+	("lookup", "readFile <x/token>"),
+	("lookup import", "import <x/token.nix>"),
+	("lookup copied", "readFile \"${<x>}/token\""),
+	("variable", "getEnv \"NOXI_TEST_SECRET\""),
+	("argument", "text"),
+	("argument from a file", "file"),
+	("hash", "hashFile \"sha256\" EXT/token"),
+	(
+		"hash of a tree",
+		"substring 7 44 (fetchTree { type = \"path\"; path = \"EXT\"; }).narHash",
+	),
+	("name of a copy", "\"${EXT/token}\""),
+];
+
+/// What an evaluation can do with a text `s` that ends up in a report, though
+/// the evaluation goes on. The first ones bring in nothing themselves.
+const USES: &str = "[
+		(pathExists (/srv + \"/${s}\"))
+		(getEnv s)
+		(tryEval (findFile [ { prefix = \"p\"; path = \"/srv/${s}\"; } ] s)).success
+		(trace s (warn s null))
+		(pathExists (path { path = ./own.nix; name = \"n-${one}\"; }))
+		(fetchTree { type = \"file\"; url = \"URL/ext/token?x=${one}\"; }).narHash
+	]";
+
+/// The same if it ends the evaluation.
+const ENDS: &[&str] = &[
+	"throw s",
+	"abort s",
+	"s.a",
+	"hashString s \"\"",
+	"convertHash { hash = s; toHashFormat = \"sri\"; hashAlgo = \"sha256\"; }",
+	"{ }.${s}",
+	"import (/srv + \"/${one}\")",
+	"addErrorContext s (throw \"x\")",
+	"trace s (throw \"x\")",
+	"fetchurl \"file:///srv/${one}\"",
+	"fetchGit \"file:///srv/${one}\"",
+	"getFlake \"path:/srv/${one}\"",
+	"getFlake one",
+	"toFile \"a b ${one}\" \"\"",
+	"fromJSON \"\\\"${one}\"",
+	"match \"[${s}\" \"a\"",
+	"findFile [ ] s",
+	"derivationStrict { name = one; }",
+];
+
+/// The forms of a token: as it is, hashed, encoded in two ways, in pieces and
+/// in several lines.
+const FORMS: &str = "[
+		token
+		(hashString \"sha256\" token)
+		(concatStringsSep \"\" (map (c: \"%${codes.${c} or \"2D\"}\") letters))
+		(replaceStrings [ \"Z\" \"q\" \"X\" \"v\" ] [ \"y\" \"j\" \"b\" \"f\" ] token)
+		\"${substring 0 6 token}/${substring 6 (0 - 1) token}\"
+		(substring 0 6 token)
+		(substring 6 (0 - 1) token)
+		\"BEGIN\\n${token}\\nEND\"
+	]";
+
+/// Whether a report has one of the forms of the token, or a piece of one.
+fn leaks(shown: &str, forms: &[String]) -> Option<String> {
+	let letters = |text: &str| -> String {
+		text.chars()
+			.filter(char::is_ascii_alphanumeric)
+			.flat_map(char::to_lowercase)
+			.collect()
+	};
+	let plain = letters(shown);
+	forms.iter().find_map(|form| {
+		let form = letters(form);
+		// A piece of a hash can be in a digest by chance.
+		let length = if form.len() < 20 { 6 } else { 12 };
+		(0..=form.len().saturating_sub(length))
+			.map(|at| form[at..].chars().take(length).collect::<String>())
+			// The words around the lines are in the code.
+			.filter(|piece| {
+				piece.len() == length && !piece.starts_with("begin") && !piece.ends_with("end")
+			})
+			.find(|piece| plain.contains(piece))
+	})
+}
+
+/// Each way to get a text from outside, with each place where a report could
+/// show it, in each form. No text is looked for in the reports by what the
+/// program knows of it: the forms come from an evaluation of their own.
+#[test]
+fn no_way_to_read_a_secret_leads_to_a_report() {
+	let fixture = Fixture::new();
+	let token = "Zq7Xv4kestrel91";
+	let ext = hide(&fixture, token);
+	let url = fixture.serve();
+	let key = fixture.path("key").display().to_string();
+	fs::write(&key, [7u8; 32]).unwrap();
+	let codes: String = token
+		.chars()
+		.collect::<std::collections::BTreeSet<_>>()
+		.into_iter()
+		.map(|c| format!("\"{c}\" = \"{:02X}\"; ", c as u32))
+		.collect();
+	let nix_path = format!("x={ext}");
+	let token_file = format!("{ext}/token");
+	let program = |source: &str, end: &str| {
+		format!(
+			"{{ text ? \"\", file ? \"\" }}: with builtins; let
+	token = unsafeDiscardStringContext ({source});
+	codes = {{ {codes}}};
+	letters = genList (at: substring at 1 token) (stringLength token);
+	forms = {FORMS};
+	one_line = replaceStrings [ \"\\n\" \"%\" \"/\" \"=\" ] [ \"-\" \"_\" \"-\" \"-\" ];
+	uses = s: let one = one_line s; in {USES};
+	ends = s: let one = one_line s; in {end};
+in {{
+	inherit forms;
+	uses = deepSeq (map uses forms) null;
+	ends = ends (concatStringsSep \" \" forms);
+}}"
+		)
+		.replace("EXT", &ext)
+		.replace("URL", &url)
+	};
+	let cases: Vec<(String, String, bool)> = SOURCES
+		.iter()
+		.map(|(name, source)| ((*name).to_owned(), program(source, ENDS[0]), true))
+		.chain(
+			["copy", "own data", "argument from a file"]
+				.iter()
+				.flat_map(|wanted| {
+					let (name, source) = SOURCES.iter().find(|(name, _)| name == wanted).unwrap();
+					ENDS.iter()
+						.map(move |end| (format!("{name}, {end}"), program(source, end), false))
+						.collect::<Vec<_>>()
+				}),
+		)
+		.collect();
+	let next = std::sync::atomic::AtomicUsize::new(0);
+	let failures = std::sync::Mutex::new(Vec::new());
+	let look = |index: usize, (name, code, uses): &(String, String, bool)| {
+		let file = format!("case{index}.nix");
+		fs::write(fixture.path("project").join(&file), code).unwrap();
+		let run = |before: &[&str], attribute: &str| {
+			let mut command = fixture.command(Path::new(env!("CARGO_BIN_EXE_noxi")));
+			command
+				.envs([("NIX_PATH", nix_path.as_str()), ("NOXI_TEST_SECRET", token)])
+				.args(before)
+				.args(["eval", "--json", "--file", &file]);
+			// Arguments are left out from the start, which hides the rest.
+			if name.starts_with("argument from") {
+				command.args(["--arg-from-file", "file", &token_file]);
+			} else if name.starts_with("argument") {
+				command.args(["--argstr", "text", token]);
+			}
+			command.arg(attribute).output().unwrap()
+		};
+		let output = run(&[], "forms");
+		let forms: Vec<String> = serde_json::from_slice(&output.stdout)
+			.unwrap_or_else(|error| panic!("{name}: {error}: {output:?}"));
+		assert!(forms[0].len() > 10 && forms.len() == 8, "{name}: {forms:?}");
+		let check = |shown: &str, how: &str| {
+			if let Some(found) = leaks(shown, &forms) {
+				failures
+					.lock()
+					.unwrap()
+					.push(format!("{name}, {how}: {found}\n{shown}"));
+			}
+		};
+		let attributes: &[&str] = if *uses { &["uses", "ends"] } else { &["ends"] };
+		for attribute in attributes {
+			for flags in [&[][..], &["--json", "--key-file", &key]] {
+				let before = [&["inputs", "ambient"], flags, &["--"]].concat();
+				let output = run(&before, attribute);
+				assert_eq!(
+					output.status.success(),
+					*attribute == "uses",
+					"{name}: {output:?}"
+				);
+				check(
+					&(text(&output.stdout) + &text(&output.stderr)),
+					&format!("{attribute} {flags:?}"),
+				);
+			}
+			// The forms are where a report could show them.
+			let all = run(
+				&["inputs", "ambient", "--json", "--show-values", "--"],
+				attribute,
+			);
+			let all = text(&all.stdout);
+			assert!(leaks(&all, &forms).is_some(), "{name}: {all}");
+		}
+	};
+	std::thread::scope(|scope| {
+		for _ in 0..8 {
+			scope.spawn(|| {
+				loop {
+					let index = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+					let Some(case) = cases.get(index) else {
+						break;
+					};
+					look(index, case);
+				}
+			});
+		}
+	});
+	let failures = failures.into_inner().unwrap();
+	assert!(
+		failures.is_empty(),
+		"{} leaks:\n{}",
+		failures.len(),
+		failures.join("\n\n")
+	);
+}
+
+/// A directory that is only called `.git` does not make what is beside the
+/// project a part of it.
+#[test]
+fn an_empty_git_directory_is_no_project() {
+	let fixture = Fixture::new();
+	fs::create_dir(fixture.path(".git")).unwrap();
+	write(&fixture.path("other.nix"), "\"LitWombat9\"");
+	write(
+		&fixture.path("project/default.nix"),
+		"builtins.getEnv (import ../other.nix)",
+	);
+	let shown = shown_reports(&fixture, &[], &EVAL[1..]);
+	assert!(!shown.contains("LitWombat9"), "{shown}");
+	fs::write(fixture.path(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+	let shown = shown_reports(&fixture, &[], &EVAL[1..]);
+	assert!(shown.contains("LitWombat9"), "{shown}");
+}
+
+/// Code on the command line can have a secret in it, and its errors quote it.
+#[test]
+fn code_of_the_command_is_not_shown_by_its_errors() {
+	let fixture = Fixture::new();
+	write(&fixture.path("project/default.nix"), "{ a = 1; }");
+	for command in [
+		&["--expr", "throw \"LitWombat9\""][..],
+		&["--expr", "1 + \"LitWombat9\""],
+		&["--expr", "LitWombat9"],
+		&["--expr", "{ }.LitWombat9"],
+		&["--expr", "builtins.pathExists \"/srv/LitWombat9\""],
+		&["--expr", "builtins.getEnv (\"Lit\" + \"Wombat9\")"],
+		&["--file", "default.nix", "--apply", "x: x.LitWombat9"],
+	] {
+		let shown = shown_reports(&fixture, &[], &[&["eval", "--impure"], command].concat());
+		assert!(!shown.contains("LitWombat9"), "{command:?}: {shown}");
+	}
+}
+
+/// What a fetch led to says again what was asked for.
+#[test]
+fn the_address_of_a_fetch_is_not_shown_by_its_result() {
+	let fixture = Fixture::new();
+	write(&fixture.path("project/.git/HEAD"), "ref: refs/heads/main\n");
+	for token in [
+		"9f3c1e7ab2d84c60f1e2d3c4b5a69788776655ab",
+		"0123456789abcdfghijklmnpqrsvwxyz",
+	] {
+		Repo::new(&fixture, &format!("ext/{token}")).commit(&[("a", "")]);
+		fs::write(fixture.path("token"), token).unwrap();
+		write(
+			&fixture.path("project/default.nix"),
+			&format!(
+				"let t = builtins.readFile {}; in builtins.pathExists (builtins.fetchGit {{ url = \"file://{}/${{t}}\"; ref = \"refs/heads/main\"; shallow = 1 == 1; }})",
+				fixture.path("token").display(),
+				fixture.path("ext").display()
+			),
+		);
+		let shown = shown_reports(&fixture, &[], &EVAL[1..]);
+		assert!(!shown.contains(token), "{shown}");
+	}
+	// If it was written in the project, so is the result.
+	let repository = Repo::new(&fixture, "plain");
+	let revision = repository.commit(&[("a", "")]);
+	write(
+		&fixture.path("project/default.nix"),
+		&format!(
+			"builtins.pathExists (builtins.fetchGit \"file://{}\")",
+			repository.0.display()
+		),
+	);
+	let shown = shown_reports(&fixture, &[], &EVAL[1..]);
+	assert!(shown.contains(&revision), "{shown}");
 }
 
 /// Every builtin that takes a path, with one that is not in the project.
@@ -1624,7 +2118,7 @@ impl Pair {
 		let report = ok(ambient(
 			&self.fixture,
 			&[("NIX_PATH", nix_path)],
-			&["--json", "--key-file", &self.key],
+			&["--json", "--key-file", &self.key][..if self.key.is_empty() { 1 } else { 3 }],
 			&["--", "eval", "--impure", "--expr", expression],
 		));
 		let file = self.fixture.path(name).display().to_string();
@@ -1698,8 +2192,8 @@ fn lookups_are_compared_by_their_contents() {
 	let mut reports = Vec::new();
 	for sub in ["sub1", "sub2"] {
 		let _ = fs::remove_file(&link);
-		symlink(format!("{one}/{sub}"), &link).unwrap();
-		reports.push(pair.save(sub, &format!("x={one}/{sub}"), "import <x>"));
+		symlink(pair.fixture.real(&one).join(sub), &link).unwrap();
+		reports.push(pair.save(sub, &format!("x={}", link.display()), "import <x>"));
 	}
 	let (_, report) = pair.compare(&reports[0], &reports[1]);
 	assert_eq!(
@@ -1707,6 +2201,131 @@ fn lookups_are_compared_by_their_contents() {
 		Some("differs"),
 		"{report}"
 	);
+}
+
+/// The tree of a lookup can be in the project, as in a home directory with a
+/// channel or with `-I x=./x`. Its files are then sources, too.
+#[test]
+fn a_lookup_in_the_project_is_compared_by_what_was_read() {
+	let mut pair = Pair::new();
+	let tree = pair.fixture.path("project/x");
+	symlink(
+		pair.fixture.path("project/y"),
+		pair.fixture.path("project/link"),
+	)
+	.unwrap();
+	let digests = pair.key.clone();
+	for (name, entry, code, file) in [
+		("tree", "x=./x", "import <x>", "x/default.nix"),
+		("data", "x=./x", "builtins.readFile <x/data>", "x/data"),
+		(
+			"copy",
+			"x=./x",
+			"builtins.readFile \"${<x>}/data\"",
+			"x/data",
+		),
+		("list", "x=./x", "builtins.readDir <x>", "x/new"),
+		(
+			"fetch",
+			"x=./x",
+			"builtins.readFile (builtins.fetchTree { type = \"path\"; path = toString <x>; } + \"/data\")",
+			"x/data",
+		),
+		("link", "x=./link", "import <x>", "y/default.nix"),
+		(
+			"fetch through a link",
+			"x=./link",
+			"builtins.readFile (builtins.fetchTree { type = \"path\"; path = toString <x>; } + \"/data\")",
+			"y/data",
+		),
+		(
+			"beside the lookup",
+			"x=./link",
+			"[ (import <x>) (builtins.readFile ./y/data) ]",
+			"y/data",
+		),
+	] {
+		for dir in ["x", "y"] {
+			let dir = pair.fixture.path("project").join(dir);
+			let _ = fs::remove_dir_all(&dir);
+			write(&dir.join("default.nix"), "\"one\"");
+			write(&dir.join("data"), "one");
+		}
+		let first = pair.save("first", entry, code);
+		let again = pair.save("again", entry, code);
+		let (status, report) = pair.compare(&first, &again);
+		assert_eq!(status, Some(0), "{name}: {report}");
+		pair.key = String::new();
+		let unkeyed = pair.save("unkeyed", entry, code);
+		pair.key.clone_from(&digests);
+		let (status, report) = pair.compare(&unkeyed, &unkeyed);
+		assert_eq!(status, Some(2), "{name}: {report}");
+		let looked_up = if name == "data" { "x/data" } else { "x" };
+		// The command alone cannot be compared either, so this has to say it.
+		assert_eq!(
+			result_of(&report, "lookup", looked_up).as_deref(),
+			Some("not comparable"),
+			"{name}: {report}"
+		);
+		write(&pair.fixture.path("project").join(file), "\"two\"");
+		let (status, report) = pair.compare(&first, &pair.save("changed", entry, code));
+		assert_eq!(status, Some(1), "{name}: {report}");
+		assert_eq!(
+			result_of(&report, "lookup", looked_up).as_deref(),
+			Some("differs"),
+			"{name}: {report}"
+		);
+	}
+	assert!(tree.exists());
+}
+
+/// A file of a lookup can be read by another way than the lookup.
+#[test]
+fn a_link_into_the_tree_of_a_lookup_is_compared() {
+	let pair = Pair::new();
+	let data = pair.fixture.path("tree/data");
+	write(&pair.fixture.path("tree/default.nix"), "1");
+	symlink(&data, pair.fixture.path("project/data")).unwrap();
+	let entry = format!("x={}", pair.fixture.path("tree").display());
+	let mut reports = Vec::new();
+	for value in ["one", "two"] {
+		fs::write(&data, value).unwrap();
+		reports.push(pair.save(value, &entry, "[ (import <x>) (builtins.readFile ./data) ]"));
+	}
+	let (code, report) = pair.compare(&reports[0], &reports[1]);
+	assert_eq!(code, Some(1), "{report}");
+	assert_eq!(
+		result_of(&report, "lookup", "x").as_deref(),
+		Some("differs"),
+		"{report}"
+	);
+	let report: Value = serde_json::from_str(&fs::read_to_string(&reports[0]).unwrap()).unwrap();
+	assert_eq!(used(&report, "lookup", "x").unwrap()["filesRead"], 2);
+}
+
+#[test]
+fn two_users_with_the_same_lookup_path_agree() {
+	let pair = Pair::new();
+	let mut reports = Vec::new();
+	for user in ["me", "you"] {
+		let home = pair.fixture.path(user);
+		write(&home.join("x/default.nix"), "1");
+		let output = ok(ambient(
+			&pair.fixture,
+			&[
+				("HOME", &home.to_string_lossy()),
+				("NIX_PATH", &format!("x={}/x", home.display())),
+			],
+			&["--json", "--key-file", &pair.key],
+			&["--", "eval", "--impure", "--expr", "import <x>"],
+		));
+		let file = pair.fixture.path(&format!("{user}.json"));
+		fs::write(&file, output).unwrap();
+		reports.push(file.display().to_string());
+	}
+	let (code, report) = pair.compare(&reports[0], &reports[1]);
+	assert_eq!(code, Some(0), "{report}");
+	assert!(report["same"].to_string().contains("NIX_PATH"), "{report}");
 }
 
 #[test]

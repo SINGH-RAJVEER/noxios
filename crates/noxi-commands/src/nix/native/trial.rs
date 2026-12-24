@@ -17,7 +17,7 @@ use serde_json::{Value, json};
 
 use super::Arguments;
 use super::scratch::{self, Ended, Scratch};
-use super::seal;
+use super::{publish, seal};
 use crate::cli::Failure;
 
 /// An input path, such as `home-manager/nixpkgs`.
@@ -30,6 +30,8 @@ pub(super) struct Noxi {
 	/// How long each command can take, and how many took longer.
 	pub(super) limit: Option<Duration>,
 	pub(super) timeouts: Cell<usize>,
+	/// Whether evaluations can read anything on this machine, and quote it.
+	impure: bool,
 	/// For the temporary files of the commands, such as copies of inputs
 	/// that a command which is ended leaves behind.
 	temporary: OnceCell<Scratch>,
@@ -40,6 +42,8 @@ pub(super) struct Ran {
 	pub(super) stdout: String,
 	pub(super) stderr: String,
 	signal: Option<i32>,
+	/// Whether its messages can quote anything on this machine.
+	impure: bool,
 	/// The limit that the command did not end in.
 	pub(super) timed_out: Option<Duration>,
 }
@@ -55,6 +59,9 @@ impl Ran {
 		}
 		if let Some(signal) = self.signal {
 			return format!("the evaluation was ended by signal {signal}");
+		}
+		if self.impure {
+			return "the message is left out, since an impure evaluation can quote anything on this machine; run it by itself to see it".into();
 		}
 		let mut lines = self.stderr.lines().rev();
 		let mut after: Option<&str> = None;
@@ -87,7 +94,7 @@ impl Ran {
 			.map(str::trim_end)
 			.filter(|line| !line.is_empty())
 			.collect();
-		if self.timed_out.is_some() || self.signal.is_some() || lines.is_empty() {
+		if self.timed_out.is_some() || self.signal.is_some() || self.impure || lines.is_empty() {
 			return self.error();
 		}
 		let mut text = lines[..lines.len().min(MOST)].join("\n");
@@ -107,6 +114,7 @@ impl Noxi {
 			globals: args.globals.clone(),
 			limit: None,
 			timeouts: Cell::new(0),
+			impure: args.parsed.settings.get("pure-eval") == Some("false"),
 			temporary: OnceCell::new(),
 		}
 	}
@@ -138,6 +146,7 @@ impl Noxi {
 				stdout: String::new(),
 				stderr: String::new(),
 				signal: None,
+				impure: self.impure,
 				timed_out: self.limit,
 			});
 		};
@@ -149,6 +158,7 @@ impl Noxi {
 			stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
 			stderr: text(&output.stderr),
 			signal: output.status.signal(),
+			impure: self.impure,
 			timed_out: None,
 		})
 	}
@@ -232,6 +242,7 @@ impl LocalFlake {
 		} else {
 			start
 		};
+		publish::recover(&dir).map_err(Failure::Error)?;
 		let source = fs::read_to_string(dir.join("flake.nix")).map_err(|e| {
 			Failure::Error(format!(
 				"there is no readable flake.nix in '{}': {e}",
@@ -246,8 +257,9 @@ impl LocalFlake {
 			))
 		})?;
 		let lock = parse_lock(&lock_text, &lock_path.to_string_lossy()).map_err(|error| {
-			let secrets = seal::Secrets::of_urls([lock_text.as_str()]);
-			Failure::Error(secrets.plain(&error).text().to_owned())
+			let strings = seal::strings(&lock_text);
+			let secrets = seal::Secrets::of_references(strings.iter().map(String::as_str));
+			Failure::Error(secrets.message(&error).text().to_owned())
 		})?;
 		let git = if forced { None } else { git_top(&dir) };
 		let display = dir.to_string_lossy().into_owned();
@@ -268,6 +280,17 @@ impl LocalFlake {
 			lock_text,
 			lock,
 		})
+	}
+
+	/// What messages about the flake can have in them that is not to be shown:
+	/// credentials of its URLs or of `url`.
+	pub(super) fn secrets(&self, url: Option<&str>) -> seal::Secrets {
+		let strings: Vec<String> = [&self.source, &self.lock_text]
+			.into_iter()
+			.flat_map(|text| seal::strings(text))
+			.chain(url.map(str::to_owned))
+			.collect();
+		seal::Secrets::of_references(strings.iter().map(String::as_str))
 	}
 
 	/// The files an evaluation of the flake sees, copied. Links stay links,
@@ -293,7 +316,9 @@ impl LocalFlake {
 						String::from_utf8_lossy(&listed.stderr).trim()
 					));
 				}
+				let hold = scratch::hold();
 				fs::create_dir(&root).map_err(|e| e.to_string())?;
+				drop(hold);
 				for name in listed.stdout.split(|byte| *byte == 0) {
 					let name = Path::new(std::ffi::OsStr::from_bytes(name));
 					let to = root.join(name);
@@ -303,7 +328,9 @@ impl LocalFlake {
 					}
 					let fail = |e| format!("copying '{}': {e}", name.display());
 					if let Some(parent) = to.parent() {
+						let hold = scratch::hold();
 						fs::create_dir_all(parent).map_err(fail)?;
+						drop(hold);
 						if !parent.canonicalize().map_err(fail)?.starts_with(&root) {
 							return Err(format!("'{}' is below a link", name.display()));
 						}
@@ -357,94 +384,16 @@ impl LocalFlake {
 	/// Write an edit that was tried back, unless a file changed since it was
 	/// read. Both files are replaced, or neither.
 	pub(super) fn publish(&self, source: &str, lock: &str) -> Result<(), String> {
-		let (flake_path, lock_path) = (self.dir.join("flake.nix"), self.dir.join("flake.lock"));
-		for (path, read) in [(&flake_path, &self.source), (&lock_path, &self.lock_text)] {
-			if fs::read(path).map_err(|e| format!("{}: {e}", path.display()))? != read.as_bytes() {
-				return Err(changed(path));
-			}
-		}
-		replace(&flake_path, &self.source, source, &|| {})?;
-		if let Err(error) = replace(&lock_path, &self.lock_text, lock, &|| {}) {
-			// Put the first file back, unless it was edited since.
-			replace(&flake_path, source, &self.source, &|| {}).map_err(|e| {
-				format!("{error}; flake.nix has the edit, and could not be put back: {e}")
-			})?;
-			return Err(error);
-		}
-		Ok(())
-	}
-}
-
-fn changed(path: &Path) -> String {
-	format!(
-		"{} changed while the edit was tried, so nothing was written to it; run the command again",
-		path.display()
-	)
-}
-
-/// Let two files trade places. `false` if the file system cannot do that.
-fn exchange(a: &Path, b: &Path) -> io::Result<bool> {
-	let path = |path: &Path| std::ffi::CString::new(path.as_os_str().as_bytes());
-	let (a, b) = (path(a)?, path(b)?);
-	// SAFETY: both are NUL-terminated strings that outlive the call.
-	let result = unsafe {
-		libc::syscall(
-			libc::SYS_renameat2,
-			libc::AT_FDCWD,
-			a.as_ptr(),
-			libc::AT_FDCWD,
-			b.as_ptr(),
-			libc::RENAME_EXCHANGE,
+		publish::publish(
+			&self.dir,
+			[(&self.source, source), (&self.lock_text, lock)],
+			&|_| {},
 		)
-	};
-	if result == 0 {
-		return Ok(true);
-	}
-	let error = io::Error::last_os_error();
-	match error.raw_os_error() {
-		Some(libc::EINVAL | libc::ENOSYS | libc::EOPNOTSUPP) => Ok(false),
-		_ => Err(error),
 	}
 }
 
-/// Replace a file, or what a link leads to, in one step, keeping its mode,
-/// if it still says `before`. What was replaced is looked at once more when
-/// nobody can edit it there any longer, and an edit goes back. `racing` runs
-/// between the first look and the exchange.
-fn replace(path: &Path, before: &str, text: &str, racing: &dyn Fn()) -> Result<(), String> {
-	use std::io::Write;
-	let fail = |e: io::Error| format!("writing {}: {e}", path.display());
-	let target = fs::canonicalize(path).map_err(fail)?;
-	let parent = target.parent().expect("a file has a directory");
-	let mut file = tempfile::Builder::new()
-		.prefix(".noxi-edit-")
-		.tempfile_in(parent)
-		.map_err(fail)?;
-	file.write_all(text.as_bytes()).map_err(fail)?;
-	file.as_file()
-		.set_permissions(fs::metadata(&target).map_err(fail)?.permissions())
-		.map_err(fail)?;
-	file.as_file().sync_all().map_err(fail)?;
-	if fs::read(&target).map_err(fail)? != before.as_bytes() {
-		return Err(changed(path));
-	}
-	racing();
-	if !exchange(file.path(), &target).map_err(fail)? {
-		// This leaves a moment in which an edit is lost, but there is no
-		// better way on such a file system.
-		return file.persist(&target).map(|_| ()).map_err(|e| fail(e.error));
-	}
-	if fs::read(file.path()).map_err(fail)? == before.as_bytes() {
-		return Ok(());
-	}
-	exchange(file.path(), &target).map_err(fail)?;
-	if fs::read(file.path()).map_err(fail)? != text.as_bytes() {
-		// It was edited again in that moment, and the last edit stays.
-		exchange(file.path(), &target).map_err(fail)?;
-	}
-	Err(changed(path))
-}
-
+/// Copy a file, a link or a directory. A signal waits for each step, so that
+/// nothing is created in a copy that was removed.
 fn copy_entry(from: &Path, to: &Path, recursive: bool) -> io::Result<()> {
 	let metadata = match fs::symlink_metadata(from) {
 		Ok(metadata) => metadata,
@@ -452,6 +401,7 @@ fn copy_entry(from: &Path, to: &Path, recursive: bool) -> io::Result<()> {
 		Err(e) if !recursive && e.kind() == io::ErrorKind::NotFound => return Ok(()),
 		Err(e) => return Err(e),
 	};
+	let hold = scratch::hold();
 	if let Some(parent) = to.parent() {
 		fs::create_dir_all(parent)?;
 	}
@@ -459,12 +409,15 @@ fn copy_entry(from: &Path, to: &Path, recursive: bool) -> io::Result<()> {
 		std::os::unix::fs::symlink(fs::read_link(from)?, to)
 	} else if metadata.is_dir() {
 		fs::create_dir_all(to)?;
+		drop(hold);
 		// A submodule in a list of tracked files is an empty directory.
 		if recursive {
 			for entry in fs::read_dir(from)? {
 				let name = entry?.file_name();
-				if name != ".git" && name != ".jj" {
-					copy_entry(&from.join(&name), &to.join(&name), true)?;
+				let from = from.join(&name);
+				// The copy itself can be in there, if TMPDIR is.
+				if name != ".git" && name != ".jj" && !scratch::is_temporary(&from) {
+					copy_entry(&from, &to.join(&name), true)?;
 				}
 			}
 		}
@@ -491,19 +444,22 @@ impl Copy {
 	pub(super) fn write(&self, source: &str, lock: &str) -> Result<(), String> {
 		use std::io::Write;
 		let fail = |e: io::Error| format!("writing the copy: {e}");
-		fs::write(&self.source, source).map_err(fail)?;
-		// The lock file can be a link to anywhere. In the copy it is a file.
-		let path = self.dir.join("flake.lock");
-		match fs::remove_file(&path) {
-			Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(fail(e)),
-			_ => {}
+		let _hold = scratch::hold();
+		// The lock file can be a link to anywhere, and flake.nix can be
+		// read-only. In the copy both are new files.
+		for (path, text) in [(&self.source, source), (&self.dir.join("flake.lock"), lock)] {
+			match fs::remove_file(path) {
+				Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(fail(e)),
+				_ => {}
+			}
+			fs::OpenOptions::new()
+				.write(true)
+				.create_new(true)
+				.open(path)
+				.and_then(|mut file| file.write_all(text.as_bytes()))
+				.map_err(fail)?;
 		}
-		fs::OpenOptions::new()
-			.write(true)
-			.create_new(true)
-			.open(&path)
-			.and_then(|mut file| file.write_all(lock.as_bytes()))
-			.map_err(fail)
+		Ok(())
 	}
 
 	/// Put `source` in the copy's flake.nix and `lock` beside it, let `noxi
@@ -759,22 +715,72 @@ mod tests {
 		);
 	}
 
+	fn local(dir: &Path) -> LocalFlake {
+		LocalFlake {
+			reference: format!("path:{}", dir.display()),
+			dir: dir.to_owned(),
+			git: None,
+			source: "source".into(),
+			lock_text: "lock".into(),
+			lock: LockFile::default(),
+		}
+	}
+
+	fn prepare(dir: &Path) {
+		for (name, text) in [
+			("flake/flake.nix", "source"),
+			("flake/flake.lock", "lock"),
+			("flake/a/one", "1"),
+			("flake/a/b/two", "2"),
+			("flake/c/three", "3"),
+		] {
+			let path = dir.join(name);
+			fs::create_dir_all(path.parent().unwrap()).unwrap();
+			fs::write(path, text).unwrap();
+		}
+	}
+
 	#[test]
-	fn an_edit_in_the_last_moment_is_kept() {
+	fn nothing_is_left_of_a_copy_that_was_interrupted() {
+		for signal in [libc::SIGTERM, libc::SIGKILL] {
+			super::super::held::at_each_call(
+				concat!(
+					module_path!(),
+					"::nothing_is_left_of_a_copy_that_was_interrupted"
+				),
+				signal,
+				prepare,
+				|dir, begin| {
+					let _scratch = Scratch::new().unwrap();
+					begin();
+					let copy = local(&dir.join("flake")).copy().unwrap();
+					copy.write("edited", "lock").unwrap();
+				},
+				|dir| {
+					let temporary = dir.join("tmp");
+					if signal == libc::SIGKILL {
+						// The next command does this, once it is not new.
+						scratch::sweep(&temporary, Duration::ZERO);
+					}
+					let left: Vec<_> = fs::read_dir(&temporary).unwrap().flatten().collect();
+					assert!(left.is_empty(), "{left:?}");
+				},
+			);
+		}
+	}
+
+	#[test]
+	fn a_read_only_flake_is_copied() {
+		use std::os::unix::fs::PermissionsExt;
 		let directory = tempfile::tempdir().unwrap();
-		let path = directory.path().join("flake.nix");
-		fs::write(&path, "source").unwrap();
-		let error = replace(&path, "source", "edited", &|| {
-			fs::write(&path, "their edit").unwrap();
-		})
-		.unwrap_err();
-		assert!(
-			error.contains("changed while the edit was tried"),
-			"{error}"
-		);
-		assert_eq!(fs::read_to_string(&path).unwrap(), "their edit");
-		// Nothing is left beside it.
-		assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 1);
+		prepare(directory.path());
+		let dir = directory.path().join("flake");
+		for name in ["flake.nix", "flake.lock"] {
+			fs::set_permissions(dir.join(name), fs::Permissions::from_mode(0o444)).unwrap();
+		}
+		let copy = local(&dir).copy().unwrap();
+		copy.write("edited", "new lock").unwrap();
+		assert_eq!(fs::read_to_string(&copy.source).unwrap(), "edited");
 	}
 
 	#[test]
@@ -784,6 +790,7 @@ mod tests {
 			stdout: String::new(),
 			stderr: stderr.into(),
 			signal: None,
+			impure: false,
 			timed_out: None,
 		};
 		let text = "building\nerror: Cannot build 'x'.\n       Reason: exit code 1.\n\nerror: Build failed";
@@ -791,6 +798,9 @@ mod tests {
 			ran(text).errors(),
 			"Cannot build 'x'.\n       Reason: exit code 1.\nerror: Build failed"
 		);
+		let mut impure = ran(text);
+		impure.impure = true;
+		assert!(impure.errors().starts_with("the message is left out"));
 		assert!(
 			ran(&format!("error: {}", "line\n".repeat(100)))
 				.errors()

@@ -122,6 +122,9 @@ async fn add_path(
 	expected: Option<NixHash>,
 ) -> Result<Value, ErrorKind> {
 	let pinned = expected.is_some();
+	if filter.is_some() {
+		noxi_eval::ambient::begins("filter", || Some(path.to_owned()));
+	}
 	let result = copy_path(
 		state,
 		co,

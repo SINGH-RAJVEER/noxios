@@ -105,6 +105,16 @@ pub enum Ambient<'a> {
 		local: Option<&'a Path>,
 		locked: bool,
 		result: Option<&'a str>,
+		/// The store path that the evaluation reads it at.
+		tree: &'a Path,
+	},
+	/// Something starts that can bring in what is not in the sources, before
+	/// the event that says what came of it, or without one if it fails:
+	/// `fetch`, of `local` if that is on this machine, `build`, or `filter`,
+	/// which gives the names below a directory to a function.
+	Begins {
+		what: &'static str,
+		local: Option<&'a Path>,
 	},
 	/// A file was looked at. `real` is where it is on this machine, which is
 	/// another path for the files of a store with another root and for
@@ -120,6 +130,16 @@ pub enum Ambient<'a> {
 pub type Observer = Box<dyn Fn(Ambient<'_>) + Send + Sync>;
 
 static OBSERVER: OnceLock<Observer> = OnceLock::new();
+
+/// Tell the observer that `what` starts.
+pub fn begins(what: &'static str, local: impl FnOnce() -> Option<std::path::PathBuf>) {
+	if let Some(observer) = observer() {
+		observer(Ambient::Begins {
+			what,
+			local: local().as_deref(),
+		});
+	}
+}
 
 /// Report this process's ambient uses to `observer`. Only the first call has
 /// an effect.

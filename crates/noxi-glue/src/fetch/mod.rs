@@ -308,8 +308,15 @@ pub(crate) fn record_registry(
 	});
 }
 
-/// Tell the ambient observer that `requested` was fetched as `locked`.
-pub(crate) fn record_source(store: &EvaluatorStore, what: &str, requested: &Input, locked: &Input) {
+/// Tell the ambient observer that `requested` was fetched as `locked`
+/// and is read at `tree`.
+pub(crate) fn record_source(
+	store: &EvaluatorStore,
+	what: &str,
+	requested: &Input,
+	locked: &Input,
+	tree: &StorePath,
+) {
 	if let Some(observer) = noxi_eval::ambient::observer() {
 		observer(noxi_eval::ambient::Ambient::Fetch {
 			what,
@@ -317,6 +324,7 @@ pub(crate) fn record_source(store: &EvaluatorStore, what: &str, requested: &Inpu
 			local: requested.get_source_path().as_deref(),
 			locked: requested.is_locked(&store.fetch_settings()),
 			result: Some(&locked.display()),
+			tree: Path::new(&tree.to_absolute_path()),
 		});
 	}
 }
@@ -399,6 +407,7 @@ pub(crate) fn get_cached(
 /// `Input::getAccessor`: fetch, mark the result final and check it
 /// against what was asked for.
 pub(crate) fn get_accessor(store: &EvaluatorStore, input: &Input) -> Result<(Mount, Input)> {
+	noxi_eval::ambient::begins("fetch", || input.get_source_path());
 	let mut found = false;
 	let result = (|| {
 		let (mount, mut result) = get_accessor_unchecked(store, input)?;

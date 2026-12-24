@@ -116,6 +116,7 @@ pub(crate) mod closure_builtins {
 				"'fetchClosure' does not support URL query parameters (in '{uri}')"
 			)));
 		}
+		noxi_eval::ambient::begins("fetch", || None);
 		let source = BinaryCache::open_with(
 			&reference.render(true),
 			store.fetch_config.borrow().transfer,

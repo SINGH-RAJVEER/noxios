@@ -1716,6 +1716,7 @@ impl EvalIO for StoreIO {
 		let build_store = self.store.build_store.borrow();
 		let build = build_store.as_deref().unwrap_or(store.as_ref());
 		if self.store.store.is_some() {
+			noxi_eval::ambient::begins("build", || None);
 			build.build_paths(&targets).map_err(io::Error::other)?;
 		}
 		let mut to_copy = BTreeSet::new();
@@ -1771,6 +1772,12 @@ impl EvalIO for StoreIO {
 		if let Some(store) = &self.store.store {
 			let path = StorePath::from_absolute_path(path.as_os_str().as_bytes())
 				.map_err(io::Error::other)?;
+			// A substituter can be asked, and what it says can be quoted.
+			if noxi_eval::ambient::observer().is_some()
+				&& !store.is_valid_path(&path).unwrap_or(false)
+			{
+				noxi_eval::ambient::begins("fetch", || None);
+			}
 			store.ensure_path(&path).map_err(io::Error::other)?;
 			trace::used(&path);
 		}
