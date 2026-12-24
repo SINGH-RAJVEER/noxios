@@ -18,7 +18,7 @@ use serde::Serialize;
 
 use crate::apply::{ApplyOpts, Plan, execute};
 use crate::cli::{EXIT_FAILURE, GlobalArgs};
-use crate::commands::{catalog, package_source, target_name};
+use crate::commands::{catalog, package_source, target_name, warn_about_pins};
 use crate::render;
 
 #[derive(Subcommand, Debug)]
@@ -340,6 +340,9 @@ struct PinRow {
 
 fn list_pins(global: &GlobalArgs) -> Result<ExitCode> {
 	let engine = global.engine()?;
+	warn_about_pins(&engine, |scope| {
+		global.target.is_none() || scope == engine.config.target
+	});
 	let mut rows = Vec::new();
 	for scope in [Target::HomeManager, Target::NixosSystem] {
 		if global.target.is_some() && scope != engine.config.target {

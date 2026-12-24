@@ -10,7 +10,7 @@ use noxios_settings_engine::search::{PackageCatalog, SearchHit};
 
 use crate::apply::{ApplyOpts, Plan, execute};
 use crate::cli::GlobalArgs;
-use crate::commands::{catalog, target_name};
+use crate::commands::{catalog, target_name, warn_about_pins};
 
 #[derive(Args, Debug)]
 pub struct InstallArgs {
@@ -31,6 +31,7 @@ pub async fn run(args: &InstallArgs, global: &GlobalArgs) -> Result<ExitCode> {
 	let mut engine = global.engine()?;
 	let scope = engine.config.target;
 
+	warn_about_pins(&engine, |target| target == scope);
 	let mut ops = Vec::new();
 	let mut summary = Vec::new();
 	let catalog = catalog(&engine, global).await?;

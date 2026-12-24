@@ -1,5 +1,6 @@
 //! Argument parsing and dispatch.
 
+use std::path::PathBuf;
 use std::process::ExitCode;
 
 use anyhow::Result;
@@ -201,9 +202,17 @@ pub enum Command {
 	#[command(flatten)]
 	Package(commands::package::PackageCommand),
 
-	/// Manage applications of your own, or shared by every user of this
-	/// machine, without rebuilding any configuration.
+	/// Manage applications of your own, of one project, or shared by every
+	/// user of this machine, without rebuilding any configuration.
+	#[command(subcommand_precedence_over_arg = true)]
 	Apps {
+		/// Work on the packages of a project: the list in the closest
+		/// `devenv.nix` at or above DIR, which is the current directory unless
+		/// you name one. `noxi develop` builds them. Only `list`, `add`, and
+		/// `remove` work on a project.
+		#[arg(long, value_name = "DIR", num_args = 0..=1, default_missing_value = ".")]
+		project: Option<PathBuf>,
+
 		/// Work on the applications every user of this machine shares.
 		/// Switching their profile runs one `nix-env` command with sudo.
 		#[arg(long, global = true)]
@@ -268,9 +277,11 @@ impl Cli {
 			Some(Command::Telemetry { action }) => commands::telemetry::run(&action, &self.global),
 			Some(Command::Commit(args)) => commands::commit::run(&args, &self.global),
 			Some(Command::Package(command)) => commands::package::run(&command, &self.global).await,
-			Some(Command::Apps { machine, action }) => {
-				commands::apps::run(&action, machine, &self.global).await
-			}
+			Some(Command::Apps {
+				project,
+				machine,
+				action,
+			}) => commands::apps::run(&action, project.as_deref(), machine, &self.global).await,
 			Some(Command::Completions { shell }) => {
 				commands::completions::run(shell);
 				Ok(ExitCode::SUCCESS)

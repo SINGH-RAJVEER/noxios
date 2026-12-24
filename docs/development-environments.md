@@ -25,6 +25,7 @@ noxi develop --command hello
 
 - `noxi env lock` creates or completes `devenv.lock`. `noxi env update [INPUT...]` refreshes selected inputs or the whole graph. The corresponding bare `noxi flake lock` and `noxi flake update` commands also select a discovered standalone project. The lock uses the version-7 flake graph encoding.
 - `noxi env show` prints the system, package names, and script names as JSON. `noxi develop`, `noxi env shell`, and `noxi print-dev-env` select a standalone project when called without an installable. These commands require an up-to-date lock and leave it untouched.
+- `noxi settings apps --project add PACKAGE` adds a package to the list in `devenv.nix` after checking it against the lock and evaluating the edited file, and `remove` and `list` go with it. [Project applications](scoped-application-builds.md#project-applications)
 - Discovery walks up to the closest project directory. `devenv.nix` wins when both project files are in that directory. An explicit reference such as `noxi develop .#default` selects a standard flake and uses its `flake.lock`.
 - The loader supports `devenv.local.nix`, ordinary Nix module imports, YAML module imports, input URLs, follows, source-only inputs, nested overrides, and overlays. YAML imports select Nix modules only. The default sources are the upstream devenv modules and `cachix/devenv-nixpkgs/rolling`, pinned by `devenv.lock`.
 

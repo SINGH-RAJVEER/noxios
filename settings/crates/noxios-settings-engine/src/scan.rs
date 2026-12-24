@@ -367,7 +367,7 @@ pub(crate) fn clean_token(token: &str, with_pkgs: bool) -> Option<String> {
 	if token.chars().any(|c| {
 		matches!(
 			c,
-			'(' | ')' | '{' | '}' | '[' | ']' | '"' | '\'' | '=' | '$' | '\\'
+			'(' | ')' | '{' | '}' | '[' | ']' | '\'' | '=' | '$' | '\\'
 		)
 	}) {
 		return None;
@@ -386,20 +386,18 @@ pub(crate) fn clean_token(token: &str, with_pkgs: bool) -> Option<String> {
 	if !had_prefix && !with_pkgs {
 		return None;
 	}
+	// On its own that is a string, not a package.
+	if !had_prefix && candidate.starts_with('"') {
+		return None;
+	}
 	// Reject things that are clearly not in pkgs.
 	if candidate.starts_with("inputs.") || candidate.starts_with("self.") {
 		return None;
 	}
-	// Each dotted segment must be a valid nix identifier.
-	for part in candidate.split('.') {
-		if !is_nix_ident(part) {
-			return None;
-		}
-	}
-	Some(candidate.to_string())
+	crate::nix_cli::attr_from_code(candidate)
 }
 
-fn is_nix_ident(s: &str) -> bool {
+pub(crate) fn is_nix_ident(s: &str) -> bool {
 	let mut chars = s.chars();
 	let Some(first) = chars.next() else {
 		return false;
@@ -483,7 +481,8 @@ pub fn remove_from_source(
 	if !trailing_newline && out.ends_with('\n') {
 		out.pop();
 	}
-	fs::write(path, out).with_context(|| format!("writing {}", path.display()))?;
+	noxios_settings_config::files::write(path, out)
+		.with_context(|| format!("writing {}", path.display()))?;
 	Ok(removed)
 }
 
@@ -520,7 +519,8 @@ pub fn remove_flake_package_from_source(
 	if !trailing_newline && out.ends_with('\n') {
 		out.pop();
 	}
-	fs::write(path, out).with_context(|| format!("writing {}", path.display()))?;
+	noxios_settings_config::files::write(path, out)
+		.with_context(|| format!("writing {}", path.display()))?;
 	Ok(true)
 }
 

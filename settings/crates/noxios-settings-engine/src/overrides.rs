@@ -14,6 +14,7 @@ use anyhow::{Context, Result};
 use rnix::{SyntaxKind as Kind, SyntaxNode};
 use serde::{Deserialize, Serialize};
 
+use crate::nix_cli::{attr_code, attr_from_code};
 use crate::preflight::LockedNixpkgs;
 
 const HEADER: &str = "# Managed by noxios-settings. Do not edit by hand.";
@@ -61,14 +62,14 @@ pub fn render(overrides: &Overrides, home: bool) -> String {
 	}
 	let mut entries = String::new();
 	for attr in &overrides.priorities {
-		entries.push_str(&format!("\t\t(lib.hiPrio pkgs.{attr})\n"));
+		entries.push_str(&format!("\t\t(lib.hiPrio pkgs.{})\n", attr_code(attr)));
 	}
 	for (attr, locked) in &overrides.pins {
 		let index = sources
 			.iter()
 			.position(|source| *source == locked)
 			.unwrap_or_default();
-		entries.push_str(&format!("\t\tpinned{index}.{attr}\n"));
+		entries.push_str(&format!("\t\tpinned{index}.{}\n", attr_code(attr)));
 	}
 	let body = if bindings.is_empty() {
 		format!("{{\n\t{option} = [\n{entries}\t];\n}}\n")
@@ -88,9 +89,9 @@ pub fn parse(raw: &str) -> Result<Overrides> {
 		.with_context(|| format!("its `{}` line is not valid", MARKER.trim_end()))
 }
 
-/// Reads what the Nix code of a rendered module holds, for a module whose
-/// marker line is damaged. The caller has to check that the result renders
-/// to the same code.
+/// Reads what the Nix code of a rendered module holds, which is what the
+/// configuration gets when that differs from the marker line. Code in
+/// another form than Settings writes is left out.
 fn from_code(raw: &str) -> Overrides {
 	let root = rnix::Root::parse(raw).syntax();
 	let string = |binding: &SyntaxNode, wanted: &str| {
@@ -131,12 +132,15 @@ fn from_code(raw: &str) -> Overrides {
 		if let Some((source, attr)) = entry.split_once('.')
 			&& let Some(locked) = sources.get(source)
 		{
-			found.pins.insert(attr.to_owned(), locked.clone());
+			if let Some(attr) = attr_from_code(attr) {
+				found.pins.insert(attr, locked.clone());
+			}
 		} else if let Some(attr) = entry
 			.strip_prefix("(lib.hiPrio pkgs.")
 			.and_then(|rest| rest.strip_suffix(')'))
+			.and_then(attr_from_code)
 		{
-			found.priorities.insert(attr.to_owned());
+			found.priorities.insert(attr);
 		}
 	}
 	found
@@ -180,14 +184,50 @@ impl OverridesFile {
 		&self.path
 	}
 
+	/// What the configuration gets from the module. For one that was edited
+	/// by hand, that is what its code has, as far as [`from_code`] reads it.
 	pub fn load(&self) -> Result<Overrides> {
-		if !self.path.exists() {
-			return Ok(Overrides::default());
-		}
-		let raw = fs::read_to_string(&self.path)
+		self.inspect().map(|(overrides, _)| overrides)
+	}
+
+	/// [`Self::load`], and what was edited by hand since Settings wrote the
+	/// module, if anything.
+	pub fn inspect(&self) -> Result<(Overrides, Option<String>)> {
+		let raw = match fs::read_to_string(&self.path) {
+			Ok(raw) => raw,
+			Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+				return Ok((Overrides::default(), None));
+			}
+			Err(error) => {
+				return Err(error).with_context(|| format!("reading {}", self.path.display()));
+			}
+		};
+		let overrides = self
+			.read(&raw)
 			.with_context(|| format!("reading {}", self.path.display()))?;
-		self.read(&raw)
-			.with_context(|| format!("reading {}", self.path.display()))
+		if parse(&raw).is_err() {
+			// Then the code was compared already.
+			return Ok((overrides, None));
+		}
+		Ok(match self.differs(&raw, &overrides, None) {
+			None => (overrides, None),
+			edit => (from_code(&raw), edit),
+		})
+	}
+
+	/// What `raw` has where Settings would write `overrides`, for the target
+	/// it was written for.
+	fn differs(&self, raw: &str, overrides: &Overrides, ignored: Option<&str>) -> Option<String> {
+		let home = raw.contains("home.packages");
+		crate::dendritic::rendered(
+			&self.path,
+			render(overrides, home),
+			&noxios_settings_config::NixFormat::default(),
+		)
+		.map_or_else(
+			|error| Some(format!("{error:#}")),
+			|expected| crate::format::hand_edit(raw, &expected, ignored),
+		)
 	}
 
 	/// What `raw` holds, from its marker line, or from its code when only
@@ -195,17 +235,10 @@ impl OverridesFile {
 	fn read(&self, raw: &str) -> Result<Overrides> {
 		parse(raw).or_else(|error| {
 			let found = from_code(raw);
-			let whole = [true, false].into_iter().any(|home| {
-				crate::dendritic::rendered(
-					&self.path,
-					render(&found, home),
-					&noxios_settings_config::NixFormat::default(),
-				)
-				.is_ok_and(|expected| {
-					crate::format::hand_edit(raw, &expected, Some(MARKER)).is_none()
-				})
-			});
-			if whole { Ok(found) } else { Err(error) }
+			match self.differs(raw, &found, Some(MARKER)) {
+				None => Ok(found),
+				Some(_) => Err(error),
+			}
 		})
 	}
 
@@ -347,6 +380,24 @@ mod tests {
 			.to_string();
 		assert!(error.contains("changed while"), "{error}");
 		assert_eq!(std::fs::read_to_string(file.path()).unwrap(), edited);
+
+		// Readers go by the code, and say what was edited.
+		let (read, edit) = file.inspect().unwrap();
+		assert_eq!(read, overrides);
+		assert!(edit.unwrap().contains("pkgs.viewer # mine"));
+		std::fs::write(file.path(), written.replace("\t\tpinned0.finder\n", "")).unwrap();
+		let (read, edit) = file.inspect().unwrap();
+		assert_eq!(read, Overrides::default());
+		assert!(
+			edit.unwrap()
+				.contains("where Settings wrote:\n  pinned0.finder")
+		);
+		let moved = written.replace("rev = \"ef34\"", "rev = \"ab12\"");
+		assert_ne!(moved, written);
+		std::fs::write(file.path(), moved).unwrap();
+		assert_eq!(file.load().unwrap().pins["finder"].rev, "ab12");
+		std::fs::write(file.path(), written.replace('\t', "  ")).unwrap();
+		assert_eq!(file.inspect().unwrap(), (overrides.clone(), None));
 
 		// The code still says what a damaged marker line said, unless that
 		// was edited too.

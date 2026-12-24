@@ -857,3 +857,340 @@ fn a_real_nixpkgs_answers_every_question() {
 		"{said}"
 	);
 }
+
+/// Everything a command said, and whether it succeeded.
+fn said(fixture: &Fixture, args: &[&str]) -> (bool, String) {
+	let output = fixture.run(args);
+	let text = format!(
+		"{}{}",
+		String::from_utf8_lossy(&output.stdout),
+		String::from_utf8_lossy(&output.stderr)
+	);
+	(output.status.success(), text)
+}
+
+/// Names of the packages `file` of the configuration puts in `option`, with
+/// the packages of the lock.
+fn evaluated(fixture: &Fixture, file: &str, option: &str) -> String {
+	fixture.nix(&[
+		"eval",
+		"--impure",
+		"--json",
+		"--expr",
+		&format!(
+			"map (package: package.name) (import {} {{ lib = {{ }}; config = {{ }}; pkgs = import {} {{ system = \"{}\"; }}; }}).{option}",
+			fixture.path("config").join(file).display(),
+			fixture.path("nixpkgs").display(),
+			fixture.system(),
+		),
+	])
+}
+
+#[test]
+fn an_overrides_module_that_was_edited_by_hand_is_read_as_it_is() {
+	let fixture = Fixture::new();
+	fixture.package_set("old", "0.5");
+	fixture.lock_with_old("nixpkgs", "old");
+	let home = |command: &[&str]| {
+		let args = [&["--target", "home-manager"], command].concat();
+		said(&fixture, &args)
+	};
+	let (pinned, text) = home(&[
+		"pin",
+		"finder",
+		"--revision",
+		OLD_REVISION,
+		"--yes",
+		"--no-rebuild",
+	]);
+	assert!(pinned, "{text}");
+	let module = fixture.path("config/noxios-settings-home-overrides.nix");
+	let generated = std::fs::read_to_string(&module).unwrap();
+
+	// Another revision in the code is the one that gets built.
+	let other = "f".repeat(40);
+	let moved: String = generated
+		.lines()
+		.map(|line| {
+			let line = if line.trim_start().starts_with('#') {
+				line.to_owned()
+			} else {
+				line.replace(OLD_REVISION, &other)
+			};
+			format!("{line}\n")
+		})
+		.collect();
+	assert_ne!(moved, generated);
+	std::fs::write(&module, moved).unwrap();
+	assert_eq!(fixture.json(&["pins", "--json"])[0]["revision"], other);
+	let (_, text) = home(&["why", "finder"]);
+	assert!(text.contains("pin to nixpkgs ffffffffffff"), "{text}");
+	assert!(text.contains("edited by hand"), "{text}");
+
+	// Without its line in the list, nothing installs it.
+	let edited = generated.replace("\t\tpinned0.finder\n", "");
+	assert_ne!(edited, generated);
+	std::fs::write(&module, &edited).unwrap();
+	for command in [&["pins"][..], &["list"], &["doctor"], &["status"]] {
+		let (_, text) = home(command);
+		assert!(
+			text.contains("edited by hand") || text.contains("edited"),
+			"{command:?}: {text}"
+		);
+		assert!(!text.contains("0123456789ab"), "{command:?}: {text}");
+	}
+	// Also when it checks the other target.
+	let (_, text) = said(&fixture, &["--target", "nixos", "doctor"]);
+	assert!(text.contains("edited by hand"), "{text}");
+	assert_eq!(fixture.json(&["pins", "--json"]), serde_json::json!([]));
+	let (_, text) = home(&["why", "finder"]);
+	assert!(!text.contains("pin to nixpkgs"), "{text}");
+	let (_, text) = home(&["install", "finder", "--yes", "--no-rebuild"]);
+	assert!(text.contains("edited by hand"), "{text}");
+	assert!(!text.contains("already managed"), "{text}");
+	assert_eq!(std::fs::read_to_string(&module).unwrap(), edited);
+}
+
+#[test]
+fn a_refused_install_says_what_the_configuration_would_build() {
+	let mut fixture = Fixture::new();
+	fixture.set("NOXIOS_SETTINGS_HOST", "probe");
+	fixture.package_set("newer", "2.0");
+	// Unfree packages are allowed, and an overlay has its own finder.
+	fixture.write(
+		"config/flake.nix",
+		&format!(
+			"{{ inputs.nixpkgs.url = \"path:{nixpkgs}\"; outputs = _: {{ nixosConfigurations.probe.pkgs = let pkgs = import {nixpkgs} {{ system = \"{system}\"; config.allowUnfree = true; }}; in pkgs // {{ finder = pkgs.finder // {{ version = \"9.9\"; }}; stdenv.hostPlatform.system = \"{system}\"; }}; }}; }}\n",
+			nixpkgs = fixture.path("nixpkgs").display(),
+			system = fixture.system(),
+		),
+	);
+	let channel = format!("path:{}", fixture.path("newer").display());
+	let install = |fixture: &Fixture, package: &str| {
+		let args = [
+			"--channel",
+			&channel,
+			"--target",
+			"nixos",
+			"install",
+			package,
+			"--dry-run",
+		];
+		fixture.fails(&args)
+	};
+	for (package, version) in [("finder", "9.9"), ("closed", "1.0")] {
+		let text = install(&fixture, package);
+		assert!(
+			text.contains(&format!("Installing it would build {version} from")),
+			"{package}: {text}"
+		);
+		assert!(
+			text.contains("settings and overlays of nixosConfigurations.probe"),
+			"{package}: {text}"
+		);
+	}
+	let text = install(&fixture, "wrecked");
+	assert!(
+		text.contains("is refused with the settings and overlays of nixosConfigurations.probe"),
+		"{text}"
+	);
+	// Without a configuration to ask, that is said.
+	fixture.write("config/flake.nix", "{ outputs = _: { }; }\n");
+	let text = install(&fixture, "closed");
+	assert!(text.contains("nixpkgs' default settings"), "{text}");
+}
+
+#[test]
+fn info_keeps_a_dependency_and_a_requirement_apart_from_the_package() {
+	let fixture = Fixture::new();
+	let info = fixture.json(&["info", "--json", "veneer"]);
+	assert_eq!(info["warnings"], serde_json::json!([]), "{info}");
+	assert_eq!(info["alternatives"], serde_json::json!([]), "{info}");
+	assert_eq!(info["usable"], true, "{info}");
+	let text = fixture.fails(&["info", "outrun"]);
+	assert!(
+		text.contains("refused by nixpkgs: kernel 5.4 is no longer supported"),
+		"{text}"
+	);
+}
+
+#[test]
+fn names_that_need_quotes_are_written_with_them() {
+	const NAME: &str = "haskellPackages.3d-view";
+	let fixture = Fixture::new();
+	fixture.package_set("old", "0.5");
+	fixture.lock_with_old("nixpkgs", "old");
+	let both = r#"["viewer-1.0","3d-view-1.0"]"#;
+	let one = r#"["viewer-1.0"]"#;
+	let change = |command: &[&str]| {
+		let args = [
+			&["--target", "home-manager"],
+			command,
+			&["--yes", "--no-rebuild"],
+		]
+		.concat();
+		fixture.ok(&args)
+	};
+	for list in ["with pkgs; [ viewer ]", "[\n\t\tpkgs.viewer\n\t]"] {
+		fixture.write(
+			"config/home.nix",
+			&format!("{{ pkgs, ... }}:\n{{\n\thome.packages = {list};\n}}\n"),
+		);
+		let packages = || evaluated(&fixture, "home.nix", "home.packages");
+		change(&["install", NAME]);
+		assert_eq!(packages(), both, "{list}");
+		change(&["remove", NAME]);
+		assert_eq!(packages(), one, "{list}");
+		change(&["pin", NAME, "--revision", OLD_REVISION]);
+		assert_eq!(fixture.json(&["pins", "--json"])[0]["package"], NAME);
+		let module = "config/noxios-settings-home-overrides.nix";
+		fixture.nix(&["eval", "--file", &fixture.path(module).display().to_string(), "--apply", "module: builtins.typeOf (module { lib = { }; config = { }; pkgs = { stdenv.hostPlatform.system = \"x\"; config = { }; }; }).home.packages"]);
+		// Without its pin it stays installed, in the list.
+		change(&["unpin", NAME]);
+		assert_eq!(packages(), both, "{list}");
+		change(&["remove", NAME]);
+		assert_eq!(packages(), one, "{list}");
+	}
+}
+
+#[test]
+fn a_deleted_overrides_module_only_comes_back_where_it_is_imported() {
+	let fixture = Fixture::new();
+	let module = fixture.path("config/noxios-settings-home-overrides.nix");
+	let remove = [
+		"--target",
+		"home-manager",
+		"remove",
+		"viewer",
+		"--yes",
+		"--no-rebuild",
+	];
+	let home = |imports: &str, packages: &str| {
+		format!(
+			"{{ pkgs, ... }}:\n{{\n\timports = [\n\t\t{imports}\n\t];\n\thome.packages = {packages};\n}}\n"
+		)
+	};
+	let listed = "with pkgs; [\n\t\tviewer\n\t]";
+	fixture.write(
+		"config/home.nix",
+		&home("# ./noxios-settings-home-overrides.nix", listed),
+	);
+	let (_, text) = said(&fixture, &remove);
+	assert!(!text.contains("was deleted"), "{text}");
+	assert!(!module.exists());
+
+	// A change that fails takes the module it wrote back again.
+	let text = home("./noxios-settings-home-overrides.nix", listed);
+	fixture.write("config/home.nix", &text);
+	let mut permissions = std::fs::metadata(fixture.path("config/home.nix"))
+		.unwrap()
+		.permissions();
+	permissions.set_readonly(true);
+	std::fs::set_permissions(fixture.path("config/home.nix"), permissions).unwrap();
+	fixture.fails(&remove);
+	assert!(!module.exists());
+	assert_eq!(
+		std::fs::read_to_string(fixture.path("config/home.nix")).unwrap(),
+		text
+	);
+}
+
+#[test]
+fn only_a_script_that_always_starts_one_program_is_a_wrapper() {
+	let mut fixture = Fixture::new();
+	let store = fixture.path("root/nix/store");
+	let other = store.join("aaaa-other-1.0/bin/other").display().to_string();
+	fixture.script("root/nix/store/aaaa-other-1.0/bin/other", "echo other");
+	fixture.set("NIX_STORE_DIR", store.display().to_string());
+	fixture.set(
+		"PATH",
+		store.join("bbbb-finder-1.0/bin").display().to_string(),
+	);
+	let file = "root/nix/store/bbbb-finder-1.0/bin/finder";
+	let wraps =
+		|fixture: &Fixture| fixture.json(&["why", "--json", "finder"])["path"][0]["wraps"].clone();
+	for (what, body) in [
+		(
+			"a branch",
+			format!("if [ -n \"$X\" ]; then\n\texec echo no\nfi\nexec {other} \"$@\"\n"),
+		),
+		(
+			"a branch at the end",
+			format!("echo finder\nif [ -n \"$X\" ]; then\nexec {other} \"$@\"\nfi\n"),
+		),
+		("its own arguments", format!("exec {other} --version\n")),
+		("a comment", format!("echo finder\n# exec {other} \"$@\"\n")),
+	] {
+		fixture.script(file, &body);
+		assert_eq!(wraps(&fixture), serde_json::json!([]), "{what}");
+	}
+	// Python, with the line in a string.
+	fixture.write(
+		file,
+		&format!("#!/usr/bin/env python3\nprint(\"\"\"\nexec {other} \"$@\"\n\"\"\")\n"),
+	);
+	assert_eq!(wraps(&fixture), serde_json::json!([]));
+	for body in [
+		format!("exec \"{other}\" \"$@\"\n"),
+		format!("exec -a \"finder\" \"{other}\"  \"$@\" \n"),
+		format!("export A=1\nexec -a \"$0\" \"{other}\" --flag \"$@\"\n"),
+	] {
+		fixture.script(file, &body);
+		assert_eq!(wraps(&fixture), serde_json::json!([other]), "{body}");
+	}
+}
+
+#[test]
+fn a_security_wrapper_is_followed_to_the_program_it_was_built_for() {
+	let mut fixture = Fixture::new();
+	let store = fixture.path("root/nix/store");
+	let at = |name: &str| store.join(name).display().to_string();
+	let program = at("aaaa-finder-1.0/bin/finder");
+	let copy = at("bbbb-security-wrapper-finder-x86_64-unknown-linux-musl/bin/security-wrapper");
+	let built = format!("\u{7f}ELF\0{}\0{program}\0", at("cccc-other-1.0"));
+	fixture.script("root/nix/store/aaaa-finder-1.0/bin/finder", "echo finder");
+	fixture.write(
+		"root/nix/store/bbbb-security-wrapper-finder-x86_64-unknown-linux-musl/bin/security-wrapper",
+		&built,
+	);
+	fixture.write(
+		"root/nix/store/dddd-unit-script/bin/start",
+		&format!("#!/bin/sh\nwrapperDir=$(mktemp)\ncp {copy} \"$wrapperDir/finder\"\n"),
+	);
+	fixture.write(
+		"root/run/current-system/etc/systemd/system/suid-sgid-wrappers.service",
+		&format!(
+			"[Service]\nExecStart={} \n",
+			at("dddd-unit-script/bin/start")
+		),
+	);
+	fixture.script("root/run/wrappers/bin/finder", "");
+	fixture.link(&program, "root/run/current-system/sw/bin/finder");
+	let wrapper = fixture.path("root/run/wrappers/bin/finder");
+	std::fs::write(&wrapper, &built).unwrap();
+	fixture.set("NIX_STORE_DIR", store.display().to_string());
+	fixture.set(
+		"PATH",
+		format!(
+			"{}:{}",
+			fixture.path("root/run/wrappers/bin").display(),
+			fixture.path("root/run/current-system/sw/bin").display()
+		),
+	);
+	let answer = fixture.json(&["why", "--json", "finder"]);
+	assert_eq!(
+		answer["path"][0]["wraps"],
+		serde_json::json!([program]),
+		"{answer}"
+	);
+	// The package it belongs to is explained too.
+	assert_eq!(answer["providers"][0]["kind"], "system", "{answer}");
+
+	// One that another system made is not guessed at.
+	std::fs::write(&wrapper, format!("{built} ")).unwrap();
+	let text = fixture.ok(&["why", "finder"]);
+	assert!(
+		text.contains("a wrapper, and what it starts could not be determined"),
+		"{text}"
+	);
+}

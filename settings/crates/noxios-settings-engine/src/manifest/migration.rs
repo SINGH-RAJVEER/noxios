@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path, PathBuf};
 
 use anyhow::{Context, Result, ensure};
+use noxios_settings_config::files;
 use rnix::{SyntaxKind as Kind, SyntaxNode};
 
 use super::{
@@ -111,37 +112,20 @@ pub fn migrate_flake_file(
 		let updated = replace_imports(&source, &file, legacy, Some(packages))
 			.with_context(|| format!("updating imports in {}", file.display()))?;
 		if updated != source {
-			changes.insert(file, (Some(source), updated));
+			changes.insert(file, updated);
 		}
 	}
 	// Write the combined content before any import starts referring to it.
-	let mut written = Vec::new();
-	let result = (|| -> Result<()> {
-		atomic_write(packages, &combined)?;
-		written.push((packages.to_path_buf(), previous.clone()));
-		for (file, (original, updated)) in &changes {
-			atomic_write(file, updated)?;
-			written.push((file.clone(), original.clone()));
+	let mut paths = vec![packages.to_path_buf(), legacy.to_path_buf()];
+	paths.extend(changes.keys().cloned());
+	files::together(&paths, || {
+		files::write(packages, &combined)?;
+		for (file, updated) in &changes {
+			files::write(file, updated)?;
 		}
-		fs::remove_file(legacy).with_context(|| format!("removing {}", legacy.display()))?;
-		Ok(())
-	})();
-	if let Err(error) = result {
-		let mut failures = Vec::new();
-		for (file, original) in written.into_iter().rev() {
-			let restored = match original {
-				Some(original) => atomic_write(&file, &original),
-				None => fs::remove_file(&file).map_err(Into::into),
-			};
-			if let Err(error) = restored {
-				failures.push(format!("{}: {error}", file.display()));
-			}
-		}
-		return Err(error.context(format!(
-			"migrating {}; rollback errors: {failures:?}",
-			legacy.display()
-		)));
-	}
+		fs::remove_file(legacy).with_context(|| format!("removing {}", legacy.display()))
+	})
+	.with_context(|| format!("migrating {}", legacy.display()))?;
 	Ok(true)
 }
 
@@ -278,23 +262,15 @@ pub fn retire_modules(modules: &[&Path], sources: &[PathBuf]) -> Result<Vec<Path
 			}
 		}
 		if updated != source {
-			changes.insert(file, (source, updated));
+			changes.insert(file, updated);
 		}
 	}
-	let mut written = Vec::new();
-	let result = (|| -> Result<()> {
-		for (file, (original, updated)) in &changes {
-			atomic_write(file, updated)?;
-			written.push((file.clone(), original.clone()));
-		}
-		Ok(())
-	})();
-	if let Err(error) = result {
-		for (file, original) in written.into_iter().rev() {
-			let _ = atomic_write(&file, &original);
-		}
-		return Err(error);
-	}
+	let paths: Vec<PathBuf> = changes.keys().cloned().collect();
+	files::together(&paths, || {
+		changes
+			.iter()
+			.try_for_each(|(file, updated)| files::write(file, updated))
+	})?;
 	for module in modules {
 		fs::remove_file(module).with_context(|| format!("removing {}", module.display()))?;
 	}
@@ -482,39 +458,6 @@ fn replace_imports(
 		"updated imports would be invalid"
 	);
 	Ok(updated)
-}
-
-pub(crate) fn atomic_write(path: &Path, content: &str) -> Result<()> {
-	use std::sync::atomic::{AtomicU64, Ordering};
-	static NEXT_FILE: AtomicU64 = AtomicU64::new(0);
-	let parent = path.parent().context("missing destination directory")?;
-	let temporary = parent.join(format!(
-		".{}.noxios-settings-migrate-{}-{}",
-		path.file_name()
-			.context("missing filename")?
-			.to_string_lossy(),
-		std::process::id(),
-		NEXT_FILE.fetch_add(1, Ordering::Relaxed)
-	));
-	let mut file = fs::OpenOptions::new()
-		.write(true)
-		.create_new(true)
-		.open(&temporary)
-		.with_context(|| format!("creating migration file for {}", path.display()))?;
-	let result = (|| -> Result<()> {
-		use std::io::Write;
-		if let Ok(metadata) = fs::metadata(path) {
-			file.set_permissions(metadata.permissions())?;
-		}
-		file.write_all(content.as_bytes())?;
-		file.sync_all()?;
-		fs::rename(&temporary, path)?;
-		Ok(())
-	})();
-	if result.is_err() {
-		let _ = fs::remove_file(&temporary);
-	}
-	result.with_context(|| format!("writing {}", path.display()))
 }
 
 fn legacy_paths(root: &Path, home: bool) -> [PathBuf; 5] {

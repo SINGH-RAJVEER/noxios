@@ -19,7 +19,8 @@ use noxios_settings_engine::preflight::{ConfigKind, ConfigRef};
 use noxios_settings_engine::wiring::attr_name;
 use serde::Serialize;
 
-use crate::applications::{Change, Owner};
+use crate::applications::{Change, Declared, Owner};
+use crate::project::Project;
 use crate::report_view::{Question, ReportView, Step};
 use crate::{Engine, Op};
 
@@ -61,6 +62,9 @@ pub struct Profile {
 	pub path: PathBuf,
 }
 
+/// How an executable in the directory of NixOS's security wrappers is called.
+const SECURITY_WRAPPER: &str = "NixOS security wrapper";
+
 /// What this process can see. Tests build one over fixture directories.
 #[derive(Debug, Clone)]
 pub struct Environment {
@@ -68,7 +72,11 @@ pub struct Environment {
 	pub store: PathBuf,
 	/// Setuid and capability wrappers NixOS generates.
 	pub wrappers: PathBuf,
+	/// The systemd unit that generates them.
+	wrapper_unit: PathBuf,
 	pub profiles: Vec<Profile>,
+	/// Where the process runs, which can be in a project.
+	pub directory: Option<PathBuf>,
 }
 
 /// Where the system profiles are: `/`, or `NOXIOS_SETTINGS_PROFILE_ROOT` for
@@ -104,6 +112,7 @@ impl Environment {
 		if let Some(store) = std::env::var_os("NIX_STORE_DIR") {
 			environment.store = store.into();
 		}
+		environment.directory = std::env::current_dir().ok();
 		Ok(environment)
 	}
 
@@ -181,7 +190,10 @@ impl Environment {
 				.collect(),
 			store: root.join("nix/store"),
 			wrappers: root.join("run/wrappers/bin"),
+			wrapper_unit: root
+				.join("run/current-system/etc/systemd/system/suid-sgid-wrappers.service"),
 			profiles,
+			directory: None,
 		}
 	}
 
@@ -228,12 +240,12 @@ impl Environment {
 			.filter(|(_, dir)| dir.is_absolute() && seen.insert((*dir).clone()))
 			.filter_map(|(position, dir)| {
 				let file = dir.join(name);
-				is_executable(&file).then(|| self.path_entry(position, dir, file))
+				is_executable(&file).then(|| self.path_entry(position, dir, name, file))
 			})
 			.collect()
 	}
 
-	fn path_entry(&self, position: usize, dir: &Path, file: PathBuf) -> PathEntry {
+	fn path_entry(&self, position: usize, dir: &Path, name: &str, file: PathBuf) -> PathEntry {
 		let chain = link_chain(&file);
 		let target = chain.last().cloned().unwrap_or_else(|| file.clone());
 		let package = self.store_path(&target);
@@ -255,7 +267,7 @@ impl Environment {
 			position,
 			kind,
 			label: if dir == self.wrappers {
-				"NixOS security wrapper".into()
+				SECURITY_WRAPPER.into()
 			} else {
 				match (profile, kind) {
 					(Some(profile), _) => profile.label.clone(),
@@ -264,7 +276,11 @@ impl Environment {
 				}
 			},
 			directory: dir.into(),
-			wraps: self.wrapped(&target),
+			wraps: if dir == self.wrappers {
+				self.security_wrapped(name, &target)
+			} else {
+				self.wrapped(&target)
+			},
 			file,
 			target,
 			package,
@@ -290,6 +306,55 @@ impl Environment {
 		found
 	}
 
+	/// What the security wrapper `file` starts. Only root can read the wrapper,
+	/// but the script that installs it names the store path it was copied
+	/// from, and that copy has the program built in. Empty when any of this
+	/// cannot be read or does not fit together.
+	fn security_wrapped(&self, name: &str, file: &Path) -> Vec<PathBuf> {
+		let program = || {
+			let unit = fs::read_to_string(&self.wrapper_unit).ok()?;
+			let script = unit
+				.lines()
+				.find_map(|line| line.strip_prefix("ExecStart="))?
+				.split_whitespace()
+				.next()?;
+			let script = fs::read_to_string(script).ok()?;
+			let destination = format!("\"$wrapperDir/{name}\"");
+			let copy = Path::new(script.lines().find_map(|line| {
+				let (from, to) = line.trim().strip_prefix("cp ")?.split_once(' ')?;
+				(to.trim() == destination).then_some(from)
+			})?);
+			// The unit is that of the active system. Another size means that
+			// the wrapper is not from it.
+			let raw = fs::read(copy).ok()?;
+			if raw.len() as u64 != fs::metadata(file).ok()?.len() {
+				return None;
+			}
+			let mut found = raw
+				.split(|byte| *byte == 0)
+				.filter_map(|text| std::str::from_utf8(text).ok())
+				.map(Path::new)
+				.filter(|path| {
+					self.store_path(path)
+						.is_some_and(|package| package != *path)
+				})
+				.filter(|path| {
+					let base = path.file_name().and_then(|name| name.to_str());
+					base.is_some_and(|base| {
+						store_name(copy.ancestors().nth(2).unwrap_or(copy))
+							.starts_with(&format!("security-wrapper-{base}"))
+					})
+				})
+				.map(Path::to_path_buf);
+			let program = found.next()?;
+			found.all(|other| other == program).then_some(program)
+		};
+		program().map_or_else(Vec::new, |program| {
+			let further = self.wrapped(&program);
+			std::iter::once(program).chain(further).collect()
+		})
+	}
+
 	/// Profiles that hold a package called `name`.
 	pub(crate) fn holding(&self, name: &str) -> Vec<(&Profile, PathBuf)> {
 		self.profiles
@@ -303,35 +368,50 @@ impl Environment {
 			.collect()
 	}
 
-	/// Packages of every profile whose store name or executable matches.
-	fn packages(&self, names: &BTreeSet<String>, executable: &str) -> Vec<Provider> {
+	/// Packages of every profile whose store name, executable, or name as an
+	/// application matches.
+	fn packages(&self, names: &BTreeSet<String>, name: &str) -> Vec<Provider> {
 		self.profiles
 			.iter()
 			.flat_map(|profile| {
 				let requested = requested_elements(&profile.path);
+				let declared = match profile.kind {
+					ProfileKind::Applications | ProfileKind::MachineApplications => {
+						Declared::read(&profile.path)
+					}
+					_ => Declared::default(),
+				};
 				let mut found: BTreeMap<PathBuf, bool> = BTreeMap::new();
-				for (package, runs) in self.profile_packages(&profile.path, executable) {
-					if runs || names.contains(&package_name(&package)) {
+				for (package, runs) in self.profile_packages(&profile.path, name) {
+					if runs
+						|| names.contains(&package_name(&package))
+						|| declared.is(&package, name)
+					{
 						*found.entry(package).or_default() |= runs;
 					}
 				}
-				found.into_iter().map(move |(package, runs)| Provider {
-					kind: profile.kind,
-					label: profile.label.clone(),
-					profile: profile.path.clone(),
-					element: match profile.kind {
-						ProfileKind::Applications | ProfileKind::MachineApplications => {
-							crate::applications::declared_as(&profile.path, &package)
-						}
-						_ => requested
-							.iter()
-							.find(|element| element.holds(&package))
-							.map(|element| element.name.clone()),
-					},
-					managed_by: requested.first().map(|element| element.tool),
-					generations: older_generations(&profile.path, &package),
-					provides_executable: runs,
-					package,
+				found.into_iter().map(move |(package, runs)| {
+					let (applications, certain) = declared.of(&package);
+					Provider {
+						kind: profile.kind,
+						label: profile.label.clone(),
+						profile: profile.path.clone(),
+						elements: if applications.is_empty() {
+							requested
+								.iter()
+								.find(|element| element.holds(&package))
+								.map(|element| element.name.clone())
+								.into_iter()
+								.collect()
+						} else {
+							applications
+						},
+						certain,
+						managed_by: requested.first().map(|element| element.tool),
+						generations: older_generations(&profile.path, &package),
+						provides_executable: runs,
+						package,
+					}
 				})
 			})
 			.collect()
@@ -418,8 +498,12 @@ pub struct Provider {
 	pub label: String,
 	pub profile: PathBuf,
 	pub package: PathBuf,
-	/// The profile element that brought it, when the profile keeps a manifest.
-	pub element: Option<String>,
+	/// What brought it, when the profile records that: its element, or every
+	/// application that is this package.
+	pub elements: Vec<String>,
+	/// `false` when only one of `elements` brought it and the profile does
+	/// not record which.
+	pub certain: bool,
 	/// `nix profile` or `nix-env`, when the profile keeps a manifest.
 	pub managed_by: Option<&'static str>,
 	pub provides_executable: bool,
@@ -472,8 +556,12 @@ pub async fn explain(
 	let mut names: BTreeSet<String> = BTreeSet::from([last_name(name)]);
 	names.extend(
 		path.iter()
-			.filter_map(|entry| entry.package.as_deref())
-			.map(package_name),
+			.filter_map(|entry| match &entry.package {
+				Some(package) => Some(package.clone()),
+				// A security wrapper is in no package, but its program is.
+				None => environment.store_path(entry.wraps.last()?),
+			})
+			.map(|package| package_name(&package)),
 	);
 	let mut providers = environment.packages(&names, name);
 	names.extend(
@@ -490,19 +578,19 @@ pub async fn explain(
 		)
 	});
 	let mut declarations = declarations(engine, &names);
-	let unreadable: Vec<String> = engine
-		.unreadable_overrides()
+	declarations.extend(project_declarations(environment, &names));
+	let problems = engine.overrides_problems();
+	let incomplete = !problems.is_empty();
+	let mut unknowns: Vec<String> = problems
 		.into_iter()
-		.map(|(_, problem)| {
-			let mut problem = problem;
-			if let Some(first) = problem.get_mut(..1) {
+		.map(|problem| {
+			let mut text = problem.text;
+			if let Some(first) = text.get_mut(..1) {
 				first.make_ascii_uppercase();
 			}
-			problem
+			text
 		})
 		.collect();
-	let incomplete = !unreadable.is_empty();
-	let mut unknowns = unreadable;
 	unknowns.extend([
 		"Shell aliases, functions, and the shell's cached command locations; `type -a` in that shell shows them.".to_owned(),
 		"PATH in other sessions. This is the PATH of the process that ran the check.".to_owned(),
@@ -585,6 +673,11 @@ impl Explanation {
 						.iter()
 						.map(|program| format!(", a wrapper that starts {}", program.display()))
 						.collect();
+					let wraps = if wraps.is_empty() && entry.label == SECURITY_WRAPPER {
+						", a wrapper, and what it starts could not be determined".to_owned()
+					} else {
+						wraps
+					};
 					format!(
 						"{state}: {} ({}) -> {package}{through}{wraps}",
 						entry.file.display(),
@@ -644,7 +737,10 @@ impl Explanation {
 			}
 		}
 		for provider in &self.providers {
-			if let (ProfileKind::Applications, Some(attr)) = (provider.kind, &provider.element) {
+			if provider.kind != ProfileKind::Applications {
+				continue;
+			}
+			for attr in &provider.elements {
 				let change = Change::Remove { attr: attr.clone() };
 				view.action(
 					format!("Remove {attr} from user applications"),
@@ -686,18 +782,22 @@ impl Provider {
 				} else {
 					Owner::Machine.command()
 				};
-				match &self.element {
-					Some(element) => format!("{command} remove {element}"),
-					None => {
-						format!(
-							"it came with another application there; `{command} list` lists them"
-						)
+				match self.elements.as_slice() {
+					[] => format!(
+						"it came with another application there; `{command} list` lists them"
+					),
+					elements if self.certain => {
+						format!("{command} remove {}", elements.join(" "))
 					}
+					elements => format!(
+						"{command} remove {}: this generation does not record which of them this is, and `{command} update` makes one that does",
+						elements.join(" or ")
+					),
 				}
 			}
 			ProfileKind::User | ProfileKind::Default => {
 				let profile = self.profile.display();
-				match (self.managed_by, &self.element) {
+				match (self.managed_by, self.elements.first()) {
 					(Some("nix profile"), Some(element)) => {
 						format!("nix profile remove --profile {profile} {element}")
 					}
@@ -894,6 +994,33 @@ fn generation_holds(environment: &Path, package: &Path) -> bool {
 	environment == package || links_to(environment, package)
 }
 
+/// Packages the project around the current directory lists. Its other modules
+/// can add more, which only evaluating it would show.
+fn project_declarations(environment: &Environment, names: &BTreeSet<String>) -> Vec<Declaration> {
+	let project = environment
+		.directory
+		.as_deref()
+		.and_then(|dir| Project::discover(dir).ok().flatten());
+	let Some(project) = project else {
+		return Vec::new();
+	};
+	// A list that is computed names nothing, as in the user's own files.
+	project
+		.listed()
+		.unwrap_or_default()
+		.into_iter()
+		.filter(|listed| names.contains(&last_name(&listed.attr)) || names.contains(&listed.attr))
+		.map(|listed| Declaration {
+			place: "packages of the project, for `noxi develop`".into(),
+			file: Some(project.file.clone()),
+			line: Some(listed.line),
+			removal: format!("{} remove {}", project.command(), listed.attr),
+			op: None,
+			name: listed.attr,
+		})
+		.collect()
+}
+
 /// Packages and flake outputs the user's files declare, managed or by hand.
 fn declarations(engine: &Engine, names: &BTreeSet<String>) -> Vec<Declaration> {
 	let wanted = |attr: &str| names.contains(&last_name(attr)) || names.contains(attr);
@@ -976,7 +1103,9 @@ fn declarations(engine: &Engine, names: &BTreeSet<String>) -> Vec<Declaration> {
 	}
 	for scope in [Target::HomeManager, Target::NixosSystem] {
 		let file = engine.config.overrides_file_for(scope);
-		let overrides = OverridesFile::new(file.clone()).load().unwrap_or_default();
+		let (overrides, edit) = OverridesFile::new(file.clone())
+			.inspect()
+			.unwrap_or_default();
 		for (attr, locked) in &overrides.pins {
 			if wanted(attr) {
 				found.push(Declaration {
@@ -988,8 +1117,15 @@ fn declarations(engine: &Engine, names: &BTreeSet<String>) -> Vec<Declaration> {
 					),
 					file: Some(file.clone()),
 					line: None,
-					removal: format!("{program} remove {attr} --target {}", target_flag(scope)),
-					op: Some(Op::Uninstall {
+					removal: if edit.is_some() {
+						format!(
+							"delete it in {}, which was edited by hand, and rebuild",
+							file.display()
+						)
+					} else {
+						format!("{program} remove {attr} --target {}", target_flag(scope))
+					},
+					op: edit.is_none().then(|| Op::Uninstall {
 						name: attr.clone(),
 						scope,
 					}),
@@ -1129,8 +1265,9 @@ fn link_chain(path: &Path) -> Vec<PathBuf> {
 }
 
 /// What a wrapper from `makeWrapper` or `makeBinaryWrapper` starts. The first
-/// is a shell script that ends with `exec`, and the second a small program
-/// that carries the `makeCWrapper` command it was made with.
+/// is a shell script whose last line, and no other, is an `exec` that passes
+/// on the arguments. The second is a small program that carries the
+/// `makeCWrapper` command it was made with.
 fn wrapped_program(file: &Path) -> Option<PathBuf> {
 	/// Far above either kind of wrapper.
 	const MAX_WRAPPER: u64 = 1024 * 1024;
@@ -1139,26 +1276,50 @@ fn wrapped_program(file: &Path) -> Option<PathBuf> {
 	}
 	let raw = fs::read(file).ok()?;
 	let text = String::from_utf8_lossy(&raw);
-	let words = if text.starts_with("#!") {
-		text.lines()
-			.rev()
-			.map(str::trim)
-			.find_map(|line| line.strip_prefix("exec "))?
-	} else {
+	let words = if let Some(interpreter) = text.strip_prefix("#!") {
+		let mut words = interpreter.lines().next()?.split_whitespace();
+		let mut shell = Path::new(words.next()?).file_name()?;
+		if shell == "env" {
+			shell = Path::new(words.next()?).as_os_str();
+		}
+		["sh", "bash", "dash", "ash", "ksh", "zsh"]
+			.iter()
+			.any(|known| shell == *known)
+			.then_some(())?;
+		let code = |line: &&str| !line.trim().is_empty() && !line.trim_start().starts_with('#');
+		let last = text.lines().rev().find(code)?;
+		let runs = |line: &str| {
+			line.split(|c: char| c.is_whitespace() || ";&|(){}".contains(c))
+				.any(|word| word == "exec")
+		};
+		// With a second `exec`, it depends on something which one runs.
+		if text.lines().filter(code).filter(|line| runs(line)).count() != 1 {
+			return None;
+		}
+		last.contains("\"$@\"").then_some(())?;
+		last.strip_prefix("exec ")?
+	} else if raw.starts_with(b"\x7fELF") {
 		text.split_once("makeCWrapper ")?.1
+	} else {
+		return None;
 	};
 	// `exec -a "$0" "/nix/store/...`, or the path as the first word.
-	let words = words
-		.trim_start()
-		.strip_prefix("-a \"$0\"")
-		.unwrap_or(words)
-		.trim_start();
-	let quote = words.chars().next().filter(|c| "'\"".contains(*c));
-	let path = match quote {
-		Some(quote) => words[1..].split(quote).next()?,
-		None => words.split_whitespace().next()?,
+	let (first, rest) = shell_word(words)?;
+	let path = if first == "-a" {
+		shell_word(shell_word(rest)?.1)?.0
+	} else {
+		first
 	};
 	path.starts_with('/').then(|| path.into())
+}
+
+/// The first word of a command, without its quotes, and what follows it.
+fn shell_word(text: &str) -> Option<(&str, &str)> {
+	let text = text.trim_start();
+	match text.chars().next()? {
+		quote @ ('"' | '\'') => text[1..].split_once(quote),
+		_ => Some(text.split_once(char::is_whitespace).unwrap_or((text, ""))),
+	}
 }
 
 pub(crate) fn is_executable(path: &Path) -> bool {

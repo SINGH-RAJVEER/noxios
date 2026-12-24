@@ -288,6 +288,11 @@ impl Doc {
 		binding(&body, attr)
 	}
 
+	/// Whether the module binds `attr` itself.
+	pub(crate) fn has_attr(&self, attr: &str) -> bool {
+		self.find_attr(attr).is_some()
+	}
+
 	/// The list bound to `attr`, or `None` when the file does not bind it.
 	/// Binding it to anything other than a literal list is an error, since a
 	/// second binding noxios-settings added would not evaluate.
@@ -359,7 +364,11 @@ impl Doc {
 			if depth == 0 && delta == 0 && !region.trim().is_empty() {
 				let tokens = tokens(region, start);
 				let own_line = tokens.len() == 1 && index != open_line && index != close_line;
-				let plain = !region.contains(['(', '[', '"', '\'']);
+				// A quote is fine in `pkgs.a."3d"`, not in a string.
+				let plain = !region.contains(['(', '[', '\''])
+					&& tokens.iter().all(|(token, _)| {
+						!token.contains('"') || crate::scan::clean_token(token, true).is_some()
+					});
 				if own_line || plain {
 					for (token, range) in tokens {
 						let comment = own_line
@@ -1149,7 +1158,7 @@ fn save(doc: &Doc, original: &Doc, path: &Path) -> Result<()> {
 			"{} changed while noxios-settings was editing it",
 			path.display()
 		);
-		std::fs::write(path, doc.nested())
+		noxios_settings_config::files::write(path, doc.nested())
 			.with_context(|| format!("writing {}", path.display()))?;
 	}
 	Ok(())
@@ -1205,10 +1214,12 @@ pub(crate) fn edit_packages(
 			doc.ensure_args(&["pkgs"])?;
 		}
 		for name in missing {
-			let item = if with_pkgs {
-				name.clone()
+			let code = crate::nix_cli::attr_code(name);
+			// A quoted first name would be a string.
+			let item = if with_pkgs && !code.starts_with('"') {
+				code
 			} else {
-				format!("pkgs.{name}")
+				format!("pkgs.{code}")
 			};
 			doc.add_item(attr, &item, None)?;
 		}
@@ -1237,7 +1248,9 @@ fn switch_mode(doc: &mut Doc, home: bool, to: PackageMode) -> Result<()> {
 				.into_iter()
 				.map(|entry| {
 					let token = match crate::scan::clean_token(&entry.token, list.with_pkgs) {
-						Some(name) if list.with_pkgs => format!("pkgs.{name}"),
+						Some(name) if list.with_pkgs => {
+							format!("pkgs.{}", crate::nix_cli::attr_code(&name))
+						}
 						_ => entry.token.clone(),
 					};
 					(token, entry.comment.filter(|_| entry.own_line))

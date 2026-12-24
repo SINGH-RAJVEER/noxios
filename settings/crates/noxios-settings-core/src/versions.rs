@@ -9,7 +9,7 @@
 use std::collections::BTreeSet;
 
 use anyhow::{Context, Result, bail};
-use noxios_settings_config::Target;
+use noxios_settings_config::{Config, Target};
 use noxios_settings_engine::nix_cli::{self, eval_impure_json, flake_args, nix_string};
 use noxios_settings_engine::overrides::OverridesFile;
 use noxios_settings_engine::package_status::{package_status, select_expr};
@@ -491,33 +491,22 @@ async fn allowed(
 	system: &str,
 ) -> Result<Verdict> {
 	let package = select_expr(&format!("({})", locked.import_expr()), attr);
-	let reason = if engine.config.flake_file().is_file() {
-		match crate::preflight::config_for(&engine.config, scope).await {
-			Ok(target) => match readable(&target).await {
-				Ok(()) => {
-					let expr = format!(
-						"let pkgs = {}; in ({package}).drvPath",
-						package_set(&target)
-					);
-					return Ok(Verdict {
-						by: format!("the nixpkgs settings of {}", target.attr()),
-						error: eval_impure_json(&expr)
-							.await
-							.err()
-							.map(|error| error.to_string()),
-						fallback: false,
-					});
-				}
-				Err(error) => format!("{} does not evaluate: {error}", target.attr()),
-			},
-			Err(error) => format!("{error:#}")
-				.lines()
-				.next()
-				.unwrap_or_default()
-				.to_owned(),
+	let reason = match evaluable(&engine.config, scope).await {
+		Ok(target) => {
+			let expr = format!(
+				"let pkgs = {}; in ({package}).drvPath",
+				package_set(&target)
+			);
+			return Ok(Verdict {
+				by: format!("the nixpkgs settings of {}", target.attr()),
+				error: eval_impure_json(&expr)
+					.await
+					.err()
+					.map(|error| error.to_string()),
+				fallback: false,
+			});
 		}
-	} else {
-		"it has no flake.nix".to_owned()
+		Err(reason) => reason,
 	};
 	let source = PackageSource::pinned(locked, system);
 	let expr = format!(
@@ -531,6 +520,58 @@ async fn allowed(
 		),
 		error: (!output.success).then(|| nix_cli::error_line(&output.stderr)),
 		fallback: true,
+	})
+}
+
+/// The configuration of `scope`, when its packages can be evaluated, or why
+/// not.
+async fn evaluable(config: &Config, scope: Target) -> Result<ConfigRef, String> {
+	if !config.flake_file().is_file() {
+		return Err("it has no flake.nix".into());
+	}
+	let target = crate::preflight::config_for(config, scope)
+		.await
+		.map_err(|error| {
+			format!("{error:#}")
+				.lines()
+				.next()
+				.unwrap_or_default()
+				.to_owned()
+		})?;
+	match readable(&target).await {
+		Ok(()) => Ok(target),
+		Err(error) => Err(format!("{} does not evaluate: {error}", target.attr())),
+	}
+}
+
+/// What a configuration builds for `pkgs.<attr>`, with its nixpkgs settings
+/// and overlays.
+pub(crate) struct Configured {
+	/// The flake output.
+	pub(crate) by: String,
+	/// The version it builds, or why it refuses.
+	pub(crate) version: Result<Option<String>, String>,
+}
+
+/// Evaluates `attr` in the configuration of `scope`. The error says why that
+/// configuration cannot be evaluated.
+pub(crate) async fn configured(
+	config: &Config,
+	scope: Target,
+	attr: &str,
+) -> Result<Configured, String> {
+	let target = evaluable(config, scope).await?;
+	let expr = format!(
+		"let package = {}; in builtins.seq package.drvPath (package.version or null)",
+		select_expr(&package_set(&target), attr)
+	);
+	let version = eval_impure_json(&expr)
+		.await
+		.map(|version| version.as_str().map(str::to_owned))
+		.map_err(|error| error.to_string());
+	Ok(Configured {
+		by: target.attr(),
+		version,
 	})
 }
 

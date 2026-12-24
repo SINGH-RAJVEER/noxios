@@ -88,7 +88,31 @@ let
 			pname = "finder-ng";
 			executable = "finder";
 		};
+		# Another package with the same name, for a command of its own.
+		finder_2 = tool {
+			pname = "finder";
+			executable = "finder2";
+		};
+		# The attribute, the package, and the command have three names.
+		dnsutils = tool {
+			pname = "bind";
+			executable = "dig";
+		};
+		haskellPackages = {
+			recurseForDerivations = true;
+			"3d-view" = tool { pname = "3d-view"; };
+		};
 		viewer = tool { pname = "viewer"; };
+		# Takes its version from a package that nixpkgs warns about.
+		veneer =
+			let
+				inner = builtins.warn "libinner is deprecated, use 'viewer' instead" packages.viewer;
+			in
+			tool {
+				pname = "veneer";
+				version = inner.version;
+				extra.dependency = inner;
+			};
 		orphan = tool {
 			pname = "orphan";
 			meta.maintainers = [ ];
@@ -127,6 +151,7 @@ let
 			pname = "node";
 		});
 		asserted = throw "asserted needs a newer kernel here";
+		outrun = throw "kernel 5.4 is no longer supported, boot a newer kernel";
 		# It has a file of that name, which cannot be run.
 		husk = tool {
 			pname = "husk";
@@ -150,6 +175,7 @@ let
 			script = "$bb mkdir -p $out/share $tools/bin; $bb printf '#!@busybox@ sh\\necho lookup\\n' > $tools/bin/lookup; $bb chmod +x $tools/bin/lookup";
 			meta.outputsToInstall = [ "out" ];
 		};
+		appendOverlays = _: packages;
 		writeTextDir =
 			path: text:
 			shell {

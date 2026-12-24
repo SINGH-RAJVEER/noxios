@@ -69,6 +69,9 @@ in
 		pkgs.wayland
 		pkgs.desktop-file-utils
 
+		# System call faults in the Settings tests.
+		pkgs.strace
+
 		# Evaluator profiling.
 		pkgs.perf
 

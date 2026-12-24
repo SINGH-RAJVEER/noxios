@@ -205,9 +205,20 @@ impl PackageCatalog {
 	/// that of `<nixpkgs>` until it names something else.
 	#[must_use]
 	pub fn is_current_for(&self, config_dir: &Path) -> bool {
+		self.is_current(config_dir, false)
+	}
+
+	/// [`Self::is_current_for`] before something is installed from it, which
+	/// also notices any file of `<nixpkgs>` that was edited in place.
+	#[must_use]
+	pub fn installs_from(&self, config_dir: &Path) -> bool {
+		self.is_current(config_dir, true)
+	}
+
+	fn is_current(&self, config_dir: &Path, thorough: bool) -> bool {
 		match self.source.origin {
 			Origin::Channel { .. } => true,
-			Origin::SearchPath { .. } => self.source.search_path_is_current(),
+			Origin::SearchPath { .. } => self.source.search_path_is_current(thorough),
 			Origin::Locked { .. } => PackageSource::locked(config_dir, &self.source.system)
 				.is_ok_and(|source| source.same_packages(&self.source)),
 		}

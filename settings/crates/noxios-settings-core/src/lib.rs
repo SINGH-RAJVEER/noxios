@@ -27,6 +27,7 @@ pub mod package_info;
 pub mod preflight;
 pub mod profile;
 pub mod progress;
+pub mod project;
 pub mod providers;
 pub mod quick;
 pub mod rebuild;
@@ -45,7 +46,10 @@ pub mod vcs;
 pub mod versions;
 
 pub use dendritic_ops::apply_managed_migration;
-pub use engine::{Engine, ImportState, ManagedPackage, scan_externals, scan_target, scope_matches};
+pub use engine::{
+	Engine, ImportState, ManagedPackage, OverridesProblem, scan_externals, scan_target,
+	scope_matches,
+};
 pub use flakes::InstalledFlake;
 pub use op::{
 	FlakeChoice, FlakeOutputGroup, FlakeOutputItem, Op, flake_choices, flake_output_groups,

@@ -8,7 +8,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail, ensure};
-use noxios_settings_config::NixFormat;
+use noxios_settings_config::{NixFormat, files};
 use rnix::{SyntaxKind as Kind, SyntaxNode};
 use serde::Serialize;
 
@@ -1189,7 +1189,7 @@ impl Layout {
 		let Some(updated) = self.updated_imports(file)? else {
 			return Ok(ImportStatus::AlreadyImported);
 		};
-		fs::write(self.root.join("flake.nix"), updated)?;
+		files::write(&self.root.join("flake.nix"), updated)?;
 		Ok(ImportStatus::InsertedIntoList)
 	}
 
@@ -1283,7 +1283,6 @@ pub(crate) fn rendered(path: &Path, content: String, style: &NixFormat) -> Resul
 /// through here.
 pub(crate) fn write(path: &Path, content: String, style: &NixFormat) -> Result<()> {
 	let content = crate::format::format(&content, style);
-	let parent = path.parent().context("managed file has no directory")?;
 	let previous = fs::read(path).ok();
 	if let Some(layout) = Layout::for_file(path)? {
 		layout.validate_import(path)?;
@@ -1304,21 +1303,10 @@ pub(crate) fn write(path: &Path, content: String, style: &NixFormat) -> Result<(
 			fs::read_to_string(&flake)? == old_flake && fs::read(path).ok() == previous,
 			"configuration changed during integration planning; retry the operation"
 		);
-		fs::create_dir_all(parent)?;
-		fs::write(path, rendered)?;
-		if let Some(updated) = updated
-			&& let Err(error) = fs::write(&flake, updated)
-		{
-			match previous {
-				Some(bytes) => fs::write(path, bytes)?,
-				None => fs::remove_file(path)?,
-			}
-			if fs::read(&flake).ok().as_deref() != Some(old_flake.as_bytes()) {
-				fs::write(&flake, old_flake)
-					.context("restoring root flake after failed import write")?;
-			}
-			return Err(error.into());
-		}
+		files::together(&[path.to_path_buf(), flake.clone()], || {
+			files::write(path, rendered)?;
+			updated.map_or(Ok(()), |updated| files::write(&flake, updated))
+		})?;
 	} else {
 		ensure!(
 			!previous
@@ -1326,8 +1314,7 @@ pub(crate) fn write(path: &Path, content: String, style: &NixFormat) -> Result<(
 				.is_some_and(|bytes| String::from_utf8_lossy(bytes).contains(MARKER)),
 			"dendritic layout disappeared; refusing to replace a flake-parts module with a plain module"
 		);
-		fs::create_dir_all(parent)?;
-		fs::write(path, content)?;
+		files::write(path, content)?;
 	}
 	Ok(())
 }

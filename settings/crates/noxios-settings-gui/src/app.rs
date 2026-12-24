@@ -625,9 +625,13 @@ impl SettingsApp {
 		if self
 			.catalog
 			.as_ref()
-			.is_some_and(|catalog| !catalog.is_current_for(&self.session.config_dir()))
+			.is_some_and(|catalog| !catalog.installs_from(&self.session.config_dir()))
 		{
-			self.schedule_search(cx);
+			self.prepare_catalog(cx);
+			self.set_status(
+				"The nixpkgs of your configuration changed; refreshing the package catalog first...",
+				cx,
+			);
 			return;
 		}
 		// `pkgs.NAME` would build the lock's version, not the one shown.

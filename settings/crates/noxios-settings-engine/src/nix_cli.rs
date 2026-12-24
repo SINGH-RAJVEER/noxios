@@ -180,6 +180,51 @@ pub fn split_attr(attr: &str) -> Vec<String> {
 	names
 }
 
+/// The attribute path as Nix code: each name quoted when it is not a plain
+/// identifier, as in `haskellPackages."3d-view"`.
+#[must_use]
+pub fn attr_code(attr: &str) -> String {
+	let names: Vec<String> = split_attr(attr)
+		.iter()
+		.map(|name| crate::wiring::attr_name(name))
+		.collect();
+	names.join(".")
+}
+
+/// The attribute path that `code` spells, as [`split_attr`] takes it and
+/// `search` prints it: quoted only where a name has a dot. `None` when it is
+/// not an attribute path of plain names and simple strings.
+#[must_use]
+pub fn attr_from_code(code: &str) -> Option<String> {
+	let quotes = code.matches('"').count();
+	if !quotes.is_multiple_of(2) || code.contains(['$', '\\', '(', '[', '{', ' ']) {
+		return None;
+	}
+	let mut rest = code;
+	let mut names = Vec::new();
+	loop {
+		let (name, after) = match rest.strip_prefix('"') {
+			Some(quoted) => quoted.split_once('"')?,
+			None => {
+				let end = rest.find('.').unwrap_or(rest.len());
+				let (name, after) = rest.split_at(end);
+				crate::scan::is_nix_ident(name).then_some(())?;
+				(name, after)
+			}
+		};
+		(!name.is_empty()).then_some(())?;
+		names.push(if name.contains('.') {
+			format!("\"{name}\"")
+		} else {
+			name.to_owned()
+		});
+		if after.is_empty() {
+			return Some(names.join("."));
+		}
+		rest = after.strip_prefix('.')?;
+	}
+}
+
 pub(crate) async fn read_limited<R>(mut reader: R, max_bytes: usize) -> Result<Vec<u8>>
 where
 	R: AsyncRead + Unpin,
@@ -269,5 +314,22 @@ mod tests {
 			["python3Packages", "rich"]
 		);
 		assert_eq!(split_attr(r#"a."b.c".d"#), ["a", "b.c", "d"]);
+	}
+
+	#[test]
+	fn an_attribute_path_is_quoted_only_where_nix_needs_it() {
+		for (attr, code) in [
+			("python3Packages.rich", "python3Packages.rich"),
+			("haskellPackages.3d-view", r#"haskellPackages."3d-view""#),
+			("7zz", r#""7zz""#),
+			("a.with.b'", r#"a."with".b'"#),
+			(r#"a."b.c".d"#, r#"a."b.c".d"#),
+		] {
+			assert_eq!(attr_code(attr), code);
+			assert_eq!(attr_from_code(code).as_deref(), Some(attr));
+		}
+		for code in [r#"a."${b}""#, "a..b", "3d", r#"a."b"#, r#"a."b"c"#, ""] {
+			assert_eq!(attr_from_code(code), None, "{code}");
+		}
 	}
 }

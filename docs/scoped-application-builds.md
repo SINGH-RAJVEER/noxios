@@ -2,7 +2,7 @@
 
 ## User applications
 
-`noxi settings apps` implements the user scope, and `noxi settings apps --machine` the [machine scope](#machine-applications). The project scope below is planned.
+`noxi settings apps` implements the user scope, and `noxi settings apps --machine` the [machine scope](#machine-applications), and `noxi settings apps --project` edits the package list of [a project](#project-applications).
 
 ```console
 noxi settings apps add ripgrep --dry-run
@@ -16,7 +16,9 @@ noxi settings apps connect
 
 The scope has its own declaration, `applications.nix` beside the other Settings files, and its own profile, `~/.local/state/nix/profiles/noxios-applications`. The declaration records the nixpkgs revision it uses. The first application takes the revision from your `flake.lock`; after that the scope moves only with `apps update`. An application added with `--revision` keeps its own nixpkgs until you update it by name.
 
-Every change is planned first and shown with its downloads, local builds, and other scopes that already have the package. Applying it builds only the application environment, saves the declaration, evaluates the saved file again, and switches the profile when both agree. A plan is refused when the declaration or the profile changed after it was made. A failed evaluation, build, or switch leaves both as they were, and an interrupted change is undone by the next command. An edit made to the declaration while a change runs is always kept, and the declaration from before the change is then saved as `~/.local/state/noxios-settings/applications-before.nix`.
+Each generation keeps the nixpkgs it was built from in the store, unless that is a published revision that can be downloaded again. So applications of a channel, a Git checkout, or a directory can still be changed after the original moved and garbage was collected. Generations of an earlier version of Settings do not keep it. When the nixpkgs is gone, a change stops, the active generation keeps working, and the message names the `update` that moves the applications to your current nixpkgs.
+
+Every change is planned first and shown with its downloads, local builds, and other scopes that already have the package. Applying it builds only the application environment, saves the declaration, evaluates the saved file again, and switches the profile when both agree. A plan is refused when the declaration or the profile changed after it was made. A failed evaluation, build, or switch leaves both as they were; the profile itself decides whether it was switched, so a switch whose command failed afterwards counts as done and is reported with that failure, and an interrupted change is undone by the next command. An edit made to the declaration while a change runs is always kept, and the declaration from before the change is then saved as `~/.local/state/noxios-settings/applications-before.nix`.
 
 Settings rewrites the declaration, so it refuses to change a file that was edited by hand. The message shows the edit and what the active generation holds. Whitespace is no edit. When the file is gone, the next change starts from the applications of the active generation and says so. A plan lists every application it adds, changes, or removes, also those that you did not name because the declaration and the active generation already differed.
  `--build-only` builds without saving. Planning evaluates the declaration and writes derivation files to the Nix store through the daemon, and building adds the application closure there; the profile generations are the garbage collector roots that keep it. The result records the running system and the boot default, which an application change never touches. When an interrupted change left a candidate root behind, the next command removes it. With `NOXIOS_SETTINGS_PROFILE_ROOT` set, for a mounted system or a fixture, the running system and boot default are read below that directory, not from the host.
@@ -42,11 +44,29 @@ There is no declaration file that one administrator would own. Each generation c
 
 `apps --machine connect` proposes the profile for `environment.profiles`, which takes one rebuild, and `apps --machine list` says when it is not on `PATH`. The generations are garbage collector roots. `nix-collect-garbage --delete-old`, run as root, removes all but the active one, as for every profile in that directory.
 
-The TUI and the desktop application show machine applications in **Details** with the command that removes them, and change only user applications.
+The TUI and the desktop application list them under **Machine applications** in `ctrl-p` and **Details**, with the same report as `apps --machine list`, and name the commands that change them. Changes themselves need sudo and are made on the command line.
+
+## Project applications
+
+```console
+noxi settings apps --project add ripgrep
+noxi settings apps --project ~/work/site list
+noxi settings apps --project ~/work/site remove ripgrep
+```
+
+`--project [DIR]` works on the closest `devenv.nix` at or above `DIR`, or above the current directory, found as `noxi develop` finds it. The packages belong to the project: they appear in its [environment](development-environments.md), and there is no profile, no generation, and nothing for `rollback` or `connect` to do. Version control has the earlier versions of the file.
+
+- `add` and `remove` edit a `packages = [ ... ]` list that is written out, also `with pkgs; [ ... ]` and inside `config`. A file without a list gets one. A computed list, a `devenv.nix` that is a link, and a file with other line endings are refused.
+- A package is checked against the nixpkgs in `devenv.lock`. The lock is never changed, and without one the command stops and names `noxi env lock`. `noxi env update nixpkgs` moves it. What `devenv.yaml` does not allow, such as an unfree package, is refused with the line that would allow it.
+- The edited file is evaluated by `noxi env show` before it is saved, in a temporary directory with links to everything else, so relative imports and inputs work. It is saved only when the environment gains or loses exactly the packages that were named. A list that another module overrides is therefore refused.
+- The save is refused when `devenv.nix`, `devenv.lock`, `devenv.yaml`, or `devenv.local.nix` changed during the check.
+- `list` shows the packages of the file with their lines, and every package of the evaluated environment, also those that modules add.
+
+A flake with `devShells` and no `devenv.nix` is not edited.
 
 ### Not yet qualified
 
-The fixtures cover adding, updating, removing, rollback, a refused sudo, two administrators, one of whom switches while the other is asked for a password, and garbage collection in a private store. Survival of a reboot and of an ordinary rebuild on a real machine are not tested.
+The fixtures cover adding, updating, removing, rollback, a refused sudo, two administrators, one of whom switches while the other is asked for a password, and garbage collection in a private store. The check `vm-applications` ([`tests/vm/applications/`](../tests/vm/applications/)) covers an ordinary rebuild, a garbage collection, and a reboot on a virtual machine with a real sudo. Real hardware is not tested.
 
 ## Planned capability
 

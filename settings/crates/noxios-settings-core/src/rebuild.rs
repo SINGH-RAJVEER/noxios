@@ -5,6 +5,7 @@
 
 use std::path::{Path, PathBuf};
 
+use anyhow::Context as _;
 use noxios_settings_config::{CheckLevel, Config, RunOptions, Target};
 use noxios_settings_engine::build::{
 	BuildEvent, engine_program, flake_has_home_configuration, home_manager_switch_cmd, rebuild,
@@ -429,7 +430,18 @@ pub async fn run_activation_for(
 		let mut commands = commands.into_iter();
 		let lock_update: Vec<RebuildCommand> = commands.next().into_iter().collect();
 		let lock_path = config_dir.join("flake.lock");
-		let lock_before = std::fs::read(&lock_path).ok();
+		// Kept elsewhere: the update and the checks read this directory.
+		let lock_before = match crate::state::state_path().and_then(|state| {
+			let dir = state.parent().context("the saved state has no directory")?;
+			noxios_settings_config::files::Backup::take_in(&lock_path, dir)
+		}) {
+			Ok(backup) => backup,
+			Err(error) => {
+				let error = format!("The lock file was not updated: {error:#}");
+				let _ = tx.send(BuildEvent::Finished(Err(error))).await;
+				return;
+			}
+		};
 		if !run_commands(lock_update, &tx, &mut cancel).await {
 			return;
 		}
@@ -441,14 +453,10 @@ pub async fn run_activation_for(
 					if matches!(result, Check::Failed(_)) {
 						report_broken_after_update(&config, switch, &tx).await;
 					}
-					let restored = match &lock_before {
-						Some(before) => std::fs::write(&lock_path, before),
-						None => std::fs::remove_file(&lock_path),
-					};
-					let note = match restored {
-						Ok(()) => UPDATE_RESTORED_NOTE.into(),
-						Err(error) => format!("Could not restore {}: {error}", lock_path.display()),
-					};
+					let note = lock_before.restore().map_or_else(
+						|error| format!("{error:#}"),
+						|()| UPDATE_RESTORED_NOTE.into(),
+					);
 					let _ = tx.send(BuildEvent::Line(note)).await;
 					let verdict = match result {
 						Check::Failed(error) => BuildEvent::Finished(Err(error)),

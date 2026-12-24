@@ -13,12 +13,14 @@ fn application(name: &str) -> Application {
 		allow: BTreeSet::new(),
 		source: None,
 		held: false,
+		paths: Vec::new(),
 	}
 }
 
 fn declaration() -> Declaration {
 	Declaration {
 		source: source("sha256-one"),
+		kept: false,
 		applications: BTreeMap::from([("finder".into(), application("finder-1.0"))]),
 	}
 }
@@ -86,7 +88,7 @@ async fn a_plan_is_refused_once_the_declaration_moved() {
 		..declaration()
 	})
 	.unwrap();
-	write_atomic(&applications.paths.declaration, theirs.as_bytes()).unwrap();
+	files::write(&applications.paths.declaration, theirs.as_bytes()).unwrap();
 	let error = applications
 		.apply(&stale, &environment(dir.path()))
 		.await
@@ -131,7 +133,7 @@ fn an_unfinished_change_never_overwrites_a_later_edit() {
 	let dotfiles = dir.path().join("dotfiles/applications.nix");
 	fs::create_dir_all(declaration.parent().unwrap()).unwrap();
 	std::os::unix::fs::symlink(&dotfiles, declaration).unwrap();
-	write_atomic(declaration, b"before").unwrap();
+	files::write(declaration, b"before").unwrap();
 	let mode = std::os::unix::fs::PermissionsExt::from_mode(0o640);
 	fs::set_permissions(&dotfiles, mode).unwrap();
 	let mode =
@@ -171,4 +173,77 @@ fn an_unfinished_change_never_overwrites_a_later_edit() {
 	fs::write(&left, "").unwrap();
 	drop(applications.lock().unwrap());
 	assert!(!left.exists());
+}
+
+#[test]
+fn a_generation_without_store_paths_names_every_application_it_could_be() {
+	let mut declared = declaration();
+	declared
+		.applications
+		.insert("finder_2".into(), application("finder-1.0"));
+	declared
+		.applications
+		.insert("viewer".into(), application("viewer-1.0"));
+	// Written as before, so an older declaration is not taken for an edit.
+	let file = render(&declared).unwrap();
+	assert!(
+		!file.contains("\"paths\"") && !file.contains("\"kept\""),
+		"{file}"
+	);
+	let found = |package: &str| Declared(declared.applications.clone()).of(Path::new(package));
+	assert_eq!(
+		found("/nix/store/x-finder-1.0"),
+		(vec!["finder".into(), "finder_2".into()], false)
+	);
+	assert_eq!(
+		found("/nix/store/x-viewer-1.0"),
+		(vec!["viewer".into()], true)
+	);
+	assert_eq!(found("/nix/store/x-library-1.0"), (Vec::new(), true));
+}
+
+#[test]
+fn a_new_generation_with_the_old_number_is_another_one() {
+	let dir = tempfile::tempdir().unwrap();
+	let applications = scope(dir.path());
+	let profile = &applications.paths.profile;
+	fs::create_dir_all(profile.parent().unwrap()).unwrap();
+	let link = profile.with_file_name("noxios-applications-1-link");
+	for name in ["one", "two"] {
+		fs::create_dir(dir.path().join(name)).unwrap();
+	}
+	std::os::unix::fs::symlink(dir.path().join("one"), &link).unwrap();
+	std::os::unix::fs::symlink(link.file_name().unwrap(), profile).unwrap();
+	let mut planned = plan(&applications, None);
+	planned.generation = active_generation(profile);
+	applications.check_fresh(&planned).unwrap();
+	fs::remove_file(&link).unwrap();
+	std::os::unix::fs::symlink(dir.path().join("two"), &link).unwrap();
+	let error = applications.check_fresh(&planned).unwrap_err();
+	assert!(error.to_string().contains("profile changed"), "{error:#}");
+}
+
+#[test]
+fn an_interface_lists_machine_applications_and_offers_no_change_it_cannot_make() {
+	let dir = tempfile::tempdir().unwrap();
+	let mut applications = scope(dir.path());
+	let status = applications.status(&environment(dir.path())).unwrap();
+	assert!(!status.view().actions.is_empty());
+	applications.paths.owner = Owner::Machine;
+	let status = applications.status(&environment(dir.path())).unwrap();
+	let view = status.view();
+	assert!(view.actions.is_empty(), "{view:?}");
+	let text = view.to_text();
+	assert!(text.starts_with("Machine applications"), "{text}");
+	assert!(text.contains("noxi settings apps --machine add"), "{text}");
+	// Every interface builds its menu from this one.
+	for owner in [Owner::User, Owner::Machine] {
+		let asks = Question::Applications(owner);
+		assert!(
+			crate::inquiry::menu(None, "")
+				.actions
+				.iter()
+				.any(|action| matches!(&action.step, Step::Ask(question) if *question == asks))
+		);
+	}
 }

@@ -24,6 +24,7 @@ use std::os::fd::AsRawFd as _;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
+use noxios_settings_config::files::{self, resolved};
 use noxios_settings_config::{Config, Target};
 use noxios_settings_engine::SettingValue;
 use noxios_settings_engine::failure::pname;
@@ -152,6 +153,10 @@ pub struct Application {
 	pub name: String,
 	#[serde(default)]
 	pub version: Option<String>,
+	/// The store paths of its outputs, which tell it from another application
+	/// with the same package name. Older declarations have none.
+	#[serde(default, skip_serializing_if = "Vec::is_empty")]
+	pub paths: Vec<PathBuf>,
 	#[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
 	pub allow: BTreeSet<Allow>,
 	/// A nixpkgs of its own, instead of the scope's.
@@ -167,7 +172,37 @@ pub struct Application {
 pub struct Declaration {
 	/// The nixpkgs applications come from unless they name their own.
 	pub source: PackageSource,
+	/// The environment refers to every nixpkgs that is a path in the store,
+	/// so that no garbage collection takes it while a generation needs it.
+	/// Older declarations do not.
+	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
+	pub kept: bool,
 	pub applications: BTreeMap<String, Application>,
+}
+
+impl Declaration {
+	/// Every nixpkgs it uses, with the application that has it to itself.
+	fn sources(&mut self) -> impl Iterator<Item = (Option<&String>, &mut PackageSource)> {
+		std::iter::once((None, &mut self.source)).chain(
+			self.applications
+				.iter_mut()
+				.filter_map(|(attr, application)| Some((Some(attr), application.source.as_mut()?))),
+		)
+	}
+
+	/// Copies every nixpkgs that is a path to the store and records the copy,
+	/// which the environment then keeps.
+	async fn keep_sources(&mut self) -> Result<()> {
+		let mut kept = false;
+		for (_, source) in self.sources() {
+			if source.local_path().is_some() {
+				*source = source.stored().await?;
+				kept = true;
+			}
+		}
+		self.kept = kept;
+		Ok(())
+	}
 }
 
 /// One requested change.
@@ -253,9 +288,9 @@ pub struct Plan {
 	/// The declaration's bytes when the plan was made.
 	#[serde(skip)]
 	base: Option<Vec<u8>>,
-	/// What the profile pointed at when the plan was made.
+	/// What the profile was when the plan was made.
 	#[serde(skip)]
-	generation: Option<PathBuf>,
+	generation: Active,
 	pub profile: PathBuf,
 	pub source: PackageSource,
 	/// Derivations that would be built here.
@@ -268,6 +303,16 @@ pub struct Plan {
 	pub changed: bool,
 	/// Not on PATH yet, so what is installed has to be run by path.
 	pub on_path: bool,
+}
+
+/// The active generation: the link the profile names, and the environment
+/// that is. A generation number can come back with other contents.
+type Active = Option<(PathBuf, Option<PathBuf>)>;
+
+fn active_generation(profile: &Path) -> Active {
+	fs::read_link(profile)
+		.ok()
+		.map(|link| (link, fs::canonicalize(profile).ok()))
 }
 
 /// What applying a plan did.
@@ -295,6 +340,9 @@ pub struct Generation {
 	pub current: bool,
 	/// Applications and their versions, when the generation records them.
 	pub applications: BTreeMap<String, Option<String>>,
+	/// The environment it links to.
+	#[serde(skip)]
+	environment: Option<PathBuf>,
 }
 
 /// The scope as it stands.
@@ -476,14 +524,23 @@ impl Applications {
 			(Some(declaration), _) => declaration,
 			(None, Some(source)) => Declaration {
 				source: source.clone(),
+				kept: false,
 				applications: BTreeMap::new(),
 			},
 			(None, None) => bail!("there are no {} yet", self.paths.owner.applications()),
 		};
 		let mut summary = Vec::new();
+		self.check_sources(&mut declaration, changes).await?;
 		for change in changes {
 			self.change(config, &mut declaration, change, &mut summary, &mut notes)
 				.await?;
+		}
+		declaration.keep_sources().await?;
+		if declaration.kept && before.as_ref().is_some_and(|before| !before.kept) {
+			notes.push(
+				"The new generation also keeps this nixpkgs in the store, so a garbage collection no longer takes it away."
+					.into(),
+			);
 		}
 		let active = read_embedded(&self.paths.profile);
 		if let (Some(before), Some(active)) = (&before, &active) {
@@ -522,7 +579,7 @@ impl Applications {
 			source: declaration.source.clone(),
 			declaration,
 			base,
-			generation: fs::read_link(&self.paths.profile).ok(),
+			generation: active_generation(&self.paths.profile),
 			profile: self.paths.profile.clone(),
 			builds: dry.0,
 			downloads: dry.1,
@@ -530,6 +587,51 @@ impl Applications {
 			notes,
 			on_path,
 		})
+	}
+
+	/// Refuses `changes` that need a nixpkgs which is no longer there. Moving
+	/// every application to a newer one needs none of the old.
+	async fn check_sources(&self, declaration: &mut Declaration, changes: &[Change]) -> Result<()> {
+		let replaced = |attr: Option<&String>, held: bool| {
+			changes.iter().any(|change| match (change, attr) {
+				(Change::Update { attrs, .. }, None) => attrs.is_empty(),
+				(Change::Update { attrs, .. }, Some(attr)) => {
+					attrs.contains(attr) || attrs.is_empty() && !held
+				}
+				(Change::Remove { attr: removed }, Some(attr)) => removed == attr,
+				(
+					Change::Add {
+						attr: added,
+						source,
+						..
+					},
+					Some(attr),
+				) => source.is_some() && added == attr,
+				(_, None) => false,
+			})
+		};
+		let command = self.paths.owner.command();
+		let held: BTreeSet<String> = declaration
+			.applications
+			.iter()
+			.filter(|(_, application)| application.held)
+			.map(|(attr, _)| attr.clone())
+			.collect();
+		for (attr, source) in declaration.sources() {
+			let own = attr.is_some_and(|attr| held.contains(attr));
+			if source.local_path().is_none() || replaced(attr, own) {
+				continue;
+			}
+			source.stored().await.map(drop).with_context(|| match attr {
+				Some(attr) => format!(
+					"the nixpkgs that {attr} comes from was deleted or changed, so nothing can be built with it again. The active generation keeps working. `{command} update {attr}` moves it to your current nixpkgs"
+				),
+				None => format!(
+					"the nixpkgs these applications come from was deleted or changed, so nothing can be built with it again. The active generation keeps working. `{command} update` moves every application to your current nixpkgs; do that first"
+				),
+			})?;
+		}
+		Ok(())
 	}
 
 	async fn change(
@@ -672,17 +774,20 @@ impl Applications {
 		self.check_fresh(plan)?;
 
 		let known = self.generations();
-		if self.shared() {
-			self.set(&built).await.context("nothing was changed")?;
+		let complaint = if self.shared() {
+			self.set(&built).await?
 		} else {
 			let after = render(&plan.declaration)?;
 			self.save(&built, plan.base.as_deref(), &after)?;
-			if let Err(error) = self.switch(&built, "the saved declaration").await {
-				return Err(error.context(self.undo(plan.base.as_deref(), &after)));
-			}
+			let complaint = match self.switch(&built, "the saved declaration").await {
+				Ok(complaint) => complaint,
+				Err(error) => return Err(error.context(self.undo(plan.base.as_deref(), &after))),
+			};
 			self.finish_journal()?;
-		}
+			complaint
+		};
 		let mut applied = self.applied(built, before, environment);
+		applied.notes.extend(complaint);
 		applied.notes.extend(recovered);
 		applied.notes.extend(self.overtaken(&known));
 		Ok(applied)
@@ -698,7 +803,10 @@ impl Applications {
 		let now = self.generations();
 		let current = now.iter().find(|generation| generation.current)?;
 		let other = now.iter().rev().find(|generation| {
-			!generation.current && !known.iter().any(|old| old.number == generation.number)
+			!generation.current
+				&& !known.iter().any(|old| {
+					(old.number, &old.environment) == (generation.number, &generation.environment)
+				})
 		})?;
 		let differs: Vec<String> = other
 			.applications
@@ -765,6 +873,7 @@ impl Applications {
 		let built = fs::canonicalize(self.generation_link(target))
 			.with_context(|| format!("generation {target} is no longer in the store"))?;
 		let before = SystemState::read();
+		let complaint;
 		if restore && !self.shared() {
 			let read = self.read_declaration()?;
 			let raw = fs::read_to_string(built.join(EMBEDDED))
@@ -783,14 +892,16 @@ impl Applications {
 			let base = read.map(|(raw, _)| raw);
 			let after = render(&declaration)?;
 			self.save(&built, base.as_deref(), &after)?;
-			if let Err(error) = self.switch_generation(target).await {
-				return Err(error.context(self.undo(base.as_deref(), &after)));
-			}
+			complaint = match self.switch_generation(target, &built).await {
+				Ok(complaint) => complaint,
+				Err(error) => return Err(error.context(self.undo(base.as_deref(), &after))),
+			};
 			self.finish_journal()?;
 		} else {
-			self.switch_generation(target).await?;
+			complaint = self.switch_generation(target, &built).await?;
 		}
 		let mut applied = self.applied(built, before, environment);
+		applied.notes.extend(complaint);
 		applied.notes.extend(recovered);
 		applied.notes.extend(self.overtaken(&generations));
 		if !restore && !self.shared() {
@@ -873,6 +984,7 @@ impl Applications {
 								.collect()
 						})
 						.unwrap_or_default(),
+					environment: fs::canonicalize(entry.path()).ok(),
 				})
 			})
 			.collect();
@@ -1041,7 +1153,7 @@ impl Applications {
 			);
 		}
 		anyhow::ensure!(
-			fs::read_link(&self.paths.profile).ok() == plan.generation,
+			active_generation(&self.paths.profile) == plan.generation,
 			"the application profile changed since this plan was made; plan it again"
 		);
 		Ok(())
@@ -1091,13 +1203,13 @@ impl Applications {
 		};
 		fs::create_dir_all(&self.paths.state)
 			.with_context(|| format!("creating {}", self.paths.state.display()))?;
-		write_atomic(&self.paths.journal(), &serde_json::to_vec(&journal)?)?;
-		write_atomic(&self.paths.declaration, after.as_bytes())
+		files::write(&self.paths.journal(), &serde_json::to_vec(&journal)?)?;
+		files::write(&self.paths.declaration, after.as_bytes())
 	}
 
 	/// Checks that the saved declaration is the one that was built, then
 	/// switches the profile to it.
-	async fn switch(&self, built: &Path, what: &str) -> Result<()> {
+	async fn switch(&self, built: &Path, what: &str) -> Result<Option<String>> {
 		let mut args = flake_args(&["eval", "--raw", "--file"]);
 		args.extend([
 			self.paths.declaration.display().to_string(),
@@ -1117,14 +1229,40 @@ impl Applications {
 		self.set(built).await
 	}
 
-	async fn set(&self, built: &Path) -> Result<()> {
-		self.nix_env(&["--set".into(), built.display().to_string()])
+	async fn set(&self, built: &Path) -> Result<Option<String>> {
+		self.switch_to(built, &["--set".into(), built.display().to_string()])
 			.await
 	}
 
-	async fn switch_generation(&self, number: u32) -> Result<()> {
-		self.nix_env(&["--switch-generation".into(), number.to_string()])
+	async fn switch_generation(&self, number: u32, built: &Path) -> Result<Option<String>> {
+		self.switch_to(built, &["--switch-generation".into(), number.to_string()])
 			.await
+	}
+
+	/// Runs `nix-env` and looks at the profile when it reports a failure,
+	/// because it can fail after the switch. Then its complaint is returned
+	/// and the change stands.
+	async fn switch_to(&self, wanted: &Path, args: &[String]) -> Result<Option<String>> {
+		let before = active_generation(&self.paths.profile);
+		let Err(error) = self.nix_env(args).await else {
+			return Ok(None);
+		};
+		let now = active_generation(&self.paths.profile);
+		if let Some((_, Some(environment))) = &now
+			&& environment == wanted
+		{
+			return Ok(Some(format!(
+				"The profile was switched, although the command that did it reported a failure: {error:#}"
+			)));
+		}
+		Err(match &now {
+			_ if now != before => error.context(format!(
+				"this change was not made, but {} was changed by something else meanwhile",
+				self.paths.profile.display()
+			)),
+			_ if self.shared() => error.context("nothing was changed"),
+			_ => error,
+		})
 	}
 
 	async fn nix_env(&self, args: &[String]) -> Result<()> {
@@ -1166,7 +1304,7 @@ impl Applications {
 		};
 		let said = if now.as_deref() == Some(after.as_bytes()) {
 			match before {
-				Some(raw) => write_atomic(path, raw)?,
+				Some(raw) => files::write(path, raw)?,
 				None => fs::remove_file(resolved(path)).context("removing the declaration")?,
 			}
 			"nothing was changed".to_owned()
@@ -1177,7 +1315,7 @@ impl Applications {
 			);
 			if let Some(raw) = before {
 				let kept = self.paths.state.join("applications-before.nix");
-				write_atomic(&kept, raw)?;
+				files::write(&kept, raw)?;
 				said.push_str(&format!(
 					"; the declaration before this change is in {}",
 					kept.display()
@@ -1193,8 +1331,19 @@ impl Applications {
 	/// journal stays and the next command tries again.
 	fn undo(&self, before: Option<&[u8]>, after: &str) -> String {
 		self.restore(before, after).unwrap_or_else(|error| {
-			format!("the active applications are unchanged, but the declaration was not put back ({error:#}); the next command tries again")
+			format!(
+				"the active applications are unchanged, but the declaration was not put back ({error:#}); {}",
+				self.unsettled()
+			)
 		})
+	}
+
+	/// What to know when the declaration could not be put back.
+	fn unsettled(&self) -> String {
+		format!(
+			"its text from before the change is `before` in {}, and the next command tries again",
+			self.paths.journal().display()
+		)
 	}
 
 	fn finish_journal(&self) -> Result<()> {
@@ -1227,10 +1376,18 @@ impl Applications {
 			));
 		}
 		let edited = saved.as_ref() != Some(&journal.after);
-		let said = self.restore(
-			journal.before.as_ref().map(String::as_bytes),
-			&journal.after,
-		)?;
+		let said = self
+			.restore(
+				journal.before.as_ref().map(String::as_bytes),
+				&journal.after,
+			)
+			.with_context(|| {
+				format!(
+					"undoing an interrupted change to {}; {}",
+					self.paths.declaration.display(),
+					self.unsettled()
+				)
+			})?;
 		Ok(Some(if edited {
 			format!("a change was interrupted: {said}")
 		} else {
@@ -1323,16 +1480,46 @@ fn unrequested(before: &Declaration, active: &Declaration, next: &Declaration) -
 		.collect()
 }
 
-/// The application `profile` declares that `package` is, or `None` when it
-/// came along with another one.
-pub(crate) fn declared_as(profile: &Path, package: &Path) -> Option<String> {
-	let declaration = read_embedded(profile)?;
-	let name = crate::providers::package_name(package);
-	declaration
-		.applications
-		.into_iter()
-		.find(|(_, application)| pname(&application.name) == name)
-		.map(|(attr, _)| attr)
+/// What a profile of this scope says about the packages it holds.
+#[derive(Default)]
+pub(crate) struct Declared(BTreeMap<String, Application>);
+
+impl Declared {
+	pub(crate) fn read(profile: &Path) -> Self {
+		Self(
+			read_embedded(profile)
+				.map(|declaration| declaration.applications)
+				.unwrap_or_default(),
+		)
+	}
+
+	/// The applications that `package` is, and whether that is certain. None
+	/// when it came along with another one. A generation of an older version
+	/// only records package names, which several applications can share.
+	pub(crate) fn of(&self, package: &Path) -> (Vec<String>, bool) {
+		let matching = |test: &dyn Fn(&Application) -> bool| -> Vec<String> {
+			self.0
+				.iter()
+				.filter(|(_, application)| test(application))
+				.map(|(attr, _)| attr.clone())
+				.collect()
+		};
+		let exact = matching(&|application| application.paths.iter().any(|path| path == package));
+		if !exact.is_empty() {
+			return (exact, true);
+		}
+		let name = crate::providers::package_name(package);
+		let named = matching(&|application| {
+			application.paths.is_empty() && pname(&application.name) == name
+		});
+		let certain = named.len() < 2;
+		(named, certain)
+	}
+
+	/// Whether `package` is the application added as `attr`.
+	pub(crate) fn is(&self, package: &Path, attr: &str) -> bool {
+		self.0.contains_key(attr) && self.of(package).0.iter().any(|found| found == attr)
+	}
 }
 
 /// Removes the candidate's garbage-collector root when the change is over.
@@ -1375,6 +1562,11 @@ fn declare(
 	Ok(Application {
 		name: status.name.clone().unwrap_or_else(|| attr.clone()),
 		version: status.version.clone(),
+		paths: status
+			.outputs
+			.iter()
+			.filter_map(|output| output.path.as_deref().map(PathBuf::from))
+			.collect(),
 		allow,
 		held: own.is_some(),
 		source: own,
@@ -1466,10 +1658,22 @@ pub fn render(declaration: &Declaration) -> Result<String> {
 			select_expr(&format!("pkgs{index}"), attr)
 		));
 	}
+	let mut text = nix_string(&json);
+	if declaration.kept {
+		// The text names these paths, but only a string that comes from them
+		// makes the store keep them.
+		for source in &sources {
+			if source.local_path().is_some() {
+				text = format!(
+					"({text} + builtins.substring 0 0 \"${{{}}}\")",
+					source.tree_expr()
+				);
+			}
+		}
+	}
 	out.push_str(&format!(
-		"\t\t\t(pkgs0.writeTextDir {} {})\n\t\t];\n\t\textraOutputsToInstall = [ \"man\" ];\n\t}};\n}}\n",
-		nix_string(EMBEDDED),
-		nix_string(&json)
+		"\t\t\t(pkgs0.writeTextDir {} {text})\n\t\t];\n\t\textraOutputsToInstall = [ \"man\" ];\n\t}};\n}}\n",
+		nix_string(EMBEDDED)
 	));
 	Ok(out)
 }
@@ -1500,39 +1704,6 @@ fn single_path(stdout: &[u8]) -> Result<PathBuf> {
 fn parent(path: &Path) -> Result<&Path> {
 	path.parent()
 		.with_context(|| format!("{} has no parent directory", path.display()))
-}
-
-/// The file `path` names, through links whose last target may not exist yet.
-fn resolved(path: &Path) -> PathBuf {
-	let mut path = path.to_path_buf();
-	for _ in 0..40 {
-		let Ok(target) = fs::read_link(&path) else {
-			break;
-		};
-		path = path.parent().unwrap_or(Path::new("/")).join(target);
-	}
-	path
-}
-
-/// Replaces `path` in one step. A link keeps pointing at the file it names,
-/// and the file keeps its mode.
-fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
-	let path = &resolved(path);
-	let dir = parent(path)?;
-	fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
-	let mut file = tempfile::NamedTempFile::new_in(dir)
-		.with_context(|| format!("writing in {}", dir.display()))?;
-	if let Ok(metadata) = fs::metadata(path) {
-		file.as_file()
-			.set_permissions(metadata.permissions())
-			.with_context(|| format!("writing in {}", dir.display()))?;
-	}
-	file.write_all(bytes)
-		.and_then(|()| file.as_file().sync_all())
-		.with_context(|| format!("writing {}", path.display()))?;
-	file.persist(path)
-		.with_context(|| format!("replacing {}", path.display()))?;
-	Ok(())
 }
 
 impl Plan {
@@ -1618,9 +1789,10 @@ impl Applied {
 		view.section("Result", lines);
 		view.section("Also provided elsewhere", self.duplicates.clone());
 		view.section("Notes", self.notes.clone());
-		if self.owner == Owner::User {
-			view.action("Show user applications", Step::Ask(Question::Applications));
-		}
+		view.action(
+			format!("Show the {}", self.owner.applications()),
+			Step::Ask(Question::Applications(self.owner)),
+		);
 		view
 	}
 }
@@ -1709,8 +1881,14 @@ impl Status {
 				self.owner.command()
 			));
 		}
+		if self.owner == Owner::Machine {
+			about.push(format!(
+				"to change them: `{0} add`, `{0} remove`, `{0} update`, or `{0} rollback`, which switch the profile with sudo",
+				self.owner.command()
+			));
+		}
 		view.section("About", about);
-		// The interfaces work on the user's own applications.
+		// The interfaces change only what the user can change without sudo.
 		if self.owner == Owner::Machine {
 			return view;
 		}

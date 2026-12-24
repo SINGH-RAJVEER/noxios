@@ -50,7 +50,7 @@ pub async fn run(global: &GlobalArgs) -> Result<ExitCode> {
 		flake_file(&engine),
 		main_file(&engine, scope),
 		imported(&engine, scope),
-		overrides(&engine, scope),
+		overrides(&engine),
 		profile_setup(&engine, scope),
 	];
 	if scope == Target::HomeManager {
@@ -262,19 +262,25 @@ fn imported(engine: &Engine, scope: Target) -> Check {
 	}
 }
 
-fn overrides(engine: &Engine, scope: Target) -> Check {
-	let problem = engine
-		.unreadable_overrides()
+/// The pins of every target, as `pins` lists them.
+fn overrides(engine: &Engine) -> Check {
+	let problems: Vec<String> = engine
+		.overrides_problems()
 		.into_iter()
-		.find(|(target, _)| *target == scope);
+		.map(|problem| problem.text)
+		.collect();
 	Check {
 		name: "pins",
-		level: if problem.is_some() {
-			Level::Warn
-		} else {
+		level: if problems.is_empty() {
 			Level::Ok
+		} else {
+			Level::Warn
 		},
-		detail: problem.map_or_else(|| "readable".into(), |(_, problem)| problem),
+		detail: if problems.is_empty() {
+			"readable".into()
+		} else {
+			problems.join("\n")
+		},
 	}
 }
 

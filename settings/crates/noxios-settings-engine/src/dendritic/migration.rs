@@ -18,15 +18,12 @@ impl SourceEdit {
 			);
 			parsed(&edit.after).with_context(|| format!("validating {}", edit.path.display()))?;
 		}
-		for (index, edit) in edits.iter().enumerate() {
-			if let Err(error) = fs::write(&edit.path, &edit.after) {
-				for previous in &edits[..index] {
-					fs::write(&previous.path, &previous.before)?;
-				}
-				return Err(error.into());
-			}
-		}
-		Ok(())
+		let paths: Vec<PathBuf> = edits.iter().map(|edit| edit.path.clone()).collect();
+		files::together(&paths, || {
+			edits
+				.iter()
+				.try_for_each(|edit| files::write(&edit.path, &edit.after))
+		})
 	}
 }
 

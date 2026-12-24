@@ -1,12 +1,15 @@
 //! `noxios-settings apps`: applications one user owns or the machine shares, in
-//! a profile of their own that no system or Home Manager rebuild touches.
+//! a profile of their own that no system or Home Manager rebuild touches, and
+//! the packages of a project.
 
 use std::collections::BTreeSet;
+use std::path::Path;
 use std::process::ExitCode;
 
 use anyhow::Result;
 use clap::{Args, Subcommand};
 use noxios_settings_core::applications::{Allow, Applications, Change, Owner};
+use noxios_settings_core::project::{Project, ProjectChange};
 use noxios_settings_core::providers::Environment;
 use noxios_settings_engine::source::{PackageSource, host_system};
 
@@ -109,7 +112,19 @@ pub struct Opts {
 	pub yes: bool,
 }
 
-pub async fn run(action: &Action, machine: bool, global: &GlobalArgs) -> Result<ExitCode> {
+pub async fn run(
+	action: &Action,
+	project: Option<&Path>,
+	machine: bool,
+	global: &GlobalArgs,
+) -> Result<ExitCode> {
+	if let Some(dir) = project {
+		anyhow::ensure!(
+			!machine,
+			"--project and --machine name different applications; pass one of them"
+		);
+		return run_project(action, dir, global).await;
+	}
 	let owner = if machine { Owner::Machine } else { Owner::User };
 	let applications = Applications::owned_by(owner)?;
 	let environment = Environment::from_process()?;
@@ -221,6 +236,79 @@ pub async fn run(action: &Action, machine: bool, global: &GlobalArgs) -> Result<
 			.await
 		}
 	}
+}
+
+async fn run_project(action: &Action, dir: &Path, global: &GlobalArgs) -> Result<ExitCode> {
+	anyhow::ensure!(
+		global.channel.is_none(),
+		"a project takes its packages from the nixpkgs in its devenv.lock; `noxi env update nixpkgs` in the project moves that"
+	);
+	let project = Project::at(dir)?;
+	let system = match &global.system {
+		Some(system) => system.clone(),
+		None => host_system()?,
+	};
+	let (changes, opts): (Vec<ProjectChange>, &Opts) = match action {
+		Action::List => {
+			let status = project.status(&system);
+			show(global, &status, &status.view())?;
+			return Ok(ExitCode::SUCCESS);
+		}
+		Action::Add {
+			packages,
+			revision,
+			allow_unfree,
+			allow_insecure,
+			opts,
+		} => {
+			anyhow::ensure!(
+				revision.is_none() && !allow_unfree && !allow_insecure,
+				"a project decides in its devenv.yaml which nixpkgs it uses and what it allows; --revision, --allow-unfree, and --allow-insecure are for applications outside a project"
+			);
+			let add = |attr: &String| ProjectChange::Add(attr.clone());
+			(packages.iter().map(add).collect(), opts)
+		}
+		Action::Remove { packages, opts } => {
+			let remove = |attr: &String| ProjectChange::Remove(attr.clone());
+			(packages.iter().map(remove).collect(), opts)
+		}
+		Action::Update { .. } => anyhow::bail!(
+			"a project moves its packages together, with its lock: run `noxi env update nixpkgs` in {}",
+			project.root.display()
+		),
+		Action::Rollback { .. } => anyhow::bail!(
+			"a project has no generations; its version control has the earlier {}",
+			project.file.display()
+		),
+		Action::Connect { .. } => anyhow::bail!(
+			"the packages of a project are only on PATH in its shell; run `noxi develop` in {}",
+			project.root.display()
+		),
+	};
+	anyhow::ensure!(
+		!opts.build_only,
+		"the packages of a project are built by `noxi develop`; --dry-run checks a change without making it"
+	);
+	let plan = project.plan(&system, &changes).await?;
+	if opts.dry_run {
+		show(global, &plan, &plan.view())?;
+		return Ok(ExitCode::SUCCESS);
+	}
+	eprint!("{}", plan.view().to_text());
+	if !plan.changed {
+		return Ok(ExitCode::SUCCESS);
+	}
+	if !confirm_for(
+		opts.yes,
+		&project.file.display().to_string(),
+		"Make this change?",
+	)? {
+		eprintln!("Nothing changed.");
+		return Ok(ExitCode::SUCCESS);
+	}
+	let applied = project.apply(&plan)?;
+	show(global, &applied, &applied.view())?;
+	Ok(ExitCode::SUCCESS)
 }
 
 async fn change(

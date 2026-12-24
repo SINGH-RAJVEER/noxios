@@ -152,7 +152,8 @@ impl PersistedState {
 			fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
 		}
 		let raw = serde_json::to_string_pretty(self)?;
-		fs::write(&path, raw).with_context(|| format!("writing {}", path.display()))?;
+		noxios_settings_config::files::write(&path, raw)
+			.with_context(|| format!("writing {}", path.display()))?;
 		Ok(())
 	}
 

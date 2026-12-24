@@ -63,6 +63,21 @@ pub fn render(app: &mut SettingsApp, cx: &mut Context<SettingsApp>) -> AnyElemen
 			IconName::Search,
 		));
 
+	let warnings: Vec<_> = app
+		.session
+		.engine
+		.overrides_problems()
+		.iter()
+		.map(|problem| {
+			div()
+				.px_6()
+				.pb_2()
+				.text_sm()
+				.text_color(cx.theme().warning)
+				.child(problem.short())
+		})
+		.collect();
+
 	let managed_count = rows.managed.len();
 	let flake_count = rows.flakes.len();
 	// Checked once per render rather than once per row.
@@ -246,6 +261,7 @@ pub fn render(app: &mut SettingsApp, cx: &mut Context<SettingsApp>) -> AnyElemen
 		.size_full()
 		.child(header)
 		.child(filter)
+		.children(warnings)
 		.child(div().flex_1().min_h_0().child(body))
 		.into_any_element()
 }

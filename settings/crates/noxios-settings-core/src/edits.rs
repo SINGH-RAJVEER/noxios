@@ -1,9 +1,13 @@
 //! Writes to several files that happen completely or not at all.
+//!
+//! Each file is copied beside itself before the first write, so going back
+//! needs no disk space.
 
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
+use noxios_settings_config::files::Backup;
 
 /// The files one change touched, with what they held before it.
 #[derive(Default)]
@@ -14,6 +18,7 @@ pub(crate) struct FileEdits {
 struct Touched {
 	path: PathBuf,
 	before: Option<Vec<u8>>,
+	backup: Backup,
 	/// What this change left in the file. Anything else is someone's edit.
 	written: Option<Vec<u8>>,
 }
@@ -44,6 +49,7 @@ impl FileEdits {
 				None => self.files.push(Touched {
 					path: path.clone(),
 					before: now.clone(),
+					backup: Backup::take_if_writable(path)?,
 					written: now,
 				}),
 			}
@@ -63,40 +69,26 @@ impl FileEdits {
 	/// file somebody else changed since keeps that edit.
 	pub(crate) fn undo(self, error: anyhow::Error) -> anyhow::Error {
 		let mut problems = Vec::new();
-		for file in self.files.iter().rev() {
+		for file in self.files.into_iter().rev() {
 			let now = read(&file.path);
 			if matches!(&now, Ok(now) if *now == file.before) {
 				continue;
 			}
-			let held = || {
-				file.before
-					.as_deref()
-					.map(|bytes| {
-						format!(
-							"; before this change it held:\n{}",
-							String::from_utf8_lossy(bytes)
-						)
-					})
-					.unwrap_or_default()
-			};
 			if !matches!(&now, Ok(now) if *now == file.written) {
+				let before = file.before.map_or_else(String::new, |bytes| {
+					format!(
+						"; before this change it held:\n{}",
+						String::from_utf8_lossy(&bytes)
+					)
+				});
 				problems.push(format!(
-					"{} was changed by something else meanwhile and stays as it is now{}",
+					"{} was changed by something else meanwhile and stays as it is now{before}",
 					file.path.display(),
-					held()
 				));
 				continue;
 			}
-			let restored = match &file.before {
-				Some(bytes) => std::fs::write(&file.path, bytes),
-				None => std::fs::remove_file(&file.path),
-			};
-			if let Err(error) = restored {
-				problems.push(format!(
-					"{} could not be put back ({error}){}",
-					file.path.display(),
-					held()
-				));
+			if let Err(error) = file.backup.restore() {
+				problems.push(format!("{error:#}"));
 			}
 		}
 		if problems.is_empty() {

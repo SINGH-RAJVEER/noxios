@@ -85,7 +85,12 @@ fn report_enqueue(app: &mut App, outcome: Enqueued, queued: String, duplicate: S
 }
 
 pub(crate) fn install_selected(app: &mut App, tx: &mpsc::Sender<AppEvent>) {
-	if catalog_is_stale(app) {
+	let root = app.session.engine.config.config_root();
+	if app
+		.package_catalog
+		.as_ref()
+		.is_some_and(|catalog| !catalog.installs_from(&root))
+	{
 		prepare_package_catalog(app, tx.clone());
 		app.status =
 			"The nixpkgs of your configuration changed; refreshing the package catalog first."

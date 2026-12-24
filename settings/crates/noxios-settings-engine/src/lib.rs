@@ -14,6 +14,7 @@ pub mod options;
 pub mod overrides;
 pub mod package_status;
 pub mod preflight;
+pub mod project;
 pub mod scan;
 pub mod search;
 pub mod settings;

@@ -16,12 +16,21 @@ use serde_json::{Value, json};
 /// The revision the fixture locks `nixpkgs-old` to.
 pub const OLD_REVISION: &str = "0123456789abcdef0123456789abcdef01234567";
 
+/// The profile of the machine applications.
+pub const MACHINE_PROFILE: &str = "root/nix/var/nix/profiles/noxios-applications";
+
 pub struct Fixture {
 	dir: tempfile::TempDir,
 	system: String,
 	env: BTreeMap<String, String>,
 	/// Where later runs start, relative to the fixture.
 	pub current_dir: Option<String>,
+}
+
+/// The `noxi` that a project is evaluated with, which the tests of drafts use
+/// too.
+fn noxi() -> PathBuf {
+	tool("NOXI_TEST_ENGINE_DIR", "debug", "noxi")
 }
 
 fn tool(variable: &str, built: &str, file: &str) -> PathBuf {
@@ -42,7 +51,17 @@ fn tool(variable: &str, built: &str, file: &str) -> PathBuf {
 	fs::canonicalize(dir).expect("tool directory").join(file)
 }
 
-fn busybox() -> PathBuf {
+/// `program` as the test's own PATH finds it.
+fn on_path(program: &str) -> PathBuf {
+	std::env::var_os("PATH")
+		.iter()
+		.flat_map(std::env::split_paths)
+		.map(|dir| dir.join(program))
+		.find(|path| path.is_file())
+		.unwrap_or_else(|| panic!("{program} is not on PATH"))
+}
+
+pub fn busybox() -> PathBuf {
 	let path = tool("NOXI_TEST_BUSYBOX", "test-busybox", "bin/busybox");
 	fs::canonicalize(path).expect("busybox")
 }
@@ -67,7 +86,7 @@ impl Fixture {
 			fixture.script(
 				&format!("engine/{program}"),
 				&format!(
-					"printf '%s\\n' \"{program} $*\" >> {log}\nif [ -e {dir}/fail-{program} ]; then echo 'error: fixture failure' >&2; exit 1; fi\nif [ -e {dir}/crash-{program} ]; then kill -9 $PPID; exit 1; fi\nif [ -e {dir}/rewrite.sed ]; then\n\tfor arg; do shift; set -- \"$@\" \"$(printf '%s' \"$arg\" | {busybox} sed -f {dir}/rewrite.sed)\"; done\nfi\nexec {real} \"$@\"\n",
+					"printf '%s\\n' \"{program} $*\" >> {log}\nif [ -e {dir}/fail-{program} ]; then echo 'error: fixture failure' >&2; exit 1; fi\nif [ -e {dir}/crash-{program} ]; then kill -9 $PPID; exit 1; fi\nif [ -e {dir}/rewrite.sed ]; then\n\tfor arg; do shift; set -- \"$@\" \"$(printf '%s' \"$arg\" | {busybox} sed -f {dir}/rewrite.sed)\"; done\nfi\nif [ -e {dir}/late-{program} ]; then {real} \"$@\"; echo 'error: failed at the end' >&2; exit 1; fi\nexec {real} \"$@\"\n",
 					busybox = busybox().display(),
 					log = fixture.path("commands.log").display(),
 					dir = fixture.dir.path().display(),
@@ -76,13 +95,7 @@ impl Fixture {
 			);
 		}
 		// The packaged application puts git on PATH; noxi's fetchers use it.
-		let git = std::env::var_os("PATH")
-			.iter()
-			.flat_map(std::env::split_paths)
-			.map(|dir| dir.join("git"))
-			.find(|path| path.is_file())
-			.expect("git on PATH");
-		fixture.link(git, "bin/git");
+		fixture.link(on_path("git"), "bin/git");
 		fixture.write("config/configuration.nix", "{ ... }: { }\n");
 		fixture.write(
 			"config/home.nix",
@@ -248,6 +261,68 @@ impl Fixture {
 			.to_owned()
 	}
 
+	/// Makes `dir` a project whose packages come from the package set
+	/// `nixpkgs`, locks it, and puts the real `noxi` behind Settings.
+	pub fn project(&self, dir: &str, file: &str, yaml: &str) {
+		self.write(
+			"nixpkgs/lib/default.nix",
+			include_str!("../fixtures/project-lib.nix"),
+		);
+		self.write("modules/modules/top-level.nix", "{ }\n");
+		self.write(
+			"modules/flake.nix",
+			"{ outputs = _: { modules = ./modules; }; }\n",
+		);
+		self.write(&format!("{dir}/devenv.nix"), file);
+		self.write(
+			&format!("{dir}/devenv.yaml"),
+			&format!(
+				"inputs:\n  nixpkgs: {{ url: \"path:{}\", flake: false }}\n  devenv: {{ url: \"path:{}\" }}\n{yaml}",
+				self.path("nixpkgs").display(),
+				self.path("modules").display(),
+			),
+		);
+		self.link(noxi(), "engine/noxi");
+		let output = self
+			.isolated(Command::new(noxi()))
+			.args(["env", "lock"])
+			.current_dir(self.path(dir))
+			.output()
+			.expect("noxi");
+		assert!(
+			output.status.success(),
+			"noxi env lock: {}",
+			String::from_utf8_lossy(&output.stderr)
+		);
+	}
+
+	/// Stands in for `sudo`: runs the one kind of command a change of the
+	/// machine applications needs, on the profile of this fixture, and refuses
+	/// every other. `deny-sudo` makes it refuse that too, and `race` holds
+	/// what somebody else does while it asks for the password.
+	pub fn machine_applications(&mut self) {
+		let profile = self.path(MACHINE_PROFILE);
+		fs::create_dir_all(profile.parent().expect("parent")).expect("profiles");
+		self.script(
+			"bin/sudo",
+			&format!(
+				"[ $# = 5 ] && [ \"$1 $2 $3\" = \"{engine}/nix-env --profile {profile}\" ] || {{ echo \"refused: $*\" >&2; exit 1; }}\ncase \"$4\" in --set|--switch-generation) ;; *) echo \"refused: $*\" >&2; exit 1 ;; esac\nif [ -e {dir}/deny-sudo ]; then echo 'sudo: a password is required' >&2; exit 1; fi\nif [ -s {dir}/race ]; then while read -r line; do {engine}/nix-env --profile {profile} $line || exit 1; done < {dir}/race; : > {dir}/race; fi\nprintf '%s\\n' \"$*\" >> {dir}/sudo.log\nexec \"$@\"\n",
+				engine = self.path("engine").display(),
+				profile = self.path(MACHINE_PROFILE).display(),
+				dir = self.dir.path().display(),
+			),
+		);
+		let sudo = self.path("bin/sudo").display().to_string();
+		self.set("NOXIOS_SETTINGS_SUDO", sudo);
+	}
+
+	/// Collects garbage, only ever in this fixture's own store.
+	pub fn collect_garbage(&self) {
+		let store = self.nix(&["eval", "--impure", "--raw", "--expr", "builtins.storeDir"]);
+		assert_eq!(PathBuf::from(store), self.path("store"));
+		self.nix(&["store", "gc"]);
+	}
+
 	/// Sets a variable for every later run.
 	pub fn set(&mut self, name: &str, value: impl Into<String>) {
 		self.env.insert(name.into(), value.into());
@@ -271,7 +346,7 @@ impl Fixture {
 			.env("NIX_CONF_DIR", at("etc"))
 			.env(
 				"NIX_CONFIG",
-				"experimental-features = nix-command flakes\nsandbox = false\nsubstituters =\nflake-registry =\n",
+				"experimental-features = nix-command flakes\nsandbox = false\nsubstituters =\nflake-registry =\nbuild-users-group =\n",
 			)
 			.env("NOXIOS_SETTINGS_CONFIG_DIR", at("config"))
 			.env("NOXIOS_SETTINGS_ENGINE_DIR", at("engine"))
@@ -290,11 +365,37 @@ impl Fixture {
 		command
 	}
 
+	/// Moves the configuration to the dendritic layout: one flake output, and
+	/// a tree of modules that is imported as a whole.
+	pub fn dendritic(&self) {
+		for file in ["home.nix", "configuration.nix"] {
+			fs::remove_file(self.path("config").join(file)).expect("single file");
+		}
+		for file in ["flake.nix", "modules/host.nix", "modules/desktop.nix"] {
+			let source = Path::new(env!("CARGO_MANIFEST_DIR"))
+				.join("../noxios-settings-engine/tests/fixtures/dendritic")
+				.join(file);
+			self.write(
+				&format!("config/{file}"),
+				&fs::read_to_string(source).expect("dendritic fixture"),
+			);
+		}
+	}
+
 	pub fn run(&self, args: &[&str]) -> Output {
-		self.isolated(Command::new(env!("CARGO_BIN_EXE_noxios-settings")))
-			.args(args)
+		self.run_in(&[], args)
+	}
+
+	/// Runs the executable as the last arguments of the command `outer`.
+	pub fn run_in(&self, outer: &[&str], args: &[&str]) -> Output {
+		let executable = env!("CARGO_BIN_EXE_noxios-settings");
+		let mut command = [outer, &[executable], args].concat().into_iter();
+		// Found on the PATH of the test, not on that of the fixture.
+		let program = command.next().expect("a program");
+		self.isolated(Command::new(on_path(program)))
+			.args(command)
 			.output()
-			.expect("noxios-settings")
+			.unwrap_or_else(|error| panic!("{program}: {error}"))
 	}
 
 	/// Runs a command that must succeed, and returns its standard output.

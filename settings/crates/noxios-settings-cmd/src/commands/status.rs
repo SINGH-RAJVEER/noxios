@@ -32,12 +32,12 @@ pub fn run(global: &GlobalArgs) -> Result<ExitCode> {
 	let quick = noxios_settings_core::QuickState::load();
 	let unsynced = quick.unsynced_for(&engine.config.identity());
 
-	let unreadable = engine.unreadable_overrides();
+	let problems = engine.overrides_problems();
 	let problem = |target: Target| {
-		unreadable
+		problems
 			.iter()
-			.find(|(scope, _)| *scope == target)
-			.map(|(_, problem)| problem.as_str())
+			.find(|problem| problem.scope == target)
+			.map(|problem| problem.text.as_str())
 	};
 
 	if global.json {

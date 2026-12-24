@@ -9,10 +9,10 @@ use serde::{Deserialize, Serialize};
 use crate::wiring::attr_name;
 
 mod migration;
-pub(crate) use migration::{
-	atomic_write, import_list, literal_path, merge_generated_flakes, resolved as resolved_path,
-};
 pub use migration::{check_legacy_imports, fold_inline_scope, migrate_flake_file, retire_modules};
+pub(crate) use migration::{
+	import_list, literal_path, merge_generated_flakes, resolved as resolved_path,
+};
 
 /// Creates a minimal `home.nix` in `dir` if one doesn't already exist, with
 /// an empty `home.packages` list for noxios-settings to add to.
@@ -36,7 +36,8 @@ pub fn ensure_home_nix(dir: &Path) -> Result<()> {
          \x20 programs.home-manager.enable = true;\n\
          }}\n"
 	);
-	fs::write(&home_nix, content).with_context(|| format!("writing {}", home_nix.display()))?;
+	noxios_settings_config::files::write(&home_nix, content)
+		.with_context(|| format!("writing {}", home_nix.display()))?;
 	Ok(())
 }
 
@@ -489,7 +490,9 @@ fn parse(raw: &str) -> Manifest {
 		if in_block && !trimmed.is_empty() && !trimmed.starts_with('#') {
 			let token = trimmed.trim_end_matches(';');
 			if let Some(pname) = token.strip_prefix("pkgs.") {
-				packages.insert(pname.to_string());
+				packages.insert(
+					crate::nix_cli::attr_from_code(pname).unwrap_or_else(|| pname.to_owned()),
+				);
 			}
 		}
 	}
@@ -500,7 +503,10 @@ fn render_packages(manifest: &Manifest, indent: &str) -> String {
 	let mut out = String::new();
 	out.push_str(&format!("{indent}# noxios-settings:packages:start\n"));
 	for pname in &manifest.packages {
-		out.push_str(&format!("{indent}pkgs.{}\n", pname));
+		out.push_str(&format!(
+			"{indent}pkgs.{}\n",
+			crate::nix_cli::attr_code(pname)
+		));
 	}
 	out.push_str(&format!("{indent}# noxios-settings:packages:end\n"));
 	out
@@ -681,7 +687,7 @@ pub fn write_profile_module(path: &Path, home: bool) -> Result<()> {
 	if let Some(parent) = path.parent() {
 		fs::create_dir_all(parent)?;
 	}
-	fs::write(path, rendered_profile_module(home))
+	noxios_settings_config::files::write(path, rendered_profile_module(home))
 		.with_context(|| format!("writing {}", path.display()))
 }
 
@@ -766,16 +772,7 @@ pub fn ensure_imported(main_file: &Path, managed_file: &Path) -> Result<ImportSt
 	if same {
 		return Ok(ImportStatus::AlreadyImported);
 	}
-	let main_dir = main_file
-		.parent()
-		.with_context(|| format!("{} has no parent", main_file.display()))?;
-	let rel = pathdiff_relative(managed_file, main_dir);
-	let import_str = if rel.starts_with("./") || rel.starts_with("../") || rel.starts_with('/') {
-		rel
-	} else {
-		format!("./{}", rel)
-	};
-
+	let import_str = import_path(main_file, managed_file)?;
 	let raw = fs::read_to_string(main_file)
 		.with_context(|| format!("reading {}", main_file.display()))?;
 
@@ -791,17 +788,46 @@ pub fn ensure_imported(main_file: &Path, managed_file: &Path) -> Result<ImportSt
 		(updated, ImportStatus::CreatedList)
 	};
 
-	fs::write(main_file, new_content)
+	noxios_settings_config::files::write(main_file, new_content)
 		.with_context(|| format!("writing {}", main_file.display()))?;
 	Ok(status)
+}
+
+/// How `main_file` spells an import of `module`.
+fn import_path(main_file: &Path, module: &Path) -> Result<String> {
+	let main_dir = main_file
+		.parent()
+		.with_context(|| format!("{} has no parent", main_file.display()))?;
+	let rel = pathdiff_relative(module, main_dir);
+	Ok(
+		if rel.starts_with("./") || rel.starts_with("../") || rel.starts_with('/') {
+			rel
+		} else {
+			format!("./{rel}")
+		},
+	)
+}
+
+/// Whether the code of `main_file` names `module`, which need not exist.
+#[must_use]
+pub fn imports(main_file: &Path, module: &Path) -> bool {
+	let Ok(import) = import_path(main_file, module) else {
+		return false;
+	};
+	fs::read_to_string(main_file).is_ok_and(|raw| contains_import(&raw, &import))
 }
 
 /// Best-effort relative path from `base` to `target`. Falls back to the
 /// absolute target when no relative path is possible.
 fn pathdiff_relative(target: &Path, base: &Path) -> String {
-	let target = target
-		.canonicalize()
-		.unwrap_or_else(|_| target.to_path_buf());
+	let target = target.canonicalize().unwrap_or_else(|_| {
+		// One that does not exist still is in a directory that may be linked.
+		target
+			.parent()
+			.and_then(|dir| dir.canonicalize().ok())
+			.zip(target.file_name())
+			.map_or_else(|| target.to_path_buf(), |(dir, name)| dir.join(name))
+	});
 	let base = base.canonicalize().unwrap_or_else(|_| base.to_path_buf());
 	let target_components: Vec<_> = target.components().collect();
 	let base_components: Vec<_> = base.components().collect();
@@ -824,6 +850,16 @@ fn pathdiff_relative(target: &Path, base: &Path) -> String {
 }
 
 fn contains_import(raw: &str, import_str: &str) -> bool {
+	// An import in a comment is none.
+	let raw: String = rnix::Root::parse(raw)
+		.syntax()
+		.descendants_with_tokens()
+		.filter_map(|element| element.into_token())
+		.map(|token| match token.kind() {
+			rnix::SyntaxKind::TOKEN_COMMENT => "\n".to_owned(),
+			_ => token.text().to_owned(),
+		})
+		.collect();
 	// Match the import path as a whole token to avoid prefix collisions
 	// (e.g. `./noxios-settings-home-packages.nix` vs `./noxios-settings-home-packages.nix.bak`).
 	for (idx, _) in raw.match_indices(import_str) {

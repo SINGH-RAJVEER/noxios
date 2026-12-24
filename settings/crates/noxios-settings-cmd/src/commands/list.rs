@@ -7,7 +7,7 @@ use clap::Args;
 use serde::Serialize;
 
 use crate::cli::GlobalArgs;
-use crate::commands::target_name;
+use crate::commands::{target_name, warn_about_pins};
 use crate::render;
 
 #[derive(Args, Debug)]
@@ -26,11 +26,7 @@ struct Row {
 pub fn run(args: &ListArgs, global: &GlobalArgs) -> Result<ExitCode> {
 	let engine = global.engine()?;
 	let active = engine.config.target;
-	for (scope, problem) in engine.unreadable_overrides() {
-		if args.all || scope == active {
-			eprintln!("Warning: {problem}");
-		}
-	}
+	warn_about_pins(&engine, |scope| args.all || scope == active);
 
 	let rows: Vec<Row> = engine
 		.managed_packages()

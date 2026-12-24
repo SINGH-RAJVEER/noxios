@@ -39,7 +39,8 @@ pub fn ensure_flake_input(flake_file: &Path, repo: &str) -> Result<String> {
 		return Ok(name);
 	}
 	let updated = inputs.insert(&source, &name, repo, follows);
-	fs::write(flake_file, updated).with_context(|| format!("writing {}", flake_file.display()))?;
+	noxios_settings_config::files::write(flake_file, updated)
+		.with_context(|| format!("writing {}", flake_file.display()))?;
 	Ok(name)
 }
 
@@ -72,7 +73,8 @@ pub fn remove_flake_input(flake_file: &Path, name: &str) -> Result<bool> {
 		let (start, end) = removal_span(&updated, entry.start, entry.end);
 		updated.replace_range(start..end, "");
 	}
-	fs::write(flake_file, updated).with_context(|| format!("writing {}", flake_file.display()))?;
+	noxios_settings_config::files::write(flake_file, updated)
+		.with_context(|| format!("writing {}", flake_file.display()))?;
 	Ok(true)
 }
 
@@ -136,7 +138,8 @@ pub fn ensure_inputs_passed(file: &Path, constructor: &str, setting: &str) -> Re
 		open + 1,
 		&format!("\n\t\t{setting} = {{ inherit inputs; }};"),
 	);
-	fs::write(file, updated).with_context(|| format!("writing {}", file.display()))
+	noxios_settings_config::files::write(file, updated)
+		.with_context(|| format!("writing {}", file.display()))
 }
 
 /// Adds `inherit inputs;` to an existing `setting = { ... };` in `file`.
@@ -162,7 +165,8 @@ pub fn pass_inputs_through(file: &Path, setting: &str) -> Result<bool> {
 	}
 	let mut updated = source;
 	updated.insert_str(value + 1, " inherit inputs;");
-	fs::write(file, updated).with_context(|| format!("writing {}", file.display()))?;
+	noxios_settings_config::files::write(file, updated)
+		.with_context(|| format!("writing {}", file.display()))?;
 	Ok(true)
 }
 
@@ -197,7 +201,8 @@ pub fn ensure_home_manager_special_args(file: &Path) -> Result<()> {
 			file.display()
 		);
 	}
-	fs::write(file, updated).with_context(|| format!("writing {}", file.display()))?;
+	noxios_settings_config::files::write(file, updated)
+		.with_context(|| format!("writing {}", file.display()))?;
 	ensure_module_arg(file, "inputs")
 }
 
@@ -217,7 +222,8 @@ fn ensure_module_arg(file: &Path, arg: &str) -> Result<()> {
 	}
 	let mut updated = source;
 	updated.insert_str(open + 1, &format!(" {arg},"));
-	fs::write(file, updated).with_context(|| format!("writing {}", file.display()))
+	noxios_settings_config::files::write(file, updated)
+		.with_context(|| format!("writing {}", file.display()))
 }
 
 /// Whether the flake's outputs function binds the whole input set as
@@ -436,7 +442,7 @@ pub fn attr_name(name: &str) -> String {
 	if plain {
 		name.to_string()
 	} else {
-		format!("\"{}\"", name.replace('\\', "\\\\").replace('"', "\\\""))
+		crate::nix_cli::nix_string(name)
 	}
 }
 

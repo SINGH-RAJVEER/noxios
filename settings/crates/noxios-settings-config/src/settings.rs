@@ -1,5 +1,5 @@
 use std::fs::{self, File, OpenOptions};
-use std::io::{ErrorKind, Write};
+use std::io::ErrorKind;
 #[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
@@ -81,24 +81,7 @@ fn write_path(path: &Path) -> Result<std::path::PathBuf> {
 }
 
 fn write(path: &Path, config: &Config) -> Result<()> {
-	let parent = path.parent().context("settings path has no parent")?;
-	let raw = serde_json::to_vec_pretty(config)?;
-	let mut temporary = tempfile::Builder::new()
-		.prefix(".settings-")
-		.tempfile_in(parent)
-		.with_context(|| format!("creating temporary settings in {}", parent.display()))?;
-	temporary
-		.write_all(&raw)
-		.context("writing temporary settings")?;
-	temporary
-		.as_file()
-		.sync_all()
-		.context("syncing temporary settings")?;
-	temporary
-		.persist(path)
-		.map_err(|error| error.error)
-		.with_context(|| format!("replacing {}", path.display()))?;
-	Ok(())
+	crate::files::write_private(path, serde_json::to_vec_pretty(config)?)
 }
 
 #[cfg(test)]

@@ -5,6 +5,7 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
+use anyhow::Context as _;
 use noxios_settings_config::{CheckLevel, Target};
 use noxios_settings_engine::failure::{FailureKind, RebuildFailure, pname};
 use noxios_settings_engine::preflight::read_locked_nixpkgs;
@@ -288,27 +289,20 @@ impl Session {
 		else {
 			return Err("There is nothing to undo.".into());
 		};
-		// Undo is all or nothing: a write that fails leaves its file as it was,
-		// and the files restored before it are put back.
-		let current: Vec<(&PathBuf, Option<Vec<u8>>)> = batch
-			.files
-			.keys()
-			.map(|path| (path, std::fs::read(path).ok()))
-			.collect();
-		for (index, (path, bytes)) in batch.files.iter().enumerate() {
-			if let Err(error) = put_file(path, bytes.as_deref()) {
-				let mut message = format!("Could not restore {}: {error}", path.display());
-				for (path, bytes) in &current[..index] {
-					if let Err(error) = put_file(path, bytes.as_deref()) {
-						message.push_str(&format!(
-							"; {} could not be put back either: {error}",
-							path.display()
-						));
-					}
+		// Undo is all or nothing.
+		let paths: Vec<PathBuf> = batch.files.keys().cloned().collect();
+		noxios_settings_config::files::together(&paths, || {
+			for (path, bytes) in &batch.files {
+				match bytes {
+					Some(bytes) => noxios_settings_config::files::write(path, bytes)?,
+					None if path.exists() => std::fs::remove_file(path)
+						.with_context(|| format!("removing {}", path.display()))?,
+					None => {}
 				}
-				return Err(message);
 			}
-		}
+			Ok(())
+		})
+		.map_err(|error| format!("Could not undo the change: {error:#}"))?;
 		if let Err(error) = crate::vcs::truncate_journal(&self.engine.config, batch.journal) {
 			self.log.push(format!(
 				"Warning: the VCS journal was not rewound: {error:#}"
@@ -611,29 +605,5 @@ impl Session {
 				_ => None,
 			})
 			.collect()
-	}
-}
-
-/// Writes `bytes` to `path`, or removes it for `None`.
-/// Writes through a temporary file renamed over `path`, so a write that
-/// fails partway leaves `path` as it was rather than truncated.
-fn put_file(path: &std::path::Path, bytes: Option<&[u8]>) -> std::io::Result<()> {
-	match bytes {
-		Some(bytes) => {
-			use std::io::Write as _;
-			let parent = path
-				.parent()
-				.filter(|parent| !parent.as_os_str().is_empty())
-				.unwrap_or_else(|| std::path::Path::new("."));
-			let mut file = tempfile::NamedTempFile::new_in(parent)?;
-			if let Ok(metadata) = std::fs::metadata(path) {
-				file.as_file().set_permissions(metadata.permissions())?;
-			}
-			file.write_all(bytes)?;
-			file.as_file().sync_all()?;
-			file.persist(path).map(drop).map_err(|error| error.error)
-		}
-		None if path.exists() => std::fs::remove_file(path),
-		None => Ok(()),
 	}
 }

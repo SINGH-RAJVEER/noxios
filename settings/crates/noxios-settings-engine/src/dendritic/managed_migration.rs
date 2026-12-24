@@ -38,17 +38,11 @@ impl FileChange {
 				parsed(after)?;
 			}
 		}
-		let write = |path: &Path, content: Option<&str>| -> Result<()> {
-			match content {
-				Some(content) => {
-					fs::create_dir_all(path.parent().context("migration path has no parent")?)?;
-					crate::manifest::atomic_write(path, content)
-				}
-				None => {
-					fs::remove_file(path).with_context(|| format!("removing {}", path.display()))
-				}
-			}
-		};
+		// Copied before the first write, so that there is room to go back.
+		let backups = changes
+			.iter()
+			.map(|change| files::Backup::take(&change.path))
+			.collect::<Result<Vec<_>>>()?;
 		for (index, change) in changes.iter().enumerate() {
 			let result = (|| {
 				ensure!(
@@ -56,18 +50,22 @@ impl FileChange {
 					"{} changed during the migration",
 					change.path.display()
 				);
-				write(&change.path, change.after.as_deref())
+				match &change.after {
+					Some(content) => files::write(&change.path, content),
+					None => fs::remove_file(&change.path)
+						.with_context(|| format!("removing {}", change.path.display())),
+				}
 			})();
 			if let Err(error) = result {
 				let mut failed = Vec::new();
-				for previous in changes[..index].iter().rev() {
+				for (previous, backup) in changes[..index].iter().zip(backups).rev() {
 					if !read(&previous.path).is_ok_and(|content| content == previous.after) {
 						failed.push(format!(
 							"{} changed during rollback",
 							previous.path.display()
 						));
-					} else if let Err(err) = write(&previous.path, previous.before.as_deref()) {
-						failed.push(format!("{}: {err}", previous.path.display()));
+					} else if let Err(err) = backup.restore() {
+						failed.push(format!("{err:#}"));
 					}
 				}
 				if failed.is_empty() {

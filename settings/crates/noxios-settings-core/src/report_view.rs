@@ -11,7 +11,7 @@ use noxios_settings_engine::search::SearchHit;
 use noxios_settings_engine::source::PackageSource;
 
 use crate::Op;
-use crate::applications::{Change, Plan};
+use crate::applications::{Change, Owner, Plan};
 
 /// One answer, with what the user can do next.
 #[derive(Debug, Clone, Default)]
@@ -84,8 +84,8 @@ pub enum Question {
 	Pin { attr: String, revision: String },
 	/// What a change to the user application scope would do.
 	PlanApplications(Change),
-	/// What the user application scope holds.
-	Applications,
+	/// What an application scope holds.
+	Applications(Owner),
 }
 
 /// `text` without control characters, which could move the cursor or change

@@ -17,10 +17,17 @@ pub(super) fn draw_installed_body(f: &mut Frame, area: Rect, app: &App) {
 	let flakes = app.filtered_flakes();
 	let external = app.filtered_external_packages();
 	let filter = app.installed_filter();
+	let warnings: Vec<String> = app
+		.session
+		.engine
+		.overrides_problems()
+		.iter()
+		.map(noxios_settings_core::OverridesProblem::short)
+		.collect();
 
 	if managed.is_empty() && flakes.is_empty() && external.is_empty() {
 		let block = titled_panel(t, Span::styled("Installed packages", t.title_style()));
-		let body = if filter.is_some() {
+		let mut body = if filter.is_some() {
 			format!(
 				"No installed packages match \"{}\".",
 				app.installed_input.value()
@@ -28,6 +35,9 @@ pub(super) fn draw_installed_body(f: &mut Frame, area: Rect, app: &App) {
 		} else {
 			"No packages tracked yet.\n\nSwitch to the Search tab and press ↵ on a result to install.".to_string()
 		};
+		for warning in warnings {
+			body.push_str(&format!("\n\n{warning}"));
+		}
 		f.render_widget(
 			Paragraph::new(body).block(block).wrap(Wrap { trim: false }),
 			area,
@@ -41,6 +51,12 @@ pub(super) fn draw_installed_body(f: &mut Frame, area: Rect, app: &App) {
 
 	let mut items: Vec<ListItem> = Vec::new();
 	let mut pkg_to_row: Vec<usize> = Vec::new();
+	for warning in warnings {
+		items.push(ListItem::new(Line::from(Span::styled(
+			format!(" {warning}"),
+			Style::default().fg(Color::Yellow),
+		))));
+	}
 
 	// Managed section ----------------------------------------------------
 	if !managed.is_empty() {

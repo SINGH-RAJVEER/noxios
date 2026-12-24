@@ -681,7 +681,7 @@ async fn perform(
 					}
 					// The update is what failed; other edits may still build.
 					match &before {
-						Some(before) => std::fs::write(&lock, before)?,
+						Some(before) => noxios_settings_config::files::write(&lock, before)?,
 						None => {
 							let _ = std::fs::remove_file(&lock);
 						}

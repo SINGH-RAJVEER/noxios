@@ -12,13 +12,13 @@ use noxios_settings_engine::package_status::{PackageStatus, package_status};
 use noxios_settings_engine::search::{PackageCatalog, SearchHit};
 use noxios_settings_engine::source::{Origin, PackageSource, short};
 
-use crate::applications::{Applications, Change};
+use crate::applications::{Applications, Change, Owner};
 use crate::file_index::{FileIndex, ReleaseHosts};
 use crate::package_info::package_info;
 use crate::providers::{Environment, explain};
 use crate::report_view::{Question, ReportView, Step};
 use crate::search::{SourceChoice, cache_dir, load_catalog, resolve_source};
-use crate::versions::{Lookup, PinChoice, check_pin, versions};
+use crate::versions::{Configured, Lookup, PinChoice, check_pin, configured, versions};
 use crate::{Engine, Op};
 
 /// Whether installing from `source` builds what was shown. The configuration
@@ -40,6 +40,9 @@ enum Here {
 	Differs {
 		source: Box<PackageSource>,
 		status: Box<PackageStatus>,
+		/// What the evaluated configuration builds, or why it could not be
+		/// asked, in which case `status` is that of plain nixpkgs.
+		configured: Result<Configured, String>,
 	},
 	Failed(String),
 }
@@ -84,6 +87,7 @@ async fn what_is_here(config: &Config, hit: &SearchHit, source: &PackageSource) 
 		anyhow::Ok(Here::Differs {
 			source: Box::new(here),
 			status,
+			configured: configured(config, config.target, &hit.attr).await,
 		})
 	};
 	found
@@ -134,26 +138,58 @@ fn other_source_view(
 	)];
 	match here {
 		Here::Unknown | Here::Same => {}
-		Here::Differs { source, status } if !status.exists => lines.push(format!(
-			"There, nixpkgs {}, is no {attr}, so installing it would break the next rebuild.",
-			short(source.label())
-		)),
-		Here::Differs { source, status } if !status.usable() => lines.push(format!(
-			"There, nixpkgs {}, {attr} is not usable: {}.",
-			short(source.label()),
-			status.concerns().join("; ")
-		)),
-		Here::Differs { source, status } => {
-			let version = status.version.as_deref().unwrap_or("an unnamed version");
-			lines.push(format!(
-				"Installing it would build {version} from nixpkgs {}{}. `noxi settings --target {target} install {attr}` does that.",
-				short(source.label()),
-				if version == hit.version {
-					String::new()
-				} else {
-					format!(", not {}", hit.version)
+		Here::Differs {
+			source,
+			status,
+			configured,
+		} => {
+			let revision = short(source.label());
+			let builds = |version: Option<&str>, by: &str| {
+				let version = version.unwrap_or("an unnamed version");
+				format!(
+					"Installing it would build {version} from nixpkgs {revision}{by}{}. `noxi settings --target {target} install {attr}` does that.",
+					if version == hit.version {
+						String::new()
+					} else {
+						format!(", not {}", hit.version)
+					}
+				)
+			};
+			match configured {
+				Ok(Configured {
+					by,
+					version: Ok(version),
+				}) => lines.push(builds(
+					version.as_deref(),
+					&format!(" with the settings and overlays of {by}"),
+				)),
+				Ok(Configured { .. }) if !status.exists => lines.push(format!(
+					"There, nixpkgs {revision}, is no {attr}, so installing it would break the next rebuild."
+				)),
+				Ok(Configured {
+					by,
+					version: Err(error),
+				}) => lines.push(format!(
+					"There, nixpkgs {revision}, {attr} is refused with the settings and overlays of {by}: {error}"
+				)),
+				Err(reason) => {
+					lines.push(if !status.exists {
+						format!(
+							"There, nixpkgs {revision}, is no {attr}, so installing it would break the next rebuild."
+						)
+					} else if !status.usable() {
+						format!(
+							"There, nixpkgs {revision}, {attr} is not usable: {}.",
+							status.concerns().join("; ")
+						)
+					} else {
+						builds(status.version.as_deref(), "")
+					});
+					lines.push(format!(
+						"This is for nixpkgs' default settings. Your configuration's own settings and overlays were not applied, because it could not be evaluated ({reason})."
+					));
 				}
-			));
+			}
 		}
 		Here::Failed(error) => {
 			lines.push(format!(
@@ -235,7 +271,14 @@ pub fn menu(package: Option<&str>, typed: &str) -> ReportView {
 			view.action(format!("Which {executable} runs, and why"), why(executable));
 		}
 	}
-	view.action("Your user applications", Step::Ask(Question::Applications));
+	view.action(
+		"Your user applications",
+		Step::Ask(Question::Applications(Owner::User)),
+	);
+	view.action(
+		"Machine applications, which every user shares",
+		Step::Ask(Question::Applications(Owner::Machine)),
+	);
 	view
 }
 
@@ -379,7 +422,7 @@ impl Inquiry {
 					.await?
 					.view())
 			}
-			Question::Applications => Ok(Applications::from_process()?
+			Question::Applications(owner) => Ok(Applications::owned_by(*owner)?
 				.status(&Environment::from_process()?)?
 				.view()),
 		}

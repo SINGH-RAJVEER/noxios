@@ -8,6 +8,7 @@
 
 use std::fmt;
 use std::path::{Path, PathBuf};
+
 use std::time::SystemTime;
 
 use anyhow::{Context, Result, bail};
@@ -53,7 +54,25 @@ pub struct PackageSource {
 /// How to notice cheaply that `<nixpkgs>` moved. Not part of what a source
 /// is, so two sources are equal without it.
 #[derive(Debug, Clone, Default)]
-struct Named(Option<(PathBuf, Vec<Option<SystemTime>>)>);
+struct Named(Option<Box<Seen>>);
+
+#[derive(Debug, Clone)]
+struct Seen {
+	/// What `NIX_PATH` said, which can be a link.
+	named: PathBuf,
+	stamps: Vec<Option<SystemTime>>,
+	contents: Option<u64>,
+}
+
+impl Seen {
+	fn new(named: PathBuf, tree: &Path) -> Self {
+		Self {
+			named,
+			stamps: stamps(tree),
+			contents: contents(tree),
+		}
+	}
+}
 
 impl PartialEq for Named {
 	fn eq(&self, _: &Self) -> bool {
@@ -63,12 +82,56 @@ impl PartialEq for Named {
 
 impl Eq for Named {}
 
-/// Files that change when a channel or checkout is updated in place.
+/// Files that change when a channel or checkout is updated.
 fn stamps(tree: &Path) -> Vec<Option<SystemTime>> {
-	["", ".git-revision", ".git/HEAD", ".git/index"]
-		.iter()
-		.map(|name| std::fs::metadata(tree.join(name)).ok()?.modified().ok())
-		.collect()
+	[
+		"",
+		".git-revision",
+		".git/HEAD",
+		".git/index",
+		"default.nix",
+		"flake.nix",
+		"pkgs/top-level/all-packages.nix",
+	]
+	.iter()
+	.map(|name| std::fs::metadata(tree.join(name)).ok()?.modified().ok())
+	.collect()
+}
+
+/// Changes when any file of a channel or checkout does, also one that is
+/// rewritten in place: every file's time and size, by name. Paths in the
+/// store never change, so their files are not read.
+fn contents(tree: &Path) -> Option<u64> {
+	use std::hash::{DefaultHasher, Hash as _, Hasher as _};
+	use std::os::unix::fs::MetadataExt as _;
+
+	let store = std::env::var_os("NIX_STORE_DIR")
+		.map_or_else(|| PathBuf::from("/nix/store"), PathBuf::from);
+	if tree.starts_with(std::fs::canonicalize(&store).unwrap_or(store)) {
+		return tree.exists().then_some(0);
+	}
+	// Directories are read in any order, so the files are added up.
+	let mut sum = 0_u64;
+	let mut pending = vec![tree.to_path_buf()];
+	while let Some(dir) = pending.pop() {
+		for entry in std::fs::read_dir(&dir).ok()? {
+			let entry = entry.ok()?;
+			// Git's own files are no part of the packages.
+			if entry.file_name() == ".git" {
+				continue;
+			}
+			let file = entry.metadata().ok()?;
+			let path = entry.path();
+			let mut hash = DefaultHasher::new();
+			path.hash(&mut hash);
+			(file.mode(), file.size(), file.mtime(), file.mtime_nsec()).hash(&mut hash);
+			sum = sum.wrapping_add(hash.finish());
+			if file.is_dir() {
+				pending.push(path);
+			}
+		}
+	}
+	Some(sum)
 }
 
 impl fmt::Display for PackageSource {
@@ -141,7 +204,7 @@ impl PackageSource {
 			.to_str()
 			.context("<nixpkgs> is not a UTF-8 path")?
 			.to_owned();
-		let stamps = stamps(Path::new(&path));
+		let seen = Seen::new(named.into(), Path::new(&path));
 		let shown = path.clone();
 		// Git's own files are not packages. A checkout is read through a copy
 		// without them, so fetching or committing neither copies hundreds of
@@ -176,7 +239,7 @@ impl PackageSource {
 			&serde_json::json!({ "type": "path", "path": path, "narHash": hash }),
 			system,
 		)?;
-		source.named = Named(Some((named.into(), stamps)));
+		source.named = Named(Some(Box::new(seen)));
 		source.revision = std::fs::read_to_string(Path::new(&shown).join(".git-revision"))
 			.ok()
 			.map(|revision| revision.trim().to_owned())
@@ -336,15 +399,17 @@ impl PackageSource {
 	}
 
 	/// Whether `<nixpkgs>` still is what this was read from, as far as that
-	/// shows without running nix.
+	/// shows without running nix. Unless `thorough`, only the files that an
+	/// update changes are looked at, which is quick enough for every key.
 	#[must_use]
-	pub fn search_path_is_current(&self) -> bool {
-		let (Origin::SearchPath { path }, Named(Some((named, seen)))) = (&self.origin, &self.named)
-		else {
+	pub fn search_path_is_current(&self, thorough: bool) -> bool {
+		let (Origin::SearchPath { path }, Named(Some(seen))) = (&self.origin, &self.named) else {
 			return true;
 		};
-		std::fs::canonicalize(named).is_ok_and(|now| now == Path::new(path))
-			&& stamps(Path::new(path)) == *seen
+		let path = Path::new(path);
+		std::fs::canonicalize(&seen.named).is_ok_and(|now| now == path)
+			&& stamps(path) == seen.stamps
+			&& (!thorough || contents(path) == seen.contents)
 	}
 
 	/// A file name part that is unique per revision and platform.
@@ -415,7 +480,29 @@ impl PackageSource {
 		})
 	}
 
-	/// The store path of a source locked to one, without fetching.
+	/// This source with a path replaced by its copy in the store, which an
+	/// environment can refer to and a garbage collection then keeps. A source
+	/// that is fetched by revision stays as it is.
+	pub async fn stored(&self) -> Result<Self> {
+		if self.local_path().is_none() {
+			return Ok(self.clone());
+		}
+		let mut args = flake_args(&["eval", "--impure", "--raw", "--expr"]);
+		args.push(format!("\"${{{}}}\"", self.tree_expr()));
+		let output = nix_cli::run(&args, MAX_OUTPUT_BYTES).await?;
+		anyhow::ensure!(
+			output.success,
+			"reading {self} failed: {}",
+			nix_cli::error_line(&output.stderr)
+		);
+		let path = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+		let mut stored = self.clone();
+		stored.flake_ref = with_hash(&format!("path:{path}"), self.nar_hash.as_deref());
+		stored.locked["path"] = path.into();
+		Ok(stored)
+	}
+
+	/// The path of a source that is locked to one.
 	#[must_use]
 	pub fn local_path(&self) -> Option<&Path> {
 		(self.locked.get("type")?.as_str()? == "path")
@@ -637,6 +724,9 @@ mod tests {
 			path
 		};
 		let (first, second) = (tree("first"), tree("second"));
+		for file in ["default.nix", "tool.nix"] {
+			std::fs::write(first.join(file), "{ }\n").unwrap();
+		}
 		let channel = dir.path().join("nixpkgs");
 		std::os::unix::fs::symlink(&first, &channel).unwrap();
 		let source = |hash: &str| PackageSource {
@@ -644,17 +734,31 @@ mod tests {
 				path: first.display().to_string(),
 			},
 			revision: Some("0123456789abcdef".into()),
-			named: Named(Some((channel.clone(), stamps(&first)))),
+			named: Named(Some(Box::new(Seen::new(channel.clone(), &first)))),
 			..PackageSource::from_path_for_test(&first, hash, "x86_64-linux")
 		};
 		// A patched channel keeps its `.git-revision`.
 		assert!(!source("sha256-one").same_packages(&source("sha256-two")));
 		assert_eq!(source("sha256-one").label(), "0123456789abcdef");
 		let source = source("sha256-one");
-		assert!(source.search_path_is_current());
+		assert!(source.search_path_is_current(true));
+		// Rewriting a file in place moves no directory.
+		let time = std::fs::metadata(&first).unwrap().modified().unwrap();
+		std::fs::write(first.join("tool.nix"), "{ version = \"3\"; }\n").unwrap();
+		assert_eq!(std::fs::metadata(&first).unwrap().modified().unwrap(), time);
+		assert!(source.search_path_is_current(false));
+		assert!(!source.search_path_is_current(true));
+		std::fs::write(first.join("default.nix"), "{ version = \"3\"; }\n").unwrap();
+		assert!(!source.search_path_is_current(false));
+		std::fs::write(first.join("default.nix"), "{ }\n").unwrap();
+		let source = PackageSource {
+			named: Named(Some(Box::new(Seen::new(channel.clone(), &first)))),
+			..source
+		};
+		assert!(source.search_path_is_current(true));
 		std::fs::remove_file(&channel).unwrap();
 		std::os::unix::fs::symlink(&second, &channel).unwrap();
-		assert!(!source.search_path_is_current());
+		assert!(!source.search_path_is_current(false));
 	}
 
 	#[test]

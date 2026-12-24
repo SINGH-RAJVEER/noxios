@@ -273,7 +273,10 @@ fn says_removed(message: &str) -> bool {
 		"merged into",
 		"end of life",
 		"end-of-life",
-		"no longer",
+		"no longer maintained",
+		"no longer available",
+		"no longer packaged",
+		"no longer provided",
 		"unmaintained",
 		"superseded",
 		"in favor of",
@@ -315,9 +318,11 @@ fn printed_warnings(stderr: &str) -> Vec<String> {
 /// Traced before the attribute itself is read.
 const OWN_WARNINGS: &str = "noxi-settings: reading the attribute itself";
 
-/// Reads `attr` without its inputs: the attribute, and the name and version
-/// that `lib.warnOnInstantiate` also guards. The set that holds it is read
-/// first, so its warnings come before the marker.
+/// Reads `attr` without its inputs: the attribute, and the platform, which
+/// `lib.warnOnInstantiate` guards like every other field. The version would
+/// not do: a package can take that from a dependency, whose warning it then
+/// prints. The set that holds the attribute is read first, so its warnings
+/// come before the marker.
 fn own_warnings_expr(source: &PackageSource, attr: &str) -> String {
 	let mut path = split_attr(attr);
 	let last = path.pop().unwrap_or_default();
@@ -325,7 +330,7 @@ fn own_warnings_expr(source: &PackageSource, attr: &str) -> String {
 		format!("{set}.{}", nix_string(name))
 	});
 	format!(
-		"let pkgs = {pkgs}; parent = {parent}; read = value: (builtins.tryEval value).success; package = parent.{last}; in builtins.seq parent (builtins.trace {marker} (builtins.seq (read package) (builtins.isAttrs package && read (package.pname or null) && read (package.version or null))))",
+		"let pkgs = {pkgs}; parent = {parent}; read = value: (builtins.tryEval value).success; package = parent.{last}; in builtins.seq parent (builtins.trace {marker} (builtins.seq (read package) (builtins.isAttrs package && read (package.system or null))))",
 		pkgs = source.permissive_expr(),
 		last = nix_string(&last),
 		marker = nix_string(OWN_WARNINGS),

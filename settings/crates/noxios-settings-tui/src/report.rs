@@ -83,7 +83,7 @@ fn inquiry(app: &App) -> Inquiry {
 		catalog: app
 			.package_catalog
 			.clone()
-			.filter(|catalog| catalog.is_current_for(&config.config_root())),
+			.filter(|catalog| catalog.installs_from(&config.config_root())),
 		choice: app.source_choice.clone(),
 		config,
 	}
@@ -349,6 +349,7 @@ mod tests {
 	use super::*;
 	use crate::app::tests::{hit, test_app};
 	use noxios_settings_config::Target;
+	use noxios_settings_core::applications::Owner;
 	use ratatui::Terminal;
 	use ratatui::backend::TestBackend;
 
@@ -449,10 +450,18 @@ mod tests {
 		app.tab = Tab::Search;
 		app.results = vec![hit("ripgrep")];
 		open(&mut app);
-		start(&mut app, &tx, Step::Ask(Question::Applications));
+		start(
+			&mut app,
+			&tx,
+			Step::Ask(Question::Applications(Owner::User)),
+		);
 		press(&mut app, &tx, KeyCode::Esc, KeyModifiers::NONE);
 		assert!(!busy(&app));
-		start(&mut app, &tx, Step::Ask(Question::Applications));
+		start(
+			&mut app,
+			&tx,
+			Step::Ask(Question::Applications(Owner::User)),
+		);
 		on_answer(&mut app, 1, Err("late".into()));
 		assert!(app.report.as_ref().unwrap().error.is_none());
 		on_answer(&mut app, 2, Err("nix is not installed".into()));

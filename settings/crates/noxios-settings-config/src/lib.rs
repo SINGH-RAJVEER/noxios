@@ -1,4 +1,5 @@
 mod draft;
+pub mod files;
 mod settings;
 mod telemetry;
 

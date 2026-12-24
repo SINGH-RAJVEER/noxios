@@ -1,6 +1,6 @@
 //! Applies [`Op`]s to the user's configuration.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use anyhow::{Context as _, Result};
@@ -62,6 +62,33 @@ pub struct Engine {
 	pub home_settings: SettingsManifest,
 	/// Options set in `noxios-settings-system-settings.nix`.
 	pub nixos_settings: SettingsManifest,
+}
+
+/// Why the pins of a target are not certain.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OverridesProblem {
+	pub scope: Target,
+	/// Its pins could be read all the same. Otherwise they are missing from
+	/// [`Engine::managed_packages`].
+	pub readable: bool,
+	pub text: String,
+}
+
+impl OverridesProblem {
+	/// One line for a list of packages.
+	#[must_use]
+	pub fn short(&self) -> String {
+		let scope = self.scope.label();
+		if self.readable {
+			format!(
+				"The module with the pins for {scope} was edited by hand; `noxi settings doctor` shows where."
+			)
+		} else {
+			format!(
+				"The packages pinned for {scope} are not known; `noxi settings doctor` says why."
+			)
+		}
+	}
 }
 
 impl Engine {
@@ -241,26 +268,38 @@ impl Engine {
 		out
 	}
 
-	/// Overrides modules that cannot be read, with the reason. What they pin
-	/// is missing from [`Self::managed_packages`].
+	/// Overrides modules that Settings can no longer write, because they
+	/// cannot be read or were edited by hand.
 	#[must_use]
-	pub fn unreadable_overrides(&self) -> Vec<(Target, String)> {
+	pub fn overrides_problems(&self) -> Vec<OverridesProblem> {
 		[Target::HomeManager, Target::NixosSystem]
 			.into_iter()
 			.filter_map(|scope| {
-				noxios_settings_engine::overrides::OverridesFile::new(
+				let file = noxios_settings_engine::overrides::OverridesFile::new(
 					self.config.overrides_file_for(scope),
-				)
-				.load()
-				.err()
-				.map(|error| {
-					(
-						scope,
+				);
+				let (readable, text) = match file.inspect() {
+					Ok((_, None)) => return None,
+					Ok((_, Some(edit))) => (
+						true,
+						format!(
+							"packages pinned for {} are listed as {} has them, which was edited by hand. Settings changes nothing in it until that is undone. {edit}",
+							scope.label(),
+							file.path().display()
+						),
+					),
+					Err(error) => (
+						false,
 						format!(
 							"packages pinned for {} are not known: {error:#}",
 							scope.label()
 						),
-					)
+					),
+				};
+				Some(OverridesProblem {
+					scope,
+					readable,
+					text,
 				})
 			})
 			.collect()
@@ -467,6 +506,48 @@ impl Engine {
 		Ok(module)
 	}
 
+	/// The files a change to `scope` in a dendritic layout may write, copied so
+	/// that all of them can be put back. Conventional entry files and the other
+	/// target are read-only during this operation, including paths outside the
+	/// root.
+	fn dendritic_backups(
+		&self,
+		layout: &noxios_settings_engine::dendritic::Layout,
+		scope: Target,
+		source_edits: &[noxios_settings_engine::dendritic::SourceEdit],
+		known: &std::collections::BTreeMap<PathBuf, Option<Vec<u8>>>,
+	) -> Result<Vec<(PathBuf, noxios_settings_config::files::Backup)>> {
+		let mut writable = vec![
+			self.config.flake_file(),
+			self.config.config_root().join("flake.lock"),
+			self.config.managed_file_for(scope),
+			self.config.settings_file_for(scope),
+			self.config.home_integration_file(),
+		];
+		writable.extend(source_edits.iter().map(|edit| edit.path.clone()));
+		for scope in [scope, scope.other()] {
+			if let Ok(Some(module)) = layout.editable_module(scope == Target::HomeManager) {
+				writable.push(module.path().to_path_buf());
+			}
+		}
+		if let Ok(Some((source, _))) =
+			noxios_settings_engine::dendritic::Layout::generated_input_source(
+				&self.config.config_root(),
+			) {
+			writable.push(source);
+		}
+		writable.sort();
+		writable.dedup();
+		writable
+			.into_iter()
+			.filter(|path| known.contains_key(path))
+			.map(|path| {
+				let backup = noxios_settings_config::files::Backup::take_if_writable(&path)?;
+				Ok((path, backup))
+			})
+			.collect()
+	}
+
 	/// Applies one op: updates the in-memory manifest, writes every file the
 	/// op touches, makes sure the managed file is imported, and keeps git
 	/// aware of what was generated.
@@ -498,10 +579,17 @@ impl Engine {
 		};
 		let journal = crate::vcs::AppliedJournal::acquire(&self.config)?;
 		let before = crate::vcs::operation_files(&self.config);
+		let backups = match &dendritic {
+			// A pin change puts its own files back.
+			Some(_) if matches!(op, Op::Pin { .. } | Op::Unpin { .. }) => Vec::new(),
+			Some(layout) => self.dendritic_backups(layout, op.scope(), &source_edits, &before)?,
+			None => Vec::new(),
+		};
 		let home = self.home_manifest.clone();
 		let system = self.nixos_manifest.clone();
 		let home_settings = self.home_settings.clone();
 		let system_settings = self.nixos_settings.clone();
+		let mut replaced = None;
 		let result = (|| {
 			if let Some(layout) = &dendritic
 				&& self.apply_dendritic_sources(layout, op, reporter)?
@@ -509,63 +597,42 @@ impl Engine {
 				return Ok(());
 			}
 			if dendritic.is_none() {
-				self.replace_deleted_overrides(op.scope(), reporter)?;
+				replaced = self.replace_deleted_overrides(op.scope())?;
 			}
 			self.apply_inner(op, reporter)
 		})();
-		if let Err(error) = result {
+		if let Err(mut error) = result {
+			if let Some(path) = replaced
+				&& let Err(problem) = std::fs::remove_file(&path)
+			{
+				error = error.context(format!(
+					"{} was deleted before and is empty now, because it could not be removed again: {problem}",
+					path.display()
+				));
+			}
 			if dendritic.is_some() {
 				self.home_manifest = home;
 				self.nixos_manifest = system;
 				self.home_settings = home_settings;
 				self.nixos_settings = system_settings;
-				let mut writable = vec![
-					self.config.flake_file(),
-					self.config.config_root().join("flake.lock"),
-					self.config.managed_file_for(op.scope()),
-					self.config.settings_file_for(op.scope()),
-					self.config.home_integration_file(),
-				];
-				if let Some(layout) = &dendritic {
-					writable.extend(source_edits.iter().map(|edit| edit.path.clone()));
-					for scope in [op.scope(), op.scope().other()] {
-						if let Ok(Some(module)) =
-							layout.editable_module(scope == Target::HomeManager)
-						{
-							writable.push(module.path().to_path_buf());
-						}
-					}
-					if let Ok(Some((source, _))) =
-						noxios_settings_engine::dendritic::Layout::generated_input_source(
-							&self.config.config_root(),
-						) {
-						writable.push(source);
-					}
-				}
-				for (path, original) in &before {
-					// Conventional entry files and the other target are read-only
-					// during this operation, including paths outside the root.
-					if !writable.contains(path) {
-						continue;
-					}
-					if std::fs::read(path).ok().as_ref() == original.as_ref() {
-						continue;
-					}
-					if let Some(edit) = source_edits.iter().find(|edit| &edit.path == path)
-						&& std::fs::read_to_string(path).ok().as_deref()
-							!= Some(edit.after.as_str())
-					{
+				let mut problems = Vec::new();
+				for (path, backup) in backups {
+					if let Some(edit) = source_edits.iter().find(|edit| edit.path == path)
+						&& std::fs::read(&path).is_ok_and(|now| {
+							now != edit.after.as_bytes() && before.get(&path) != Some(&Some(now))
+						}) {
 						reporter.warn(format!(
 							"Left a concurrent source edit intact in {}.",
 							path.display()
 						));
 						continue;
 					}
-					match original {
-						Some(bytes) => std::fs::write(path, bytes)?,
-						None if path.exists() => std::fs::remove_file(path)?,
-						None => {}
+					if let Err(error) = backup.restore() {
+						problems.push(format!("{error:#}"));
 					}
+				}
+				if !problems.is_empty() {
+					error = error.context(problems.join("\n"));
 				}
 				self.refresh_externals();
 			} else if self.reload().is_err() {
@@ -575,6 +642,14 @@ impl Engine {
 				self.nixos_settings = system_settings;
 			}
 			return Err(error);
+		}
+		if let Some(path) = replaced {
+			git_track(&path, reporter);
+			reporter.warn(format!(
+				"{} was deleted, but {} imports it. An empty one was written; pin the packages it held again.",
+				path.display(),
+				self.config.main_file_for(op.scope()).display()
+			));
 		}
 		if dendritic.is_some() {
 			git_track(&self.config.flake_file(), reporter);
@@ -732,28 +807,20 @@ impl Engine {
 impl Engine {
 	/// Writes an empty overrides module where the main file imports one that
 	/// was deleted, because the configuration cannot be evaluated without it.
-	fn replace_deleted_overrides(&self, scope: Target, reporter: &mut dyn Reporter) -> Result<()> {
+	/// Returns the module when it was written.
+	fn replace_deleted_overrides(&self, scope: Target) -> Result<Option<PathBuf>> {
 		let path = self.config.overrides_file_for(scope);
-		if path.exists() {
-			return Ok(());
-		}
-		let main_file = self.config.main_file_for(scope);
-		let name = path.file_name().unwrap_or_default().to_string_lossy();
-		if !std::fs::read_to_string(&main_file).is_ok_and(|source| source.contains(&*name)) {
-			return Ok(());
+		if path.exists()
+			|| !noxios_settings_engine::manifest::imports(&self.config.main_file_for(scope), &path)
+		{
+			return Ok(None);
 		}
 		noxios_settings_engine::overrides::OverridesFile::new(&path).write(
 			&noxios_settings_engine::overrides::Overrides::default(),
 			scope == Target::HomeManager,
 			&self.config.nix_format,
 		)?;
-		git_track(&path, reporter);
-		reporter.warn(format!(
-			"{} was deleted, but {} imports it. An empty one was written; pin the packages it held again.",
-			path.display(),
-			main_file.display()
-		));
-		Ok(())
+		Ok(Some(path))
 	}
 
 	/// Changes `scope`'s overrides module and its package list as one change:

@@ -207,7 +207,7 @@ impl SettingsApp {
 			catalog: self
 				.catalog
 				.clone()
-				.filter(|catalog| catalog.is_current_for(&config.config_root())),
+				.filter(|catalog| catalog.installs_from(&config.config_root())),
 			choice: self.source_choice.clone(),
 			config,
 		}

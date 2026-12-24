@@ -1,5 +1,6 @@
 use super::*;
 use crate::dendritic::FileChange;
+use noxios_settings_config::files::{Backup, restored};
 
 const LEGACY_HEADER: &str =
 	"# Managed by noxios-settings. Do not edit by hand.\n# noxios-settings:generated-inputs ";
@@ -120,9 +121,12 @@ pub(super) fn change(
 	};
 	let mut after = before.clone();
 	after.replace_range(range, unwrap_inputs(&updated)?);
-	let old_flake = fs::read(flake)?;
-	let lock = root.join("flake.lock");
-	let old_lock = fs::read(&lock).ok();
+	// flake-file's program writes the flake and its lock by itself.
+	let module = Backup::take(&path)?;
+	let mut backups = vec![
+		Backup::take(flake)?,
+		Backup::take(&root.join("flake.lock"))?,
+	];
 	crate::dendritic::FileChange::apply_all(&[crate::dendritic::FileChange {
 		path: path.clone(),
 		before: Some(before.clone()),
@@ -156,16 +160,11 @@ pub(super) fn change(
 		Ok(())
 	})();
 	if let Err(error) = result {
-		if fs::read_to_string(&path)? == after {
-			fs::write(&path, before)?;
+		// Somebody else's edit to the module stays.
+		if fs::read_to_string(&path).is_ok_and(|now| now == after) {
+			backups.push(module);
 		}
-		fs::write(flake, old_flake)?;
-		if let Some(bytes) = old_lock {
-			fs::write(lock, bytes)?;
-		} else if lock.exists() {
-			fs::remove_file(lock)?;
-		}
-		return Err(error);
+		return Err(restored(backups, error));
 	}
 	Ok(Some(true))
 }

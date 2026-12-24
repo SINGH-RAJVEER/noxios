@@ -53,6 +53,16 @@ pub fn package_status(engine: &Engine, name: &str) -> &'static str {
 	}
 }
 
+/// Warns about overrides modules of the `wanted` targets that cannot be read
+/// or were edited by hand.
+pub fn warn_about_pins(engine: &Engine, wanted: impl Fn(Target) -> bool) {
+	for problem in engine.overrides_problems() {
+		if wanted(problem.scope) {
+			eprintln!("Warning: {}", problem.text);
+		}
+	}
+}
+
 /// The settings-file spelling of a target.
 #[must_use]
 pub fn target_name(target: Target) -> &'static str {
