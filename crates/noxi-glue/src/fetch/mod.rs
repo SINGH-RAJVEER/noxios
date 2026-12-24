@@ -399,24 +399,37 @@ pub(crate) fn get_cached(
 /// `Input::getAccessor`: fetch, mark the result final and check it
 /// against what was asked for.
 pub(crate) fn get_accessor(store: &EvaluatorStore, input: &Input) -> Result<(Mount, Input)> {
+	let mut found = false;
 	let result = (|| {
 		let (mount, mut result) = get_accessor_unchecked(store, input)?;
+		found = true;
 		result.attrs.insert("__final".into(), Attr::Bool(true));
 		check_locks(input.clone(), &mut result)?;
 		Ok((mount, result))
 	})();
-	noxi_store::trace::source(
-		|| input.display(),
-		false,
-		|| input.get_source_path().is_some_and(|path| path.exists()),
-		result
+	noxi_store::trace::source(|| noxi_store::trace::Source {
+		name: input.display(),
+		file: false,
+		local: input.get_source_path().is_some_and(|path| path.exists()),
+		on_host: on_host(input),
+		rejected: found,
+		root: result
 			.as_ref()
 			.map(|(mount, _)| mount.root.as_path())
 			.map_err(|error: &Error| error.to_string()),
-	);
+	});
 	result.map_err(|error: Error| {
 		error.trace(format!("while fetching the input '{}'", input.display()))
 	})
+}
+
+/// Whether the address of `input` is a place on this host.
+fn on_host(input: &Input) -> bool {
+	input.scheme == Some(Scheme::Path)
+		|| noxi_flakeref::input::maybe_get_str_attr(&input.attrs, "url")
+			.ok()
+			.flatten()
+			.is_some_and(|url| url.starts_with('/') || url.starts_with("file:"))
 }
 
 fn get_accessor_unchecked(store: &EvaluatorStore, input: &Input) -> Result<(Mount, Input)> {
@@ -439,7 +452,12 @@ fn get_accessor_unchecked(store: &EvaluatorStore, input: &Input) -> Result<(Moun
 		)
 		&& let Some(physical) = store.valid_store_path(&path.to_owned())
 	{
+		// Nothing looked at the source, which may be gone or have changed.
+		noxi_store::trace::used(&path.to_owned());
 		return Ok((Mount::new(physical), input.clone()));
+	}
+	if let Some(path) = input.get_source_path() {
+		store.note_read(&path);
 	}
 	let settings = store.fetch_settings();
 	match scheme {
@@ -546,17 +564,17 @@ pub(crate) fn mount_input(
 	let (path, nar_hash) = add_tree(store, input, mount, worktree.as_deref())?;
 	store.allow_store_path(&path);
 	let stored = std::path::PathBuf::from(path.to_absolute_path());
-	noxi_store::trace::source(
-		|| original.display(),
-		false,
-		|| {
-			// A registry may lead to a local source.
-			[&*original, &*input]
-				.iter()
-				.any(|input| input.get_source_path().is_some_and(|path| path.exists()))
-		},
-		Ok(&stored),
-	);
+	noxi_store::trace::source(|| noxi_store::trace::Source {
+		name: original.display(),
+		file: false,
+		// A registry may lead to a local source.
+		local: [original, &*input]
+			.iter()
+			.any(|input| input.get_source_path().is_some_and(|path| path.exists())),
+		on_host: on_host(original) || on_host(input),
+		rejected: false,
+		root: Ok(&stored),
+	});
 	input
 		.attrs
 		.insert("narHash".into(), Attr::String(nar_hash.to_sri_string()));

@@ -180,8 +180,11 @@ fn rebuild(args: &Arguments, store: &dyn Store, drv: &StorePath) -> Result<Vec<O
 	}
 	// The builder stops at the first output that differs. The others are with
 	// the record noxi keeps of a failed build.
+	let mut unread = noxi_build::replay::not_kept();
 	let record = Record::find(&state_dir, &drv.to_absolute_path())
-		.map_err(|e| Failure::Error(e.to_string()))?
+		.map_err(|error| unread = Some(error.to_string()))
+		.unwrap_or_default()
+		.records
 		.into_iter()
 		.find(|record| record.time() as i64 >= start);
 	let kept = record.as_ref().map(Record::outputs).unwrap_or_default();
@@ -196,14 +199,19 @@ fn rebuild(args: &Arguments, store: &dyn Store, drv: &StorePath) -> Result<Vec<O
 				Some(_) if info.is_some_and(|info| info.ca.is_some()) => (
 					None,
 					Err(
-						"its path depends on its contents, which the builder had not settled"
+						"its path depends on its contents, and the second build ended at another output before it had one"
 							.into(),
 					),
 				),
 				Some(path) => (Some(path), Ok(())),
 				None => (
 					None,
-					Err("the build stopped at another output and did not keep this one".to_owned()),
+					Err(match &unread {
+						Some(reason) => format!(
+							"the second build ended at another output, and what it made of this one was not kept: {reason}"
+						),
+						None => "the second build ended at another output, and no copy of this one was found".to_owned(),
+					}),
 				),
 			}
 		};
@@ -271,11 +279,12 @@ fn report(args: &Arguments, outputs: &[Output]) -> Result<ExitCode, Failure> {
 	{
 		*causes.entry(finding.cause).or_default() += 1;
 	}
-	let different = !causes.is_empty();
 	let unknown = outputs.iter().any(|output| output.result.is_err());
+	let different = !causes.is_empty();
 	if args.has("json") {
 		let value = json!({
-			"different": different,
+			// Not known if nothing differs in what could be compared.
+			"different": if unknown && !different { Value::Null } else { different.into() },
 			"outputs": outputs.iter().map(|output| {
 				let mut value = json!({
 					"name": output.name,
@@ -317,35 +326,36 @@ fn report(args: &Arguments, outputs: &[Output]) -> Result<ExitCode, Failure> {
 			let findings = match &output.result {
 				Ok(findings) => findings,
 				Err(reason) => {
-					println!("{}  not compared: {reason}", output.path);
+					say!("{}  not compared: {reason}", output.path);
 					continue;
 				}
 			};
 			if findings.is_empty() {
-				println!(
+				say!(
 					"{}  the same{}",
 					output.path,
 					if args.has("paths") {
-						""
+						" files, contents, links and executable bits"
 					} else {
 						" in two builds"
 					}
 				);
 				continue;
 			}
-			println!(
+			say!(
 				"{}  {}",
 				output.path,
 				plural(findings.len(), "difference", "differences")
 			);
 			if let Some(kept) = &output.kept {
-				println!("  second build kept at {}", kept.display());
+				say!("  second build kept at {}", kept.display());
 			}
 			let mut sorted: Vec<&Finding> = findings.iter().collect();
 			sorted.sort_by_key(|finding| finding.cause);
 			for finding in sorted {
-				println!(
-					"\n  {}{}  {}",
+				println!();
+				say!(
+					"  {}{}  {}",
 					finding.cause.name(),
 					if finding.certainty == Certainty::Likely {
 						" (likely)"
@@ -354,10 +364,10 @@ fn report(args: &Arguments, outputs: &[Output]) -> Result<ExitCode, Failure> {
 					},
 					finding.path
 				);
-				println!("    {}", finding.detail);
+				say!("    {}", finding.detail);
 				if !finding.first.is_empty() || !finding.second.is_empty() {
-					println!("    first   {}", finding.first);
-					println!("    second  {}", finding.second);
+					say!("    first   {}", finding.first);
+					say!("    second  {}", finding.second);
 				}
 			}
 		}

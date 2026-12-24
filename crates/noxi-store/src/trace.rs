@@ -1,6 +1,7 @@
 //! A record of what one command asks its stores and the network for, which
 //! `noxi offline check` reads. Nothing is recorded, and no request is looked
 //! at, unless [`start`] was called.
+use std::collections::BTreeSet;
 use std::fs::File;
 use std::io::Write;
 use std::path::Path;
@@ -17,6 +18,16 @@ struct Recorder {
 	offline: bool,
 	/// Whether to stop before replacing the process with a program.
 	prepare: bool,
+	paths: Mutex<Paths>,
+}
+
+/// The store paths this process has dealt with.
+#[derive(Default)]
+struct Paths {
+	/// What it makes from what it has, and would make again.
+	made: BTreeSet<StorePath>,
+	/// What it found in the store and read.
+	used: BTreeSet<StorePath>,
 }
 
 static RECORDER: OnceLock<Recorder> = OnceLock::new();
@@ -27,7 +38,13 @@ pub fn start(file: File, offline: bool, prepare: bool) {
 		file: Mutex::new(file),
 		offline,
 		prepare,
+		paths: Mutex::default(),
 	});
+}
+
+/// Whether requests are recorded, for callers whose evidence takes work.
+pub fn recording() -> bool {
+	RECORDER.get().is_some()
 }
 
 /// Record what `value` returns.
@@ -43,21 +60,73 @@ pub fn event(value: impl FnOnce() -> Value) {
 	}
 }
 
-/// Record a source that was fetched and is at `root`, or the reason it was
-/// not. `file` is for single files, `local` for sources of the user.
-pub fn source(
-	name: impl FnOnce() -> String,
-	file: bool,
-	local: impl FnOnce() -> bool,
-	root: std::result::Result<&Path, String>,
-) {
+/// A source that was fetched, or was not.
+pub struct Source<'a> {
+	pub name: String,
+	/// Whether it is a single file.
+	pub file: bool,
+	/// Whether it was read from files of the user, which are still there.
+	pub local: bool,
+	/// Whether its address is a place on this host, which needs no network.
+	pub on_host: bool,
+	/// Whether it was there, but was not what was asked for.
+	pub rejected: bool,
+	/// Where it is, or why it is not there.
+	pub root: std::result::Result<&'a Path, String>,
+}
+
+/// Record a source.
+pub fn source<'a>(source: impl FnOnce() -> Source<'a>) {
 	event(|| {
-		let (root, error) = match root {
+		let source = source();
+		let (root, error) = match source.root {
 			Ok(root) => (Some(root), None),
 			Err(error) => (None, Some(error)),
 		};
-		json!({"event": "source", "name": name(), "file": file, "local": local(), "root": root, "error": error})
+		json!({
+			"event": "source",
+			"name": source.name,
+			"file": source.file,
+			"local": source.local,
+			"onHost": source.on_host,
+			"rejected": source.rejected,
+			"root": root,
+			"error": error,
+		})
 	});
+}
+
+/// Note that this process made `path` from what it has: text of its own or a
+/// copy of a source. Reading it later needs nothing that was there before.
+pub fn made(path: &StorePath) {
+	if let Some(recorder) = RECORDER.get()
+		&& let Ok(mut paths) = recorder.paths.lock()
+	{
+		paths.made.insert(path.clone());
+	}
+}
+
+/// Record that this process read `path`, which it found in the store.
+pub fn used(path: &StorePath) {
+	let Some(recorder) = RECORDER.get() else {
+		return;
+	};
+	let new = recorder
+		.paths
+		.lock()
+		.is_ok_and(|mut paths| !paths.made.contains(path) && paths.used.insert(path.clone()));
+	if new {
+		event(|| json!({"event": "used", "path": path.to_absolute_path()}));
+	}
+}
+
+/// Record that this process read the file `path`, if that is in the store.
+pub fn read(path: &Path) {
+	if recording()
+		&& let Ok((path, _)) = StorePath::from_absolute_path_full(path)
+	{
+		used(&path);
+	}
 }
 
 /// Whether the command should stop here instead of starting a program.
@@ -108,6 +177,8 @@ pub fn realising(store: &dyn Store, paths: &[DerivedPath]) -> Result<()> {
 			"unknown": missing.unknown.iter().map(absolute).collect::<Vec<_>>(),
 			"sources": sources.iter().map(|drv| absolute(drv)).collect::<Vec<_>>(),
 			"refused": refusal.is_some(),
+			// Whether this process builds, and so records each builder.
+			"here": here,
 		})
 	});
 	refusal.map_or(Ok(()), |message| Err(Error::Other(message)))

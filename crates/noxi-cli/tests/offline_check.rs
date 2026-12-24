@@ -160,8 +160,9 @@ fn a_flake_is_staged_and_survives_a_collection() {
 		json!([format!("{url}/used.tar.gz")])
 	);
 	assert_eq!(report["staged"]["built"].as_array().unwrap().len(), 2);
+	// The input, the package and the busybox that it names.
 	let needs = report["needs"].as_object().unwrap();
-	assert_eq!(needs.len(), 2, "{report}");
+	assert_eq!(needs.len(), 3, "{report}");
 	assert!(
 		needs.values().all(|path| path["rooted"] == true),
 		"{report}"
@@ -181,8 +182,8 @@ fn a_flake_is_staged_and_survives_a_collection() {
 		report["needs"]
 			.as_object()
 			.unwrap()
-			.values()
-			.all(|path| path["rooted"] == false),
+			.iter()
+			.all(|(path, needed)| needed["rooted"] == (*path == fixture.busybox)),
 		"{report}"
 	);
 	let shown = text(
@@ -322,7 +323,94 @@ fn a_development_shell_that_falls_back_says_what_it_did_without() {
 	assert_eq!(report["wentWithout"], json!([]));
 	let program = report["program"]["path"].as_str().unwrap();
 	assert!(program.ends_with("-interactive/bin/bash"), "{report}");
-	assert_eq!(report["needs"].as_object().unwrap().len(), 2, "{report}");
+	// The bash and the busybox that the expressions name are among them.
+	let needs = report["needs"].as_object().unwrap();
+	assert_eq!(needs.len(), 4, "{report}");
+	assert!(needs.values().all(|path| path["rooted"] == true));
+	collect(&fixture);
+	let (code, report) = check(&fixture, &[], &develop);
+	assert_eq!(code, Some(0), "{report}");
+	assert_eq!(report["wentWithout"], json!([]));
+}
+
+#[test]
+fn sources_that_are_already_there_are_staged_too() {
+	let fixture = Fixture::new();
+	let url = fixture.serve();
+	pack(&fixture, "tree", "text", "contents\n");
+	fs::write(fixture.path("file"), "contents\n").unwrap();
+	let hash = |mode: &str, path: &str| {
+		ok(fixture.noxi(&["hash", mode, &fixture.path(path).to_string_lossy()]))
+	};
+	let (file, tree) = (hash("file", "file"), hash("path", "tree-tree/top"));
+	let file_tree = hash("path", "file");
+	let repository = fixture.path("repository");
+	fs::create_dir(&repository).unwrap();
+	fs::write(repository.join("text"), "contents\n").unwrap();
+	let git = |args: &[&str]| {
+		ok(fixture
+			.command(Path::new("git"))
+			.arg("-C")
+			.arg(&repository)
+			.args(["-c", "user.name=test", "-c", "user.email=test@localhost"])
+			.args(args)
+			.output()
+			.unwrap())
+	};
+	git(&["init", "--quiet", "--initial-branch=main"]);
+	git(&["add", "text"]);
+	git(&["commit", "--quiet", "--message", "one"]);
+	let revision = git(&["rev-parse", "HEAD"]);
+	let repository = repository.display();
+	for expression in [
+		format!(
+			"builtins.readFile (builtins.fetchurl {{ url = \"{url}/file\"; sha256 = \"{file}\"; }})"
+		),
+		format!(
+			"builtins.readFile (builtins.fetchTarball {{ url = \"{url}/tree.tar.gz\"; sha256 = \"{tree}\"; }} + \"/text\")"
+		),
+		format!(
+			"builtins.readFile (builtins.fetchTree {{ type = \"tarball\"; url = \"{url}/tree.tar.gz\"; narHash = \"{tree}\"; }} + \"/text\")"
+		),
+		format!(
+			"builtins.readFile (builtins.fetchTree {{ type = \"file\"; url = \"{url}/file\"; narHash = \"{file_tree}\"; }})"
+		),
+		format!(
+			"builtins.readFile (builtins.fetchGit {{ url = \"file://{repository}\"; rev = \"{revision}\"; }} + \"/text\")"
+		),
+	] {
+		let eval = ["eval", "--raw", "--expr", &expression];
+		assert_eq!(ok(fixture.noxi(&eval)), "contents", "{expression}");
+		let (code, report) = check(&fixture, &[], &eval);
+		assert_eq!(code, Some(0), "{expression}: {report}");
+		let rooted = |report: &Value| -> Vec<bool> {
+			report["needs"]
+				.as_object()
+				.unwrap()
+				.values()
+				.map(|path| path["rooted"] == true)
+				.collect()
+		};
+		// A file has a path as it was downloaded and one as a tree.
+		let every = |report: &Value, wanted: bool| {
+			let rooted = rooted(report);
+			assert!(!rooted.is_empty(), "{expression}: {report}");
+			assert!(
+				rooted.iter().all(|rooted| *rooted == wanted),
+				"{expression}: {report}"
+			);
+		};
+		every(&report, false);
+		let (code, report) = check(&fixture, &["--stage"], &eval);
+		assert_eq!(code, Some(0), "{expression}: {report}");
+		every(&report, true);
+		collect(&fixture);
+		let (code, report) = check(&fixture, &[], &eval);
+		assert_eq!(code, Some(0), "{expression}: {report}");
+		every(&report, true);
+		fs::remove_dir_all(fixture.path("home/.local/state/nix/offline")).unwrap();
+		collect(&fixture);
+	}
 }
 
 #[test]
@@ -474,7 +562,7 @@ fn a_daemon_may_not_lend_its_network() {
 	assert_eq!(code, Some(0), "{report}");
 	let needs = report["needs"].as_object().unwrap();
 	assert!(
-		needs.len() == 1 && needs.values().all(|path| path["rooted"] == true),
+		needs.len() == 2 && needs.values().all(|path| path["rooted"] == true),
 		"{report}"
 	);
 }
@@ -524,7 +612,7 @@ fn a_failure_no_request_explains_is_not_put_on_the_network() {
 	assert_eq!(output.status.code(), Some(1));
 	let shown = text(&output.stdout);
 	assert!(
-		shown.contains("nothing it asked for needed one, so it may fail with a network too"),
+		shown.contains("none of its recorded requests failed for want of one"),
 		"{shown}"
 	);
 	assert!(shown.contains("broken anyway"), "{shown}");
@@ -546,7 +634,38 @@ fn a_failure_no_request_explains_is_not_put_on_the_network() {
 	let output = fixture.noxi(&[&["offline", "check", "--"][..], &build].concat());
 	let shown = text(&output.stdout);
 	assert!(
-		shown.contains("failed without a network while it built locally"),
+		shown.contains("the builder that failed is kept from the network in either case"),
 		"{shown}"
 	);
+
+	// A builder that may use the network can fail for want of it.
+	let url = fixture.serve();
+	fs::write(fixture.path("one"), "one\n").unwrap();
+	let fetcher = fixture.derivation(
+		"fetcher",
+		&format!("wget -q -O $out {url}/one"),
+		"__impure = true; outputHashMode = \"recursive\"; outputHashAlgo = \"sha256\";",
+	);
+	let build = [
+		"build",
+		"--extra-experimental-features",
+		"impure-derivations ca-derivations",
+		"--no-link",
+		"--impure",
+		"--expr",
+		&fetcher,
+	];
+	let (code, report) = check(&fixture, &[], &build);
+	assert_eq!(code, Some(1), "{report}");
+	let failed = report["failedBuilders"].as_array().unwrap();
+	assert_eq!(failed.len(), 1, "{report}");
+	assert_eq!(failed[0]["privateNetwork"], false, "{report}");
+	let output = fixture.noxi(&[&["offline", "check", "--"][..], &build].concat());
+	let shown = text(&output.stdout);
+	assert!(
+		shown.contains("in a builder that may use the network")
+			&& !shown.contains("in either case"),
+		"{shown}"
+	);
+	ok(fixture.noxi(&build));
 }

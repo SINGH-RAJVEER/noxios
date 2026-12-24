@@ -12,7 +12,8 @@ use std::process::ExitCode;
 use nix_compat::store_path::{StorePath, store_dir};
 use noxi_store::gc::{GcAction, GcOptions};
 use noxi_store::liveness::{
-	self, Edge, Graph, Measure, PathSet, Root, RootKind, Usage, resolved, uninspected_processes,
+	self, DeadReferrers, Edge, Graph, Measure, PathSet, Root, RootKind, Usage, resolved,
+	uninspected_processes,
 };
 use noxi_store::{Store, profiles};
 use serde_json::{Value, json};
@@ -43,7 +44,8 @@ Show what giving up garbage collector roots frees. TARGET is one of:
 Without a TARGET, list what each root holds. Nothing is deleted without
 --delete.
 
-  --delete           remove the roots and the store paths only they kept
+  --delete           remove the roots, the store paths only they kept, and the
+                     unused ones that refer to those
   --include-current  let --delete give up the current generation of a profile
                      outside the store's and the user's profile directories
   --include-system   let --delete remove links in the store's gcroots directory
@@ -104,24 +106,36 @@ impl View {
 		})
 	}
 
-	/// Processes whose use of store paths nobody looked at.
-	fn uninspected(&self) -> usize {
-		if self.local {
-			uninspected_processes()
-		} else {
-			0
-		}
+	/// Processes whose use of store paths nobody looked at. A daemon does not
+	/// say how many it could not inspect.
+	fn uninspected(&self) -> Option<usize> {
+		self.local.then(uninspected_processes)
 	}
 
 	/// A daemon collects with its own `keep-outputs` and `keep-derivations`,
 	/// which a client cannot read.
-	fn keep_note(&self) -> Option<String> {
+	pub(super) fn keep_note(&self) -> Option<String> {
 		(!self.local).then(|| {
 			format!(
 				"a daemon collects with its own keep-outputs and keep-derivations, which a client cannot read; this used the client's, keep-outputs = {} and keep-derivations = {}",
 				self.keep.0, self.keep.1
 			)
 		})
+	}
+
+	/// What limits every answer about what keeps a path.
+	fn show_notes(&self, uninspected: Option<usize>) {
+		match uninspected {
+			Some(0) => {}
+			Some(count) => say!(
+				"note: {} could not be inspected; store paths only they use look unused here",
+				plural(count, "process", "processes")
+			),
+			None => say!("note: a daemon does not say whether it could inspect every process"),
+		}
+		if let Some(note) = self.keep_note() {
+			say!("note: {note}");
+		}
 	}
 
 	fn keep_json(&self) -> Value {
@@ -155,7 +169,7 @@ fn process_name(pid: u32) -> String {
 	}
 	fs::read_to_string(format!("/proc/{pid}/comm"))
 		.map(|name| name.trim_end().to_owned())
-		.unwrap_or_else(|_| "exited".into())
+		.unwrap_or_else(|_| "whose name cannot be read".into())
 }
 
 fn describe(root: &Root) -> String {
@@ -229,7 +243,7 @@ fn root_json(root: &Root) -> Value {
 fn edge_words(edge: Edge) -> &'static str {
 	match edge {
 		Edge::Reference => "refers to",
-		Edge::Deriver => "was built by (keep-derivations)",
+		Edge::Deriver => "has the deriver (keep-derivations)",
 		Edge::Output => "has the output (keep-outputs)",
 	}
 }
@@ -240,13 +254,6 @@ fn edge_name(edge: Edge) -> &'static str {
 		Edge::Deriver => "deriver",
 		Edge::Output => "output",
 	}
-}
-
-fn uninspected_note(count: usize) -> String {
-	format!(
-		"{} could not be inspected; store paths only they use look unused here",
-		plural(count, "process of another user", "processes of other users")
-	)
 }
 
 pub(super) fn why_alive(args: Arguments) -> Result<ExitCode, Failure> {
@@ -296,7 +303,9 @@ pub(super) fn why_alive(args: Arguments) -> Result<ExitCode, Failure> {
 		}
 		let name = target.to_absolute_path();
 		if keepers.is_empty() {
-			println!("{name} is not kept by any root; the next collection deletes it");
+			say!(
+				"{name} is not kept by any root found here; a full collection now would delete it"
+			);
 			continue;
 		}
 		println!(
@@ -309,7 +318,8 @@ pub(super) fn why_alive(args: Arguments) -> Result<ExitCode, Failure> {
 			SHORT
 		};
 		for (way, root) in keepers.iter().take(shown) {
-			println!("\n{}", describe(root));
+			println!();
+			say!("{}", describe(root));
 			println!("  {}", root.path.to_absolute_path());
 			for (edge, path) in way {
 				println!("  {} {}", edge_words(*edge), path.to_absolute_path());
@@ -328,12 +338,7 @@ pub(super) fn why_alive(args: Arguments) -> Result<ExitCode, Failure> {
 			&json!({"paths": reports, "uninspectedProcesses": uninspected, "keepSettings": view.keep_json()}),
 		)?;
 	} else {
-		if uninspected > 0 {
-			println!("\nnote: {}", uninspected_note(uninspected));
-		}
-		if let Some(note) = view.keep_note() {
-			println!("note: {note}");
-		}
+		view.show_notes(uninspected);
 	}
 	Ok(ExitCode::SUCCESS)
 }
@@ -387,7 +392,7 @@ fn select(
 		let keepers = choose(&|root| ways.from(&root.path).is_some());
 		if keepers.is_empty() {
 			return Err(Failure::Error(format!(
-				"no root keeps '{target}'; the next collection deletes it"
+				"no root found here keeps '{target}'; a full collection now would delete it"
 			)));
 		}
 		return Ok(keepers);
@@ -524,6 +529,33 @@ fn measured(
 		})
 }
 
+/// The paths that go with `exclusive`, which no other root keeps, and what
+/// deleting both sets frees.
+struct Doomed {
+	paths: PathSet,
+	usage: Usage,
+	exclusive: Usage,
+}
+
+fn doomed(
+	view: &View,
+	measure: &mut Measure,
+	dead: &DeadReferrers,
+	exclusive: &PathSet,
+) -> Result<Doomed, Failure> {
+	let paths = dead.with(exclusive);
+	let usage = measured(view, measure, names(&view.graph, &paths))?;
+	Ok(Doomed {
+		exclusive: if paths == *exclusive {
+			usage
+		} else {
+			measured(view, measure, names(&view.graph, exclusive))?
+		},
+		paths,
+		usage,
+	})
+}
+
 /// The generations a selection gives up, by profile, and those that stay.
 struct Rollback {
 	profile: PathBuf,
@@ -607,13 +639,27 @@ pub(super) fn reclaim(args: Arguments) -> Result<ExitCode, Failure> {
 	let exclusive = held.minus(&still_alive);
 	let shared = held.intersection(&still_alive);
 	let mut measure = Measure::new(&view.real_store);
-	let usage = measured(&view, &mut measure, names(&view.graph, &exclusive))?;
+	let dead = view.graph.dead_referrers(&view.alive);
+	let doomed = doomed(&view, &mut measure, &dead, &exclusive)?;
+	let usage = doomed.usage;
 	let protected = view.protected();
 	let garbage = measure.garbage(&view.graph, &view.alive, &protected)?;
 	let kept: BTreeSet<StorePath> = others.iter().map(|root| root.path.clone()).collect();
 	let collected = measure.garbage(&view.graph, &still_alive, &kept)?;
 	let garbage_usage = measured(&view, &mut measure, garbage.iter().cloned())?;
 	let collected_usage = measured(&view, &mut measure, collected.iter().cloned())?;
+	// Of what stays on disk, what only garbage that is left alone still links.
+	let garbage_links = if usage.retained() == 0 {
+		0
+	} else {
+		let deleted: BTreeSet<String> = names(&view.graph, &doomed.paths).into_iter().collect();
+		let rest = measured(&view, &mut measure, collected.difference(&deleted).cloned())?;
+		collected_usage
+			.freed
+			.saturating_sub(rest.freed)
+			.saturating_sub(usage.freed)
+			.min(usage.retained())
+	};
 	let mut sharers: Vec<(String, usize, u64)> = owners(others.iter().copied())
 		.into_iter()
 		.map(|(owner, roots)| {
@@ -628,6 +674,11 @@ pub(super) fn reclaim(args: Arguments) -> Result<ExitCode, Failure> {
 	sharers.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
 	let rollbacks = rollbacks(&selected)?;
 	let uninspected = view.uninspected();
+	let stays = |path: &StorePath| {
+		view.graph
+			.node(path)
+			.is_some_and(|node| still_alive.contains(node))
+	};
 
 	// What the figures promise comes only with a deletion that is not refused.
 	let refusal = refusal(
@@ -646,7 +697,8 @@ pub(super) fn reclaim(args: Arguments) -> Result<ExitCode, Failure> {
 			.map(|index| root_json(&view.roots[*index]))
 			.collect::<Vec<_>>(),
 		"roots": selected.iter().map(|root| root_json(root)).collect::<Vec<_>>(),
-		"exclusive": usage_json(exclusive.len(), &usage),
+		"exclusive": usage_json(exclusive.len(), &doomed.exclusive),
+		"deletes": usage_json(doomed.paths.len(), &usage),
 		"shared": {
 			"paths": shared.len(),
 			"narBytes": view.graph.nar_size(&shared),
@@ -660,6 +712,7 @@ pub(super) fn reclaim(args: Arguments) -> Result<ExitCode, Failure> {
 				"generation": number,
 				"created": created,
 				"path": path.to_absolute_path(),
+				"pathStays": stays(path),
 			})).collect::<Vec<_>>(),
 			"remaining": rollback.remaining,
 			"current": rollback.current,
@@ -669,38 +722,65 @@ pub(super) fn reclaim(args: Arguments) -> Result<ExitCode, Failure> {
 		"uninspectedProcesses": uninspected,
 		"keepSettings": view.keep_json(),
 	});
-	report["exclusive"]["storePaths"] = exclusive
-		.iter()
-		.map(|node| view.graph.path(node).to_absolute_path())
-		.collect();
+	for (field, set) in [("exclusive", &exclusive), ("deletes", &doomed.paths)] {
+		// The graph numbers paths as the store lists them, which a daemon does
+		// in another order.
+		let paths: BTreeSet<String> = set
+			.iter()
+			.map(|node| view.graph.path(node).to_absolute_path())
+			.collect();
+		report[field]["storePaths"] = json!(paths);
+	}
+	report["deletes"]["retainedByGarbageBytes"] = garbage_links.into();
 
 	if !args.has("json") {
 		let shown = if args.has("all") { usize::MAX } else { SHORT };
 		println!("Giving up {}:", plural(selected.len(), "root", "roots"));
 		print_list(
-			selected.iter().map(|root| {
-				format!(
-					"{}\n    -> {}",
-					describe(root),
-					root.path.to_absolute_path()
-				)
-			}),
+			selected
+				.iter()
+				.map(|root| format!("{}: {}", describe(root), root.path.to_absolute_path())),
 			shown,
 		);
 		println!(
-			"\nNo other root keeps {}, {} of files.",
+			"\nNo other root found here keeps {}, {} of files.",
 			plural(exclusive.len(), "store path", "store paths"),
-			size(usage.content)
+			size(doomed.exclusive.content)
 		);
+		let referrers = doomed.paths.minus(&exclusive);
+		if !referrers.is_empty() {
+			println!(
+				"{} that nothing keeps {} to them and {} with them:",
+				plural(referrers.len(), "store path", "store paths"),
+				if referrers.len() == 1 {
+					"refers"
+				} else {
+					"refer"
+				},
+				if referrers.len() == 1 { "goes" } else { "go" }
+			);
+			let referrers: BTreeSet<String> = referrers
+				.iter()
+				.map(|node| view.graph.path(node).to_absolute_path())
+				.collect();
+			print_list(referrers.into_iter(), shown);
+		}
 		println!(
-			"Deleting them frees {} ({} of disk blocks).",
+			"Deleting {} frees {} ({} of disk blocks).",
+			plural(doomed.paths.len(), "store path", "store paths"),
 			size(usage.freed),
 			size(usage.disk)
 		);
-		if usage.retained() > 0 {
+		if garbage_links > 0 {
 			println!(
-				"{} stays on disk, hard-linked from paths that are kept.",
-				size(usage.retained())
+				"{} stays on disk, hard-linked from garbage that is left alone.",
+				size(garbage_links)
+			);
+		}
+		if usage.retained() > garbage_links {
+			println!(
+				"{} stays on disk, hard-linked from paths that are kept or from outside the store.",
+				size(usage.retained() - garbage_links)
 			);
 		}
 		if shared.is_empty() {
@@ -723,16 +803,22 @@ pub(super) fn reclaim(args: Arguments) -> Result<ExitCode, Failure> {
 			);
 		}
 		for rollback in &rollbacks {
-			println!(
-				"\nGenerations of {} that can no longer be restored:",
+			println!();
+			say!(
+				"Generations that {} can no longer be switched to:",
 				rollback.profile.display()
 			);
 			print_list(
 				rollback.lost.iter().map(|(number, created, path)| {
 					format!(
-						"{number}, created {}: {}",
+						"{number}, created {}: {}{}",
 						local_time(*created),
-						path.to_absolute_path()
+						path.to_absolute_path(),
+						if stays(path) {
+							", which other roots keep"
+						} else {
+							""
+						}
 					)
 				}),
 				shown,
@@ -765,20 +851,15 @@ pub(super) fn reclaim(args: Arguments) -> Result<ExitCode, Failure> {
 			if garbage.len() == 1 { "is" } else { "are" }
 		);
 		if !pinned.is_empty() {
-			println!("note: {}", pinned_note(&view, &pinned));
+			say!("note: {}", pinned_note(&view, &pinned));
 		}
 		if let Some(refusal) = &refusal {
-			println!("note: --delete alone does not do this: {refusal}");
+			say!("note: --delete alone does not do this: {refusal}");
 		}
-		if uninspected > 0 {
-			println!("note: {}", uninspected_note(uninspected));
-		}
-		if let Some(note) = view.keep_note() {
-			println!("note: {note}");
-		}
+		view.show_notes(uninspected);
 	}
 	if args.has("delete") {
-		let deleted = delete(&view, &selected, &exclusive, &still_alive)?;
+		let deleted = delete(&view, &selected, &doomed.paths)?;
 		report["deleted"] = json!({
 			"paths": deleted.paths,
 			"collectorReportedBytes": deleted.bytes_freed,
@@ -789,6 +870,14 @@ pub(super) fn reclaim(args: Arguments) -> Result<ExitCode, Failure> {
 				plural(deleted.paths.len(), "store path", "store paths"),
 				size(deleted.bytes_freed)
 			);
+			let left = doomed.paths.len().saturating_sub(deleted.paths.len());
+			if left > 0 {
+				println!(
+					"{} of the paths above {} not deleted",
+					left,
+					if left == 1 { "was" } else { "were" }
+				);
+			}
 		}
 	}
 	if args.has("json") {
@@ -800,27 +889,101 @@ pub(super) fn reclaim(args: Arguments) -> Result<ExitCode, Failure> {
 fn print_list(lines: impl ExactSizeIterator<Item = String>, shown: usize) {
 	let count = lines.len();
 	for line in lines.take(shown) {
-		println!("  {line}");
+		say!("  {line}");
 	}
 	if count > shown {
 		println!("  and {} more (--all shows them)", count - shown);
 	}
 }
 
+/// The home directory the user database gives `uid`.
+fn home_of(uid: u32) -> Option<PathBuf> {
+	let mut buffer = vec![0; 4096];
+	// SAFETY: `passwd` is plain data that getpwuid_r fills in.
+	let mut entry: libc::passwd = unsafe { std::mem::zeroed() };
+	let mut found = std::ptr::null_mut();
+	// SAFETY: the buffer has the length given and outlives `entry`.
+	let status = unsafe {
+		libc::getpwuid_r(
+			uid,
+			&mut entry,
+			buffer.as_mut_ptr(),
+			buffer.len(),
+			&mut found,
+		)
+	};
+	if status != 0 || found.is_null() || entry.pw_dir.is_null() {
+		return None;
+	}
+	// SAFETY: getpwuid_r points it at a string in the buffer.
+	let home = unsafe { std::ffi::CStr::from_ptr(entry.pw_dir) };
+	Some(PathBuf::from(std::ffi::OsStr::from_bytes(home.to_bytes())))
+}
+
+/// Whether `profile` is one that somebody's environment comes from: one of
+/// the store, one in the `nix/profiles` of any user, or the one the
+/// `~/.nix-profile` of this user or of `owner` leads to.
+fn in_use(view: &View, profile: &Path, owner: Option<u32>) -> bool {
+	let profile = resolved(profile);
+	let real = |path: &Path| fs::canonicalize(path).unwrap_or_else(|_| path.to_owned());
+	if profile.starts_with(real(&view.state_dir)) || profile.starts_with(&view.state_dir) {
+		return true;
+	}
+	let directory = profile.parent().unwrap_or(Path::new("/"));
+	if directory
+		.ancestors()
+		.any(|directory| directory.ends_with("nix/profiles"))
+	{
+		return true;
+	}
+	let variable = |name: &str| std::env::var_os(name).map(PathBuf::from);
+	let mut links = Vec::new();
+	for state in [
+		variable("NIX_STATE_HOME"),
+		variable("XDG_STATE_HOME").map(|state| state.join("nix")),
+	]
+	.into_iter()
+	.flatten()
+	{
+		if profile.starts_with(real(&state)) {
+			return true;
+		}
+		links.push(state.join("profile"));
+	}
+	for home in [Some(profiles::home_dir()), owner.and_then(home_of)]
+		.into_iter()
+		.flatten()
+	{
+		links.push(home.join(".nix-profile"));
+		links.push(home.join(".local/state/nix/profile"));
+	}
+	links.into_iter().any(|mut link| {
+		// A link may lead there through others.
+		for _ in 0..16 {
+			link = resolved(&link);
+			if link == profile {
+				return true;
+			}
+			let Ok(target) = fs::read_link(&link) else {
+				return false;
+			};
+			link = link.parent().unwrap_or(Path::new("/")).join(target);
+		}
+		false
+	})
+}
+
 /// Why `--delete` cannot or must not remove a root of `selected`, if there is
 /// one.
 fn refusal(view: &View, selected: &[&Root], current: bool, system: bool) -> Option<String> {
 	let home = profiles::home_dir();
-	let user_profiles = std::env::var_os("XDG_STATE_HOME")
-		.map(PathBuf::from)
-		.unwrap_or_else(|| home.join(".local/state"))
-		.join("nix");
+	let home = fs::canonicalize(&home).unwrap_or(home);
 	// SAFETY: geteuid cannot fail.
 	let uid = unsafe { libc::geteuid() };
 	// Links outside the state directory belong to whoever made them.
 	let foreign = |link: &Path| match fs::symlink_metadata(link) {
 		Ok(metadata) if metadata.uid() != uid => Some("another user owns it"),
-		Ok(_) if uid == 0 && !link.starts_with(&home) => {
+		Ok(_) if uid == 0 && !resolved(link).starts_with(&home) => {
 			Some("it is not in the home directory of root, which runs this")
 		}
 		Ok(_) => None,
@@ -838,7 +1001,12 @@ fn refusal(view: &View, selected: &[&Root], current: bool, system: bool) -> Opti
 				profile,
 				current: true,
 				..
-			} if profile.starts_with(&view.state_dir) || profile.starts_with(&user_profiles) => {
+			} if in_use(
+				view,
+				profile,
+				fs::symlink_metadata(link).ok().map(|link| link.uid()),
+			) =>
+			{
 				return Some(format!(
 					"refusing to remove {}: switch the profile to another generation first",
 					describe(root)
@@ -865,9 +1033,32 @@ fn refusal(view: &View, selected: &[&Root], current: bool, system: bool) -> Opti
 					foreign(link)
 				}
 			}
+			RootKind::Direct {
+				through: Some(through),
+			} if link.starts_with(view.state_dir.join("gcroots/auto")) => {
+				// A link that is only registered there is an indirect root.
+				let pins: Vec<String> = view
+					.roots
+					.iter()
+					.filter(|pin| {
+						pin.source != root.source
+							&& matches!(&pin.kind, RootKind::Direct { through: Some(other) } if resolved(other) == resolved(through))
+					})
+					.map(|pin| pin.source.clone())
+					.collect();
+				return Some(format!(
+					"refusing to remove {}: {} the same link; add --include-system to remove it anyway",
+					describe(root),
+					match pins.as_slice() {
+						[] => "it is not the only root that names".to_owned(),
+						[pin] => format!("{pin} names"),
+						pins => format!("{} name", pins.join(" and ")),
+					}
+				));
+			}
 			RootKind::Direct { .. } => Some("it is a root of the store itself"),
 			RootKind::Indirect { registered: false } => {
-				Some("no link in gcroots/auto names it, so it is not one a build made")
+				Some("no link in gcroots/auto names it, as one does for a link a build made")
 			}
 			RootKind::Indirect { .. } => foreign(link),
 			_ => unreachable!("only links get here"),
@@ -913,13 +1104,12 @@ fn unremovable(link: &Path) -> Option<String> {
 		})
 }
 
-/// Remove the selected links and collect what only they kept. Every link is
-/// checked before the first one is removed.
+/// Remove the selected links and collect `doomed`. Every link is checked
+/// before the first one is removed.
 fn delete(
 	view: &View,
 	selected: &[&Root],
-	exclusive: &PathSet,
-	still_alive: &PathSet,
+	doomed: &PathSet,
 ) -> Result<noxi_store::gc::GcResults, Failure> {
 	let mut locks = Vec::new();
 	for root in selected {
@@ -937,6 +1127,22 @@ fn delete(
 					profile.display()
 				)));
 			}
+		}
+		if let Some(reason) = unremovable(link) {
+			return Err(Failure::Error(format!(
+				"cannot remove '{}': {reason}; nothing was removed",
+				link.display()
+			)));
+		}
+		// The collector takes a file in `gcroots` by its name.
+		if fs::symlink_metadata(link)?.is_file() {
+			if link.file_name() != Some(std::ffi::OsStr::new(&root.path.to_string())) {
+				return Err(Failure::Error(format!(
+					"'{}' is a file now; nothing was removed",
+					link.display()
+				)));
+			}
+			continue;
 		}
 		// The link may have been replaced since the roots were read. A link in
 		// `gcroots` may point at the link to the store.
@@ -966,12 +1172,6 @@ fn delete(
 				target.display()
 			)));
 		}
-		if let Some(reason) = unremovable(link) {
-			return Err(Failure::Error(format!(
-				"cannot remove '{}': {reason}; nothing was removed",
-				link.display()
-			)));
-		}
 	}
 	let mut removed = BTreeSet::new();
 	for root in selected {
@@ -998,8 +1198,7 @@ fn delete(
 	// The collector looks for roots again and keeps whatever is alive by then.
 	let mut options = GcOptions::new(GcAction::DeleteDead);
 	options.paths = Some(
-		view.graph
-			.with_dead_referrers(exclusive, still_alive)
+		doomed
 			.iter()
 			.map(|node| view.graph.path(node).clone())
 			.collect(),
@@ -1024,20 +1223,21 @@ fn overview(args: &Arguments) -> Result<ExitCode, Failure> {
 		held.push(alive);
 	}
 	let mut measure = Measure::new(&view.real_store);
+	let dead = view.graph.dead_referrers(&view.alive);
 	let mut rows = Vec::new();
 	for ((owner, roots), alive) in owners.iter().zip(&held) {
 		let exclusive = alive.minus(&twice);
 		let shared = alive.intersection(&twice);
-		let usage = measured(&view, &mut measure, names(&view.graph, &exclusive))?;
+		let doomed = doomed(&view, &mut measure, &dead, &exclusive)?;
 		rows.push((
 			owner,
 			roots,
 			exclusive.len(),
-			usage,
+			doomed,
 			view.graph.nar_size(&shared),
 		));
 	}
-	rows.sort_by(|a, b| b.3.freed.cmp(&a.3.freed).then_with(|| a.0.cmp(b.0)));
+	rows.sort_by(|a, b| (b.3.usage.freed.cmp(&a.3.usage.freed)).then_with(|| a.0.cmp(b.0)));
 
 	// Old generations and projects usually hold more together than one by one.
 	let mut groups: BTreeMap<String, Vec<usize>> = BTreeMap::new();
@@ -1073,26 +1273,28 @@ fn overview(args: &Arguments) -> Result<ExitCode, Failure> {
 			.graph
 			.alive(inside.iter().map(|(_, root)| &root.path))
 			.minus(&view.graph.alive(outside.iter().map(|(_, root)| &root.path)));
-		let usage = measured(&view, &mut measure, names(&view.graph, &exclusive))?;
-		together.push((name, indices.len(), exclusive.len(), usage));
+		let doomed = doomed(&view, &mut measure, &dead, &exclusive)?;
+		together.push((name, indices.len(), exclusive.len(), doomed));
 	}
-	together.sort_by(|a, b| b.3.freed.cmp(&a.3.freed).then_with(|| a.0.cmp(&b.0)));
+	together.sort_by(|a, b| (b.3.usage.freed.cmp(&a.3.usage.freed)).then_with(|| a.0.cmp(&b.0)));
 
 	let garbage = measure.garbage(&view.graph, &view.alive, &view.protected())?;
 	let garbage_usage = measured(&view, &mut measure, garbage.iter().cloned())?;
 	let uninspected = view.uninspected();
 	if args.has("json") {
 		let value = json!({
-			"owners": rows.iter().map(|(owner, roots, paths, usage, shared)| json!({
+			"owners": rows.iter().map(|(owner, roots, paths, doomed, shared)| json!({
 				"owner": owner,
 				"roots": roots.iter().map(|root| root_json(root)).collect::<Vec<_>>(),
-				"exclusive": usage_json(*paths, usage),
+				"exclusive": usage_json(*paths, &doomed.exclusive),
+				"deletes": usage_json(doomed.paths.len(), &doomed.usage),
 				"sharedNarBytes": shared,
 			})).collect::<Vec<_>>(),
-			"groups": together.iter().map(|(name, roots, paths, usage)| json!({
+			"groups": together.iter().map(|(name, roots, paths, doomed)| json!({
 				"group": name,
 				"roots": roots,
-				"exclusive": usage_json(*paths, usage),
+				"exclusive": usage_json(*paths, &doomed.exclusive),
+				"deletes": usage_json(doomed.paths.len(), &doomed.usage),
 			})).collect::<Vec<_>>(),
 			"garbageNow": usage_json(garbage.len(), &garbage_usage),
 			"uninspectedProcesses": uninspected,
@@ -1108,16 +1310,20 @@ fn overview(args: &Arguments) -> Result<ExitCode, Failure> {
 	};
 	println!("Freed by giving up one root, and what it shares with others (NAR size):");
 	print_list(
-		rows.iter().map(|(owner, _, _, usage, shared)| {
-			format!("{:>10}  {:>10}  {owner}", size(usage.freed), size(*shared))
+		rows.iter().map(|(owner, _, _, doomed, shared)| {
+			format!(
+				"{:>10}  {:>10}  {owner}",
+				size(doomed.usage.freed),
+				size(*shared)
+			)
 		}),
 		shown,
 	);
 	if !together.is_empty() {
 		println!("\nFreed by giving up several roots together:");
 		print_list(
-			together.iter().map(|(name, roots, _, usage)| {
-				format!("{:>10}  {roots} {name}", size(usage.freed))
+			together.iter().map(|(name, roots, _, doomed)| {
+				format!("{:>10}  {roots} {name}", size(doomed.usage.freed))
 			}),
 			shown,
 		);
@@ -1127,11 +1333,6 @@ fn overview(args: &Arguments) -> Result<ExitCode, Failure> {
 		plural(garbage.len(), "store path", "store paths"),
 		size(garbage_usage.freed)
 	);
-	if uninspected > 0 {
-		println!("note: {}", uninspected_note(uninspected));
-	}
-	if let Some(note) = view.keep_note() {
-		println!("note: {note}");
-	}
+	view.show_notes(uninspected);
 	Ok(ExitCode::SUCCESS)
 }

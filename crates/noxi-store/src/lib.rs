@@ -35,7 +35,7 @@ pub mod netrc;
 pub mod optimise;
 pub mod path_info;
 pub mod profiles;
-mod quick_ack;
+pub mod quick_ack;
 pub mod trace;
 pub mod unix_socket;
 mod xz;

@@ -66,7 +66,10 @@ impl Store {
 		fs::create_dir_all(state.join("gcroots")).unwrap();
 		symlink(&fixture.busybox, state.join("gcroots/busybox")).unwrap();
 		let profile = state.join("profiles/test");
-		let library = fixture.derivation("library", "head -c 200000 /dev/zero > $out", "");
+		// The paths are of this test alone, as others that run now would find
+		// its processes, which are looked for on the whole host.
+		let own = format!("own = \"{}\";", fixture.path("").display());
+		let library = fixture.derivation("library", "head -c 200000 /dev/zero > $out", &own);
 		let program = |name: &str, size: u32| {
 			fixture.derivation(
 				name,
@@ -85,7 +88,7 @@ impl Store {
 			&["--out-link", link.to_str().unwrap()],
 		);
 		let tool = fixture.build(
-			&fixture.derivation("tool", "yes tool | head -c 50000 > $out", ""),
+			&fixture.derivation("tool", "yes tool | head -c 50000 > $out", &own),
 			&["--out-link", fixture.path("project/tool").to_str().unwrap()],
 		);
 		let library = fixture.build(&library, &[]);
@@ -368,12 +371,114 @@ fn a_daemon_and_the_keep_settings_give_the_same_graph() {
 			remote.is_some()
 		);
 		preview["keepSettings"] = Value::Null;
-		preview["exclusive"]["storePaths"] =
-			serde_json::json!(strings(&preview["exclusive"]["storePaths"]));
+		// Other processes of the host come and go between the two, and some use
+		// the shell that every fixture shares.
+		preview["shared"]["with"]
+			.as_array_mut()
+			.unwrap()
+			.retain(|user| !user["owner"].as_str().unwrap().starts_with("process "));
 		previews.push(preview);
 	}
 	assert_eq!(previews[0], previews[1]);
 	assert!(strings(&previews[0]["exclusive"]["storePaths"]).contains(&store.old));
+}
+
+#[test]
+fn a_preview_lists_the_garbage_that_goes_with_a_path() {
+	for keep in ["false", "true"] {
+		let store = Store::new();
+		let keep = ["--option", "keep-outputs", keep];
+		// Dead already, but it refers to what goes, so it goes first.
+		let user = store.fixture.build(
+			&store.fixture.derivation(
+				"user",
+				"mkdir $out; echo $tool > $out/refs; yes same | head -c 70000 > $out/same",
+				&format!("tool = builtins.storePath {};", store.tool),
+			),
+			&[],
+		);
+		let run = |more: &[&str]| {
+			let mut args = vec!["store", "reclaim", "./tool", "--json"];
+			args.extend(more);
+			args.extend(keep);
+			store.json(&args)
+		};
+		let preview = run(&[]);
+		let deletes = strings(&preview["deletes"]["storePaths"]);
+		assert!(deletes.contains(&store.tool) && deletes.contains(&user));
+		assert!(!strings(&preview["exclusive"]["storePaths"]).contains(&user));
+		let before = store.bytes();
+		let deleted = run(&["--delete"]);
+		assert_eq!(strings(&deleted["deleted"]["paths"]), deletes);
+		assert_eq!(before - store.bytes(), preview["deletes"]["freedBytes"]);
+		assert!(store.fixture.real(&store.new).exists());
+	}
+}
+
+#[test]
+fn the_current_generation_of_any_profile_is_refused() {
+	let store = Store::new();
+	let real = store.fixture.path("real");
+	let profiles = real.join(".local/state/nix/profiles");
+	fs::create_dir_all(&profiles).unwrap();
+	let profile = profiles.join("profile");
+	ok(store.fixture.noxi(&[
+		"build",
+		"--no-link",
+		"--profile",
+		profile.to_str().unwrap(),
+		&store.tool,
+	]));
+	let link = store.fixture.path("linked");
+	symlink(&real, &link).unwrap();
+	let current = profiles.join("profile-1-link");
+	for home in [link, store.fixture.path("home")] {
+		let output = store
+			.fixture
+			.command(Path::new(env!("CARGO_BIN_EXE_noxi")))
+			.env("HOME", home)
+			.args([
+				"store",
+				"reclaim",
+				"--delete",
+				"--include-current",
+				"--include-system",
+			])
+			.arg(&current)
+			.output()
+			.unwrap();
+		let error = fails(output);
+		assert!(error.contains("switch the profile"), "{error}");
+		assert!(current.is_symlink() && profile.is_symlink());
+	}
+}
+
+#[test]
+fn roots_that_are_files_or_pinned_are_named_as_what_they_are() {
+	let store = Store::new();
+	let gcroots = store.fixture.path("root/nix/var/nix/gcroots");
+	let name = Path::new(&store.tool).file_name().unwrap();
+	fs::remove_file(store.fixture.path("project/tool")).unwrap();
+	let file = gcroots.join(name);
+	fs::write(&file, "").unwrap();
+	let reclaim = |target: &Path, more: &[&str]| {
+		let mut args = vec!["store", "reclaim", "--delete", target.to_str().unwrap()];
+		args.extend(more);
+		store.fixture.noxi(&args)
+	};
+	let error = fails(reclaim(&file, &[]));
+	assert!(error.contains("--include-system"), "{error}");
+	assert!(file.exists());
+	ok(reclaim(&file, &["--include-system"]));
+	assert!(!file.exists() && !store.fixture.real(&store.tool).exists());
+
+	// A registered link that a pin names as well.
+	let result = store.fixture.path("project/result");
+	let pin = gcroots.join("pin");
+	symlink(&result, &pin).unwrap();
+	let error = fails(reclaim(&result, &[]));
+	assert!(error.contains(pin.to_str().unwrap()), "{error}");
+	assert!(result.is_symlink() && pin.is_symlink());
 }
 
 #[test]

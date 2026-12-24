@@ -1,6 +1,22 @@
 //! Commands of `noxi` that CppNix does not have. They are recognised before
 //! the `nix` command line is parsed, so the tables taken from the reference
 //! and the output of the commands in them stay as they are.
+
+/// Print one line on standard output, whatever characters names of files,
+/// phases and addresses in it have.
+macro_rules! say {
+	($($argument:tt)*) => {
+		println!("{}", $crate::nix::native::plain(&format!($($argument)*)))
+	};
+}
+
+/// Print one line on standard error, like `say!`.
+macro_rules! warn_line {
+	($($argument:tt)*) => {
+		eprintln!("{}", $crate::nix::native::plain(&format!($($argument)*)))
+	};
+}
+
 mod ambient;
 mod build_load;
 mod builders;
@@ -29,6 +45,42 @@ use noxi_store::LocalStoreConfig;
 use super::args::{self, Command, Flag};
 use super::{Parsed, Program, ensure_diverted_root};
 use crate::cli::{Failure, print_setting_warnings};
+
+/// `text` with control characters written as escapes, so that it is one line
+/// and cannot command the terminal.
+pub(in crate::nix) fn plain(text: &str) -> String {
+	let mut plain = String::with_capacity(text.len());
+	for c in text.chars() {
+		if c.is_control() && c != '\t' {
+			plain.extend(c.escape_default());
+		} else {
+			plain.push(c);
+		}
+	}
+	plain
+}
+
+/// `plain` for a message of several lines, which may have colours.
+fn plain_lines(text: &str) -> String {
+	let mut shown = String::with_capacity(text.len());
+	let mut rest = text;
+	while let Some(at) = rest.find(['\n', '\x1b']) {
+		shown += &plain(&rest[..at]);
+		rest = &rest[at..];
+		let colour = rest.strip_prefix("\x1b[").and_then(|codes| {
+			let end = codes.find(|c: char| !c.is_ascii_digit() && c != ';')?;
+			codes[end..].starts_with('m').then_some(end + 3)
+		});
+		let length = colour.unwrap_or(1);
+		if colour.is_some() || rest.starts_with('\n') {
+			shown += &rest[..length];
+		} else {
+			shown += &plain(&rest[..length]);
+		}
+		rest = &rest[length..];
+	}
+	shown + &plain(rest)
+}
 
 /// A flag of a native command: its name and what follows it.
 #[derive(Clone, Copy, PartialEq)]
@@ -202,6 +254,7 @@ const COMMANDS: &[Native] = &[
 		usage: replay::USAGE,
 		flags: &[
 			("json", Takes::Nothing),
+			("prune", Takes::Nothing),
 			("rerun", Takes::Nothing),
 			("phase", Takes::Value),
 			("command", Takes::Rest),
@@ -441,10 +494,22 @@ pub(super) fn run(settings: Settings, mut args: Vec<String>) -> Result<ExitCode,
 	}
 	noxi_store::narinfo_disk_cache::configure(&parsed.settings);
 	ensure_diverted_root(&parsed)?;
-	(command.run)(Arguments {
+	let result = (command.run)(Arguments {
 		parsed,
 		own,
 		globals,
+	});
+	if !matches!(
+		command.words[0],
+		"store" | "offline" | "fod" | "build-diff" | "build-replay"
+	) {
+		return result;
+	}
+	// Errors name files and addresses too.
+	result.map_err(|failure| match failure {
+		Failure::Usage(message) => Failure::Usage(plain_lines(&message)),
+		Failure::Error(message) => Failure::Error(plain_lines(&message)),
+		Failure::Exit(status, message) => Failure::Exit(status, plain_lines(&message)),
 	})
 }
 

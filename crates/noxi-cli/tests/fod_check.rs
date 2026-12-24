@@ -401,15 +401,25 @@ fn a_fetcher_with_mirrors_of_its_own_says_what_it_used() {
 		.unwrap();
 	};
 	for (announce, there, status, result, from, evidence) in [
+		// The log names the address, and it is asked for itself too.
 		(
 			"echo trying $from",
 			true,
 			0,
 			"matches",
 			Some(&url),
+			Some("download"),
+		),
+		(
+			"echo trying $from",
+			false,
+			1,
+			"mirror",
+			Some(&mirror),
 			Some("build-log"),
 		),
-		("echo trying $from", false, 1, "mirror", Some(&mirror), None),
+		// It falls back without a word.
+		("echo trying $url", false, 2, "unproven", None, None),
 		// It keeps to itself what it used, so the source is asked directly.
 		("true", true, 0, "matches", Some(&url), Some("download")),
 		("true", false, 2, "unproven", None, None),
@@ -418,7 +428,7 @@ fn a_fetcher_with_mirrors_of_its_own_says_what_it_used() {
 		if there {
 			fs::copy(fixture.path("copy"), fixture.path("one")).unwrap();
 		} else {
-			fs::remove_file(fixture.path("one")).unwrap();
+			let _ = fs::remove_file(fixture.path("one"));
 		}
 		let (code, report) = check(&fixture, &["--verify"]);
 		let found = &report["verification"];
@@ -449,4 +459,141 @@ fn a_fetcher_with_mirrors_of_its_own_says_what_it_used() {
 	let (code, report) = check(&fixture, &quiet);
 	assert_eq!(code, Some(1), "{report}");
 	assert_eq!(report["verification"]["result"], "mirror", "{report}");
+}
+
+/// A fetcher whose shell runs `script`, for contents with the hash `hash`.
+fn write_fetcher(fixture: &Fixture, script: &str, hash: &str, more: &str) {
+	let source = fixture.derivation(
+		"source",
+		script,
+		&format!("outputHash = \"{hash}\"; {FLAT} {more}"),
+	);
+	fs::write(
+		fixture.path("project/default.nix"),
+		format!("{{ source = {source}; }}"),
+	)
+	.unwrap();
+}
+
+#[test]
+fn what_the_fetcher_says_is_told_from_what_was_seen() {
+	let fixture = Fixture::new();
+	let server = fixture.serve();
+	fs::write(fixture.path("one"), "one\n").unwrap();
+	let one = hash(&fixture, "file", "one");
+	let shown = |more: &[&str]| {
+		let mut args = vec!["fod", "check", "--verify", "--file", ".", "source"];
+		args.extend(more);
+		text(&fixture.noxi(&args).stdout)
+	};
+
+	// Nothing shows that the host is a mirror of what the name stands for,
+	// until the fetcher's list does.
+	let script = format!("echo trying {server}/one; wget -q -O $out {server}/one");
+	let mirrored = "url = \"mirror://gnu/one\";";
+	write_fetcher(&fixture, &script, &one, mirrored);
+	let (code, report) = check(&fixture, &["--verify"]);
+	let found = &report["verification"];
+	assert_eq!(code, Some(2), "{report}");
+	assert_eq!(found["result"], "unproven", "{report}");
+	let reason = found["reason"].as_str().unwrap();
+	assert!(reason.contains(&format!("{server}/one")), "{reason}");
+	write_fetcher(
+		&fixture,
+		&script,
+		&one,
+		&format!(
+			"{mirrored} mirrorsListFile = builtins.toFile \"mirrors\" \"declare -a _mirror_gnu=({server}/ )\";"
+		),
+	);
+	let (code, report) = check(&fixture, &["--verify"]);
+	let found = &report["verification"];
+	assert_eq!(code, Some(0), "{report}");
+	assert_eq!(found["result"], "matches", "{report}");
+	assert_eq!(found["fetchedFrom"], format!("{server}/one"));
+	assert_eq!(found["evidence"], "download");
+
+	// An output that is not the file as downloaded is not compared with it.
+	let tree = fixture.derivation(
+		"source",
+		"echo trying $url; wget -q -O $out $url",
+		&format!(
+			"url = \"{server}/one\"; outputHash = \"{}\"; {RECURSIVE}",
+			hash(&fixture, "path", "one")
+		),
+	);
+	fs::write(
+		fixture.path("project/default.nix"),
+		format!("{{ source = {tree}; }}"),
+	)
+	.unwrap();
+	let (code, report) = check(&fixture, &["--verify"]);
+	let found = &report["verification"];
+	assert_eq!(code, Some(0), "{report}");
+	assert_eq!(found["result"], "reported", "{report}");
+	assert_eq!(found["evidence"], "build-log");
+	assert!(
+		shown(&[]).contains("the hash is right, and the fetcher says it came from"),
+		"{}",
+		shown(&[])
+	);
+
+	// Each address is asked, and one that is gone is named.
+	write_fetcher(
+		&fixture,
+		"for url in $urls; do wget -q -O $out $url && exit; done; exit 1",
+		&one,
+		&format!("urls = [ \"{server}/gone\" \"{server}/one\" ];"),
+	);
+	let (code, report) = check(&fixture, &["--verify"]);
+	assert_eq!(code, Some(0), "{report}");
+	let addresses = report["verification"]["addresses"].as_array().unwrap();
+	assert_eq!(addresses.len(), 2, "{report}");
+	assert_eq!(addresses[0]["url"], format!("{server}/gone"));
+	assert_ne!(addresses[0]["state"], addresses[1]["state"], "{report}");
+	assert!(shown(&[]).contains("/gone"), "{}", shown(&[]));
+
+	// The fetcher changes what it downloads: the source has the given hash,
+	// and the output has another.
+	write_fetcher(
+		&fixture,
+		"wget -q -O $out $url; echo more >> $out",
+		&one,
+		&format!("url = \"{server}/one\";"),
+	);
+	let (code, report) = check(&fixture, &["--verify"]);
+	let found = &report["verification"];
+	assert_eq!(code, Some(102), "{report}");
+	assert_eq!(found["result"], "mismatch");
+	fs::write(fixture.path("changed"), "one\nmore\n").unwrap();
+	assert_eq!(found["got"], hash(&fixture, "file", "changed"));
+	let said = shown(&[]);
+	assert!(
+		said.contains("no, what the build fetched has another hash")
+			&& !said.contains("it belongs in fetchurl"),
+		"{said}"
+	);
+}
+
+#[test]
+fn a_server_that_never_answers_does_not_stop_the_check() {
+	let fixture = Fixture::new();
+	let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+	let url = format!("http://{}/one", silent.local_addr().unwrap());
+	fs::write(fixture.path("one"), "one\n").unwrap();
+	let one = hash(&fixture, "file", "one");
+	write_fetcher(
+		&fixture,
+		"echo one > $out",
+		&one,
+		&format!("url = \"{url}\";"),
+	);
+	let start = std::time::Instant::now();
+	let limit = ["--verify", "--option", "stalled-download-timeout", "2"];
+	let (code, report) = check(&fixture, &limit);
+	assert!(start.elapsed().as_secs() < 60);
+	assert_eq!(code, Some(2), "{report}");
+	assert_eq!(report["verification"]["result"], "unproven", "{report}");
+	let addresses = report["verification"]["addresses"].as_array().unwrap();
+	assert_eq!(addresses[0]["url"], url, "{report}");
 }

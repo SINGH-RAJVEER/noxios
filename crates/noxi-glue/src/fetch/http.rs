@@ -91,27 +91,79 @@ impl Client for Native {
 	}
 }
 
-/// Write the body of a GET of `url` to `writer` as it arrives: its length, or
-/// nothing once more than `limit` bytes came.
-pub fn download_to(url: &str, writer: &mut dyn std::io::Write, limit: u64) -> Result<Option<u64>> {
+/// How a [`download_to`] ended.
+pub enum Download {
+	/// All of it came, this many bytes.
+	Whole(u64),
+	/// It is longer than the limit.
+	TooLong,
+	/// It was given up, for a reason that says nothing about what is there.
+	GivenUp(String),
+	/// The address does not have it now.
+	Failed(String),
+}
+
+/// Write the body of a GET of `url` to `writer` as it arrives, up to `limit`
+/// bytes. Once nothing came for `stall`, it is given up.
+pub fn download_to(
+	url: &str,
+	writer: &mut dyn std::io::Write,
+	limit: u64,
+	stall: Option<std::time::Duration>,
+) -> Download {
+	use noxi_store::quick_ack::{STALLED, stalling_agent};
 	use std::io::Read;
-	let config = ureq::Agent::config_builder()
-		.http_status_as_error(false)
-		.timeout_connect(Some(std::time::Duration::from_secs(30)))
-		.build();
-	let agent: ureq::Agent = config.into();
-	let response = agent
-		.get(url)
-		.header("User-Agent", "Nix/2.35.2")
-		.call()
-		.map_err(|e| Error::new(e.to_string()))?;
+	let stalled = |error: &str| {
+		(error.contains(STALLED)).then(|| {
+			Download::GivenUp(format!(
+				"nothing came for {} seconds",
+				stall.unwrap_or_default().as_secs()
+			))
+		})
+	};
+	let agent = stalling_agent(
+		ureq::Agent::config_builder()
+			.http_status_as_error(false)
+			.timeout_connect(Some(std::time::Duration::from_secs(30)))
+			.build(),
+		stall,
+	);
+	let response = match agent.get(url).header("User-Agent", "Nix/2.35.2").call() {
+		Ok(response) => response,
+		Err(error @ ureq::Error::Timeout(_)) => return Download::GivenUp(error.to_string()),
+		Err(error) => {
+			let error = error.to_string();
+			return stalled(&error).unwrap_or(Download::Failed(error));
+		}
+	};
 	let status = response.status().as_u16();
 	if !(200..300).contains(&status) {
-		return Err(Error::new(format!("'{url}' answered with status {status}")));
+		return Download::Failed(format!("the server answered with status {status}"));
 	}
 	let mut body = response.into_body().into_reader().take(limit + 1);
-	let copied = std::io::copy(&mut body, writer).map_err(|e| Error::new(e.to_string()))?;
-	Ok((copied <= limit).then_some(copied))
+	let mut buffer = vec![0; 1 << 16];
+	let mut length = 0;
+	loop {
+		let read = match body.read(&mut buffer) {
+			Ok(0) => break,
+			Ok(read) => read,
+			Err(error) => {
+				let error = error.to_string();
+				return stalled(&error).unwrap_or(Download::GivenUp(format!(
+					"the transfer broke off: {error}"
+				)));
+			}
+		};
+		if let Err(error) = writer.write_all(&buffer[..read]) {
+			return Download::GivenUp(format!("writing it down: {error}"));
+		}
+		length += read as u64;
+	}
+	if length > limit {
+		Download::TooLong
+	} else {
+		Download::Whole(length)
+	}
 }
 
 /// CppNix's FileTransferError includes small bodies and HTML error responses.

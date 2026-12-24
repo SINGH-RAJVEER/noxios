@@ -106,6 +106,8 @@ pub struct LocalBuilder<'a> {
 	/// noxi's adaptive policy, if it is enabled: decides when local builds
 	/// start.
 	gate: Option<Arc<Gate>>,
+	/// The derivations each resolved one was made from.
+	resolved_from: Arc<Mutex<BTreeMap<StorePath, BTreeSet<StorePath>>>>,
 	/// The build hook, if there is one to offer builds to.
 	hooks: Option<Arc<Hooks>>,
 	/// The turn of the goal this builder realises; see [`Hooks`].
@@ -176,6 +178,7 @@ impl<'a> LocalBuilder<'a> {
 			impure: Arc::default(),
 			gate,
 			hooks,
+			resolved_from: Arc::default(),
 			turn: Arc::new(AtomicU64::new(NO_TURN)),
 			auto_gc_error: Arc::default(),
 		}
@@ -897,6 +900,12 @@ impl<'a> LocalBuilder<'a> {
 			vec![print(drv_path).into(), print(&path).into()],
 			0,
 		);
+		self.resolved_from
+			.lock()
+			.unwrap_or_else(|e| e.into_inner())
+			.entry(path.clone())
+			.or_default()
+			.insert(drv_path.clone());
 		let impure = resolved.is_impure();
 		let resolved = (!self.store.is_valid_path(&path)?).then_some(resolved);
 		let outputs = match self.realise_drv(&path, resolved, wanted, done, stack, events) {
@@ -1973,9 +1982,7 @@ impl LocalBuilder<'_> {
 					&build,
 				)
 			});
-		let built = result.inspect_err(|error| {
-			*build.failure.borrow_mut() = Some(error.to_string());
-		})?;
+		let built = result?;
 		if let Some(admission) = admission {
 			admission.record();
 		}
@@ -3253,10 +3260,9 @@ struct Build<'b> {
 	input_rewrites: BTreeMap<String, String>,
 	/// Keep the build directory when the build fails.
 	keep_failed: bool,
-	/// The sandbox, for the directory of a build that fails, and the error.
+	/// The sandbox, for the directory of a build that fails.
 	record: std::cell::RefCell<Option<Map<String, Value>>>,
 	phase: std::cell::RefCell<Option<String>>,
-	failure: std::cell::RefCell<Option<String>>,
 	succeeded: Cell<bool>,
 	impure_env_vars: BTreeSet<String>,
 	pass_as_file: BTreeSet<String>,
@@ -3361,7 +3367,6 @@ impl<'b> Build<'b> {
 			keep_failed: false,
 			record: Default::default(),
 			phase: Default::default(),
-			failure: Default::default(),
 			succeeded: Cell::new(false),
 			impure_env_vars: drv_options.impure_env_vars.clone(),
 			pass_as_file: drv_options.pass_as_file.clone(),
@@ -3812,6 +3817,15 @@ impl<'b> Build<'b> {
 			}
 			None => run(),
 		};
+		noxi_store::trace::event(|| {
+			serde_json::json!({
+				"event": "builder",
+				"drvPath": print(&self.drv_path),
+				// Whether it could not reach a network that is there.
+				"privateNetwork": self.sandboxed && !self.direct && self.external.is_none(),
+				"succeeded": matches!(&status, Ok(status) if status.success()),
+			})
+		});
 		let status = status.map_err(|e| self.builder.auto_gc_error(e));
 		// `killSandbox`: nothing the builder started may outlive it.
 		if let Some(user) = &self.build_user {
@@ -4130,17 +4144,23 @@ impl<'b> Build<'b> {
 				.filter(|_| !self.direct)
 				.map(|(name, path)| (name.clone(), self.path_in_chroot(path)))
 				.collect();
-			if let Err(error) = replay::keep(
+			let resolved_from = self
+				.builder
+				.resolved_from
+				.lock()
+				.unwrap_or_else(|e| e.into_inner())
+				.get(&self.drv_path)
+				.cloned()
+				.unwrap_or_default();
+			replay::keep(
 				&self.builder.store.config().state_dir,
 				&self.top_tmp_dir,
 				record,
+				&resolved_from,
 				&outputs,
 				self.phase.borrow().as_deref(),
-				self.failure.borrow().as_deref(),
 				self.build_user.as_ref().map(|user| user.uid),
-			) {
-				tracing::debug!("recording the failed build's sandbox: {error}");
-			}
+			);
 		}
 		let _ = fs::set_permissions(&self.top_tmp_dir, fs::Permissions::from_mode(0o000));
 		if self.keep_failed && !self.succeeded.get() {

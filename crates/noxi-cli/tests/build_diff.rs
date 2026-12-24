@@ -128,6 +128,82 @@ fn what_the_second_build_made_can_be_kept_and_compared_again() {
 }
 
 #[test]
+fn each_part_that_differs_is_reported() {
+	let fixture = Fixture::new();
+	let compare = |more: &[&str]| {
+		let mut args = vec!["build-diff", "--paths", "first", "second"];
+		args.extend(more);
+		fixture.noxi(&args)
+	};
+	let causes = |report: &[u8]| -> Vec<(String, String)> {
+		let report: Value = serde_json::from_slice(report).unwrap();
+		report["outputs"][0]["differences"]
+			.as_array()
+			.unwrap()
+			.iter()
+			.map(|difference| {
+				let text = |name: &str| difference[name].as_str().unwrap().to_owned();
+				(text("path"), text("cause"))
+			})
+			.collect()
+	};
+	let write = |first: &[u8], second: &[u8]| {
+		fs::write(fixture.path("project/first"), first).unwrap();
+		fs::write(fixture.path("project/second"), second).unwrap();
+	};
+
+	// A byte of an ELF header beside one of a section.
+	let first = fs::read(format!("{}/bin/busybox", fixture.busybox)).unwrap();
+	let mut second = first.clone();
+	second[8] ^= 1;
+	let text = b"BusyBox is copyrighted by";
+	let at = first
+		.windows(text.len())
+		.position(|window| window == text)
+		.unwrap();
+	second[at] = b'X';
+	write(&first, &second);
+	let paths: Vec<String> = causes(&compare(&["--json"]).stdout)
+		.into_iter()
+		.map(|(path, _)| path)
+		.collect();
+	assert!(
+		paths.iter().any(|path| path.ends_with("!headers"))
+			&& paths.iter().any(|path| path.ends_with("!.rodata")),
+		"{paths:?}"
+	);
+
+	// What a line has beside its date, and a file below the build directory
+	// that is another one in the same directory.
+	write(
+		b"2026-12-21T16:21:30+01:00 build 81723\n",
+		b"2026-12-22T09:01:02+01:00 build 5521\n",
+	);
+	let found: Vec<String> = causes(&compare(&["--json"]).stdout)
+		.into_iter()
+		.map(|(_, cause)| cause)
+		.collect();
+	assert_eq!(found, ["embedded-date", "unexplained"]);
+	write(b"main=/build/src/a.o\n", b"main=/build/src/b.o\n");
+	assert_eq!(
+		causes(&compare(&["--json"]).stdout),
+		[(".".to_owned(), "unexplained".to_owned())]
+	);
+
+	// A file name does not reach the terminal as it is.
+	for directory in ["first", "second"] {
+		fs::remove_file(fixture.path("project").join(directory)).unwrap();
+		fs::create_dir(fixture.path("project").join(directory)).unwrap();
+	}
+	fs::write(fixture.path("project/first/\u{1b}[31mred"), "").unwrap();
+	let shown = common::text(&compare(&[]).stdout);
+	assert!(
+		!shown.contains('\u{1b}') && shown.contains("[31mred"),
+		"{shown}"
+	);
+}
+
+#[test]
 fn equal_builds_and_errors_are_told_apart() {
 	let fixture = Fixture::new();
 	let same = fixture.derivation("same", "echo same > $out", "");

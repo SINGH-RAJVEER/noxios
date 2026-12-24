@@ -35,7 +35,11 @@ fn request(
 		return Ok(super::http::Response {
 			status: 200,
 			effective_url: url.into(),
-			body: fs::read(url_path_to_path(&parsed.path)?)?,
+			body: {
+				let path = url_path_to_path(&parsed.path)?;
+				store.note_read(&path);
+				fs::read(path)?
+			},
 			..Default::default()
 		});
 	}
@@ -62,15 +66,17 @@ pub fn download_file(
 	headers: &[(String, String)],
 ) -> Result<(Mount, String)> {
 	let result = cached_file(store, url, name, headers);
-	noxi_store::trace::source(
-		|| url.to_owned(),
-		true,
-		|| url.starts_with("file:"),
-		result
+	noxi_store::trace::source(|| noxi_store::trace::Source {
+		name: url.to_owned(),
+		file: true,
+		local: url.starts_with("file:"),
+		on_host: url.starts_with("file:"),
+		rejected: false,
+		root: result
 			.as_ref()
 			.map(|(mount, _)| mount.root.as_path())
 			.map_err(|error| error.to_string()),
-	);
+	});
 	result
 }
 

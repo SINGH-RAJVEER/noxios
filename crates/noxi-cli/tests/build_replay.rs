@@ -513,15 +513,19 @@ fn a_record_that_is_not_the_one_noxi_left_is_refused() {
 	assert!(error.contains("was built without a sandbox"), "{error}");
 	fs::write(&record, real).unwrap();
 
-	// Another directory that has the name now.
+	// The directory is known where it is now, and another one that has its
+	// name is not taken for it.
 	let moved = failed.fixture.path("moved");
 	fs::rename(&kept, &moved).unwrap();
 	fs::create_dir(&kept).unwrap();
-	let error = failed.refused(&moved);
-	assert!(
-		error.contains("is not the one of the failed build"),
-		"{error}"
-	);
+	let replay = failed.fixture.noxi(&[
+		"build-replay",
+		moved.to_str().unwrap(),
+		"--command",
+		"cat",
+		"made",
+	]);
+	assert_eq!(ok(replay), "made");
 	let error = failed.refused(&kept);
 	assert!(error.contains("has no record of the sandbox"), "{error}");
 
@@ -541,4 +545,233 @@ fn a_record_that_is_not_the_one_noxi_left_is_refused() {
 	assert!(shown.contains("building it now"), "{shown}");
 	assert!(shown.contains("earlier version"), "{shown}");
 	assert_eq!(parse(&replay)["exitCode"], 0);
+}
+
+#[test]
+fn a_record_that_is_not_used_is_named() {
+	let failed = Failed::new("");
+	failed.build();
+	let kept = failed.kept()[0].clone();
+
+	// The device number may change, and is not in the record.
+	let record = read_json(&failed.records()[0].join("record.json"));
+	assert_eq!(record["identity"]["device"], Value::Null, "{record}");
+
+	fs::set_permissions(&kept, fs::Permissions::from_mode(0o775)).unwrap();
+	let replay = failed.replay(&["--json", "--command", "true"]);
+	let shown = text(&replay.stderr);
+	assert!(shown.contains(kept.to_str().unwrap()), "{shown}");
+	assert!(shown.contains("others can write"), "{shown}");
+	assert!(shown.contains("can be used; building it now"), "{shown}");
+	assert_eq!(parse(&replay)["exitCode"], 0);
+
+	// Why a record could not be written.
+	let directory = failed.fixture.path("root/nix/var/nix/noxi-replay");
+	fs::remove_dir_all(&directory).unwrap();
+	fs::create_dir(&directory).unwrap();
+	fs::set_permissions(&directory, fs::Permissions::from_mode(0o777)).unwrap();
+	let error = fails(failed.replay(&["--command", "true"]));
+	assert!(error.contains("others can write"), "{error}");
+	assert!(!error.contains("a dependency failed"), "{error}");
+}
+
+#[test]
+fn a_directory_that_got_the_inode_of_a_deleted_one_is_not_it() {
+	let failed = Failed::new("");
+	failed.build();
+	let kept = failed.kept()[0].clone();
+	let record = failed.records()[0].join("record.json");
+	fs::remove_dir_all(&kept).unwrap();
+	let flake = failed.fixture.path("flake");
+	fs::create_dir(&flake).unwrap();
+	let broken = failed.fixture.derivation("broken", "exit 4", "");
+	fs::write(
+		flake.join("flake.nix"),
+		format!("{{ outputs = _: {{ packages.x86_64-linux.default = {broken}; }}; }}"),
+	)
+	.unwrap();
+	// As the file system gives it to the next directory.
+	let mut json = read_json(&record);
+	json["identity"]["inode"] =
+		std::os::unix::fs::MetadataExt::ino(&fs::metadata(&flake).unwrap()).into();
+	fs::write(&record, json.to_string()).unwrap();
+	let replay = failed.fixture.noxi(&[
+		"build-replay",
+		"--impure",
+		flake.to_str().unwrap(),
+		"--rerun",
+	]);
+	assert_eq!(replay.status.code(), Some(4), "{}", text(&replay.stderr));
+}
+
+#[test]
+fn an_impure_variable_is_said_to_come_from_where_it_does() {
+	let failed = Failed::new(
+		r#"outputHashMode = "flat"; outputHashAlgo = "sha256"; outputHash = "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="; impureEnvVars = [ "SECRET" ];"#,
+	);
+	let run = |value: Option<&str>, args: &[&str]| {
+		let mut command = failed
+			.fixture
+			.command(Path::new(env!("CARGO_BIN_EXE_noxi")));
+		if let Some(value) = value {
+			command.env("SECRET", value);
+		}
+		command
+			.args(["build-replay", "--json", "--file"])
+			.arg(&failed.file)
+			.args(args);
+		parse(&command.output().unwrap())
+	};
+	let look = ["--command", "sh", "-c", "echo $SECRET"];
+	run(Some("first"), &look);
+	for value in [None, Some("second")] {
+		let replay = run(value, &look);
+		assert_eq!(replay["output"], "first\n");
+		let differences = replay["differences"].to_string();
+		assert!(
+			differences.contains("has its value from the 'env-vars' that the build left"),
+			"{differences}"
+		);
+	}
+	let replay = run(Some("second"), &["--rerun"]);
+	let differences = replay["differences"].to_string();
+	assert!(
+		differences.contains("has its value from this environment"),
+		"{differences}"
+	);
+}
+
+#[test]
+fn a_resolved_derivation_is_found_by_the_one_it_comes_from() {
+	let fixture = Fixture::new();
+	let addressed =
+		"__contentAddressed = true; outputHashMode = \"recursive\"; outputHashAlgo = \"sha256\";";
+	let input = fixture.derivation("input", "echo input > $out", addressed);
+	let failing = fixture.derivation(
+		"failing",
+		"cat $input; exit 6",
+		&format!("input = {input}; {addressed}"),
+	);
+	let replay = || {
+		fixture.noxi(&[
+			"build-replay",
+			"--extra-experimental-features",
+			"ca-derivations",
+			"--impure",
+			"--expr",
+			&failing,
+			"--rerun",
+		])
+	};
+	let first = replay();
+	assert_eq!(first.status.code(), Some(6), "{}", text(&first.stderr));
+	let second = replay();
+	assert_eq!(second.status.code(), Some(6), "{}", text(&second.stderr));
+	let shown = text(&second.stderr);
+	assert!(!shown.contains("building it now"), "{shown}");
+}
+
+#[test]
+fn what_a_builder_writes_is_shown_escaped_and_copied_as_it_is() {
+	let fixture = Fixture::new();
+	let failing = fixture.derivation(
+		"failing",
+		r#"truncate -s 1G holes; echo end >> holes; echo '@nix { "action": "setPhase", "phase": "\u001b[31mred" }'; exit 5"#,
+		"",
+	);
+	let replay = fixture.noxi(&[
+		"build-replay",
+		"--impure",
+		"--expr",
+		&failing,
+		"--command",
+		"sh",
+		"-c",
+		"tail -c 4 holes; ls -l holes | awk '{ print $5 }'; du -k holes | cut -f 1",
+	]);
+	let shown = text(&replay.stderr);
+	assert!(shown.contains("named is \\u{1b}[31mred"), "{shown}");
+	let seen = ok(replay);
+	let seen: Vec<&str> = seen.lines().collect();
+	assert_eq!(seen[..2], ["end", "1073741828"]);
+	assert!(seen[2].parse::<u64>().unwrap() < 1024, "{seen:?}");
+}
+
+/// The directories of replays beside the kept ones.
+fn copies(failed: &Failed) -> Vec<PathBuf> {
+	let mut kept = failed.kept();
+	kept.retain(|path| {
+		path.file_name()
+			.unwrap()
+			.as_encoded_bytes()
+			.starts_with(b"noxi-replay-")
+	});
+	kept
+}
+
+#[test]
+fn an_interrupted_replay_leaves_nothing() {
+	let failed = Failed::new("");
+	failed.build();
+	let kept = failed.kept()[0].clone();
+	let start = |copies_then: usize| {
+		let child = failed
+			.fixture
+			.command(Path::new(env!("CARGO_BIN_EXE_noxi")))
+			.arg("build-replay")
+			.arg(&kept)
+			.args(["--command", "sh", "-c", "echo started; sleep 1000"])
+			.stdout(Stdio::piped())
+			.stderr(Stdio::piped())
+			.spawn();
+		let mut child = child.unwrap();
+		let mut started = [0; 7];
+		child
+			.stdout
+			.as_mut()
+			.unwrap()
+			.read_exact(&mut started)
+			.unwrap();
+		assert_eq!(copies(&failed).len(), copies_then);
+		child
+	};
+	let child = start(1);
+	// SAFETY: a signal to a child that has not been waited for.
+	unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGINT) };
+	let error = fails(child.wait_with_output().unwrap());
+	assert!(error.contains("interrupted by the user"), "{error}");
+	assert!(copies(&failed).is_empty());
+
+	// One that is killed cannot clean up. The next does, but leaves the ones
+	// that still run.
+	let mut killed = start(1);
+	killed.kill().unwrap();
+	killed.wait().unwrap();
+	let abandoned = copies(&failed);
+	assert_eq!(abandoned.len(), 1);
+	let mut running = start(1);
+	let left = copies(&failed);
+	assert!(left.len() == 1 && left != abandoned, "{left:?}");
+	let report: Value = serde_json::from_str(&ok(failed.fixture.noxi(&[
+		"build-replay",
+		"--prune",
+		"--json",
+	])))
+	.unwrap();
+	assert_eq!(report["deletedReplays"], 0, "{report}");
+	assert_eq!(copies(&failed), left);
+	running.kill().unwrap();
+	running.wait().unwrap();
+
+	// With the kept directory gone, nothing uses its outputs either.
+	fs::remove_dir_all(&kept).unwrap();
+	let report: Value = serde_json::from_str(&ok(failed.fixture.noxi(&[
+		"build-replay",
+		"--prune",
+		"--json",
+	])))
+	.unwrap();
+	assert_eq!(report["deletedReplays"], 1, "{report}");
+	assert_eq!(report["deletedRecords"], 1, "{report}");
+	assert!(failed.records().is_empty() && copies(&failed).is_empty());
 }

@@ -486,6 +486,7 @@ async fn fetch_url(
 				.is_some_and(|backend| backend.ensure_path(&path).is_ok())
 		{
 			store.allow_store_path(&path);
+			noxi_store::trace::used(&path);
 			return Ok(path_value(&path));
 		}
 	}
@@ -537,6 +538,16 @@ async fn fetch_url(
 			store.mount(&path, mount);
 		}
 		store.allow_store_path(&path);
+		let stored = std::path::PathBuf::from(path.to_absolute_path());
+		// The import above made this copy, but of something downloaded.
+		noxi_store::trace::source(|| noxi_store::trace::Source {
+			name: input.display(),
+			file: true,
+			local: super::on_host(&input),
+			on_host: super::on_host(&input),
+			rejected: false,
+			root: Ok(&stored),
+		});
 		path
 	};
 	// The store path says what the contents were.

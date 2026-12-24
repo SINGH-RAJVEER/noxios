@@ -480,6 +480,7 @@ pub(crate) mod import_builtins {
 				.add_temp_root(&store_path)
 				.map_err(|e| ErrorKind::NoxiError(Arc::new(e)))?;
 		}
+		noxi_store::trace::used(&store_path);
 		context.extend([NixContextElement::Plain(store_path.to_absolute_path())]);
 		Ok(Value::String(NixString::new_context_from(
 			context, absolute,

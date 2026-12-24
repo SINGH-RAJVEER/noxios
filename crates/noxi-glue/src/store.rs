@@ -23,7 +23,7 @@ use noxi_store::build_derivation::{
 };
 use noxi_store::{
 	CapturedSource, DerivedPath, FileIngestionMethod, LocalStore, LocalStoreConfig, SourceCapture,
-	Store,
+	Store, trace,
 };
 use sha2::{Digest, Sha256};
 
@@ -121,6 +121,7 @@ impl EvaluatorStore {
 		let mut drv = store
 			.read_evaluation_derivation(path, self.output_features.get())
 			.map_err(io::Error::other)?;
+		trace::used(path);
 		let drv_name = path.name().strip_suffix(".drv").unwrap_or(path.name());
 		let output_name = |name: &str| {
 			if name == "out" {
@@ -288,9 +289,11 @@ impl EvaluatorStore {
 		references: &BTreeSet<StorePath>,
 	) -> io::Result<StorePath> {
 		if let Some(store) = &self.store {
-			return store
+			let path = store
 				.add_text_to_store(name, contents, references)
-				.map_err(io::Error::other);
+				.map_err(io::Error::other)?;
+			trace::made(&path);
+			return Ok(path);
 		}
 		if self.read_only_dummy.get() {
 			return Err(io::Error::other(
@@ -459,6 +462,7 @@ impl EvaluatorStore {
 				));
 			}
 		}
+		trace::made(path);
 		self.registered_derivations
 			.borrow_mut()
 			.insert(path.clone());
@@ -527,6 +531,7 @@ impl EvaluatorStore {
 					)
 					.map_err(io::Error::other)?;
 			}
+			trace::made(&path);
 			return Ok((path, hash));
 		}
 		let mut hasher = Sha256::new();
@@ -920,6 +925,7 @@ impl EvaluatorStore {
 	/// evaluation prefers a path that exists at its own location over the
 	/// diverted store's.
 	pub fn physical_path(&self, path: &Path) -> PathBuf {
+		self.note_read(path);
 		if let Some((mount, rest)) = self.mount_of(path) {
 			return if rest.as_os_str().is_empty() {
 				mount.root
@@ -939,6 +945,33 @@ impl EvaluatorStore {
 			};
 		}
 		path.to_owned()
+	}
+
+	/// Record that `path` is read, for `noxi offline check`, if it is in the
+	/// store or a link leads there. Mounted trees are recorded where they are
+	/// fetched.
+	pub(crate) fn note_read(&self, path: &Path) {
+		if !trace::recording() || path.starts_with(COREPKGS_DIR) {
+			return;
+		}
+		let store_dir = Path::new(store_path::store_dir());
+		let resolved = if path.starts_with(store_dir) {
+			path.to_owned()
+		} else {
+			let Ok(real) = std::fs::canonicalize(path) else {
+				return;
+			};
+			match &self.real_store_dir {
+				Some(real_store) => match real.strip_prefix(real_store) {
+					Ok(rest) => store_dir.join(rest),
+					Err(_) => real,
+				},
+				None => real,
+			}
+		};
+		if self.mount_of(&resolved).is_none() {
+			trace::read(&resolved);
+		}
 	}
 
 	/// Whether paths below the store directory may also be read where they
@@ -1032,9 +1065,11 @@ impl EvaluatorStore {
 			} else {
 				FileIngestionMethod::Flat
 			};
-			return store
+			let path = store
 				.add_to_store_from_capture(captured.bytes, &captured.name, method, references)
-				.map_err(io::Error::other);
+				.map_err(io::Error::other)?;
+			trace::made(&path);
+			return Ok(path);
 		}
 		if references.is_empty() {
 			return Ok(captured.path);
@@ -1513,6 +1548,7 @@ impl StoreIO {
 						&BTreeSet::new(),
 					)
 					.map_err(io::Error::other)?;
+				trace::made(&imported);
 				self.store.allow_store_path(&imported);
 				return Ok(PathBuf::from(imported.to_absolute_path()));
 			}
@@ -1617,6 +1653,7 @@ impl EvalIO for StoreIO {
 					path.to_absolute_path()
 				)));
 			}
+			trace::used(&path);
 		}
 		// Like CppNix's `realiseContext`, a path context grants no access:
 		// paths are allowed where they are created or fetched.
@@ -1708,6 +1745,7 @@ impl EvalIO for StoreIO {
 				let placeholder = store_path::downstream_placeholder(&drv, name.as_bytes());
 				bytes = bytes.replace(placeholder.as_bytes(), output.to_absolute_path().as_bytes());
 				build.add_temp_root(output).map_err(io::Error::other)?;
+				trace::used(output);
 				to_copy.insert(output.clone());
 			}
 		}
@@ -1734,6 +1772,7 @@ impl EvalIO for StoreIO {
 			let path = StorePath::from_absolute_path(path.as_os_str().as_bytes())
 				.map_err(io::Error::other)?;
 			store.ensure_path(&path).map_err(io::Error::other)?;
+			trace::used(&path);
 		}
 		Ok(())
 	}

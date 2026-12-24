@@ -15,11 +15,12 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::CString;
 use std::fs::{self, File};
-use std::io::{self, Read};
-use std::os::fd::{FromRawFd, RawFd};
+use std::io::{self, Read, Seek, SeekFrom};
+use std::os::fd::{AsRawFd, FromRawFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::UNIX_EPOCH;
 
@@ -28,6 +29,7 @@ use noxi_store::Store;
 use serde_json::{Map, Value, json};
 
 use crate::error::{BuildError, Result};
+use crate::interrupt::interrupted;
 use crate::local::{build_options, closure, sandbox_binds};
 use crate::sandbox::{self, Bind, ExitStatus, SandboxSpec};
 use crate::settings::BuildSettings;
@@ -39,7 +41,17 @@ const RECORD: &str = "record.json";
 const OLD_RECORD: &str = "noxi-replay.json";
 const OUTPUTS: &str = "outputs";
 const VARIABLES: &str = "env-vars";
-const VERSION: u64 = 2;
+const VERSION: u64 = 3;
+/// The records that can still be read. Version 2 had the device number of the
+/// kept directory in its identity, which is not used, and not the names of
+/// the derivations that a resolved one comes from.
+const READABLE: std::ops::RangeInclusive<u64> = 2..=VERSION;
+/// What the names of the directories for replays start with, and the file that
+/// is locked in them while they are used.
+const REPLAY_PREFIX: &str = "noxi-replay-";
+const LOCK: &str = "lock";
+/// Why the last failed build of this process has no record.
+static NOT_KEPT: Mutex<Option<String>> = Mutex::new(None);
 
 /// A byte string as JSON: text, or its bytes when it is not UTF-8.
 fn bytes_to_json(bytes: &[u8]) -> Value {
@@ -138,22 +150,27 @@ pub(crate) fn describe(
 	}
 }
 
-/// What tells a kept directory from a later one with the same name.
-fn identity(metadata: &fs::Metadata) -> Value {
-	json!({
-		"device": metadata.dev(),
-		"inode": metadata.ino(),
-		"created": metadata
-			.created()
-			.ok()
-			.and_then(|time| time.duration_since(UNIX_EPOCH).ok())
-			.map(|time| time.as_nanos() as u64),
-	})
+/// When a file was created, in nanoseconds since 1970, if its file system
+/// says so.
+fn created(metadata: &fs::Metadata) -> Option<u64> {
+	let time = metadata.created().ok()?;
+	Some(time.duration_since(UNIX_EPOCH).ok()?.as_nanos() as u64)
 }
 
-/// Where in `records` the files about a kept directory are.
-fn files_of(records: &Path, metadata: &fs::Metadata) -> PathBuf {
-	records.join(format!("{:x}-{:x}", metadata.dev(), metadata.ino()))
+/// What tells a kept directory from a later one with the same name, and from
+/// one that has its inode after it was deleted. The device number is left
+/// out: some file systems have another one each time they are mounted.
+fn identity(metadata: &fs::Metadata) -> Value {
+	json!({"inode": metadata.ino(), "created": created(metadata)})
+}
+
+/// Whether `metadata` is of the directory that had the recorded `identity`.
+/// `None` if only the inode says so, as nothing tells when it was created.
+fn is_directory_of(metadata: &fs::Metadata, identity: &Value) -> Option<bool> {
+	if !metadata.is_dir() || identity["inode"] != metadata.ino() {
+		return Some(false);
+	}
+	Some(identity["created"].as_u64()? == created(metadata)?)
 }
 
 /// Create `path` with exactly `mode`, whatever the umask is.
@@ -162,42 +179,154 @@ fn create_directory(path: &Path, mode: u32) -> io::Result<()> {
 	fs::set_permissions(path, fs::Permissions::from_mode(mode))
 }
 
-/// Delete the records whose kept directory is gone, with their outputs.
-fn prune(records: &Path) {
-	for entry in fs::read_dir(records).into_iter().flatten().flatten() {
-		let files = entry.path();
-		let gone = match fs::read(files.join(RECORD)) {
-			Ok(contents) => match serde_json::from_slice::<Value>(&contents) {
-				Ok(record) if record["version"] == VERSION => {
-					match fs::symlink_metadata(record["directory"].as_str().unwrap_or_default()) {
-						Ok(metadata) => identity(&metadata) != record["identity"],
-						Err(error) => error.kind() == io::ErrorKind::NotFound,
-					}
-				}
-				_ => false,
-			},
-			// Another build may be writing it now, or died doing so.
-			Err(error) if error.kind() == io::ErrorKind::NotFound => entry
-				.metadata()
-				.is_ok_and(|metadata| (metadata.mtime() as u64) + 86400 < now()),
-			Err(_) => false,
-		};
-		if gone {
-			let _ = noxi_store::delete_path(&files);
+/// The space the files below `path` take.
+fn space(path: &Path) -> u64 {
+	let Ok(metadata) = fs::symlink_metadata(path) else {
+		return 0;
+	};
+	let below = if metadata.is_dir() {
+		fs::read_dir(path)
+			.into_iter()
+			.flatten()
+			.flatten()
+			.map(|entry| space(&entry.path()))
+			.sum()
+	} else {
+		0
+	};
+	metadata.blocks() * 512 + below
+}
+
+/// What [`prune`] deleted.
+#[derive(Debug, Default)]
+pub struct Pruned {
+	pub records: usize,
+	pub replays: usize,
+	pub bytes: u64,
+	/// What it could not delete, and why.
+	pub failed: Vec<String>,
+}
+
+impl Pruned {
+	fn delete(&mut self, path: &Path) -> bool {
+		let bytes = space(path);
+		match noxi_store::delete_path(path) {
+			Ok(()) => {
+				self.bytes += bytes;
+				true
+			}
+			Err(error) => {
+				self.failed.push(error.to_string());
+				false
+			}
+		}
+	}
+
+	/// Delete the records in `records` that nothing can use any more, with
+	/// their outputs.
+	fn records(&mut self, records: &Path) -> io::Result<()> {
+		for entry in scan(records)? {
+			if let Err(Skipped {
+				files, stale: true, ..
+			}) = entry
+				&& self.delete(&files)
+			{
+				self.records += 1;
+			}
+		}
+		Ok(())
+	}
+
+	/// Delete the copies in `directory` that replays which were killed left.
+	fn replays(&mut self, directory: &Path) {
+		// SAFETY: geteuid cannot fail.
+		let user = unsafe { libc::geteuid() };
+		for entry in fs::read_dir(directory).into_iter().flatten().flatten() {
+			let path = entry.path();
+			let ours = entry
+				.file_name()
+				.as_bytes()
+				.starts_with(REPLAY_PREFIX.as_bytes())
+				&& entry
+					.metadata()
+					.is_ok_and(|metadata| metadata.is_dir() && metadata.uid() == user);
+			if !ours {
+				continue;
+			}
+			// A replay that runs holds the lock. One that has none yet was only
+			// just started, or is not of this version.
+			let Ok(lock) = fs::OpenOptions::new()
+				.read(true)
+				.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+				.open(path.join(LOCK))
+			else {
+				continue;
+			};
+			if lock.try_lock().is_ok() && self.delete(&path) {
+				self.replays += 1;
+			}
 		}
 	}
 }
 
+/// Delete what is left in `state_dir` of failed builds whose kept directory is
+/// gone, and in `temporary` of replays that were killed.
+pub fn prune(state_dir: &Path, temporary: &[PathBuf]) -> Result<Pruned> {
+	let mut pruned = Pruned::default();
+	let records = state_dir.join(RECORDS);
+	if fs::symlink_metadata(&records).is_ok() {
+		open_trusted(&records)?;
+		pruned.records(&records)?;
+	}
+	for directory in temporary {
+		pruned.replays(directory);
+	}
+	Ok(pruned)
+}
+
+/// Why the last build of this process that failed has no record, if one could
+/// not be written.
+pub fn not_kept() -> Option<String> {
+	NOT_KEPT.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
 /// Leave the record of a failed build, whose temporary directory `top` is
 /// kept, in `state_dir`, and move the outputs in `outputs` beside it. No
-/// process of the builder may run any more.
+/// process of the builder may run any more. A build says nothing about a
+/// record that cannot be written, as CppNix has none; [`not_kept`] has the
+/// reason.
 pub(crate) fn keep(
 	state_dir: &Path,
 	top: &Path,
-	mut record: Map<String, Value>,
+	record: Map<String, Value>,
+	resolved_from: &BTreeSet<StorePath>,
 	outputs: &[(String, PathBuf)],
 	phase: Option<&str>,
-	failure: Option<&str>,
+	build_uid: Option<u32>,
+) {
+	let result = write_record(
+		state_dir,
+		top,
+		record,
+		resolved_from,
+		outputs,
+		phase,
+		build_uid,
+	);
+	if let Err(error) = &result {
+		tracing::debug!("recording the failed build's sandbox: {error}");
+	}
+	*NOT_KEPT.lock().unwrap_or_else(|e| e.into_inner()) =
+		result.err().map(|error| error.to_string());
+}
+
+fn write_record(
+	state_dir: &Path,
+	top: &Path,
+	mut record: Map<String, Value>,
+	resolved_from: &BTreeSet<StorePath>,
+	outputs: &[(String, PathBuf)],
+	phase: Option<&str>,
 	build_uid: Option<u32>,
 ) -> io::Result<()> {
 	let metadata = fs::symlink_metadata(top)?;
@@ -218,10 +347,20 @@ pub(crate) fn keep(
 			records.display()
 		)));
 	}
-	prune(&records);
-	let files = files_of(&records, &metadata);
-	noxi_store::delete_path(&files).map_err(io::Error::other)?;
-	create_directory(&files, 0o755)?;
+	// What cannot be deleted does not keep this record from being written.
+	let _ = Pruned::default().records(&records);
+	// The names say nothing: `record.json` has the directory.
+	let mut number = 0;
+	let files = loop {
+		let files = records.join(format!("{:x}-{number}", metadata.ino()));
+		match create_directory(&files, 0o755) {
+			Err(error) if error.kind() == io::ErrorKind::AlreadyExists => number += 1,
+			result => {
+				result?;
+				break files;
+			}
+		}
+	};
 	let mut kept = Map::new();
 	for (name, path) in outputs {
 		if fs::symlink_metadata(path).is_err() {
@@ -248,7 +387,14 @@ pub(crate) fn keep(
 	record.insert("identity".into(), identity(&metadata));
 	record.insert("outputs".into(), kept.into());
 	record.insert("phase".into(), phase.into());
-	record.insert("failure".into(), failure.into());
+	record.insert(
+		"resolvedFrom".into(),
+		resolved_from
+			.iter()
+			.map(StorePath::to_absolute_path)
+			.collect::<Vec<_>>()
+			.into(),
+	);
 	record.insert("time".into(), now().into());
 	let write = |name: &str, contents: &[u8]| {
 		let path = files.join(name);
@@ -322,7 +468,7 @@ fn trust(path: &Path, metadata: &fs::Metadata) -> Result<()> {
 	let caller = unsafe { libc::getuid() };
 	match untrusted("it", metadata.uid(), metadata.mode(), caller) {
 		Some(reason) => Err(BuildError::Other(format!(
-			"not using '{}': {reason}",
+			"'{}' cannot be used: {reason}",
 			path.display()
 		))),
 		None => Ok(()),
@@ -330,6 +476,7 @@ fn trust(path: &Path, metadata: &fs::Metadata) -> Result<()> {
 }
 
 /// The sandbox of a failed build and what the build left.
+#[derive(Debug)]
 pub struct Record {
 	/// The kept directory `nix-PID-N`.
 	pub directory: PathBuf,
@@ -338,27 +485,209 @@ pub struct Record {
 	json: Value,
 }
 
-impl Record {
-	/// The record noxi left in `state_dir` of the kept directory `directory`,
-	/// which may also be the `build` directory in it that the failure message
-	/// names.
-	pub fn of(state_dir: &Path, directory: &Path) -> Result<Option<Self>> {
-		let records = state_dir.join(RECORDS);
-		for directory in [Some(directory), directory.parent()].into_iter().flatten() {
-			let Ok(metadata) = fs::metadata(directory) else {
-				continue;
-			};
-			let files = files_of(&records, &metadata);
-			if files.join(RECORD).exists() {
-				return Self::load(&records, files).map(Some);
-			}
-		}
-		Ok(None)
+/// A record that is not used.
+#[derive(Debug)]
+pub struct Skipped {
+	/// The directory in the state directory that holds it.
+	pub files: PathBuf,
+	/// The record, if it can be believed.
+	record: Option<Box<Record>>,
+	pub reason: String,
+	/// Whether nothing will ever use it again.
+	stale: bool,
+}
+
+impl Skipped {
+	/// The kept directory it is about, if that is known.
+	pub fn directory(&self) -> Option<&Path> {
+		Some(&self.record.as_ref()?.directory)
 	}
 
-	fn load(records: &Path, files: PathBuf) -> Result<Self> {
-		open_trusted(records)?;
-		let opened = open_trusted(&files)?;
+	/// When the build failed, if that is known.
+	pub fn time(&self) -> Option<u64> {
+		Some(self.record.as_ref()?.time())
+	}
+}
+
+/// What there is about failed builds.
+#[derive(Debug, Default)]
+pub struct Found {
+	/// The records, the newest first.
+	pub records: Vec<Record>,
+	/// The ones that are not used but are, or may be, what was looked for.
+	pub skipped: Vec<Skipped>,
+}
+
+/// The records in the directory `records`, or why each is not used.
+fn scan(records: &Path) -> io::Result<Vec<std::result::Result<Record, Skipped>>> {
+	match fs::read_dir(records) {
+		Ok(entries) => entries
+			.map(|entry| Ok(Record::load(entry?.path())))
+			.collect(),
+		Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
+		Err(error) => Err(error),
+	}
+}
+
+impl Record {
+	/// Look for the record noxi left in `state_dir` of the kept directory
+	/// `directory`, which may also be the `build` directory in it that the
+	/// failure message names. It may have been moved since.
+	pub fn of(state_dir: &Path, directory: &Path) -> Result<Found> {
+		let entries = Self::all(state_dir)?;
+		let mut found = Found::default();
+		let candidates: Vec<(PathBuf, fs::Metadata)> = [Some(directory), directory.parent()]
+			.into_iter()
+			.flatten()
+			.filter_map(|directory| {
+				let directory = fs::canonicalize(directory).ok()?;
+				let metadata = fs::symlink_metadata(&directory).ok()?;
+				Some((directory, metadata))
+			})
+			.collect();
+		for entry in entries {
+			let record = match &entry {
+				Ok(record) => record,
+				Err(skipped) => match &skipped.record {
+					Some(record) => record,
+					None => {
+						found.skipped.extend(entry.err());
+						continue;
+					}
+				},
+			};
+			let named = fs::canonicalize(&record.directory).ok();
+			let is_named = |path: &Path| named.as_deref() == Some(path);
+			let here = candidates.iter().find(|(path, metadata)| {
+				is_directory_of(metadata, &record.json["identity"])
+					.unwrap_or_else(|| is_named(path))
+			});
+			match (entry, here) {
+				(Ok(record), Some(_)) => found.records.push(record),
+				// The directory of the build under another name.
+				(
+					Err(Skipped {
+						record: Some(record),
+						files,
+						stale: true,
+						..
+					}),
+					Some((path, metadata)),
+				) => match trust(path, metadata) {
+					Ok(()) => found.records.push(Self {
+						directory: path.clone(),
+						..*record
+					}),
+					Err(error) => found.skipped.push(Skipped {
+						files,
+						reason: error.to_string(),
+						record: Some(record),
+						stale: false,
+					}),
+				},
+				(Err(skipped), Some(_)) => found.skipped.push(skipped),
+				_ => {}
+			}
+		}
+		Ok(found.sorted())
+	}
+
+	fn all(state_dir: &Path) -> Result<Vec<std::result::Result<Self, Skipped>>> {
+		let records = state_dir.join(RECORDS);
+		if fs::symlink_metadata(&records).is_err() {
+			return Ok(Vec::new());
+		}
+		open_trusted(&records)?;
+		scan(&records)
+			.map_err(|e| BuildError::Other(format!("reading '{}': {e}", records.display())))
+	}
+
+	/// Read the record in `files`, a directory in the one of the records.
+	fn load(files: PathBuf) -> std::result::Result<Self, Skipped> {
+		let skipped = |reason: String, stale: bool| Skipped {
+			files: files.clone(),
+			record: None,
+			reason,
+			stale,
+		};
+		let contents = match Self::read(&files) {
+			Ok(Some(contents)) => contents,
+			// Another build may be writing it now, or died doing so.
+			Ok(None) => {
+				let old = fs::symlink_metadata(&files)
+					.is_ok_and(|metadata| (metadata.mtime() as u64) + 86400 < now());
+				return Err(skipped(
+					format!("'{}' has no finished record", files.display()),
+					old,
+				));
+			}
+			Err(error) => return Err(skipped(error.to_string(), false)),
+		};
+		let file = files.join(RECORD);
+		// It is put in place once it is whole, so one that is not will not be.
+		let json: Value = match serde_json::from_slice(&contents) {
+			Ok(json) => json,
+			Err(error) => {
+				return Err(skipped(
+					format!("'{}' is damaged: {error}", file.display()),
+					true,
+				));
+			}
+		};
+		let version = json["version"].as_u64().unwrap_or(0);
+		if !READABLE.contains(&version) {
+			return Err(skipped(
+				format!(
+					"'{}' was written by another version of noxi; build again with '--keep-failed'",
+					file.display()
+				),
+				version < *READABLE.start(),
+			));
+		}
+		let record = Self {
+			directory: PathBuf::from(json["directory"].as_str().unwrap_or_default()),
+			files: files.clone(),
+			json,
+		};
+		// Names of kept directories are used again.
+		let (reason, stale) = match fs::symlink_metadata(&record.directory) {
+			// Without a time, the same name with the same inode has to do.
+			Ok(metadata)
+				if is_directory_of(&metadata, &record.json["identity"]).unwrap_or(true) =>
+			{
+				match trust(&record.directory, &metadata) {
+					Ok(()) => return Ok(record),
+					Err(error) => (error.to_string(), false),
+				}
+			}
+			Ok(_) => (
+				format!(
+					"'{}' is another directory now than the one the failed build left",
+					record.directory.display()
+				),
+				true,
+			),
+			Err(error) if error.kind() == io::ErrorKind::NotFound => (
+				format!(
+					"the kept directory '{}' is gone or was moved",
+					record.directory.display()
+				),
+				true,
+			),
+			Err(error) => (
+				format!("reading '{}': {error}", record.directory.display()),
+				false,
+			),
+		};
+		Err(Skipped {
+			record: Some(Box::new(record)),
+			..skipped(reason, stale)
+		})
+	}
+
+	/// The contents of the record in `files`, if there is one.
+	fn read(files: &Path) -> Result<Option<Vec<u8>>> {
+		let opened = open_trusted(files)?;
 		let file = files.join(RECORD);
 		// The directory and the record are checked and read through the same
 		// descriptors, so neither can be swapped in between.
@@ -366,16 +695,19 @@ impl Record {
 		// SAFETY: both are valid, and the descriptor returned is owned below.
 		let fd = unsafe {
 			libc::openat(
-				std::os::fd::AsRawFd::as_raw_fd(&opened),
+				opened.as_raw_fd(),
 				name.as_ptr(),
 				libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
 			)
 		};
 		if fd < 0 {
+			let error = io::Error::last_os_error();
+			if error.kind() == io::ErrorKind::NotFound {
+				return Ok(None);
+			}
 			return Err(BuildError::Other(format!(
-				"opening '{}': {}",
-				file.display(),
-				io::Error::last_os_error()
+				"opening '{}': {error}",
+				file.display()
 			)));
 		}
 		// SAFETY: openat returned a new descriptor.
@@ -384,34 +716,22 @@ impl Record {
 		trust(&file, &metadata)?;
 		let mut contents = Vec::new();
 		opened.by_ref().take(16 << 20).read_to_end(&mut contents)?;
-		let json: Value = serde_json::from_slice(&contents)
-			.map_err(|e| BuildError::Other(format!("reading '{}': {e}", file.display())))?;
-		if json["version"] != VERSION {
-			return Err(BuildError::Other(format!(
-				"'{}' was written by another version of noxi; build again with '--keep-failed'",
-				file.display()
-			)));
-		}
-		// Names of kept directories are used again.
-		let directory = PathBuf::from(json["directory"].as_str().unwrap_or_default());
-		let metadata = fs::symlink_metadata(&directory).ok();
-		if metadata.as_ref().map(identity).as_ref() != Some(&json["identity"]) {
-			return Err(BuildError::Other(format!(
-				"the kept directory '{}' is gone or is not the one of the failed build any more",
-				directory.display()
-			)));
-		}
-		trust(&directory, &metadata.expect("compared above"))?;
-		Ok(Self {
-			directory,
-			files,
-			json,
-		})
+		Ok(Some(contents))
 	}
 
 	/// Why there is no record for `directory`, if it is one a build left. The
 	/// builder may have written anything into such a directory, a flake too.
+	/// A copy is known only by a name like `nix-PID-N`.
 	pub fn absent(directory: &Path, build_dirs: &[PathBuf]) -> Option<String> {
+		let numbered = |name: &std::ffi::OsStr| {
+			name.to_str()
+				.and_then(|name| name.strip_prefix("nix-")?.split_once('-'))
+				.is_some_and(|(pid, number)| {
+					[pid, number].iter().all(|part| {
+						!part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit())
+					})
+				})
+		};
 		let old = [Some(directory), directory.parent()]
 			.into_iter()
 			.flatten()
@@ -435,7 +755,17 @@ impl Record {
 					.and_then(|rest| rest.iter().next())
 					.is_some_and(|name| name.as_bytes().starts_with(b"nix-"))
 			})
-			.then(|| {
+			.then_some(())
+			.or_else(|| {
+				directory
+					.ancestors()
+					.any(|directory| {
+						directory.file_name().is_some_and(numbered)
+							&& directory.join("build").is_dir()
+					})
+					.then_some(())
+			})
+			.map(|()| {
 				format!(
 					"noxi has no record of the sandbox of '{}'; only builds noxi ran with '--keep-failed' leave one",
 					directory.display()
@@ -454,26 +784,53 @@ impl Record {
 			.count()
 	}
 
-	/// The records in `state_dir` of failed builds of `drv_path`, the newest
-	/// first.
-	pub fn find(state_dir: &Path, drv_path: &str) -> Result<Vec<Self>> {
-		let directory = state_dir.join(RECORDS);
-		let mut records: Vec<Self> = match fs::read_dir(&directory) {
-			Ok(entries) => entries
-				.flatten()
-				.filter_map(|entry| Self::load(&directory, entry.path()).ok())
-				.filter(|record| record.drv_path() == drv_path)
-				.collect(),
-			Err(error) if error.kind() == io::ErrorKind::NotFound => Vec::new(),
-			Err(error) => {
-				return Err(BuildError::Other(format!(
-					"reading '{}': {error}",
-					directory.display()
-				)));
+	/// The records in `state_dir` of failed builds of `drv_path`, or of what
+	/// it was resolved to. The skipped ones have those that do not say of
+	/// which derivation they are.
+	pub fn find(state_dir: &Path, drv_path: &str) -> Result<Found> {
+		let mut found = Found::default();
+		for entry in Self::all(state_dir)? {
+			match entry {
+				Ok(record) if record.is_of(drv_path) => found.records.push(record),
+				Ok(_) => {}
+				Err(skipped) => {
+					if skipped
+						.record
+						.as_ref()
+						.is_none_or(|record| record.is_of(drv_path))
+					{
+						found.skipped.push(skipped);
+					}
+				}
 			}
-		};
-		records.sort_by_key(|record| std::cmp::Reverse((record.time(), record.directory.clone())));
-		Ok(records)
+		}
+		Ok(found.sorted())
+	}
+
+	/// The derivations whose builds have failed since `time`, by the records
+	/// in `state_dir`.
+	pub fn since(state_dir: &Path, time: u64) -> Result<BTreeSet<String>> {
+		Ok(Self::all(state_dir)?
+			.into_iter()
+			.flatten()
+			.filter(|record| record.time() >= time)
+			.map(|record| record.drv_path().to_owned())
+			.collect())
+	}
+
+	/// Whether a build of `drv_path` left this, by its own name or by the one
+	/// of the derivation it was resolved to.
+	fn is_of(&self, drv_path: &str) -> bool {
+		self.drv_path() == drv_path || self.resolved_from().any(|from| from == drv_path)
+	}
+
+	/// The derivations that were resolved to the one that was built.
+	fn resolved_from(&self) -> impl Iterator<Item = &str> {
+		self.json["resolvedFrom"]
+			.as_array()
+			.into_iter()
+			.flatten()
+			.filter_map(Value::as_str)
 	}
 
 	fn text(&self, name: &str) -> &str {
@@ -492,11 +849,6 @@ impl Record {
 	/// The phase the builder said it was in last.
 	pub fn phase(&self) -> Option<&str> {
 		self.json["phase"].as_str()
-	}
-
-	/// The build's error message.
-	pub fn failure(&self) -> Option<&str> {
-		self.json["failure"].as_str()
 	}
 
 	/// What each output is called and where the failed build's version of it
@@ -527,6 +879,16 @@ impl Record {
 	}
 }
 
+impl Found {
+	fn sorted(mut self) -> Self {
+		self.records
+			.sort_by_key(|record| std::cmp::Reverse((record.time(), record.directory.clone())));
+		self.skipped
+			.sort_by_key(|skipped| std::cmp::Reverse((skipped.time(), skipped.files.clone())));
+		self
+	}
+}
+
 /// What to run in the sandbox again.
 pub enum Program {
 	/// A shell on the terminal.
@@ -541,8 +903,9 @@ pub enum Program {
 
 /// A sandbox ready to run [`Program`]s of a failed build.
 pub struct Replay {
-	/// Removed with the replay.
+	/// Removed with the replay, or by a later one if this is killed.
 	top: PathBuf,
+	_lock: File,
 	chroot: PathBuf,
 	record: Record,
 	access: Access,
@@ -554,8 +917,12 @@ pub struct Replay {
 	directory: PathBuf,
 	binds: Vec<Bind>,
 	shell: Option<Shell>,
-	/// What is not as it was during the build.
-	pub differences: Vec<String>,
+	/// The impure variables, and where the start environment has them from.
+	impure: Vec<(String, String)>,
+	/// Whether `env` is what the builder dumped, or why it is not.
+	dumped: std::result::Result<(), String>,
+	/// What is not as it was during the build, whatever is run.
+	differences: Vec<String>,
 }
 
 /// A shell the sandbox has.
@@ -657,8 +1024,14 @@ pub fn prepare(
 		StorePath::from_absolute_path(record.drv_path().as_bytes()).map_err(|_| invalid())?;
 	if !store.is_valid_path(&drv_path)? {
 		return refuse(format!(
-			"'{}' is not in the store any more, and the sandbox follows from it; evaluate it again",
-			record.drv_path()
+			"'{}' is not in the store any more, and the sandbox follows from it; {} it again",
+			record.drv_path(),
+			// Only a build writes a resolved derivation.
+			if record.resolved_from().next().is_some() {
+				"build"
+			} else {
+				"evaluate"
+			}
 		));
 	}
 	let drv = store.read_build_derivation(&drv_path)?;
@@ -677,6 +1050,12 @@ pub fn prepare(
 		filter_syscalls: settings.filter_syscalls,
 	};
 	let mut differences = Vec::new();
+	if record.json["identity"]["created"].is_null() {
+		differences.push(format!(
+			"the file system of '{}' does not say when it was created; that it is the directory the build left is only known by its name and inode",
+			record.directory.display()
+		));
+	}
 	if record.json["network"] != access.network {
 		differences.push(format!(
 			"the sandbox {} the network, as its derivation says, and the record says otherwise",
@@ -723,9 +1102,15 @@ pub fn prepare(
 				StorePath::from_bytes(output["name"].as_str()?.as_bytes()).ok()
 			}),
 	);
+	Pruned::default().replays(temporary);
 	let top = tempfile::Builder::new()
-		.prefix("noxi-replay-")
+		.prefix(REPLAY_PREFIX)
 		.tempdir_in(temporary)?;
+	// Another replay sees the file only once it is locked.
+	let unlocked = top.path().join("unlocked");
+	let lock = File::create_new(&unlocked)?;
+	lock.lock()?;
+	fs::rename(&unlocked, top.path().join(LOCK))?;
 	let binds = sandbox_binds(
 		store,
 		settings,
@@ -813,19 +1198,21 @@ pub fn prepare(
 	} else {
 		BTreeSet::new()
 	};
+	let mut impure_from = Vec::new();
 	for name in &impure {
 		let setting = settings.impure_env.iter().find(|(key, _)| key == name);
 		let value = match setting {
 			Some((_, value)) => Some(value.clone().into_bytes()),
 			None => std::env::var_os(name).map(|value| value.as_bytes().to_vec()),
 		};
-		differences.push(format!(
-			"the impure variable '{name}' was not recorded and {}",
+		impure_from.push((
+			name.clone(),
 			match (&value, setting) {
 				(Some(_), Some(_)) => "has its value from the impure-env setting",
 				(Some(_), None) => "has its value from this environment",
 				(None, _) => "is empty, as it is not set here",
 			}
+			.to_owned(),
 		));
 		env.insert(name.clone().into(), value.unwrap_or_default());
 	}
@@ -838,8 +1225,11 @@ pub fn prepare(
 		directory: PathBuf::from(build_top),
 		binds,
 		shell: None,
+		impure: impure_from,
+		dumped: Ok(()),
 		differences,
 		top: top.keep(),
+		_lock: lock,
 		record,
 	};
 	replay.fill()?;
@@ -924,12 +1314,16 @@ impl Replay {
 					}
 				}
 			}
-			Some(None) => self.differences.push(format!(
-				"'{VARIABLES}' in the build directory cannot be read as exported variables, so the environment is the one the builder started with"
-			)),
-			None => self.differences.push(
-				"the builder left no dump of its variables, so the environment is the one it started with".into(),
-			),
+			Some(None) => {
+				self.dumped = Err(format!(
+					"'{VARIABLES}' in the build directory cannot be read as exported variables, so the environment is the one the builder started with"
+				));
+			}
+			None => {
+				self.dumped = Err(format!(
+					"no '{VARIABLES}' of the build user is in the build directory, so the environment is the one the builder started with"
+				));
+			}
 		}
 		self.shell = self.find_shell();
 		self.differences.push(
@@ -1020,9 +1414,37 @@ impl Replay {
 		&self.record
 	}
 
+	/// What is not as it was during the build when `program` runs.
+	pub fn differences(&self, program: &Program) -> Vec<String> {
+		let mut differences = self.differences.clone();
+		// The builder itself starts as it did, without what it left.
+		let starts = matches!(program, Program::Builder);
+		if !starts && let Err(reason) = &self.dumped {
+			differences.push(reason.clone());
+		}
+		for (name, from) in &self.impure {
+			differences.push(format!(
+				"the impure variable '{name}' was not recorded and {}",
+				if starts || self.dumped.is_err() {
+					from.as_str()
+				} else if self.env.contains_key(name.as_bytes()) {
+					"has its value from the 'env-vars' that the build left, not from here"
+				} else {
+					"is not set, as the 'env-vars' that the build left does not have it"
+				}
+			));
+		}
+		differences
+	}
+
 	/// The directory commands start in.
 	pub fn directory(&self) -> &Path {
 		&self.directory
+	}
+
+	/// The directory the builder starts in.
+	pub fn build_directory(&self) -> &Path {
+		Path::new(self.record.text("buildDirInSandbox"))
 	}
 
 	/// The shell commands run with, if the sandbox has one.
@@ -1207,7 +1629,7 @@ impl Replay {
 			timeout: 0,
 			terminal: interactive.then_some(&relay),
 		};
-		sandbox::run(&spec, log)
+		sandbox::run_cancellable(&spec, &mut || {}, log, &interrupted)
 	}
 }
 
@@ -1354,6 +1776,9 @@ fn parse_exports(text: &[u8]) -> Option<BTreeMap<Vec<u8>, Vec<u8>>> {
 /// Copy a file tree with its modes and times. What cannot be read, and what
 /// is neither a file, a directory nor a link, is named in `problems`.
 fn copy_tree(from: &Path, to: &Path, problems: &mut Vec<String>) -> Result<()> {
+	if interrupted() {
+		return Err(BuildError::Cancelled);
+	}
 	let metadata = fs::symlink_metadata(from)?;
 	let kind = metadata.file_type();
 	if kind.is_symlink() {
@@ -1383,7 +1808,7 @@ fn copy_tree(from: &Path, to: &Path, problems: &mut Vec<String>) -> Result<()> {
 			.write(true)
 			.create_new(true)
 			.open(to)?;
-		io::copy(&mut source, &mut target)?;
+		copy_contents(&mut source, &mut target)?;
 		// Without the set-user-ID bits, which the sandbox forbids anyway.
 		fs::set_permissions(to, fs::Permissions::from_mode(metadata.mode() & 0o777))?;
 	} else {
@@ -1411,6 +1836,46 @@ fn copy_tree(from: &Path, to: &Path, problems: &mut Vec<String>) -> Result<()> {
 			libc::AT_SYMLINK_NOFOLLOW,
 		);
 	}
+	Ok(())
+}
+
+/// Copy what a file holds, and leave out the holes of a sparse one.
+fn copy_contents(source: &mut File, target: &mut File) -> Result<()> {
+	let length = source.metadata()?.len();
+	let descriptor = source.as_raw_fd();
+	let seek = |whence: libc::c_int, from: u64| {
+		// SAFETY: a plain call on a descriptor that is open here.
+		let found = unsafe { libc::lseek(descriptor, from as libc::off_t, whence) };
+		u64::try_from(found).map_err(|_| io::Error::last_os_error())
+	};
+	let mut at = 0;
+	while at < length {
+		let data = match seek(libc::SEEK_DATA, at) {
+			Ok(data) => data,
+			// Only a hole is left.
+			Err(error) if error.raw_os_error() == Some(libc::ENXIO) => break,
+			// The file system does not tell holes.
+			Err(_) => at,
+		};
+		let end = seek(libc::SEEK_HOLE, data).unwrap_or(length);
+		source.seek(SeekFrom::Start(data))?;
+		target.seek(SeekFrom::Start(data))?;
+		at = data;
+		while at < end {
+			if interrupted() {
+				return Err(BuildError::Cancelled);
+			}
+			let copied = io::copy(&mut source.by_ref().take((end - at).min(16 << 20)), target)?;
+			if copied == 0 {
+				break;
+			}
+			at += copied;
+		}
+		if at < end {
+			break;
+		}
+	}
+	target.set_len(length)?;
 	Ok(())
 }
 

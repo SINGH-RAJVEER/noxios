@@ -240,9 +240,8 @@ impl Graph {
 		}
 	}
 
-	/// `set` and the paths outside `alive` that refer to it, which have to be
-	/// deleted first.
-	pub fn with_dead_referrers(&self, set: &PathSet, alive: &PathSet) -> PathSet {
+	/// The paths outside `alive` that refer to others.
+	pub fn dead_referrers(&self, alive: &PathSet) -> DeadReferrers {
 		let mut referrers: HashMap<u32, Vec<u32>> = HashMap::new();
 		for (node, edges) in self.edges.iter().enumerate() {
 			for (to, edge) in edges {
@@ -251,11 +250,28 @@ impl Graph {
 				}
 			}
 		}
-		let mut result = self.empty();
+		DeadReferrers {
+			referrers,
+			empty: self.empty(),
+		}
+	}
+}
+
+/// From [`Graph::dead_referrers`].
+pub struct DeadReferrers {
+	referrers: HashMap<u32, Vec<u32>>,
+	empty: PathSet,
+}
+
+impl DeadReferrers {
+	/// `set` and the dead paths that refer to it, directly or not. A path
+	/// cannot be deleted before its referrers.
+	pub fn with(&self, set: &PathSet) -> PathSet {
+		let mut result = self.empty.clone();
 		let mut pending: Vec<u32> = set.iter().collect();
 		while let Some(node) = pending.pop() {
 			if result.insert(node) {
-				pending.extend(referrers.get(&node).into_iter().flatten());
+				pending.extend(self.referrers.get(&node).into_iter().flatten());
 			}
 		}
 		result
@@ -589,7 +605,7 @@ pub struct Usage {
 }
 
 impl Usage {
-	/// The content that stays, hard-linked from an object that is not deleted.
+	/// The content that stays, hard-linked from something that is not deleted.
 	pub fn retained(&self) -> u64 {
 		self.content - self.freed
 	}

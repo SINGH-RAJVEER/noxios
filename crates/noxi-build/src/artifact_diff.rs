@@ -9,6 +9,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::{self, BufReader, Read};
+use std::ops::Range;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
@@ -215,73 +216,236 @@ enum Moment {
 	OfDay(i64),
 }
 
-/// The first date or time of day in `text`, in the forms build tools print:
-/// ISO 8601, `date`, C's `__DATE__` and `__TIME__`, and `YYYYMMDD`.
-fn moment(text: &str) -> Option<Moment> {
-	let words: Vec<&str> = text
-		.split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, ':' | '-' | '/')))
-		.filter(|word| !word.is_empty())
-		.collect();
-	let number = |word: &str| -> Option<i64> {
-		word.bytes()
-			.all(|byte| byte.is_ascii_digit())
-			.then(|| word.parse().ok())?
+/// A word of a text and where it starts.
+type Word<'a> = (usize, &'a str);
+
+const MONTHS: [&str; 12] = [
+	"Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+];
+const WEEKDAYS: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+
+fn number(word: &str) -> Option<i64> {
+	(!word.is_empty() && word.bytes().all(|byte| byte.is_ascii_digit()))
+		.then(|| word.parse().ok())?
+}
+
+/// The time zones that `date` and build tools print by name.
+const ZONES: [&str; 30] = [
+	"Z", "UTC", "GMT", "EST", "EDT", "CST", "CDT", "MST", "MDT", "PST", "PDT", "WET", "WEST",
+	"CET", "CEST", "EET", "EEST", "BST", "IST", "JST", "KST", "MSK", "HST", "AKST", "AKDT", "AEST",
+	"AEDT", "NZST", "NZDT", "SAST",
+];
+
+/// The seconds since midnight of `HH:MM`, `HH:MM:SS` or, after a `T`,
+/// `HHMMSS` at the start of `word`, and the length of that.
+fn clock(word: &str) -> Option<(i64, usize)> {
+	let bytes = word.as_bytes();
+	let two = |at: usize| number(word.get(at..at + 2)?);
+	if bytes.get(2) != Some(&b':') {
+		return None;
+	}
+	let (hour, minute) = (two(0)?, two(3)?);
+	let (second, length) = if bytes.get(5) == Some(&b':') {
+		(two(6)?, 8)
+	} else {
+		(0, 5)
 	};
-	let clock = |word: &str| -> Option<i64> {
-		let word = word.get(..8).unwrap_or(word);
-		let parts: Vec<i64> = word.split(':').map(number).collect::<Option<_>>()?;
-		match parts[..] {
-			[hour @ 0..24, minute @ 0..60, second @ 0..61] => {
-				Some(hour * 3600 + minute * 60 + second)
-			}
-			[hour @ 0..24, minute @ 0..60] => Some(hour * 3600 + minute * 60),
-			_ => None,
-		}
-	};
+	(hour < 24 && minute < 60 && second < 61)
+		.then_some((hour * 3600 + minute * 60 + second, length))
+}
+
+/// The date that starts at the word `index`.
+struct Date {
+	midnight: i64,
+	/// The last word of it, and how much of that belongs to it.
+	last: usize,
+	length: usize,
+	/// The time of day if that is in the same word.
+	time: Option<i64>,
+}
+
+fn date_at(words: &[Word<'_>], index: usize) -> Option<Date> {
 	let date = |year: i64, month: i64, day: i64| -> Option<i64> {
 		((1980..2200).contains(&year) && (1..13).contains(&month) && (1..32).contains(&day))
 			.then(|| days(year, month, day) * 86400)
 	};
-	let time_of_day = words.iter().find_map(|word| {
-		clock(word).or_else(|| word.split_once('T').and_then(|(_, time)| clock(time)))
-	});
-	let found = words.iter().enumerate().find_map(|(index, word)| {
-		let numeric = word.split('T').next()?;
-		for separator in ['-', '/'] {
-			let parts: Vec<&str> = numeric.split(separator).collect();
-			if let [year, month, day] = parts[..]
-				&& year.len() == 4
-				&& let Some(found) = date(number(year)?, number(month)?, number(day)?)
+	let word = words[index].1;
+	let (numeric, time) = match word.split_once('T') {
+		Some((numeric, time)) => (
+			numeric,
+			clock(time).or_else(|| {
+				let compact = time.get(..6)?;
+				number(compact)?;
+				let spelled = format!("{}:{}:{}", &compact[..2], &compact[2..4], &compact[4..]);
+				Some((clock(&spelled)?.0, 6))
+			}),
+		),
+		None => (word, None),
+	};
+	let in_word = |midnight: i64| Date {
+		midnight,
+		last: index,
+		length: numeric.len() + time.map_or(0, |(_, length)| 1 + length),
+		time: time.map(|(time, _)| time),
+	};
+	let in_words = |midnight: i64, last: usize| Date {
+		midnight,
+		last,
+		length: words[last].1.len(),
+		time: None,
+	};
+	for separator in ['-', '/'] {
+		let parts: Vec<&str> = numeric.split(separator).collect();
+		if let [year, month, day] = parts[..]
+			&& year.len() == 4
+			&& let (Some(year), Some(month), Some(day)) = (number(year), number(month), number(day))
+			&& let Some(found) = date(year, month, day)
+		{
+			return Some(in_word(found));
+		}
+	}
+	if numeric.len() == 8
+		&& let Some(value) = number(numeric)
+		&& let Some(found) = date(value / 10000, value / 100 % 100, value % 100)
+	{
+		return Some(in_word(found));
+	}
+	let month = |word: &str| {
+		MONTHS
+			.iter()
+			.position(|month| word.starts_with(month) && word.len() <= 9)
+			.map(|month| month as i64 + 1)
+	};
+	let neighbour = |offset: usize| words.get(offset).and_then(|(_, word)| number(word));
+	// Only a time of day, with its fraction and zone, may be between the
+	// day and the year.
+	let year = |from: usize| {
+		for offset in from..words.len().min(from + 5) {
+			if let Some(year) = neighbour(offset).filter(|year| (1980..2200).contains(year)) {
+				return Some((year, offset));
+			}
+			let word = words[offset].1;
+			if clock(word).is_none_or(|(_, length)| length != word.len())
+				&& !ZONES.contains(&word)
+				&& !(number(word).is_some()
+					&& (word.len() == 4 || clock(words[offset - 1].1).is_some()))
 			{
-				return Some(found);
+				return None;
 			}
 		}
-		if numeric.len() == 8
-			&& let Some(value) = number(numeric)
-			&& let Some(found) = date(value / 10000, value / 100 % 100, value % 100)
-		{
-			return Some(found);
-		}
-		let month = [
-			"Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
-		]
-		.iter()
-		.position(|month| word.starts_with(month) && word.len() <= 9)? as i64
-			+ 1;
-		let neighbour = |offset: usize| words.get(offset).and_then(|word| number(word));
-		let day = neighbour(index + 1)
-			.filter(|day| (1..32).contains(day))
-			.or_else(|| neighbour(index.checked_sub(1)?))?;
-		let year = (index + 1..words.len().min(index + 6))
-			.find_map(|offset| neighbour(offset).filter(|year| (1980..2200).contains(year)))?;
-		date(year, month, day)
-	});
-	match (found, time_of_day) {
-		(Some(date), Some(time)) => Some(Moment::At(date + time, 60)),
-		(Some(date), None) => Some(Moment::At(date, 86400)),
-		(None, Some(time)) => Some(Moment::OfDay(time)),
-		(None, None) => None,
+		None
+	};
+	let day = |offset: usize| neighbour(offset).filter(|day| (1..32).contains(day));
+	if let Some(month) = month(word) {
+		let day = day(index + 1)?;
+		let (year, last) = year(index + 2)?;
+		return Some(in_words(date(year, month, day)?, last));
 	}
+	let (first, month) = (day(index)?, month(words.get(index + 1)?.1)?);
+	let (year, last) = year(index + 2)?;
+	Some(in_words(date(year, month, first)?, last))
+}
+
+/// The end of what belongs to a time of day that ends at `at`: a fraction of
+/// a second and a time zone.
+fn zone_end(text: &str, at: usize) -> usize {
+	let digits = |text: &str| text.bytes().take_while(u8::is_ascii_digit).count();
+	let mut end = at;
+	if let Some(rest) = text[end..].strip_prefix(['.', ',']) {
+		let fraction = digits(rest);
+		if fraction > 0 {
+			end += 1 + fraction;
+		}
+	}
+	let rest = &text[end..];
+	let spaced = rest.strip_prefix(' ').unwrap_or(rest);
+	let gap = rest.len() - spaced.len();
+	if let Some(offset) = spaced.strip_prefix(['+', '-']) {
+		let length = offset
+			.bytes()
+			.take_while(|byte| byte.is_ascii_digit() || *byte == b':')
+			.count();
+		if matches!(length, 4 | 5) || length == 2 && gap == 0 {
+			return end + gap + 1 + length;
+		}
+	}
+	let letters = spaced.bytes().take_while(u8::is_ascii_alphanumeric).count();
+	if ZONES.contains(&&spaced[..letters]) {
+		return end + gap + letters;
+	}
+	end
+}
+
+/// The dates and times of day in `text` and where they are, in the forms
+/// build tools print: ISO 8601, `date`, C's `__DATE__` and `__TIME__`, and
+/// `YYYYMMDD`.
+fn moments(text: &str) -> Vec<(Moment, Range<usize>)> {
+	let mut words: Vec<Word<'_>> = Vec::new();
+	let mut start = None;
+	for (at, c) in text.char_indices().chain([(text.len(), ' ')]) {
+		if c.is_ascii_alphanumeric() || matches!(c, ':' | '-' | '/') {
+			start.get_or_insert(at);
+		} else if let Some(start) = start.take() {
+			words.push((start, &text[start..at]));
+		}
+	}
+	let mut found = Vec::new();
+	let mut index = 0;
+	while index < words.len() {
+		let Some(date) = date_at(&words, index) else {
+			let (start, word) = words[index];
+			if let Some((time, length)) = clock(word) {
+				found.push((Moment::OfDay(time), start..zone_end(text, start + length)));
+			}
+			index += 1;
+			continue;
+		};
+		let last = date.last;
+		let (mut from, mut to) = (words[index].0, words[last].0 + date.length);
+		let (mut time, mut next) = (date.time, last + 1);
+		if time.is_some() {
+			to = zone_end(text, to);
+		} else {
+			// The time of day is in the date, or next to it.
+			let near = (index..=last)
+				.chain([last + 1])
+				.chain((words.get(last + 1).map(|word| word.1) == Some("at")).then_some(last + 2))
+				.find_map(|at| {
+					let (start, word) = *words.get(at)?;
+					let (time, length) = clock(word)?;
+					Some((time, start + length, at))
+				});
+			if let Some((clock, end, at)) = near {
+				time = Some(clock);
+				to = to.max(zone_end(text, end));
+				next = next.max(at + 1);
+			} else if index > 0
+				&& let Some((clock, _)) = clock(words[index - 1].1)
+				&& found
+					.pop_if(|(moment, _)| matches!(moment, Moment::OfDay(_)))
+					.is_some()
+			{
+				time = Some(clock);
+				from = words[index - 1].0;
+			}
+		}
+		if index > 0
+			&& WEEKDAYS
+				.iter()
+				.any(|day| words[index - 1].1.starts_with(day) && words[index - 1].1.len() <= 9)
+		{
+			from = from.min(words[index - 1].0);
+		}
+		found.push((
+			match time {
+				Some(time) => Moment::At(date.midnight + time, 60),
+				None => Moment::At(date.midnight, 86400),
+			},
+			from..to,
+		));
+		index = next;
+	}
+	found
 }
 
 /// Whether `text` is a UUID, and one that is random by its version.
@@ -309,7 +473,7 @@ fn differing(first: &[u8], second: &[u8]) -> (usize, usize, usize) {
 }
 
 /// Widen `start..end` to where `test` stops holding.
-fn widen(bytes: &[u8], start: usize, end: usize, test: impl Fn(u8) -> bool) -> &[u8] {
+fn widen(bytes: &[u8], start: usize, end: usize, test: impl Fn(u8) -> bool) -> Range<usize> {
 	let start = bytes[..start]
 		.iter()
 		.rposition(|byte| !test(*byte))
@@ -318,13 +482,96 @@ fn widen(bytes: &[u8], start: usize, end: usize, test: impl Fn(u8) -> bool) -> &
 		.iter()
 		.position(|byte| !test(*byte))
 		.map_or(bytes.len(), |position| end + position);
-	&bytes[start..end]
+	start..end
 }
 
+/// Widen the position `at` to where `test` stops holding on both sides.
+fn token(bytes: &[u8], at: usize, test: impl Fn(u8) -> bool) -> Range<usize> {
+	let at = at.min(bytes.len());
+	widen(bytes, at, at, test)
+}
+
+/// Whether `name` is one that Nix gives the directory of a build:
+/// `nix-PID-N` or `nix-build-NAME.drv-N`.
+fn names_a_build(name: &str) -> bool {
+	let Some((name, last)) = name
+		.strip_prefix("nix-")
+		.and_then(|name| name.rsplit_once('-'))
+	else {
+		return false;
+	};
+	number(last).is_some()
+		&& (number(name).is_some() || name.starts_with("build-") && name.ends_with(".drv"))
+}
+
+/// Whether two names are of files or directories that got random names, and
+/// how sure that is.
+fn temporary_names(a: &str, b: &str) -> Option<Certainty> {
+	if names_a_build(a) && names_a_build(b) {
+		return Some(Certainty::Certain);
+	}
+	if a.len() != b.len() {
+		return None;
+	}
+	let start = differing(a.as_bytes(), b.as_bytes()).0;
+	let random = |name: &str| {
+		let range = token(name.as_bytes(), start, |byte| {
+			byte.is_ascii_alphanumeric() || byte == b'_'
+		});
+		(range.start, name[range].to_owned())
+	};
+	let ((at, random_a), (_, random_b)) = (random(a), random(b));
+	// `mktemp`.
+	if a[..at].ends_with("tmp.") && random_a.len() >= 6 {
+		return Some(Certainty::Certain);
+	}
+	// Python's `tempfile` and GCC.
+	if [("tmp", 11), ("cc", 8)].iter().any(|(prefix, length)| {
+		random_a.starts_with(prefix) && random_b.starts_with(prefix) && random_a.len() == *length
+	}) {
+		return Some(Certainty::Likely);
+	}
+	let mixed = |text: &str| {
+		let has = |test: fn(&u8) -> bool| usize::from(text.bytes().any(|byte| test(&byte)));
+		has(u8::is_ascii_digit) + has(u8::is_ascii_lowercase) + has(u8::is_ascii_uppercase) >= 2
+	};
+	(random_a.len() >= 6 && mixed(&random_a) && mixed(&random_b)).then_some(Certainty::Likely)
+}
+
+/// An excerpt of the text `line` that shows `range`.
+fn around(line: &[u8], range: &Range<usize>) -> String {
+	if line.len() <= EXCERPT {
+		return excerpt(line);
+	}
+	let mut start = range.start.min(line.len()).saturating_sub(20);
+	if range.end <= EXCERPT {
+		start = 0;
+	}
+	while start < line.len() && line[start] & 0xc0 == 0x80 {
+		start += 1;
+	}
+	let shown = excerpt(&line[start..]);
+	if start == 0 {
+		shown
+	} else {
+		format!("...{shown}")
+	}
+}
+
+/// Why a part of a text differs.
 struct Explained {
 	cause: Cause,
 	certainty: Certainty,
 	why: String,
+	/// The part, in each text.
+	parts: [Range<usize>; 2],
+}
+
+/// What was found out about two different texts.
+struct Explanation {
+	causes: Vec<Explained>,
+	/// The first part that differs for no known reason.
+	left: Option<[String; 2]>,
 }
 
 /// A member of an archive.
@@ -332,8 +579,24 @@ struct Member {
 	name: String,
 	/// Named metadata, such as the owner.
 	fields: Vec<(&'static str, String)>,
+	/// The rest of the metadata, as it is stored.
+	raw: Vec<(&'static str, Vec<u8>)>,
 	time: Option<i64>,
 	data: Vec<u8>,
+	/// The contents as they are stored, if that is in another form.
+	stored: Vec<u8>,
+}
+
+struct Archive {
+	members: Vec<Member>,
+	/// What is in no member.
+	outside: Vec<(&'static str, Vec<u8>)>,
+}
+
+/// A part of an ELF file that has contents.
+struct Section {
+	name: String,
+	range: Range<usize>,
 }
 
 impl Comparison<'_> {
@@ -404,7 +667,7 @@ impl Comparison<'_> {
 					let present = |here| if here { "present" } else { "absent" };
 					self.unexplained(
 						&join(path, &name.to_string_lossy()),
-						format!("only the {which} build has it"),
+						format!("only the {which} has it"),
 						present(which == "first"),
 						present(which == "second"),
 					);
@@ -501,20 +764,20 @@ impl Comparison<'_> {
 			return self.elf(path, a, b, depth);
 		}
 		if both(b"!<arch>\n") {
-			return match (ar_members(a), ar_members(b)) {
+			return match (ar_archive(a), ar_archive(b)) {
 				(Some(a), Some(b)) => self.members(path, "ar", a, b, depth),
 				_ => false,
 			};
 		}
 		if both(b"PK\x03\x04") {
-			return match (zip_members(a), zip_members(b)) {
+			return match (zip_archive(a), zip_archive(b)) {
 				(Some(a), Some(b)) => self.members(path, "zip", a, b, depth),
 				_ => false,
 			};
 		}
 		let tar = |data: &[u8]| data.get(257..262) == Some(b"ustar");
 		if tar(a) && tar(b) {
-			return match (tar_members(a), tar_members(b)) {
+			return match (tar_archive(a), tar_archive(b)) {
 				(Some(a), Some(b)) => self.members(path, "tar", a, b, depth),
 				_ => false,
 			};
@@ -526,9 +789,10 @@ impl Comparison<'_> {
 	}
 
 	fn gzip(&mut self, path: &str, a: &[u8], b: &[u8], depth: usize) -> bool {
-		if a.len() < 10 || b.len() < 10 {
+		let (Some(body_a), Some(body_b)) = (gzip_body(a), gzip_body(b)) else {
 			return false;
-		}
+		};
+		let before = self.findings.len();
 		let time = |data: &[u8]| i64::from(u32::from_le_bytes(data[4..8].try_into().expect("4")));
 		if time(a) != time(b) {
 			self.add(
@@ -540,14 +804,30 @@ impl Comparison<'_> {
 				utc(time(b)),
 			);
 		}
-		// The time is explained; the rest of the header is compared below.
-		let without = |data: &[u8]| {
-			let mut data = data.to_vec();
-			data[4..8].fill(0);
-			data
-		};
-		let (a, b) = (without(a), without(b));
-		a == b || self.compressed(path, "gzip", &a, &b, depth)
+		// The time is dealt with; compare the rest of the header, and the data
+		// without it.
+		let header = |data: &[u8], body: usize| [&data[..4], &data[8..body]].concat();
+		let (header_a, header_b) = (header(a, body_a), header(b, body_b));
+		if header_a != header_b {
+			let shown = shown(&header_a, &header_b);
+			self.add(
+				path,
+				Cause::ArchiveMetadata,
+				Certainty::Certain,
+				"the gzip header stores another file name, compression level or system",
+				&shown[0],
+				&shown[1],
+			);
+		}
+		let plain =
+			|data: &[u8], body: usize| [b"\x1f\x8b\x08\0\0\0\0\0\0\0", &data[body..]].concat();
+		let (a, b) = (plain(a, body_a), plain(b, body_b));
+		if a == b || self.compressed(path, "gzip", &a, &b, depth) {
+			return true;
+		}
+		// Damaged: it is compared as data.
+		self.findings.truncate(before);
+		false
 	}
 
 	fn compressed(&mut self, path: &str, method: &str, a: &[u8], b: &[u8], depth: usize) -> bool {
@@ -572,13 +852,28 @@ impl Comparison<'_> {
 				path,
 				Cause::ArchiveMetadata,
 				Certainty::Certain,
-				format!(
-					"the {method} contents are the same, but were compressed differently from offset {start:#x}"
-				),
-				format!("{} bytes", a.len()),
-				format!("{} bytes", b.len()),
+				format!("the {method} contents are the same, but were compressed differently"),
+				format!("{} bytes from there: {}", a.len() - start, hex(&a[start..])),
+				format!("{} bytes from there: {}", b.len() - start, hex(&b[start..])),
 			);
 			return true;
+		}
+		// The part of the header that holds the settings.
+		let settings = match method {
+			"xz" => 12,
+			"bzip2" => 4,
+			_ => 0,
+		};
+		let (settings_a, settings_b) = (&a[..settings.min(a.len())], &b[..settings.min(b.len())]);
+		if settings_a != settings_b {
+			self.add(
+				path,
+				Cause::ArchiveMetadata,
+				Certainty::Certain,
+				format!("the {method} header has other settings"),
+				hex(settings_a),
+				hex(settings_b),
+			);
 		}
 		self.contents(&format!("{path}!{method}"), &plain_a, &plain_b, depth + 1);
 		true
@@ -588,8 +883,8 @@ impl Comparison<'_> {
 		&mut self,
 		path: &str,
 		format: &str,
-		a: Vec<Member>,
-		b: Vec<Member>,
+		first: Archive,
+		second: Archive,
 		depth: usize,
 	) -> bool {
 		// Number repeated names, so that each member has its own.
@@ -610,13 +905,13 @@ impl Comparison<'_> {
 			}
 			(order, named)
 		};
-		let ((order_a, a), (order_b, b)) = (index(a), index(b));
+		let ((order_a, a), (order_b, b)) = (index(first.members), index(second.members));
 		for (ours, theirs, which) in [(&a, &b, "first"), (&b, &a, "second")] {
 			for name in ours.keys().filter(|name| !theirs.contains_key(*name)) {
 				let present = |here| if here { "present" } else { "absent" };
 				self.unexplained(
 					&format!("{path}!{name}"),
-					format!("only the {which} build's archive has it"),
+					format!("only the {which} archive has it"),
 					present(which == "first"),
 					present(which == "second"),
 				);
@@ -636,7 +931,7 @@ impl Comparison<'_> {
 				Cause::Ordering,
 				Certainty::Certain,
 				format!(
-					"the {format} archive has the same members in another order from member {}",
+					"the members that both {format} archives have are in another order from member {}",
 					position + 1
 				),
 				order_a[position].clone(),
@@ -644,8 +939,9 @@ impl Comparison<'_> {
 			);
 		}
 		// One finding for a kind of metadata that differs in many members.
-		let mut fields: BTreeMap<&str, Vec<(&str, &str, &str)>> = BTreeMap::new();
+		let mut fields: BTreeMap<&str, Vec<(&str, String, String)>> = BTreeMap::new();
 		let mut times = Vec::new();
+		let mut stored = Vec::new();
 		for (name, a) in &a {
 			let Some(b) = b.get(name) else {
 				continue;
@@ -657,8 +953,20 @@ impl Comparison<'_> {
 			}
 			for ((field, first), (_, second)) in a.fields.iter().zip(&b.fields) {
 				if first != second {
+					fields
+						.entry(field)
+						.or_default()
+						.push((name, first.clone(), second.clone()));
+				}
+			}
+			for ((field, first), (_, second)) in a.raw.iter().zip(&b.raw) {
+				if first != second {
+					let [first, second] = shown(first, second);
 					fields.entry(field).or_default().push((name, first, second));
 				}
+			}
+			if a.data == b.data && a.stored != b.stored {
+				stored.push((name, a.stored.len(), b.stored.len()));
 			}
 		}
 		let many = |count: usize, name: &str| {
@@ -674,7 +982,7 @@ impl Comparison<'_> {
 				Cause::Timestamp,
 				Certainty::Certain,
 				format!(
-					"the {format} archive stores modification times: {}",
+					"the {format} archive stores other modification times: {}",
 					many(times.len(), name)
 				),
 				utc(*first),
@@ -682,7 +990,7 @@ impl Comparison<'_> {
 			);
 		}
 		for (field, members) in fields {
-			let (name, first, second) = members[0];
+			let (name, first, second) = &members[0];
 			self.add(
 				path,
 				Cause::ArchiveMetadata,
@@ -694,6 +1002,30 @@ impl Comparison<'_> {
 				first,
 				second,
 			);
+		}
+		if let Some((name, first, second)) = stored.first() {
+			self.add(
+				path,
+				Cause::ArchiveMetadata,
+				Certainty::Certain,
+				format!(
+					"the contents are the same, but the {format} archive stores them differently: {}",
+					many(stored.len(), name)
+				),
+				format!("{first} bytes"),
+				format!("{second} bytes"),
+			);
+		}
+		for ((what, first), (_, second)) in first.outside.iter().zip(&second.outside) {
+			if first != second {
+				let shown = shown(first, second);
+				self.unexplained(
+					path,
+					format!("{what} of the {format} archive differs"),
+					&shown[0],
+					&shown[1],
+				);
+			}
 		}
 		for (name, a) in &a {
 			if let Some(b) = b.get(name) {
@@ -707,16 +1039,27 @@ impl Comparison<'_> {
 		let (Some(sections_a), Some(sections_b)) = (elf_sections(a), elf_sections(b)) else {
 			return false;
 		};
-		let names = |sections: &[(String, Vec<u8>)]| -> Vec<String> {
-			sections.iter().map(|(name, _)| name.clone()).collect()
+		let before = self.findings.len();
+		// A name may be there more than once, so that a section is known by its
+		// name and how many of that name come before it.
+		let numbered = |sections: &[Section]| -> Vec<(String, usize)> {
+			let mut seen: BTreeMap<&str, usize> = BTreeMap::new();
+			sections
+				.iter()
+				.map(|section| {
+					let count = seen.entry(&section.name).or_default();
+					*count += 1;
+					(section.name.clone(), *count)
+				})
+				.collect()
 		};
-		let (names_a, names_b) = (names(&sections_a), names(&sections_b));
+		let (names_a, names_b) = (numbered(&sections_a), numbered(&sections_b));
 		if names_a != names_b {
-			let only = |ours: &[String], theirs: &[String]| {
+			let only = |ours: &[(String, usize)], theirs: &[(String, usize)]| {
 				let only: Vec<&str> = ours
 					.iter()
 					.filter(|name| !theirs.contains(name))
-					.map(String::as_str)
+					.map(|(name, _)| name.as_str())
 					.collect();
 				if only.is_empty() {
 					format!("{} sections", ours.len())
@@ -724,59 +1067,133 @@ impl Comparison<'_> {
 					only.join(", ")
 				}
 			};
+			let mut sorted = [names_a.clone(), names_b.clone()];
+			sorted.iter_mut().for_each(|names| names.sort());
 			self.unexplained(
 				path,
-				"the ELF sections are not the same",
+				if sorted[0] == sorted[1] {
+					"the same ELF sections are in another order"
+				} else {
+					"the ELF sections are not the same"
+				},
 				&only(&names_a, &names_b),
 				&only(&names_b, &names_a),
 			);
 		}
-		let mut sections: BTreeMap<&str, &[u8]> = BTreeMap::new();
-		for (name, data) in &sections_b {
-			sections.entry(name).or_insert(data);
-		}
 		let mut derived = Vec::new();
-		for (name, data) in &sections_a {
-			let Some(other) = sections.remove(name.as_str()) else {
+		for (section, key) in sections_a.iter().zip(&names_a) {
+			let Some(position) = names_b.iter().position(|name| name == key) else {
 				continue;
 			};
+			let (data, other) = (
+				&a[section.range.clone()],
+				&b[sections_b[position].range.clone()],
+			);
 			if data == other {
 				continue;
 			}
-			match name.as_str() {
-				".note.gnu.build-id" => derived.push((
-					name,
-					"the build ID, which the linker computes from the rest of the file",
-					data.as_slice(),
-					other,
-				)),
-				".gnu_debuglink" => derived.push((
-					name,
-					"the checksum of the separate debug file",
-					data.as_slice(),
-					other,
-				)),
-				_ => self.contents(&format!("{path}!{name}"), data, other, depth + 1),
+			let name = &section.name;
+			let shown = if key.1 == 1 {
+				format!("{path}!{name}")
+			} else {
+				format!("{path}!{name} (copy {})", key.1)
+			};
+			// What is before the ID and before the checksum has to be the same.
+			let value = match name.as_str() {
+				".note.gnu.build-id" => 16,
+				".gnu_debuglink" => data.len().saturating_sub(4),
+				_ => usize::MAX,
+			};
+			if value < data.len() && data.len() == other.len() && data[..value] == other[..value] {
+				derived.push((
+					shown,
+					&data[value..],
+					&other[value..],
+					name == ".gnu_debuglink",
+				));
+			} else {
+				self.contents(&shown, data, other, depth + 1);
 			}
 		}
-		for (name, what, a, b) in derived {
-			let tail = |data: &[u8]| {
-				excerpt(
-					&data[data.len().saturating_sub(if name == ".gnu_debuglink" {
-						4
-					} else {
-						20
-					})..],
+		// The headers, the tables of them and what is between the sections.
+		let layout = |sections: &[Section]| -> Vec<Range<usize>> {
+			sections
+				.iter()
+				.map(|section| section.range.clone())
+				.collect()
+		};
+		let without = |data: &[u8], ranges: &[Range<usize>]| {
+			let mut data = data.to_vec();
+			for range in ranges {
+				data[range.clone()].fill(0);
+			}
+			data
+		};
+		let (layout_a, layout_b) = (layout(&sections_a), layout(&sections_b));
+		if names_a == names_b && layout_a == layout_b {
+			let (rest_a, rest_b) = (without(a, &layout_a), without(b, &layout_b));
+			if rest_a != rest_b {
+				self.binary(&format!("{path}!headers"), &rest_a, &rest_b);
+			}
+		} else {
+			// The kind of file and the machine, which do not depend on it.
+			const FIXED: usize = 24;
+			if a[..FIXED] != b[..FIXED] {
+				self.unexplained(
+					&format!("{path}!headers"),
+					"the ELF header has another kind of file, system or machine",
+					&hex(&a[8..FIXED]),
+					&hex(&b[8..FIXED]),
+				);
+			}
+			let place = |section: Option<&Section>| {
+				section.map_or("none".into(), |section| {
+					format!(
+						"{}: {} bytes at {:#x}",
+						section.name,
+						section.range.len(),
+						section.range.start
+					)
+				})
+			};
+			let position = layout_a
+				.iter()
+				.zip(&layout_b)
+				.position(|(a, b)| a != b)
+				.unwrap_or(layout_a.len().min(layout_b.len()));
+			self.add(
+				&format!("{path}!headers"),
+				Cause::Derived,
+				Certainty::Likely,
+				"the sections have other places or sizes, which the headers store; whether anything else in the headers or between the sections differs was not looked into",
+				place(sections_a.get(position)),
+				place(sections_b.get(position)),
+			);
+		}
+		let alone = self.findings.len() == before;
+		for (shown, a, b, link) in derived {
+			let (certainty, what) = if link {
+				(
+					Certainty::Certain,
+					"the checksum of the separate debug file, which therefore differs",
+				)
+			} else if alone {
+				(
+					Certainty::Likely,
+					"the build ID, and nothing it is computed from differs here; it may be random, or come from parts that are no longer in the file, such as debug information",
+				)
+			} else if a.len() == 20 {
+				(
+					Certainty::Certain,
+					"the build ID, which the linker computes from the rest of the file",
+				)
+			} else {
+				(
+					Certainty::Likely,
+					"the build ID, which the linker computes from the rest of the file unless it was told to use another",
 				)
 			};
-			self.add(
-				&format!("{path}!{name}"),
-				Cause::Derived,
-				Certainty::Certain,
-				what,
-				tail(a),
-				tail(b),
-			);
+			self.add(&shown, Cause::Derived, certainty, what, hex(a), hex(b));
 		}
 		true
 	}
@@ -885,26 +1302,46 @@ impl Comparison<'_> {
 		}
 	}
 
-	/// Report two different strings, explained if they can be.
+	/// Report two different strings, explained as far as they can be.
 	fn strings(&mut self, path: &str, place: &str, a: &[u8], b: &[u8]) {
-		match self.explain(a, b) {
-			Some(explained) => self.add(
+		let explanation = self.explain(a, b);
+		if explanation.causes.is_empty() {
+			let (start, end_a, end_b) = differing(a, b);
+			self.unexplained(
 				path,
-				explained.cause,
-				explained.certainty,
-				format!("{place}: {}", explained.why),
-				excerpt(a),
-				excerpt(b),
-			),
-			None => {
-				let (start, _, _) = differing(a, b);
-				self.unexplained(
+				format!("{place} differs from column {}", start + 1),
+				&around(a, &(start..end_a)),
+				&around(b, &(start..end_b)),
+			);
+		} else {
+			self.explained(path, place, a, b, explanation);
+		}
+	}
+
+	/// Report the causes found for two strings, and that they do not explain
+	/// everything if so.
+	fn explained(&mut self, path: &str, place: &str, a: &[u8], b: &[u8], explanation: Explanation) {
+		let mut seen = BTreeSet::new();
+		for explained in explanation.causes {
+			// Two dates in a line have one cause.
+			if seen.insert((explained.cause, explained.why.clone())) {
+				self.add(
 					path,
-					format!("{place} differs from column {}", start + 1),
-					&excerpt(a),
-					&excerpt(b),
+					explained.cause,
+					explained.certainty,
+					format!("{place}: {}", explained.why),
+					around(a, &explained.parts[0]),
+					around(b, &explained.parts[1]),
 				);
 			}
+		}
+		if let Some([a, b]) = explanation.left {
+			self.unexplained(
+				path,
+				format!("{place}: another part of it differs too"),
+				&a,
+				&b,
+			);
 		}
 	}
 
@@ -922,14 +1359,18 @@ impl Comparison<'_> {
 		};
 		if within(first, a, 0) && within(second, b, 0) {
 			Some(match (first, second) {
-				(Some(_), Some(_)) => (Certainty::Certain, "each is the time of its own build"),
+				(Some(_), Some(_)) => (Certainty::Certain, "each fits the time of its own build"),
 				(None, Some(_)) => (
 					Certainty::Likely,
-					"the second is the time of its build; when the first was built is unknown",
+					"the second fits the time of its build; when the first was built is unknown",
 				),
-				_ => (
+				(Some(_), None) => (
 					Certainty::Likely,
-					"both are times; when the builds ran is unknown",
+					"the first fits the time of its build; when the second was built is unknown",
+				),
+				(None, None) => (
+					Certainty::Likely,
+					"both can be times; when the builds ran is unknown",
 				),
 			})
 		} else if within(first, a, 14 * 3600) && within(second, b, 14 * 3600) {
@@ -942,10 +1383,16 @@ impl Comparison<'_> {
 		}
 	}
 
-	/// Why two pieces of text differ, if there is evidence.
-	fn explain(&self, a: &[u8], b: &[u8]) -> Option<Explained> {
+	/// Why two pieces of text differ, as far as there is evidence.
+	fn explain(&self, a: &[u8], b: &[u8]) -> Explanation {
+		/// Stands for a part that was dealt with, in one byte.
+		const DONE: &str = "\u{1}";
+		let mut explanation = Explanation {
+			causes: Vec::new(),
+			left: None,
+		};
 		let (Ok(whole_a), Ok(whole_b)) = (std::str::from_utf8(a), std::str::from_utf8(b)) else {
-			return None;
+			return explanation;
 		};
 		// The same words in another order.
 		let words = |text: &str| -> Vec<String> {
@@ -957,116 +1404,252 @@ impl Comparison<'_> {
 			words.sort();
 			words
 		};
+		let between = |text: &str| -> String {
+			text.chars()
+				.filter(|c| c.is_whitespace() || ",;|{}[]()".contains(*c))
+				.collect()
+		};
 		let words_a = words(whole_a);
-		if words_a.len() > 1 && words_a == words(whole_b) {
-			return Some(Explained {
+		if words_a.len() > 1 && words_a == words(whole_b) && between(whole_a) == between(whole_b) {
+			let (start, end_a, end_b) = differing(a, b);
+			explanation.causes.push(Explained {
 				cause: Cause::Ordering,
 				certainty: Certainty::Certain,
 				why: format!("the same {} parts are in another order", words_a.len()),
+				parts: [start..end_a, start..end_b],
 			});
+			return explanation;
 		}
-		let (start, end_a, end_b) = differing(a, b);
-		let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
-		let token = |bytes: &[u8], end: usize, test: fn(u8) -> bool| {
-			text(widen(bytes, start.min(end), end, test))
+		// Take the first difference, set aside the part it is explained by, and
+		// go on with what is left.
+		let (mut rest_a, mut rest_b) = (whole_a.to_owned(), whole_b.to_owned());
+		// How far a place in the whole text is after the one in the rest.
+		let (mut shift_a, mut shift_b) = (0_isize, 0_isize);
+		for _ in 0..PER_FILE {
+			if rest_a == rest_b {
+				return explanation;
+			}
+			let (mut start, _, _) = differing(rest_a.as_bytes(), rest_b.as_bytes());
+			while !rest_a.is_char_boundary(start) {
+				start -= 1;
+			}
+			let [part_a, part_b] = match self.cause_at(&rest_a, &rest_b, start) {
+				Some(mut explained) => {
+					let parts = explained.parts.clone();
+					let whole = |part: &Range<usize>, shift: isize| {
+						part.start.saturating_add_signed(shift)
+							..part.end.saturating_add_signed(shift)
+					};
+					explained.parts = [whole(&parts[0], shift_a), whole(&parts[1], shift_b)];
+					explanation.causes.push(explained);
+					parts
+				}
+				None => {
+					let part = |rest: &str| {
+						let mut part = token(rest.as_bytes(), start, |byte| {
+							byte > b' ' && byte != 127 && !b"\"'`,;()[]{}<>|=".contains(&byte)
+						});
+						if part.end == start {
+							// Take at least one character.
+							part.end += rest[start..].chars().next().map_or(0, char::len_utf8);
+						}
+						part
+					};
+					let parts = [part(&rest_a), part(&rest_b)];
+					explanation.left.get_or_insert_with(|| {
+						let shown = excerpts(
+							&rest_a.as_bytes()[parts[0].clone()],
+							&rest_b.as_bytes()[parts[1].clone()],
+						);
+						shown.map(|part| part.replace("\\u{1}", ""))
+					});
+					parts
+				}
+			};
+			shift_a += part_a.len() as isize - 1;
+			shift_b += part_b.len() as isize - 1;
+			rest_a.replace_range(part_a, DONE);
+			rest_b.replace_range(part_b, DONE);
+		}
+		if rest_a != rest_b && explanation.left.is_none() {
+			let (start, end_a, end_b) = differing(rest_a.as_bytes(), rest_b.as_bytes());
+			explanation.left = Some(excerpts(
+				&rest_a.as_bytes()[start..end_a],
+				&rest_b.as_bytes()[start..end_b],
+			));
+		}
+		explanation
+	}
+
+	/// The first directory of builds or temporary files in `path`.
+	fn build_directory(&self, path: &str) -> Option<Range<usize>> {
+		["/tmp", "/var/tmp"]
+			.into_iter()
+			.chain(self.builds.build_dirs.iter().map(String::as_str))
+			.filter_map(|directory| {
+				let directory = format!("{}/", directory.trim_end_matches('/'));
+				let at = path.find(&directory)?;
+				(at == 0 || !path.as_bytes()[at - 1].is_ascii_alphanumeric())
+					.then_some(at..at + directory.len())
+			})
+			.min_by_key(|range| (range.start, usize::MAX - range.end))
+	}
+
+	/// Why two texts differ at `start`, the first place where they do, if there
+	/// is evidence.
+	fn cause_at(&self, a: &str, b: &str, start: usize) -> Option<Explained> {
+		let tokens = |test: fn(u8) -> bool| {
+			let (range_a, range_b) = (
+				token(a.as_bytes(), start, test),
+				token(b.as_bytes(), start, test),
+			);
+			(
+				a.get(range_a.clone()).unwrap_or_default(),
+				b.get(range_b.clone()).unwrap_or_default(),
+				[range_a, range_b],
+			)
 		};
 
 		// A whole number that is a time, in seconds or a finer unit.
-		let digits = |byte: u8| byte.is_ascii_digit();
-		let (number_a, number_b) = (token(a, end_a, digits), token(b, end_b, digits));
-		for (length, unit) in [(10, 1), (13, 1000), (16, 1_000_000), (19, 1_000_000_000)] {
-			if number_a.len() == length
-				&& number_b.len() == length
-				&& let (Ok(a), Ok(b)) = (number_a.parse::<i64>(), number_b.parse::<i64>())
-				&& let (a, b) = (a / unit, b / unit)
-				&& (315_532_800..7_258_118_400).contains(&a)
-				&& (315_532_800..7_258_118_400).contains(&b)
-				&& let Some((certainty, why)) = self.times(a, b, 0)
-			{
-				return Some(Explained {
-					cause: Cause::Timestamp,
-					certainty,
-					why: format!("seconds since 1970: {why}"),
-				});
-			}
-		}
-
-		// Paths, before their digits are taken for dates.
-		let in_path = |byte: u8| {
-			byte.is_ascii_alphanumeric() || matches!(byte, b'/' | b'.' | b'_' | b'-' | b'+')
-		};
-		let (path_a, path_b) = (token(a, end_a, in_path), token(b, end_b, in_path));
-		let temporary = |path: &str| {
-			let below = |directory: &str| {
-				path.find(&format!("{}/", directory.trim_end_matches('/')))
-					.is_some_and(|at| at == 0 || !path.as_bytes()[at - 1].is_ascii_alphanumeric())
+		let (number_a, number_b, parts) = tokens(|byte| byte.is_ascii_digit() || byte == b'.');
+		let time = |text: &str| -> Option<i64> {
+			let text = text.trim_matches('.');
+			let (whole, fraction) = text.split_once('.').unwrap_or((text, "0"));
+			number(fraction)?;
+			let unit = match whole.len() {
+				10 => 1,
+				13 => 1000,
+				16 => 1_000_000,
+				19 => 1_000_000_000,
+				_ => return None,
 			};
-			below("/tmp")
-				|| below("/var/tmp")
-				|| self
-					.builds
-					.build_dirs
-					.iter()
-					.any(|directory| below(directory))
+			Some(number(whole)? / unit).filter(|time| (315_532_800..7_258_118_400).contains(time))
 		};
-		if temporary(&path_a) && temporary(&path_b) {
+		if let (Some(time_a), Some(time_b)) = (time(number_a), time(number_b))
+			&& let Some((certainty, why)) = self.times(time_a, time_b, 0)
+		{
 			return Some(Explained {
-				cause: Cause::BuildPath,
-				certainty: Certainty::Certain,
-				why: "a path in a directory of the build, with another name each time".into(),
+				cause: Cause::Timestamp,
+				certainty,
+				why: format!("seconds since 1970: {why}"),
+				parts,
 			});
 		}
 
-		// Dates, read from the whole string: their parts differ on their own.
-		match (moment(whole_a), moment(whole_b)) {
-			(Some(Moment::At(a, length)), Some(Moment::At(b, _))) if a != b => {
-				if let Some((certainty, why)) = self.times(a, b, length) {
-					return Some(Explained {
-						cause: Cause::EmbeddedDate,
-						certainty,
-						why: format!("a date: {why}"),
-					});
-				}
-			}
-			(Some(Moment::OfDay(a)), Some(Moment::OfDay(b))) if a != b => {
-				let [first, second] = self.builds.periods;
-				let near = [(first, a), (second, b)].iter().all(|(period, time)| {
-					period.is_none_or(|period| {
-						// The time of day on the day the build ended or the one before.
-						(0..2).any(|day| {
-							let midnight = (period.end.div_euclid(86400) - day) * 86400;
-							(period.start - 60..=period.end + 60).contains(&(midnight + time))
-						})
-					})
+		// Paths, before their digits are taken for dates. Only the name the
+		// build got for its directory is explained, not one of a file below it.
+		let (path_a, path_b, parts) = tokens(|byte| {
+			byte.is_ascii_alphanumeric() || matches!(byte, b'/' | b'.' | b'_' | b'-' | b'+')
+		});
+		if let (Some(below_a), Some(below_b)) =
+			(self.build_directory(path_a), self.build_directory(path_b))
+			&& below_a.start == below_b.start
+			&& start >= parts[0].start + below_a.start
+		{
+			let name = |path: &str, from: usize| -> Range<usize> {
+				from..path[from..].find('/').map_or(path.len(), |end| from + end)
+			};
+			let (name_a, name_b) = (name(path_a, below_a.end), name(path_b, below_b.end));
+			let same = path_a[below_a.clone()] == path_b[below_b.clone()];
+			let named = temporary_names(&path_a[name_a.clone()], &path_b[name_b.clone()]);
+			let place = |part: &Range<usize>, ends: usize| part.start..part.start + ends;
+			if same
+				&& start <= parts[0].start + name_a.end
+				&& let Some(certainty) = named
+			{
+				return Some(Explained {
+					cause: Cause::BuildPath,
+					certainty,
+					why: "a name in a directory for builds or temporary files, which is another one each time".into(),
+					parts: [
+						place(&parts[0], name_a.end),
+						place(&parts[1], name_b.end),
+					],
 				});
-				if near {
-					return Some(Explained {
-						cause: Cause::EmbeddedDate,
-						certainty: Certainty::Likely,
-						why: "a time of day that fits the builds".into(),
-					});
-				}
 			}
-			_ => {}
+			if !same {
+				let end = |path: &str, below: Range<usize>, name: Range<usize>| {
+					if named.is_some() {
+						name.end
+					} else if names_a_build(&path[name.clone()]) {
+						// With the slash after it, if there is one.
+						(name.end + 1).min(path.len())
+					} else {
+						below.end
+					}
+				};
+				let (end_a, end_b) = (end(path_a, below_a, name_a), end(path_b, below_b, name_b));
+				return Some(Explained {
+					cause: Cause::BuildPath,
+					certainty: Certainty::Certain,
+					why: "a path in another directory for builds or temporary files".into(),
+					parts: [place(&parts[0], end_a), place(&parts[1], end_b)],
+				});
+			}
 		}
 
-		let identifier = |byte: u8| byte.is_ascii_hexdigit() || byte == b'-';
-		if let (Some(random_a), Some(random_b)) = (
-			uuid(&token(a, end_a, identifier)),
-			uuid(&token(b, end_b, identifier)),
-		) {
-			return Some(if random_a && random_b {
-				Explained {
-					cause: Cause::Randomness,
-					certainty: Certainty::Certain,
-					why: "a random UUID (version 4)".into(),
+		let moment = |text: &str| {
+			moments(text)
+				.into_iter()
+				.find(|(_, range)| range.start <= start && start <= range.end)
+		};
+		if let (Some((moment_a, range_a)), Some((moment_b, range_b))) = (moment(a), moment(b)) {
+			let parts = [range_a, range_b];
+			match (moment_a, moment_b) {
+				(Moment::At(a, length), Moment::At(b, _)) => {
+					if let Some((certainty, why)) = self.times(a, b, length) {
+						return Some(Explained {
+							cause: Cause::EmbeddedDate,
+							certainty,
+							why: format!("a date: {why}"),
+							parts,
+						});
+					}
 				}
+				(Moment::OfDay(a), Moment::OfDay(b)) => {
+					let [first, second] = self.builds.periods;
+					let near = [(first, a), (second, b)].iter().all(|(period, time)| {
+						period.is_none_or(|period| {
+							// The time of day on the day the build ended or the one before.
+							(0..2).any(|day| {
+								let midnight = (period.end.div_euclid(86400) - day) * 86400;
+								(period.start - 60..=period.end + 60).contains(&(midnight + time))
+							})
+						})
+					});
+					if near {
+						return Some(Explained {
+							cause: Cause::EmbeddedDate,
+							certainty: Certainty::Likely,
+							why: if first.is_some() && second.is_some() {
+								"a time of day that fits the builds"
+							} else {
+								"a time of day; when the builds ran is not known for both"
+							}
+							.into(),
+							parts,
+						});
+					}
+				}
+				_ => {}
+			}
+		}
+
+		let (id_a, id_b, parts) = tokens(|byte| byte.is_ascii_hexdigit() || byte == b'-');
+		if let (Some(random_a), Some(random_b)) = (uuid(id_a), uuid(id_b)) {
+			let (certainty, why) = if random_a && random_b {
+				(Certainty::Certain, "a random UUID (version 4)")
 			} else {
-				Explained {
-					cause: Cause::Randomness,
-					certainty: Certainty::Likely,
-					why: "a UUID that is not of the random version".into(),
-				}
+				(
+					Certainty::Likely,
+					"a UUID that is not of the random version",
+				)
+			};
+			return Some(Explained {
+				cause: Cause::Randomness,
+				certainty,
+				why: why.into(),
+				parts,
 			});
 		}
 		None
@@ -1090,32 +1673,37 @@ impl Comparison<'_> {
 		} else {
 			vec![differing(a, b)]
 		};
+		// The end of the last string that was compared as a whole.
+		let mut compared = 0;
 		for (start, end_a, end_b) in regions.iter().take(PER_FILE).copied() {
+			if end_a <= compared {
+				continue;
+			}
 			let printable = |byte: u8| (32..127).contains(&byte);
-			let (string_a, string_b) = (
+			let (range_a, range_b) = (
 				widen(a, start, end_a, printable),
 				widen(b, start, end_b, printable),
 			);
+			let (string_a, string_b) = (&a[range_a.clone()], &b[range_b.clone()]);
 			let place = format!("offset {start:#x}");
 			if string_a.len().min(string_b.len()) >= 4
 				&& string_a.iter().chain(string_b).all(|byte| printable(*byte))
-				&& let Some(explained) = self.explain(string_a, string_b)
 			{
-				self.add(
-					path,
-					explained.cause,
-					explained.certainty,
-					format!("{place}: {}", explained.why),
-					excerpt(string_a),
-					excerpt(string_b),
-				);
-				continue;
+				let explanation = self.explain(string_a, string_b);
+				if !explanation.causes.is_empty() {
+					self.explained(path, &place, string_a, string_b, explanation);
+					if a.len() == b.len() && range_a == range_b {
+						compared = range_a.end;
+					}
+					continue;
+				}
 			}
 			// A 32-bit number near the difference that is the build's time.
 			// Without the builds' times anything could be one.
 			let stamp = (start.saturating_sub(3)..=start)
 				.filter(|at| {
 					self.builds.periods.iter().all(Option::is_some)
+						&& end_a == end_b
 						&& end_a - at <= 8
 						&& at + 4 <= a.len().min(b.len())
 				})
@@ -1144,6 +1732,15 @@ impl Comparison<'_> {
 					utc(first),
 					utc(second),
 				);
+				// What differs right after it is another thing.
+				if end_a > at + 4 {
+					self.unexplained(
+						path,
+						format!("the bytes after that time differ too, up to offset {end_a:#x}"),
+						&hex(&a[at + 4..end_a]),
+						&hex(&b[at + 4..end_b]),
+					);
+				}
 				continue;
 			}
 			let shown = excerpts(&a[start..end_a], &b[start..end_b]);
@@ -1187,8 +1784,49 @@ fn same_contents(first: &Path, second: &Path) -> io::Result<bool> {
 	}
 }
 
-fn tar_members(data: &[u8]) -> Option<Vec<Member>> {
+/// Where the compressed data of a gzip file begins.
+fn gzip_body(data: &[u8]) -> Option<usize> {
+	let flags = *data.get(3)?;
+	let mut at = 10;
+	if flags & 4 != 0 {
+		at += 2 + usize::from(u16::from_le_bytes(data.get(at..at + 2)?.try_into().ok()?));
+	}
+	for flag in [8, 16] {
+		if flags & flag != 0 {
+			at += data.get(at..)?.iter().position(|byte| *byte == 0)? + 1;
+		}
+	}
+	if flags & 2 != 0 {
+		at += 2;
+	}
+	(at <= data.len()).then_some(at)
+}
+
+/// Excerpts of two pieces of data from where they differ.
+fn shown(a: &[u8], b: &[u8]) -> [String; 2] {
+	let (start, _, _) = differing(a, b);
+	let mut shown = excerpts(&a[start..], &b[start..]);
+	for (shown, data) in shown.iter_mut().zip([a, b]) {
+		if start == data.len() {
+			*shown = "nothing".into();
+		}
+	}
+	shown
+}
+
+/// `header` without the bytes in `ranges`, which are compared by their meaning.
+fn blank(header: &[u8], ranges: &[Range<usize>]) -> Vec<u8> {
+	let mut header = header.to_vec();
+	for range in ranges {
+		header[range.clone()].fill(0);
+	}
+	header
+}
+
+fn tar_archive(data: &[u8]) -> Option<Archive> {
+	const BLOCK: usize = 512;
 	let mut members = Vec::new();
+	let mut end = 0;
 	for entry in tar::Archive::new(data).entries().ok()? {
 		let mut entry = entry.ok()?;
 		let header = entry.header().clone();
@@ -1206,6 +1844,16 @@ fn tar_members(data: &[u8]) -> Option<Vec<Member>> {
 				id.unwrap_or(0)
 			)
 		};
+		// Headers before the one of the member hold long names and exact times.
+		let at = usize::try_from(entry.raw_header_position()).ok()?;
+		let extended = data.get(end..at).unwrap_or_default().to_vec();
+		let start = usize::try_from(entry.raw_file_position()).ok()?;
+		let stop = start.checked_add(usize::try_from(header.entry_size().ok()?).ok()?)?;
+		end = stop.next_multiple_of(BLOCK);
+		let mut padding = data.get(stop..end).unwrap_or_default().to_vec();
+		if padding.iter().all(|byte| *byte == 0) {
+			padding.clear();
+		}
 		members.push(Member {
 			name,
 			time: Some(header.mtime().ok()? as i64),
@@ -1216,24 +1864,36 @@ fn tar_members(data: &[u8]) -> Option<Vec<Member>> {
 				("type", format!("{:?}", header.entry_type())),
 				("link target", link),
 			],
+			raw: vec![
+				("extended header (such as exact times)", extended),
+				(
+					"rest of the header",
+					// The mode, owner, size, time, checksum, type, link and names.
+					blank(header.as_bytes(), &[100..257, 265..329]),
+				),
+				("padding", padding),
+			],
 			data: contents,
+			stored: Vec::new(),
 		});
 	}
-	Some(members)
+	Some(Archive {
+		members,
+		outside: vec![("the end", data.get(end..).unwrap_or_default().to_vec())],
+	})
 }
 
-fn ar_members(data: &[u8]) -> Option<Vec<Member>> {
+fn ar_archive(data: &[u8]) -> Option<Archive> {
 	let mut members = Vec::new();
 	let mut names: &[u8] = b"";
 	let mut at = 8;
 	while at + 60 <= data.len() {
 		let header = &data[at..at + 60];
-		let field = |range: std::ops::Range<usize>| {
-			String::from_utf8_lossy(&header[range]).trim().to_owned()
-		};
+		let field = |range: Range<usize>| String::from_utf8_lossy(&header[range]).trim().to_owned();
 		let size: usize = field(48..58).parse().ok()?;
-		let contents = data.get(at + 60..at + 60 + size)?;
-		at += 60 + size + size % 2;
+		let start = at + 60;
+		let contents = data.get(start..start.checked_add(size)?)?;
+		at = start + size + size % 2;
 		let mut name = field(0..16);
 		if name == "//" {
 			names = contents;
@@ -1250,39 +1910,73 @@ fn ar_members(data: &[u8]) -> Option<Vec<Member>> {
 		} else if name == "/" {
 			name = "symbol table".into();
 		}
+		let time = field(16..28);
 		members.push(Member {
 			name,
-			time: field(16..28).parse().ok(),
+			time: time.parse().ok(),
 			fields: vec![
 				("owner", field(28..34)),
 				("group", field(34..40)),
 				("mode", field(40..48)),
+				(
+					"time field",
+					if time.parse::<i64>().is_ok() {
+						String::new()
+					} else {
+						time
+					},
+				),
+			],
+			raw: vec![
+				("end of the header", header[58..].to_vec()),
+				(
+					"padding",
+					data.get(start + size..at).unwrap_or_default().to_vec(),
+				),
 			],
 			data: contents.to_vec(),
+			stored: Vec::new(),
 		});
 	}
-	Some(members)
+	Some(Archive {
+		members,
+		outside: vec![("the end", data.get(at..).unwrap_or_default().to_vec())],
+	})
 }
 
-fn zip_members(data: &[u8]) -> Option<Vec<Member>> {
+fn zip_archive(data: &[u8]) -> Option<Archive> {
 	let short = |at: usize| Some(u16::from_le_bytes(data.get(at..at + 2)?.try_into().ok()?));
 	let long = |at: usize| Some(u32::from_le_bytes(data.get(at..at + 4)?.try_into().ok()?));
 	// The end record is followed by a comment of at most 64 KiB.
 	let end = (data.len().saturating_sub(22 + 65535)..=data.len().checked_sub(22)?)
 		.rev()
 		.find(|at| data[*at..].starts_with(b"PK\x05\x06"))?;
-	let mut at = long(end + 16)? as usize;
-	let mut members = Vec::new();
-	for _ in 0..short(end + 10)? {
+	let directory = long(end + 16)? as usize;
+	let count = short(end + 10)?;
+	let mut at = directory;
+	// Where each member begins, to know where the one before it ends.
+	let mut begins = BTreeSet::from([directory]);
+	for _ in 0..count {
 		if long(at)? != 0x0201_4b50 {
 			return None;
 		}
+		begins.insert(long(at + 42)? as usize);
+		at += 46
+			+ [28, 30, 32]
+				.into_iter()
+				.map(|length| Some(usize::from(short(at + length)?)))
+				.sum::<Option<usize>>()?;
+	}
+	let mut members = Vec::new();
+	at = directory;
+	for _ in 0..count {
 		let (method, time, date) = (short(at + 10)?, short(at + 12)?, short(at + 14)?);
 		let size = long(at + 20)? as usize;
 		let lengths = [short(at + 28)?, short(at + 30)?, short(at + 32)?].map(usize::from);
 		let local = long(at + 42)? as usize;
+		let next = at + 46 + lengths.iter().sum::<usize>();
 		let name = data.get(at + 46..at + 46 + lengths[0])?;
-		let extra = data.get(at + 46 + lengths[0]..at + 46 + lengths[0] + lengths[1])?;
+		let extra = data.get(at + 46 + lengths[0]..next)?;
 		let start = local + 30 + usize::from(short(local + 26)?) + usize::from(short(local + 28)?);
 		let stored = data.get(start..start.checked_add(size)?)?;
 		let contents = match method {
@@ -1290,13 +1984,21 @@ fn zip_members(data: &[u8]) -> Option<Vec<Member>> {
 			8 => {
 				let mut contents = Vec::new();
 				flate2::read::DeflateDecoder::new(stored)
-					.take(LIMIT)
+					.take(LIMIT + 1)
 					.read_to_end(&mut contents)
 					.ok()?;
+				if contents.len() as u64 > LIMIT {
+					return None;
+				}
 				contents
 			}
 			_ => return None,
 		};
+		let after = begins
+			.range(start + size..)
+			.next()
+			.copied()
+			.unwrap_or(start + size);
 		let (time, date) = (i64::from(time), i64::from(date));
 		members.push(Member {
 			name: String::from_utf8_lossy(name).into_owned(),
@@ -1310,18 +2012,52 @@ fn zip_members(data: &[u8]) -> Option<Vec<Member>> {
 				("mode", format!("{:o}", long(at + 38)? >> 16)),
 				("compression method", method.to_string()),
 				("creator", short(at + 4)?.to_string()),
-				("extra field (precise times or owners)", excerpt(extra)),
+			],
+			raw: vec![
+				(
+					"extra field or comment (such as exact times or owners)",
+					extra.to_vec(),
+				),
+				(
+					"extra field before the contents (such as exact times or owners)",
+					data.get(local + 30..start)?.to_vec(),
+				),
+				(
+					"rest of the header",
+					// Without the time, the checksum, the sizes, the mode, the
+					// place, and what else has its own field.
+					[
+						blank(data.get(at..at + 46)?, &[4..6, 10..28, 30..34, 40..46]),
+						blank(data.get(local..local + 30)?, &[8..26, 28..30]),
+					]
+					.concat(),
+				),
 			],
 			data: contents,
+			stored: data.get(start..after)?.to_vec(),
 		});
-		at += 46 + lengths.iter().sum::<usize>();
+		at = next;
 	}
-	Some(members)
+	let first = begins.first().copied().unwrap_or(0);
+	Some(Archive {
+		members,
+		outside: vec![
+			(
+				"what is before the first member",
+				data.get(..first)?.to_vec(),
+			),
+			(
+				"what is between the directory and the end record",
+				data.get(at..end).unwrap_or_default().to_vec(),
+			),
+			("the comment", data.get(end + 20..)?.to_vec()),
+		],
+	})
 }
 
-/// The sections of an ELF file that have contents, in file order. Sections
-/// that only hold offsets into others are left out: they follow from them.
-fn elf_sections(data: &[u8]) -> Option<Vec<(String, Vec<u8>)>> {
+/// The sections of an ELF file that have contents, in the order of their
+/// table.
+fn elf_sections(data: &[u8]) -> Option<Vec<Section>> {
 	let wide = match data.get(4)? {
 		1 => false,
 		2 => true,
@@ -1381,10 +2117,12 @@ fn elf_sections(data: &[u8]) -> Option<Vec<(String, Vec<u8>)>> {
 		}
 		let name = strings.get(name as usize..)?;
 		let end = name.iter().position(|byte| *byte == 0)?;
-		sections.push((
-			String::from_utf8_lossy(&name[..end]).into_owned(),
-			data.get(offset..offset.checked_add(size)?)?.to_vec(),
-		));
+		let range = offset..offset.checked_add(size)?;
+		data.get(range.clone())?;
+		sections.push(Section {
+			name: String::from_utf8_lossy(&name[..end]).into_owned(),
+			range,
+		});
 	}
 	Some(sections)
 }
@@ -1440,6 +2178,7 @@ mod tests {
 
 	#[test]
 	fn times_are_written_and_read_back() {
+		let moment = |text: &str| moments(text).first().map(|(moment, _)| *moment);
 		assert_eq!(utc(0), "1970-01-01 00:00:00 UTC");
 		assert_eq!(utc(951_782_400), "2000-02-29 00:00:00 UTC");
 		assert_eq!(days(2000, 2, 29) * 86400, 951_782_400);
@@ -1484,9 +2223,21 @@ mod tests {
 		assert_eq!(one("a\nb\nc\n", "c\na\nb\n"), [(Ordering, Certain)]);
 		assert_eq!(one("x={a, b, c}", "x={c, a, b}"), [(Ordering, Certain)]);
 		assert_eq!(
-			one("in /build/tmp.aB3 now", "in /build/tmp.Zx9 now"),
+			one("in /build/tmp.aB3dE5 now", "in /build/tmp.Zx9wV7 now"),
 			[(BuildPath, Certain)]
 		);
+		assert_eq!(
+			one("/tmp/nix-12-0/x.c", "/tmp/nix-build-a.drv-1/x.c"),
+			[(BuildPath, Certain)]
+		);
+		// The directory is the same, and the file in it is another one.
+		for (a, b) in [
+			("in /build/src/a.o now", "in /build/src/b.o now"),
+			("in /build/one now", "in /build/two now"),
+			("in /tmp/nix-config-1 now", "in /tmp/nix-config-2 now"),
+		] {
+			assert_eq!(one(a, b), [(Unexplained, Certain)], "{a}");
+		}
 		// The same words around `/build` as part of a longer name.
 		assert_eq!(
 			one("https://x.org/build/1", "https://x.org/build/2"),
@@ -1500,6 +2251,60 @@ mod tests {
 			[(Randomness, Certain)]
 		);
 		assert_eq!(one("n 7", "n 9"), [(Unexplained, Certain)]);
+		// The same words between other separators are in the same order.
+		assert_eq!(one("a b", "a,b"), [(Unexplained, Certain)]);
+	}
+
+	#[test]
+	fn what_a_cause_leaves_over_is_reported() {
+		use Cause::*;
+		let details = |a: &str, b: &str| -> Vec<(Cause, String, String)> {
+			let builds = builds();
+			let mut comparison = Comparison {
+				builds: &builds,
+				findings: Vec::new(),
+			};
+			comparison.contents("file", a.as_bytes(), b.as_bytes(), 0);
+			comparison
+				.findings
+				.into_iter()
+				.map(|finding| (finding.cause, finding.first, finding.second))
+				.collect()
+		};
+		let causes = |a: &str, b: &str| -> Vec<Cause> {
+			details(a, b).into_iter().map(|found| found.0).collect()
+		};
+		let (first, second) = (utc(FIRST), utc(SECOND));
+		assert_eq!(
+			causes(
+				&format!("{first} build 81723"),
+				&format!("{second} build 5521")
+			),
+			[EmbeddedDate, Unexplained]
+		);
+		// The status after a date is not a part of it.
+		assert_eq!(
+			causes(&format!("{first} OK"), &format!("{second} FAILED")),
+			[EmbeddedDate, Unexplained]
+		);
+		// The weekday, the zone and the fraction are.
+		assert_eq!(
+			causes(
+				"Mon Sep 21 14:13:20.123 CEST 2026",
+				"Mon Dec 21 16:21:30.4 UTC 2026"
+			),
+			[EmbeddedDate]
+		);
+		assert_eq!(
+			causes(
+				&format!("{FIRST} /build/tmp.aB3dE5/x-1f"),
+				&format!("{SECOND} /build/tmp.Zx9wV7/x-2e")
+			),
+			[Timestamp, BuildPath, Unexplained]
+		);
+		let left = details("/build/tmp.aB3dE5/one end", "/build/tmp.Zx9wV7/other end");
+		assert_eq!(left.len(), 2, "{left:?}");
+		assert_eq!((left[1].1.as_str(), left[1].2.as_str()), ("/one", "/other"));
 	}
 
 	#[test]
@@ -1538,6 +2343,41 @@ mod tests {
 		assert_eq!(
 			causes("a.pyc", &pyc(FIRST), &pyc(SECOND)),
 			[(Cause::Timestamp, Certainty::Certain)]
+		);
+		// The header and the contents of one compressed file.
+		let gzip = |level: u8, body: &str| {
+			use std::io::Write;
+			let mut writer =
+				flate2::GzBuilder::new().write(Vec::new(), flate2::Compression::new(level.into()));
+			writer.write_all(body.as_bytes()).unwrap();
+			writer.finish().unwrap()
+		};
+		assert_eq!(
+			causes("a.gz", &gzip(1, "n 7"), &gzip(9, "n 9")),
+			[
+				(Cause::ArchiveMetadata, Certainty::Certain),
+				(Cause::Unexplained, Certainty::Certain)
+			]
+		);
+		// A part of a tar header that no name is given to, beside a time.
+		let tar = |time: u64, device: u32| {
+			let mut header = tar::Header::new_ustar();
+			header.set_path("file").unwrap();
+			header.set_size(4);
+			header.set_mode(0o644);
+			header.set_mtime(time);
+			header.set_device_major(device).unwrap();
+			header.set_cksum();
+			let mut archive = tar::Builder::new(Vec::new());
+			archive.append(&header, &b"same"[..]).unwrap();
+			archive.into_inner().unwrap()
+		};
+		assert_eq!(
+			causes("a.tar", &tar(FIRST as u64, 0), &tar(SECOND as u64, 1)),
+			[
+				(Cause::Timestamp, Certainty::Certain),
+				(Cause::ArchiveMetadata, Certainty::Certain)
+			]
 		);
 		// A damaged archive is data, not an error.
 		assert_eq!(

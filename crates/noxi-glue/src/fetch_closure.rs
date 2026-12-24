@@ -128,6 +128,18 @@ pub(crate) mod closure_builtins {
 		let roots = BTreeSet::from([from_path.clone()]);
 		let print = StorePath::to_absolute_path;
 		let rewrite = to_path.is_some();
+		// For `noxi offline check`: that the closure cannot be had.
+		let absent = |err: noxi_store::Error| {
+			noxi_store::trace::source(|| noxi_store::trace::Source {
+				name: format!("{} from {}", print(&from_path), source.uri()),
+				file: false,
+				local: false,
+				on_host: uri.starts_with("file:"),
+				rejected: false,
+				root: Err(err.to_string()),
+			});
+			error(err)
+		};
 		let path = if let Some(expected) = to_path {
 			if let Some(expected) = &expected {
 				destination.add_temp_root(expected).map_err(error)?;
@@ -139,8 +151,8 @@ pub(crate) mod closure_builtins {
 				.map_err(error)?
 				!= Some(true)
 			{
-				let rewritten =
-					make_content_addressed(&source, destination.as_ref(), &roots).map_err(error)?;
+				let rewritten = make_content_addressed(&source, destination.as_ref(), &roots)
+					.map_err(absent)?;
 				let actual = &rewritten[&from_path];
 				let message = || {
 					format!(
@@ -176,10 +188,11 @@ pub(crate) mod closure_builtins {
 					&roots,
 					&format!("from '{}'", source.uri()),
 				)
-				.map_err(error)?;
+				.map_err(absent)?;
 			}
 			from_path
 		};
+		noxi_store::trace::used(&path);
 		let info = destination
 			.query_path_info(&path)
 			.map_err(error)?
