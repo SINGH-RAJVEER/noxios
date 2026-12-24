@@ -86,9 +86,9 @@ fn every_difference_has_its_cause() {
 		("out:epoch", "timestamp", true),
 		("out:noise", "unexplained", false),
 		("out:order", "ordering", true),
-		("out:path", "build-path", true),
+		("out:path", "build-path", false),
 		("out:program!.rodata", "embedded-date", true),
-		("out:uuid", "randomness", true),
+		("out:uuid", "randomness", false),
 	]
 	.into_iter()
 	.map(|(path, cause, certain)| (path.to_owned(), vec![(cause.to_owned(), certain)]))
@@ -190,6 +190,26 @@ fn each_part_that_differs_is_reported() {
 		[(".".to_owned(), "unexplained".to_owned())]
 	);
 
+	// A name with a number is not one that `mktemp` makes, and what looks like
+	// one may still have been chosen.
+	for (first, second, expected) in [
+		("tmp.part01", "tmp.part02", ("unexplained", false)),
+		("tmp.version1", "tmp.version2", ("unexplained", false)),
+		("tmp.aB3dE5", "tmp.Zx9wV7", ("build-path", false)),
+	] {
+		write(
+			format!("cat /build/{first} x\n").as_bytes(),
+			format!("cat /build/{second} x\n").as_bytes(),
+		);
+		let report: Value = serde_json::from_slice(&compare(&["--json"]).stdout).unwrap();
+		let found = &report["outputs"][0]["differences"][0];
+		assert_eq!(
+			(found["cause"].as_str().unwrap(), found["certain"] == true),
+			expected,
+			"{report}"
+		);
+	}
+
 	// A file name does not reach the terminal as it is.
 	for directory in ["first", "second"] {
 		fs::remove_file(fixture.path("project").join(directory)).unwrap();
@@ -217,4 +237,47 @@ fn equal_builds_and_errors_are_told_apart() {
 	assert!(error.contains("is not a derivation"), "{error}");
 	let error = fails(fixture.noxi(&["build-diff", "--paths", "one", "two"]));
 	assert!(error.contains("one"), "{error}");
+}
+
+#[test]
+fn a_fifo_in_both_trees_is_not_read() {
+	let fixture = Fixture::new();
+	for tree in ["first", "second"] {
+		let tree = fixture.path("project").join(tree);
+		fs::create_dir(&tree).unwrap();
+		fs::write(tree.join("file"), "same\n").unwrap();
+		assert!(
+			std::process::Command::new("mkfifo")
+				.arg(tree.join("fifo"))
+				.status()
+				.unwrap()
+				.success()
+		);
+	}
+	let compare = || {
+		let mut child = fixture
+			.command(std::path::Path::new(env!("CARGO_BIN_EXE_noxi")))
+			.args(["build-diff", "--paths", "first", "second"])
+			.stdout(std::process::Stdio::piped())
+			.stderr(std::process::Stdio::piped())
+			.spawn()
+			.unwrap();
+		for _ in 0..600 {
+			if child.try_wait().unwrap().is_some() {
+				return child.wait_with_output().unwrap();
+			}
+			std::thread::sleep(std::time::Duration::from_millis(100));
+		}
+		child.kill().unwrap();
+		panic!("still running after a minute");
+	};
+	ok(compare());
+	let other = fixture.path("project/second/fifo");
+	fs::remove_file(&other).unwrap();
+	fs::write(&other, "").unwrap();
+	let shown = text(&compare().stdout);
+	assert!(
+		shown.contains("the kind of file differs") && shown.contains("FIFO"),
+		"{shown}"
+	);
 }

@@ -11,7 +11,7 @@ use std::fs::{self, File};
 use std::io::{self, BufReader, Read};
 use std::ops::Range;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::path::Path;
 
 use crate::error::{BuildError, Result};
@@ -504,11 +504,16 @@ fn names_a_build(name: &str) -> bool {
 		&& (number(name).is_some() || name.starts_with("build-") && name.ends_with(".drv"))
 }
 
-/// Whether two names are of files or directories that got random names, and
-/// how sure that is.
+/// Whether two names look like ones that were made up for a build. Any program
+/// may give a file such a name on purpose, so that is never certain, but for
+/// the names with `.drv` that only Nix has.
 fn temporary_names(a: &str, b: &str) -> Option<Certainty> {
 	if names_a_build(a) && names_a_build(b) {
-		return Some(Certainty::Certain);
+		return Some(if a.contains(".drv-") && b.contains(".drv-") {
+			Certainty::Certain
+		} else {
+			Certainty::Likely
+		});
 	}
 	if a.len() != b.len() {
 		return None;
@@ -521,9 +526,19 @@ fn temporary_names(a: &str, b: &str) -> Option<Certainty> {
 		(range.start, name[range].to_owned())
 	};
 	let ((at, random_a), (_, random_b)) = (random(a), random(b));
-	// `mktemp`.
-	if a[..at].ends_with("tmp.") && random_a.len() >= 6 {
-		return Some(Certainty::Certain);
+	// Two random names have hardly a character in common, unlike `part01` and
+	// `part02`.
+	let differing = random_a.bytes().zip(random_b.bytes());
+	if differing.filter(|(a, b)| a != b).count() < 4 {
+		return None;
+	}
+	// `mktemp` of busybox and of coreutils.
+	if a[..at].ends_with("tmp.") {
+		return (matches!(random_a.len(), 6 | 10)
+			&& [&random_a, &random_b]
+				.iter()
+				.all(|name| name.bytes().all(|byte| byte.is_ascii_alphanumeric())))
+		.then_some(Certainty::Likely);
 	}
 	// Python's `tempfile` and GCC.
 	if [("tmp", 11), ("cc", 8)].iter().any(|(prefix, length)| {
@@ -644,6 +659,12 @@ impl Comparison<'_> {
 				"directory"
 			} else if metadata.is_symlink() {
 				"symlink"
+			} else if metadata.file_type().is_fifo() {
+				"FIFO"
+			} else if metadata.file_type().is_socket() {
+				"socket"
+			} else if !metadata.is_file() {
+				"device"
 			} else if metadata.permissions().mode() & 0o100 != 0 {
 				"executable file"
 			} else {
@@ -691,6 +712,16 @@ impl Comparison<'_> {
 					a.as_os_str().as_bytes(),
 					b.as_os_str().as_bytes(),
 				);
+			}
+			return Ok(());
+		}
+		// Opening a FIFO waits for a writer, and a device does whatever it does.
+		if !a.is_file() {
+			if a.rdev() != b.rdev() {
+				let number = |of: &fs::Metadata| {
+					format!("{}:{}", libc::major(of.rdev()), libc::minor(of.rdev()))
+				};
+				self.unexplained(shown, "the device differs", &number(&a), &number(&b));
 			}
 			return Ok(());
 		}
@@ -1182,11 +1213,6 @@ impl Comparison<'_> {
 					Certainty::Likely,
 					"the build ID, and nothing it is computed from differs here; it may be random, or come from parts that are no longer in the file, such as debug information",
 				)
-			} else if a.len() == 20 {
-				(
-					Certainty::Certain,
-					"the build ID, which the linker computes from the rest of the file",
-				)
 			} else {
 				(
 					Certainty::Likely,
@@ -1560,11 +1586,8 @@ impl Comparison<'_> {
 				return Some(Explained {
 					cause: Cause::BuildPath,
 					certainty,
-					why: "a name in a directory for builds or temporary files, which is another one each time".into(),
-					parts: [
-						place(&parts[0], name_a.end),
-						place(&parts[1], name_b.end),
-					],
+					why: "a temporary name in a directory for builds or temporary files".into(),
+					parts: [place(&parts[0], name_a.end), place(&parts[1], name_b.end)],
 				});
 			}
 			if !same {
@@ -1637,17 +1660,15 @@ impl Comparison<'_> {
 
 		let (id_a, id_b, parts) = tokens(|byte| byte.is_ascii_hexdigit() || byte == b'-');
 		if let (Some(random_a), Some(random_b)) = (uuid(id_a), uuid(id_b)) {
-			let (certainty, why) = if random_a && random_b {
-				(Certainty::Certain, "a random UUID (version 4)")
+			// One that is written in the sources is also of some version.
+			let why = if random_a && random_b {
+				"a UUID of the random version (4)"
 			} else {
-				(
-					Certainty::Likely,
-					"a UUID that is not of the random version",
-				)
+				"a UUID that is not of the random version"
 			};
 			return Some(Explained {
 				cause: Cause::Randomness,
-				certainty,
+				certainty: Certainty::Likely,
 				why: why.into(),
 				parts,
 			});
@@ -2224,10 +2245,14 @@ mod tests {
 		assert_eq!(one("x={a, b, c}", "x={c, a, b}"), [(Ordering, Certain)]);
 		assert_eq!(
 			one("in /build/tmp.aB3dE5 now", "in /build/tmp.Zx9wV7 now"),
-			[(BuildPath, Certain)]
+			[(BuildPath, Likely)]
 		);
 		assert_eq!(
 			one("/tmp/nix-12-0/x.c", "/tmp/nix-build-a.drv-1/x.c"),
+			[(BuildPath, Likely)]
+		);
+		assert_eq!(
+			one("/tmp/nix-build-a.drv-0/x.c", "/tmp/nix-build-a.drv-1/x.c"),
 			[(BuildPath, Certain)]
 		);
 		// The directory is the same, and the file in it is another one.
@@ -2235,6 +2260,11 @@ mod tests {
 			("in /build/src/a.o now", "in /build/src/b.o now"),
 			("in /build/one now", "in /build/two now"),
 			("in /tmp/nix-config-1 now", "in /tmp/nix-config-2 now"),
+			// Names with a number are not random ones.
+			("cat /build/tmp.part01 x", "cat /build/tmp.part02 x"),
+			("in /build/tmp.version1/x", "in /build/tmp.version2/x"),
+			("in /build/tmp.versionA1/x", "in /build/tmp.releaseB2/x"),
+			("in /build/part01/x", "in /build/part02/x"),
 		] {
 			assert_eq!(one(a, b), [(Unexplained, Certain)], "{a}");
 		}
@@ -2248,7 +2278,7 @@ mod tests {
 				"id 9f1c7c1e-52a5-4c1b-9d53-0c4e4b6a8d11",
 				"id 0a7d9b8c-0f3e-4d6a-8b1f-1e2d3c4b5a69"
 			),
-			[(Randomness, Certain)]
+			[(Randomness, Likely)]
 		);
 		assert_eq!(one("n 7", "n 9"), [(Unexplained, Certain)]);
 		// The same words between other separators are in the same order.

@@ -180,7 +180,7 @@ fn rebuild(args: &Arguments, store: &dyn Store, drv: &StorePath) -> Result<Vec<O
 	}
 	// The builder stops at the first output that differs. The others are with
 	// the record noxi keeps of a failed build.
-	let mut unread = noxi_build::replay::not_kept();
+	let mut unread = noxi_build::replay::not_kept(&drv.to_absolute_path());
 	let record = Record::find(&state_dir, &drv.to_absolute_path())
 		.map_err(|error| unread = Some(error.to_string()))
 		.unwrap_or_default()

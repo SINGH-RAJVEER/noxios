@@ -569,8 +569,10 @@ fn what_the_fetcher_says_is_told_from_what_was_seen() {
 	assert_eq!(found["got"], hash(&fixture, "file", "changed"));
 	let said = shown(&[]);
 	assert!(
-		said.contains("no, what the build fetched has another hash")
-			&& !said.contains("it belongs in fetchurl"),
+		said.contains("no, the output of the build has another hash")
+			&& said.contains("which of these is not known")
+			&& !said.contains("it belongs in fetchurl")
+			&& !said.contains("  with  "),
 		"{said}"
 	);
 }
@@ -596,4 +598,133 @@ fn a_server_that_never_answers_does_not_stop_the_check() {
 	assert_eq!(report["verification"]["result"], "unproven", "{report}");
 	let addresses = report["verification"]["addresses"].as_array().unwrap();
 	assert_eq!(addresses[0]["url"], url, "{report}");
+}
+
+#[test]
+fn a_right_hash_is_not_to_be_replaced_by_that_of_a_wrong_file() {
+	let fixture = Fixture::new();
+	let server = fixture.serve();
+	fs::create_dir_all(fixture.path("mirror/top")).unwrap();
+	fs::create_dir(fixture.path("top")).unwrap();
+	for (place, contents) in [("", "right\n"), ("mirror/", "wrong\n")] {
+		fs::write(fixture.path(&format!("{place}one")), contents).unwrap();
+		fs::write(fixture.path(&format!("{place}top/file")), contents).unwrap();
+		assert!(
+			Command::new("tar")
+				.arg("-czf")
+				.arg(fixture.path(&format!("{place}one.tar.gz")))
+				.arg("-C")
+				.arg(fixture.path(place))
+				.arg("top")
+				.status()
+				.unwrap()
+				.success()
+		);
+	}
+	let unpack = "tar -xzf file && mv top $out";
+	for (name, mode, hash, make) in [
+		("one", FLAT, hash(&fixture, "file", "one"), "mv file $out"),
+		(
+			"one",
+			RECURSIVE,
+			hash(&fixture, "path", "one"),
+			"mv file $out",
+		),
+		(
+			"one.tar.gz",
+			RECURSIVE,
+			hash(&fixture, "path", "top"),
+			unpack,
+		),
+	] {
+		for announce in [false, true] {
+			let mirror = format!("{server}/mirror/{name}");
+			let source = fixture.derivation(
+				"source",
+				&format!(
+					"{}; wget -q -O file {mirror}; {make}",
+					if announce {
+						format!("echo trying {mirror}")
+					} else {
+						"true".into()
+					}
+				),
+				&format!("url = \"{server}/{name}\"; outputHash = \"{hash}\"; {mode}"),
+			);
+			fs::write(
+				fixture.path("project/default.nix"),
+				format!("{{ source = {source}; }}"),
+			)
+			.unwrap();
+			let (code, report) = check(&fixture, &["--verify"]);
+			let found = &report["verification"];
+			assert_eq!(code, Some(102), "{report}");
+			assert_eq!(found["result"], "mismatch", "{report}");
+			assert_eq!(found["specified"], hash.as_str());
+			assert_eq!(found["modeEstablished"], false, "{report}");
+			assert_eq!(found["replace"], false, "{report}");
+			let locations = found["locations"].as_array().unwrap();
+			assert!(!locations.is_empty(), "{report}");
+			assert!(locations.iter().all(|at| at["new"].is_null()), "{report}");
+			let mode = found["mode"].as_str().unwrap();
+			assert!(mode.contains("or had something else"), "{mode}");
+			assert_eq!(mode.contains(&mirror), announce, "{mode}");
+			let shown = text(
+				&fixture
+					.noxi(&["fod", "check", "--verify", "--file", ".", "source"])
+					.stdout,
+			);
+			assert!(
+				shown.contains("no replacement is given") && !shown.contains("  replace  "),
+				"{shown}"
+			);
+		}
+	}
+}
+
+#[test]
+fn an_address_that_does_not_answer_now_is_not_said_to_lack_the_file() {
+	let fixture = Fixture::new();
+	// It answers every request with an error that may be gone in a moment.
+	let busy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+	let url = format!("http://{}/one", busy.local_addr().unwrap());
+	std::thread::spawn(move || {
+		use std::io::{Read, Write};
+		for stream in busy.incoming() {
+			let mut stream = stream.unwrap();
+			let _ = stream.read(&mut [0; 4096]);
+			let _ = stream.write_all(
+				b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+			);
+		}
+	});
+	fs::write(fixture.path("one"), "one\n").unwrap();
+	let one = hash(&fixture, "file", "one");
+	write_fetcher(
+		&fixture,
+		"echo trying $url; echo one > $out",
+		&one,
+		&format!("url = \"{url}\";"),
+	);
+	let (code, report) = check(&fixture, &["--verify"]);
+	let found = &report["verification"];
+	assert_eq!(code, Some(2), "{report}");
+	assert_eq!(found["result"], "unproven", "{report}");
+	let reason = found["reason"].as_str().unwrap();
+	assert!(
+		reason.contains("status 503") && !reason.contains("does not have it"),
+		"{reason}"
+	);
+
+	// An address of a file is written with escapes.
+	fs::write(fixture.path("a b"), "one\n").unwrap();
+	write_fetcher(
+		&fixture,
+		"echo one > $out",
+		&one,
+		&format!("url = \"file://{}/a%20b\";", fixture.path("").display()),
+	);
+	let (code, report) = check(&fixture, &["--verify"]);
+	assert_eq!(code, Some(0), "{report}");
+	assert_eq!(report["verification"]["result"], "matches", "{report}");
 }
