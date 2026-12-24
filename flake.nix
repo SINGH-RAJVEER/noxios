@@ -185,6 +185,12 @@
 						nixReference = self.packages.${system}.nix-reference;
 						inherit (pkgs) testers;
 					};
+					# Machine applications of noxios Settings through a rebuild
+					# and a reboot; see tests/vm/applications/.
+					vm-applications = pkgs.callPackage ./tests/vm/applications/test.nix {
+						settings = import ./nix/noxios/settings-package.nix { inherit pkgs rust-overlay; };
+						nixReference = self.packages.${system}.nix-reference;
+					};
 				});
 		};
 }

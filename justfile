@@ -188,9 +188,9 @@ reference-trace:
 
 # --no-link keeps the check's output out of ./result.
 
-# Boot a NixOS machine running the pinned reference and check the packaged noxi against it.
-vm-test:
-	nix build --no-link --print-build-logs ".#checks.$(nix eval --raw --impure --expr builtins.currentSystem).vm"
+# Boot a NixOS machine running the pinned reference and check the packaged noxi against it, or run another VM check, such as vm-applications.
+vm-test check="vm":
+	nix build --no-link --print-build-logs ".#checks.$(nix eval --raw --impure --expr builtins.currentSystem).{{check}}"
 
 # Open the VM test's machine in the interactive test driver.
 vm:
