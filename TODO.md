@@ -393,7 +393,7 @@ These items close the partial and missing rows of [the comparison](NIX-PAIN-POIN
 - [ ] O02 One application without a system rebuild, for a user, a machine or a project. (merged, in review)
 - [ ] O08 Home Manager and Nixpkgs releases: `noxi inputs releases` finds a mismatch and tries a migration. (merged, fixing review findings)
 - [ ] O12 Boot partition: estimate the space before a switch and say what can go. (merged, fixing review findings)
-- [ ] O15 Previews: `noxi system candidate` leaves the configuration as it was when a build fails. (merged, fixing review findings)
+- [ ] O15 Previews: `noxi system candidate` leaves the configuration as it was when a build fails. (fixes merged, tests running)
 - [x] O16 Progress and failures: tell evaluation, builds and activation apart.
 - [x] O19 Rollback of the configuration files together with the generation.
 - [ ] O20 Rollback of services with data: find migrations that cannot go back. (merged, fixing review findings)
