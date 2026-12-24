@@ -359,14 +359,14 @@ These items close the partial and missing rows of [the comparison](NIX-PAIN-POIN
 
 ### Nix language
 
-- [ ] L02 Laziness: explain why a value was forced, with `noxi why`. (fixes merged, tests running)
+- [ ] L02 Laziness: explain why a value was forced, with `noxi why`. (merged, in review)
 - [ ] L03 Static checks: `noxi lint` reports wrong argument and attribute shapes before they run. (merged, fixing review findings)
-- [ ] L04 Recursion: `noxi why` shows the steps of a cycle, also through modules. (fixes merged, tests running)
+- [ ] L04 Recursion: `noxi why` shows the steps of a cycle, also through modules. (merged, in review)
 - [x] L05 Name resolution: `noxi names` shows which binding or `with` supplied a name.
-- [ ] L06 Long traces: lead with the line that failed. (fixes merged, tests running)
+- [ ] L06 Long traces: lead with the line that failed. (merged, in review)
 - [ ] L07 Editor support: `noxi lsp` with navigation and completion from the pinned inputs. (merged, options from pinned inputs deferred)
 - [x] L08 Shell code in Nix strings: find wrong escapes and show the right ones.
-- [ ] L09 String context: show where a dependency of a string came from. (fixes merged, tests running)
+- [ ] L09 String context: show where a dependency of a string came from. (merged, in review)
 
 ### Package manager and Nixpkgs
 
@@ -378,15 +378,15 @@ These items close the partial and missing rows of [the comparison](NIX-PAIN-POIN
 - [ ] P13 Updating one application: pin and unpin it, in every file or in none. (merged, fixing review findings)
 - [x] P14 Cache misses: say why something is built locally.
 - [x] P15 Comparing upgrades: which packages and versions change beyond the lock.
-- [ ] P16 Working offline: `noxi offline check` proves that a command can run without a network. (fixes merged, tests running)
-- [ ] P17 Reclaiming space: `noxi store why-alive` and `noxi store reclaim`. (fixes merged, tests running)
-- [ ] P19 Fixed-output hashes: `noxi fod check` finds reused and wrong hashes. (fixes merged, tests running)
-- [ ] P21 Reproducibility: `noxi build-diff` explains why two builds differ. (fixes merged, tests running)
+- [ ] P16 Working offline: `noxi offline check` proves that a command can run without a network. (merged, in review)
+- [ ] P17 Reclaiming space: `noxi store why-alive` and `noxi store reclaim`. (merged, in review)
+- [ ] P19 Fixed-output hashes: `noxi fod check` finds reused and wrong hashes. (merged, in review)
+- [ ] P21 Reproducibility: `noxi build-diff` explains why two builds differ. (merged, in review)
 - [ ] P22 Overloaded machines: hold back local builds under memory pressure. (merged, fixing review findings)
 - [ ] P23 Remote builders: drain them, and choose them by availability and measured cost. (merged, fixing review findings)
 - [x] P27 Missing or stale packages: show their status and alternatives. (upkeep of Nixpkgs is outside noxi)
 - [x] P30 Custom flake outputs: `noxi outputs show` and `check` with the schemas of a flake.
-- [ ] P31 Sandbox failures: `noxi build-replay` opens the sandbox of a failed build. (fixes merged, tests running)
+- [ ] P31 Sandbox failures: `noxi build-replay` opens the sandbox of a failed build. (merged, in review)
 
 ### NixOS
 
