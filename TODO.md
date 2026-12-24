@@ -370,8 +370,8 @@ These items close the partial and missing rows of [the comparison](NIX-PAIN-POIN
 
 ### Package manager and Nixpkgs
 
-- [ ] P05 Ambient inputs: `noxi inputs ambient` and `compare`. (merged, fixing review findings)
-- [ ] P07 Duplicated flake inputs: `noxi inputs duplicates`, tested before anything is written. (merged, fixing review findings)
+- [ ] P05 Ambient inputs: `noxi inputs ambient` and `compare`. (fixes merged, tests running)
+- [ ] P07 Duplicated flake inputs: `noxi inputs duplicates`, tested before anything is written. (fixes merged, tests running)
 - [x] P10 Package search: fast, and from the revision that is pinned.
 - [x] P11 Command index: which package provides a program.
 - [ ] P12 Installed programs: why a package is still there after its removal. (merged, fixing review findings)
@@ -391,7 +391,7 @@ These items close the partial and missing rows of [the comparison](NIX-PAIN-POIN
 ### NixOS
 
 - [ ] O02 One application without a system rebuild, for a user, a machine or a project. (merged, fixing review findings)
-- [ ] O08 Home Manager and Nixpkgs releases: `noxi inputs releases` finds a mismatch and tries a migration. (merged, fixing review findings)
+- [ ] O08 Home Manager and Nixpkgs releases: `noxi inputs releases` finds a mismatch and tries a migration. (fixes merged, tests running)
 - [ ] O12 Boot partition: estimate the space before a switch and say what can go. (merged, fixing review findings)
 - [ ] O15 Previews: `noxi system candidate` leaves the configuration as it was when a build fails. (fixes merged, tests running)
 - [x] O16 Progress and failures: tell evaluation, builds and activation apart.
