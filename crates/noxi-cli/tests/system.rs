@@ -1319,7 +1319,7 @@ fn a_traced_input_is_only_named_when_it_explains_the_change() {
 		machine.write(
 			"etc/nixos/flake.nix",
 			&format!(
-				"{{ {} {} {} outputs = {{ self, a, b, c }}: let lib = import ./lib.nix; read = input: import \"${{input}}/version.nix\"; va = read a; vb = read b; vc = read c; in {{ nixosConfigurations.host.config.system.build.toplevel = {check} lib.system {{ packages = [ (lib.package \"both-1.0\" {{ inherit va vb; }}) (lib.package \"only-1.0\" {{ inherit vc; }}) (lib.package \"either-1.0\" {{ inherit vc; new = va != \"1.0\" || vb != \"1.0\"; }}) ]; }}; }}; }}",
+				"{{ {} {} {} outputs = {{ self, a, b, c }}: let lib = import ./lib.nix; read = input: import \"${{input}}/version.nix\"; va = read a; vb = read b; vc = read c; in {{ nixosConfigurations.host.config.system.build.toplevel = {check} lib.system {{ packages = [ (lib.package \"both-1.0\" {{ inherit va vb; }}) (lib.package \"only-1.0\" {{ inherit vc; }}) (lib.package \"either-1.0\" {{ inherit vc; new = va != \"1.0\" || vb != \"1.0\"; }}) (lib.package \"cancel-1.0\" {{ inherit vc; one = (va != \"1.0\") != (vb != \"1.0\"); }}) ]; }}; }}; }}",
 				input("a"),
 				input("b"),
 				input("c")
@@ -1366,6 +1366,12 @@ fn a_traced_input_is_only_named_when_it_explains_the_change() {
 		named(&report, "either-1.0"),
 		some(r#"["a","b","c"]"#, false, "[]")
 	);
+	// Each of them changes it when it is reverted alone, but `a` and `b`
+	// together do not.
+	assert_eq!(
+		named(&report, "cancel-1.0"),
+		some(r#"["a","b","c"]"#, false, "[]")
+	);
 	assert!(
 		shown.contains("changed by the flake inputs a and b\n"),
 		"{shown}"
@@ -1382,6 +1388,23 @@ fn a_traced_input_is_only_named_when_it_explains_the_change() {
 		shown.contains(
 			"changed by at least one of the flake inputs a, b, c (a could not be tested alone)\n"
 		),
+		"{shown}"
+	);
+
+	// The new `c` does not evaluate with both of the others as they were.
+	let (shown, report) =
+		traced("if va == \"1.0\" && vb == \"1.0\" && vc != \"1.0\" then throw \"too old\" else");
+	assert_eq!(named(&report, "both-1.0"), some(r#"["a","b"]"#, true, "[]"));
+	assert_eq!(
+		named(&report, "only-1.0"),
+		some(r#"["a","b","c"]"#, false, "[]")
+	);
+	assert_eq!(
+		build(&report, "only-1.0")["origin"]["untested_together"],
+		serde_json::json!(["a", "b"])
+	);
+	assert!(
+		shown.contains("a, b, c (a, b could not be tested together)\n"),
 		"{shown}"
 	);
 }

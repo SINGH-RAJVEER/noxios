@@ -132,7 +132,7 @@ pub(crate) fn capture(
 			options.hostname.as_deref(),
 		)
 		.map_err(|e| e.message)?;
-	let files = candidate.look().map_err(|e| e.message)?;
+	let files = candidate.original_files().map_err(|e| e.message)?;
 	let root = candidate.root().to_owned();
 	let contents: Vec<(&String, &str)> = files
 		.iter()
@@ -203,7 +203,7 @@ impl Capture {
 	/// Look at the configuration again once it is built. A file that was
 	/// edited meanwhile may have been read before or after that.
 	pub fn confirm(mut self, lock: Option<&Path>) -> Result<(), String> {
-		let now = self.candidate.look().map_err(|e| e.message)?;
+		let now = self.candidate.original_files().map_err(|e| e.message)?;
 		// The evaluation completes the lock file, and then builds from that.
 		let root = self.candidate.root().to_owned();
 		let lock = lock.and_then(|lock| {
@@ -432,7 +432,7 @@ impl Found {
 			.draft(&origin.choice(), origin.nixos_config.as_deref(), None)
 			.map_err(|e| e.message)?;
 		self.same_place(&candidate)?;
-		let now = candidate.look().map_err(|e| e.message)?;
+		let now = candidate.original_files().map_err(|e| e.message)?;
 		let (others, changes) = candidate::file_changes(&now, &self.record.files)
 			.into_iter()
 			.partition(|change| change.kind == "removed");
@@ -577,7 +577,8 @@ pub(crate) fn restore(
 			check: format!("noxi system build {source}"),
 		})
 	})();
-	candidate.discard();
+	// One that still has to be undone stays, and the next command does that.
+	let _ = candidate.discard();
 	result
 }
 
@@ -600,11 +601,28 @@ impl Restored {
 
 	pub fn lines(&self) -> Vec<String> {
 		let root = self.root.display();
+		// Every version is below a directory, by its name, but for one that
+		// was left next to its file.
+		let mut kept: Vec<String> = self
+			.kept
+			.iter()
+			.map(|kept| {
+				let depth = Path::new(&kept.path).components().count();
+				let dir = kept.file.ancestors().nth(depth);
+				let dir = dir.filter(|_| kept.file.ends_with(&kept.path));
+				dir.unwrap_or(&kept.file).display().to_string()
+			})
+			.collect();
+		kept.sort();
+		kept.dedup();
+		let kept = (!kept.is_empty())
+			.then(|| format!("the versions that were there are in {}", kept.join(" and ")));
 		if self.changes.is_empty() {
-			return vec![format!(
+			let same = format!(
 				"{root} already has the files snapshot {} recorded",
 				self.snapshot
-			)];
+			);
+			return std::iter::once(same).chain(kept).collect();
 		}
 		let mut lines = vec![format!(
 			"{} {root} from snapshot {}:",
@@ -620,15 +638,7 @@ impl Restored {
 				.iter()
 				.map(|change| format!("  {} {}", change.kind, change.path)),
 		);
-		if let Some(first) = self.kept.first() {
-			// Every version is below one directory, by its name.
-			let depth = Path::new(&first.path).components().count();
-			let dir = first.file.ancestors().nth(depth).unwrap_or(&first.file);
-			lines.push(format!(
-				"the versions that were there are in {}",
-				dir.display()
-			));
-		}
+		lines.extend(kept);
 		if !self.others.is_empty() {
 			lines.push(format!(
 				"left as they are, since the snapshot does not have them: {}",
@@ -757,11 +767,18 @@ pub fn main(args: Vec<String>, out: &mut dyn Write, err: &mut dyn Write) -> Exit
 		Ok(found) => found,
 		Err(message) => return fail(&message),
 	};
+	let mut kept = Vec::new();
 	let (value, lines) = if args.restore {
 		match restore(&found, args.exact, args.dry_run) {
-			Ok(restored) => (restored.json(), restored.lines()),
+			Ok(restored) => {
+				let shown = (restored.json(), restored.lines());
+				kept = restored.kept;
+				shown
+			}
 			Err(error) => {
-				let _ = write!(err, "{}", diagnostic(&error).render(&styling));
+				if write!(err, "{}", diagnostic(&error).render(&styling)).is_ok() {
+					candidate::told(&error.kept);
+				}
 				return ExitCode::FAILURE;
 			}
 		}
@@ -773,7 +790,8 @@ pub fn main(args: Vec<String>, out: &mut dyn Write, err: &mut dyn Write) -> Exit
 	} else {
 		lines.iter().try_for_each(|line| writeln!(out, "{line}"))
 	};
-	if written.is_ok() {
+	if written.and_then(|()| out.flush()).is_ok() {
+		candidate::told(&kept);
 		ExitCode::SUCCESS
 	} else {
 		ExitCode::FAILURE

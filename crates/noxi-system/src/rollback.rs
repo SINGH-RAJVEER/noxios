@@ -263,6 +263,8 @@ impl Going<'_> {
 		}
 		if let Some(restored) = &self.restored {
 			notes.extend(restored.lines().into_iter().map(|line| (false, line)));
+			// They are printed next.
+			crate::candidate::told(&restored.kept);
 		}
 		let services = self.watch.finish(code).unwrap_or_else(|e| {
 			notes.push((true, format!("the activation could not be recorded: {e}")));

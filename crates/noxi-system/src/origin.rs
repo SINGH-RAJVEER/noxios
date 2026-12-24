@@ -45,6 +45,9 @@ pub struct Inputs {
 	/// Those that could not be told apart from the others, because the
 	/// configuration does not evaluate when only that one is the earlier one.
 	pub untested: Vec<String>,
+	/// Those that the configuration does not evaluate without when they are
+	/// the earlier ones together, so that it is not known what they do.
+	pub untested_together: Vec<String>,
 }
 
 impl Inputs {
@@ -53,10 +56,15 @@ impl Inputs {
 			[input] => format!("flake input {input}"),
 			names if self.each => format!("the flake inputs {}", names.join(" and ")),
 			names => {
-				let untested = if self.untested.is_empty() {
-					String::new()
-				} else {
+				let untested = if !self.untested.is_empty() {
 					format!(" ({} could not be tested alone)", self.untested.join(", "))
+				} else if !self.untested_together.is_empty() {
+					format!(
+						" ({} could not be tested together)",
+						self.untested_together.join(", ")
+					)
+				} else {
+					String::new()
 				};
 				format!(
 					"at least one of the flake inputs {}{untested}",
@@ -68,20 +76,23 @@ impl Inputs {
 
 	/// Which of `inputs`, which together changed a build, did so. `alone`
 	/// says for each whether the build changes when only that one is reverted,
-	/// if that was asked and could be tested, and `without` whether it does
-	/// when all but the given ones are. An input is only named for certain
-	/// when all were tested, and when it and the others that are named are all
-	/// it takes: a change that any of several inputs is enough for does not
-	/// show when one of them is reverted.
+	/// if that was asked and could be tested, and `together` whether it does
+	/// when all of the given ones are. An input is only named for certain when
+	/// all were tested, when it and the others that are named are all it takes,
+	/// and when no one of them does as well without the others: a change that
+	/// any of several inputs is enough for does not show when one of them is
+	/// reverted, and one that several inputs cancel out in each other shows
+	/// only then.
 	fn blamed(
 		inputs: &BTreeSet<String>,
 		alone: &[(String, Option<bool>)],
-		without: impl FnOnce(&BTreeSet<String>) -> Option<bool>,
+		together: impl Fn(&BTreeSet<String>) -> Option<bool>,
 	) -> Self {
-		let all = |untested| Inputs {
+		let all = |untested, untested_together: BTreeSet<String>| Inputs {
 			names: inputs.iter().cloned().collect(),
 			each: inputs.len() == 1,
 			untested,
+			untested_together: untested_together.into_iter().collect(),
 		};
 		let which = |result: Option<bool>| -> BTreeSet<String> {
 			alone
@@ -92,18 +103,30 @@ impl Inputs {
 		};
 		let (found, untested) = (which(Some(true)), which(None));
 		if found.is_empty() || !untested.is_empty() {
-			return all(untested.into_iter().collect());
+			return all(untested.into_iter().collect(), BTreeSet::new());
 		}
-		// A single other one was tested already.
-		let complete = inputs.len() - found.len() < 2 || without(&found) == Some(false);
-		if complete {
-			Inputs {
-				names: found.into_iter().collect(),
-				each: true,
-				untested: Vec::new(),
+		// What reverting several of them has to show. One that is reverted
+		// alone was tested already.
+		let others = (inputs - &found, false);
+		let but_one = found.iter().map(|input| {
+			let mut rest = found.clone();
+			rest.remove(input);
+			(rest, true)
+		});
+		for (reverted, expected) in std::iter::once(others).chain(but_one) {
+			if reverted.len() < 2 {
+				continue;
 			}
-		} else {
-			all(Vec::new())
+			match together(&reverted) {
+				Some(changed) if changed == expected => {}
+				Some(_) => return all(Vec::new(), BTreeSet::new()),
+				None => return all(Vec::new(), reverted),
+			}
+		}
+		Inputs {
+			names: found.into_iter().collect(),
+			each: true,
+			..Inputs::default()
 		}
 	}
 }
@@ -128,10 +151,10 @@ impl Origin {
 			Origin::NotTraced => Value::Null,
 			Origin::Configuration => json!({ "kind": "configuration" }),
 			Origin::Inputs(inputs) => {
-				json!({ "kind": "inputs", "inputs": inputs.names, "each": inputs.each, "untested": inputs.untested })
+				json!({ "kind": "inputs", "inputs": inputs.names, "each": inputs.each, "untested": inputs.untested, "untested_together": inputs.untested_together })
 			}
 			Origin::Both(inputs) => {
-				json!({ "kind": "both", "inputs": inputs.names, "each": inputs.each, "untested": inputs.untested })
+				json!({ "kind": "both", "inputs": inputs.names, "each": inputs.each, "untested": inputs.untested, "untested_together": inputs.untested_together })
 			}
 			Origin::Unknown(reason) => json!({ "kind": "unknown", "reason": reason }),
 		}
@@ -323,9 +346,9 @@ pub(crate) fn trace(
 								single.push((input.clone(), changed));
 							}
 						}
-						// By the inputs that are not reverted: most builds have
-						// the same ones.
-						let others = RefCell::new(BTreeMap::new());
+						// By the inputs that are reverted: most builds need the
+						// same ones.
+						let several = RefCell::new(BTreeMap::new());
 						Box::new(move |name| {
 							if !changed.contains(name) {
 								return Origin::Configuration;
@@ -337,11 +360,11 @@ pub(crate) fn trace(
 								.iter()
 								.map(|(input, changed)| (input.clone(), has(changed)))
 								.collect();
-							let found = Inputs::blamed(&inputs, &alone, |found| {
-								has(others
+							let found = Inputs::blamed(&inputs, &alone, |together| {
+								has(several
 									.borrow_mut()
-									.entry(found.clone())
-									.or_insert_with(|| reverted(&mut inputs.difference(found))))
+									.entry(together.clone())
+									.or_insert_with(|| reverted(&mut together.iter())))
 							});
 							if both.contains(name) {
 								Origin::Both(found)
@@ -594,7 +617,7 @@ mod tests {
 		let set = |names: &str| -> BTreeSet<String> {
 			names.split_terminator(' ').map(str::to_owned).collect()
 		};
-		let blamed = |inputs: &str, found: &str, untested: &str, without: Option<bool>| {
+		let blamed = |inputs: &str, found: &str, untested: &str, others: Option<bool>| {
 			let (inputs, found, untested) = (set(inputs), set(found), set(untested));
 			let alone: Vec<_> = inputs
 				.iter()
@@ -606,18 +629,39 @@ mod tests {
 					)
 				})
 				.collect();
-			Inputs::blamed(&inputs, &alone, |_| without).text()
+			// Several of those that were found always change it.
+			let together = |reverted: &BTreeSet<String>| {
+				if reverted.is_disjoint(&found) {
+					others
+				} else {
+					Some(true)
+				}
+			};
+			Inputs::blamed(&inputs, &alone, together).text()
 		};
 		assert_eq!(blamed("a b", "a b", "", None), "the flake inputs a and b");
 		assert_eq!(blamed("a b", "b", "", None), "flake input b");
 		assert_eq!(blamed("a b c", "c", "", Some(false)), "flake input c");
+		assert_eq!(
+			blamed("a b c d", "a b c", "", None),
+			"the flake inputs a and b and c"
+		);
 		// Either of the others is enough for the rest of the change.
-		for without in [Some(true), None] {
-			assert_eq!(
-				blamed("a b c", "c", "", without),
-				"at least one of the flake inputs a, b, c"
-			);
-		}
+		assert_eq!(
+			blamed("a b c", "c", "", Some(true)),
+			"at least one of the flake inputs a, b, c"
+		);
+		assert_eq!(
+			blamed("a b c", "c", "", None),
+			"at least one of the flake inputs a, b, c (a, b could not be tested together)"
+		);
+		// `a` and `b` cancel each other out: only `c` changed the build.
+		let alone = ["a", "b", "c"].map(|input| (input.to_owned(), Some(true)));
+		let cancelled = Inputs::blamed(&set("a b c"), &alone, |reverted| {
+			Some(*reverted != set("a b"))
+		});
+		assert!(!cancelled.each);
+		assert_eq!(cancelled.names, ["a", "b", "c"]);
 		assert_eq!(
 			blamed("a b", "b", "a", Some(false)),
 			"at least one of the flake inputs a, b (a could not be tested alone)"

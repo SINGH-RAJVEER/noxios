@@ -177,8 +177,13 @@ fn a_rollback_puts_back_uncommitted_files_and_keeps_the_ones_it_replaces() {
 		fs::read_to_string(version).unwrap(),
 		"\"five-1.0\" # not saved anywhere\n"
 	);
-	let dir = Path::new(version).parent().unwrap().to_str().unwrap();
-	assert!(run.err.contains(dir), "{}", run.err);
+	let dir = Path::new(version).parent().unwrap();
+	assert!(run.err.contains(dir.to_str().unwrap()), "{}", run.err);
+	// It was named, so no later command has to, and no copy is left.
+	let left = |dir: &Path| fs::read_dir(dir).unwrap().count();
+	assert_eq!(left(dir.parent().unwrap()), 1);
+	let list = f.run(&["system", "candidate", "list", "--json"]).success();
+	assert_eq!(list.json()["candidates"], json!([]));
 
 	// The restored files build the generation again.
 	let reference = format!("{}#host", f.machine.path("etc/nixos").display());
