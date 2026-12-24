@@ -375,8 +375,8 @@ These items close the partial and missing rows of [the comparison](NIX-PAIN-POIN
 
 - [ ] P01 Overlapping command families: guide from the old commands to the matching new ones. (not started)
 - [ ] P04 Project services: start, order, check and stop them. (not started)
-- [ ] P05 Ambient inputs: `noxi inputs ambient` and `compare`. (merged, in review)
-- [ ] P07 Duplicated flake inputs: `noxi inputs duplicates`, tested before anything is written. (merged, in review)
+- [ ] P05 Ambient inputs: `noxi inputs ambient` and `compare`. (merged, fixing review findings)
+- [ ] P07 Duplicated flake inputs: `noxi inputs duplicates`, tested before anything is written. (merged, fixing review findings)
 - [ ] P09 Large source trees: do not pay for files that evaluation never reads. (not started)
 - [x] P10 Package search: fast, and from the revision that is pinned.
 - [x] P11 Command index: which package provides a program.
@@ -397,7 +397,7 @@ These items close the partial and missing rows of [the comparison](NIX-PAIN-POIN
 - [ ] P27 Missing or stale packages: show their status and alternatives. (merged, fixing review findings; upkeep of Nixpkgs is outside noxi)
 - [ ] P28 Security advisories: which installed packages need a fix. (not started)
 - [ ] P29 Documentation: finish a task without changing manuals, versions or tools. (not started)
-- [ ] P30 Custom flake outputs: `noxi outputs show` and `check` with the schemas of a flake. (merged, in review)
+- [x] P30 Custom flake outputs: `noxi outputs show` and `check` with the schemas of a flake.
 - [ ] P31 Sandbox failures: `noxi build-replay` opens the sandbox of a failed build. (merged, in review)
 
 ### NixOS
@@ -408,7 +408,7 @@ These items close the partial and missing rows of [the comparison](NIX-PAIN-POIN
 - [ ] O05 Generated files: from a line back to the module and option that wrote it. (not started)
 - [ ] O06 Writable application state: separate it from the configuration. (not started)
 - [ ] O07 Downloaded programs: find the missing loader and libraries. (not started)
-- [ ] O08 Home Manager and Nixpkgs releases: `noxi inputs releases` finds a mismatch and tries a migration. (merged, in review)
+- [ ] O08 Home Manager and Nixpkgs releases: `noxi inputs releases` finds a mismatch and tries a migration. (merged, fixing review findings)
 - [ ] O09 Secrets: deliver and rotate them without plaintext in the store or in logs. (not started)
 - [ ] O10 Installation from scratch: storage, hardware configuration and a system that boots. (not started)
 - [ ] O11 Secure Boot: signing, enrolment, verification and recovery. (not started)
