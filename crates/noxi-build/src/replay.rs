@@ -46,12 +46,14 @@ const VERSION: u64 = 3;
 /// kept directory in its identity, which is not used, and not the names of
 /// the derivations that a resolved one comes from.
 const READABLE: std::ops::RangeInclusive<u64> = 2..=VERSION;
-/// What the names of the directories for replays start with, and the file that
-/// is locked in them while they are used.
+/// What the names of the directories for replays start with, how many letters
+/// and digits follow, and the file that is locked in them while they are used.
+/// It also says which directory it was made for.
 const REPLAY_PREFIX: &str = "noxi-replay-";
+const REPLAY_RANDOM: usize = 6;
 const LOCK: &str = "lock";
-/// Why the last failed build of this process has no record.
-static NOT_KEPT: Mutex<Option<String>> = Mutex::new(None);
+/// Why failed builds of this process have no record, by the derivations.
+static NOT_KEPT: Mutex<BTreeMap<String, String>> = Mutex::new(BTreeMap::new());
 
 /// A byte string as JSON: text, or its bytes when it is not UTF-8.
 fn bytes_to_json(bytes: &[u8]) -> Value {
@@ -173,6 +175,79 @@ fn is_directory_of(metadata: &fs::Metadata, identity: &Value) -> Option<bool> {
 	Some(identity["created"].as_u64()? == created(metadata)?)
 }
 
+/// Whether `parent` is the directory that the kept directory of `json` was in.
+/// Without it, such as while its file system is not mounted, nothing is known
+/// about what it has.
+fn is_parent_of(parent: Option<&Path>, json: &Value) -> bool {
+	parent
+		.filter(|_| json["parent"].is_object())
+		.and_then(|parent| fs::metadata(parent).ok())
+		.is_some_and(|metadata| is_directory_of(&metadata, &json["parent"]).unwrap_or(true))
+}
+
+/// What the lock file in the directory for a replay, which has `metadata`,
+/// says. A copy of the directory is another one, and does not match.
+fn replay_marker(metadata: &fs::Metadata) -> String {
+	format!(
+		"noxi build-replay, directory {} of {}\n",
+		metadata.ino(),
+		created(metadata).map_or_else(|| "an unknown time".into(), |time| time.to_string())
+	)
+}
+
+/// The lock file of `entry` if that is a directory which [`prepare`] made.
+/// Anyone may give a directory such a name.
+fn replay_lock(entry: &fs::DirEntry) -> Option<File> {
+	let name = entry.file_name();
+	let random = name.as_bytes().strip_prefix(REPLAY_PREFIX.as_bytes())?;
+	let metadata = entry.metadata().ok()?;
+	// SAFETY: geteuid cannot fail.
+	let user = unsafe { libc::geteuid() };
+	if random.len() != REPLAY_RANDOM
+		|| !random.iter().all(u8::is_ascii_alphanumeric)
+		|| !metadata.is_dir()
+		|| metadata.uid() != user
+		|| metadata.mode() & 0o7777 != 0o700
+	{
+		return None;
+	}
+	let mut lock = fs::OpenOptions::new()
+		.read(true)
+		.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+		.open(entry.path().join(LOCK))
+		.ok()?;
+	let marker = replay_marker(&metadata);
+	let mut contents = Vec::new();
+	if !lock.metadata().ok()?.is_file() {
+		return None;
+	}
+	lock.by_ref()
+		.take(marker.len() as u64 + 1)
+		.read_to_end(&mut contents)
+		.ok()?;
+	(contents == marker.as_bytes()).then_some(lock)
+}
+
+/// Whether `files` has a name and only entries that [`write_record`] makes.
+fn is_record_directory(files: &Path) -> bool {
+	let named = files
+		.file_name()
+		.and_then(|name| name.to_str()?.split_once('-'))
+		.is_some_and(|(inode, number)| {
+			u64::from_str_radix(inode, 16).is_ok() && number.parse::<u64>().is_ok()
+		});
+	let unfinished = format!("{RECORD}.new");
+	named
+		&& fs::read_dir(files).is_ok_and(|entries| {
+			entries.flatten().all(|entry| {
+				let name = entry.file_name();
+				[RECORD, &unfinished, OUTPUTS, VARIABLES]
+					.iter()
+					.any(|known| name == *known)
+			})
+		})
+}
+
 /// Create `path` with exactly `mode`, whatever the umask is.
 fn create_directory(path: &Path, mode: u32) -> io::Result<()> {
 	fs::DirBuilder::new().mode(mode).create(path)?;
@@ -205,6 +280,9 @@ pub struct Pruned {
 	pub bytes: u64,
 	/// What it could not delete, and why.
 	pub failed: Vec<String>,
+	/// The records of directories that are not in their place, but may only be
+	/// out of reach.
+	pub undecided: Vec<String>,
 }
 
 impl Pruned {
@@ -226,11 +304,14 @@ impl Pruned {
 	/// their outputs.
 	fn records(&mut self, records: &Path) -> io::Result<()> {
 		for entry in scan(records)? {
-			if let Err(Skipped {
-				files, stale: true, ..
-			}) = entry
-				&& self.delete(&files)
-			{
+			let Err(skipped) = entry else {
+				continue;
+			};
+			if !skipped.stale {
+				if skipped.displaced {
+					self.undecided.push(skipped.reason);
+				}
+			} else if is_record_directory(&skipped.files) && self.delete(&skipped.files) {
 				self.records += 1;
 			}
 		}
@@ -239,30 +320,13 @@ impl Pruned {
 
 	/// Delete the copies in `directory` that replays which were killed left.
 	fn replays(&mut self, directory: &Path) {
-		// SAFETY: geteuid cannot fail.
-		let user = unsafe { libc::geteuid() };
 		for entry in fs::read_dir(directory).into_iter().flatten().flatten() {
-			let path = entry.path();
-			let ours = entry
-				.file_name()
-				.as_bytes()
-				.starts_with(REPLAY_PREFIX.as_bytes())
-				&& entry
-					.metadata()
-					.is_ok_and(|metadata| metadata.is_dir() && metadata.uid() == user);
-			if !ours {
-				continue;
-			}
 			// A replay that runs holds the lock. One that has none yet was only
 			// just started, or is not of this version.
-			let Ok(lock) = fs::OpenOptions::new()
-				.read(true)
-				.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-				.open(path.join(LOCK))
-			else {
-				continue;
-			};
-			if lock.try_lock().is_ok() && self.delete(&path) {
+			if let Some(lock) = replay_lock(&entry)
+				&& lock.try_lock().is_ok()
+				&& self.delete(&entry.path())
+			{
 				self.replays += 1;
 			}
 		}
@@ -284,10 +348,14 @@ pub fn prune(state_dir: &Path, temporary: &[PathBuf]) -> Result<Pruned> {
 	Ok(pruned)
 }
 
-/// Why the last build of this process that failed has no record, if one could
-/// not be written.
-pub fn not_kept() -> Option<String> {
-	NOT_KEPT.lock().unwrap_or_else(|e| e.into_inner()).clone()
+/// Why the last build of `drv_path` in this process, which failed, has no
+/// record, if one could not be written.
+pub fn not_kept(drv_path: &str) -> Option<String> {
+	NOT_KEPT
+		.lock()
+		.unwrap_or_else(|e| e.into_inner())
+		.get(drv_path)
+		.cloned()
 }
 
 /// Leave the record of a failed build, whose temporary directory `top` is
@@ -304,6 +372,11 @@ pub(crate) fn keep(
 	phase: Option<&str>,
 	build_uid: Option<u32>,
 ) {
+	let mut names: BTreeSet<String> = resolved_from
+		.iter()
+		.map(StorePath::to_absolute_path)
+		.collect();
+	names.extend(record["drvPath"].as_str().map(str::to_owned));
 	let result = write_record(
 		state_dir,
 		top,
@@ -316,8 +389,13 @@ pub(crate) fn keep(
 	if let Err(error) = &result {
 		tracing::debug!("recording the failed build's sandbox: {error}");
 	}
-	*NOT_KEPT.lock().unwrap_or_else(|e| e.into_inner()) =
-		result.err().map(|error| error.to_string());
+	let mut not_kept = NOT_KEPT.lock().unwrap_or_else(|e| e.into_inner());
+	for name in names {
+		match &result {
+			Ok(()) => not_kept.remove(&name),
+			Err(error) => not_kept.insert(name, error.to_string()),
+		};
+	}
 }
 
 fn write_record(
@@ -385,6 +463,9 @@ fn write_record(
 	}
 	record.insert("directory".into(), directory.into());
 	record.insert("identity".into(), identity(&metadata));
+	if let Some(parent) = top.parent() {
+		record.insert("parent".into(), identity(&fs::metadata(parent)?));
+	}
 	record.insert("outputs".into(), kept.into());
 	record.insert("phase".into(), phase.into());
 	record.insert(
@@ -495,6 +576,8 @@ pub struct Skipped {
 	pub reason: String,
 	/// Whether nothing will ever use it again.
 	stale: bool,
+	/// Whether the kept directory is not in its place.
+	displaced: bool,
 }
 
 impl Skipped {
@@ -569,7 +652,7 @@ impl Record {
 					Err(Skipped {
 						record: Some(record),
 						files,
-						stale: true,
+						displaced: true,
 						..
 					}),
 					Some((path, metadata)),
@@ -583,6 +666,7 @@ impl Record {
 						reason: error.to_string(),
 						record: Some(record),
 						stale: false,
+						displaced: false,
 					}),
 				},
 				(Err(skipped), Some(_)) => found.skipped.push(skipped),
@@ -609,6 +693,7 @@ impl Record {
 			record: None,
 			reason,
 			stale,
+			displaced: false,
 		};
 		let contents = match Self::read(&files) {
 			Ok(Some(contents)) => contents,
@@ -650,7 +735,14 @@ impl Record {
 			json,
 		};
 		// Names of kept directories are used again.
-		let (reason, stale) = match fs::symlink_metadata(&record.directory) {
+		let there = is_parent_of(record.directory.parent(), &record.json);
+		let unknown = |reason: String| {
+			format!(
+				"{reason}, and that it was deleted is not known, as the directory it was in is not the one of then or was not recorded. '{}' has what the build left; delete that if the kept directory will not come back",
+				files.display()
+			)
+		};
+		let (reason, displaced) = match fs::symlink_metadata(&record.directory) {
 			// Without a time, the same name with the same inode has to do.
 			Ok(metadata)
 				if is_directory_of(&metadata, &record.json["identity"]).unwrap_or(true) =>
@@ -667,13 +759,21 @@ impl Record {
 				),
 				true,
 			),
-			Err(error) if error.kind() == io::ErrorKind::NotFound => (
-				format!(
-					"the kept directory '{}' is gone or was moved",
-					record.directory.display()
-				),
-				true,
-			),
+			// Its parent may be gone with its file system, too.
+			Err(error)
+				if matches!(
+					error.kind(),
+					io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+				) =>
+			{
+				(
+					format!(
+						"the kept directory '{}' is not in its place",
+						record.directory.display()
+					),
+					true,
+				)
+			}
 			Err(error) => (
 				format!("reading '{}': {error}", record.directory.display()),
 				false,
@@ -681,7 +781,12 @@ impl Record {
 		};
 		Err(Skipped {
 			record: Some(Box::new(record)),
-			..skipped(reason, stale)
+			displaced,
+			..if displaced && !there {
+				skipped(unknown(reason), false)
+			} else {
+				skipped(reason, displaced)
+			}
 		})
 	}
 
@@ -721,7 +826,8 @@ impl Record {
 
 	/// Why there is no record for `directory`, if it is one a build left. The
 	/// builder may have written anything into such a directory, a flake too.
-	/// A copy is known only by a name like `nix-PID-N`.
+	/// A copy is known only by a name like `nix-PID-N` and by having nothing
+	/// but the `build` directory.
 	pub fn absent(directory: &Path, build_dirs: &[PathBuf]) -> Option<String> {
 		let numbered = |name: &std::ffi::OsStr| {
 			name.to_str()
@@ -762,12 +868,13 @@ impl Record {
 					.any(|directory| {
 						directory.file_name().is_some_and(numbered)
 							&& directory.join("build").is_dir()
+							&& fs::read_dir(directory).is_ok_and(|entries| entries.count() == 1)
 					})
 					.then_some(())
 			})
 			.map(|()| {
 				format!(
-					"noxi has no record of the sandbox of '{}'; only builds noxi ran with '--keep-failed' leave one",
+					"noxi has no record of the sandbox of '{0}'; only builds noxi ran with '--keep-failed' leave one. The directory looks like one that a build left, so a flake in it is not evaluated; if it is yours, name it 'path:{0}'",
 					directory.display()
 				)
 			})
@@ -1105,11 +1212,15 @@ pub fn prepare(
 	Pruned::default().replays(temporary);
 	let top = tempfile::Builder::new()
 		.prefix(REPLAY_PREFIX)
+		.rand_bytes(REPLAY_RANDOM)
+		.permissions(fs::Permissions::from_mode(0o700))
 		.tempdir_in(temporary)?;
 	// Another replay sees the file only once it is locked.
 	let unlocked = top.path().join("unlocked");
-	let lock = File::create_new(&unlocked)?;
+	let mut lock = File::create_new(&unlocked)?;
 	lock.lock()?;
+	let marker = replay_marker(&fs::symlink_metadata(top.path())?);
+	io::Write::write_all(&mut lock, marker.as_bytes())?;
 	fs::rename(&unlocked, top.path().join(LOCK))?;
 	let binds = sandbox_binds(
 		store,

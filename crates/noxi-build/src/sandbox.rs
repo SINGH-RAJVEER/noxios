@@ -1060,6 +1060,7 @@ fn child_setup(sync_read: RawFd, spec: &SandboxSpec<'_>, plan: &ChildPlan) -> io
 			check(libc::setuid(uid), || "setuid failed".to_owned())?;
 		}
 	}
+	die_with_parent()?;
 	if spec.builtin.is_some() {
 		shed_parent(plan)?;
 	}
@@ -1077,6 +1078,32 @@ fn child_setup(sync_read: RawFd, spec: &SandboxSpec<'_>, plan: &ChildPlan) -> io
 	}
 	if spec.terminal.is_some() {
 		crate::replay::attach_terminal()?;
+	}
+	Ok(())
+}
+
+/// Have the kernel kill this process when noxi ends, however that happens, as
+/// CppNix's `dieWithParent` does. The hang-up of the terminal does not do it:
+/// the first process of a PID namespace ignores that, and it takes the rest of
+/// the namespace along. A change of user clears the setting, so this comes
+/// after it. The parent is the thread in [`run_cancellable`], which waits for
+/// this process.
+fn die_with_parent() -> io::Result<()> {
+	// SAFETY: plain system calls on constants and a local.
+	unsafe {
+		check(
+			libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL as libc::c_ulong),
+			|| "setting the death signal".to_owned(),
+		)?;
+		// It may have ended before that. Its end of the terminal is closed then.
+		let mut terminal = libc::pollfd {
+			fd: libc::STDERR_FILENO,
+			events: 0,
+			revents: 0,
+		};
+		if libc::poll(&mut terminal, 1, 0) == 1 && terminal.revents & libc::POLLHUP != 0 {
+			libc::_exit(1);
+		}
 	}
 	Ok(())
 }

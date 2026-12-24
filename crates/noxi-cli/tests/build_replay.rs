@@ -775,3 +775,260 @@ fn an_interrupted_replay_leaves_nothing() {
 	assert_eq!(report["deletedRecords"], 1, "{report}");
 	assert!(failed.records().is_empty() && copies(&failed).is_empty());
 }
+
+#[test]
+fn only_what_a_replay_made_is_deleted() {
+	let failed = Failed::new("");
+	failed.build();
+	let kept = failed.kept()[0].clone();
+	let builds = failed.fixture.path("root/nix/var/nix/builds");
+	let demo = |name: &str, mode: u32, lock: &[u8]| {
+		let directory = builds.join(name);
+		fs::create_dir(&directory).unwrap();
+		fs::write(directory.join("data"), "of the user\n").unwrap();
+		fs::write(directory.join("lock"), lock).unwrap();
+		fs::set_permissions(&directory, fs::Permissions::from_mode(mode)).unwrap();
+		directory
+	};
+	// A copy that a killed replay left, to have a real lock file.
+	let mut killed = failed
+		.fixture
+		.command(Path::new(env!("CARGO_BIN_EXE_noxi")))
+		.arg("build-replay")
+		.arg(&kept)
+		.args(["--command", "sh", "-c", "echo started; sleep 1000"])
+		.stdout(Stdio::piped())
+		.stderr(Stdio::null())
+		.spawn()
+		.unwrap();
+	let mut started = [0; 7];
+	killed
+		.stdout
+		.as_mut()
+		.unwrap()
+		.read_exact(&mut started)
+		.unwrap();
+	killed.kill().unwrap();
+	killed.wait().unwrap();
+	let abandoned = copies(&failed);
+	assert_eq!(abandoned.len(), 1);
+	let real = fs::read(abandoned[0].join("lock")).unwrap();
+	let foreign = [
+		demo("noxi-replay-demo", 0o755, b""),
+		demo("noxi-replay-abcdef", 0o700, b""),
+		// A copy of one, which a user made to keep it.
+		demo("noxi-replay-ghijkl", 0o700, &real),
+	];
+	// Neither may a directory among the records be taken for one.
+	let records = failed.fixture.path("root/nix/var/nix/noxi-replay");
+	let mine = records.join("mine");
+	fs::create_dir(&mine).unwrap();
+	fs::write(mine.join("record.json"), "{").unwrap();
+	let report: Value = serde_json::from_str(&ok(failed.fixture.noxi(&[
+		"build-replay",
+		"--prune",
+		"--json",
+	])))
+	.unwrap();
+	assert_eq!(report["deletedReplays"], 1, "{report}");
+	assert!(!abandoned[0].exists());
+	ok(failed.replay(&["--command", "true"]));
+	for directory in &foreign {
+		assert!(directory.join("data").exists(), "{directory:?}");
+	}
+	assert!(mine.exists());
+}
+
+#[test]
+fn a_record_stays_while_its_directory_may_come_back() {
+	let failed = Failed::new("");
+	failed.build();
+	let builds = failed.fixture.path("root/nix/var/nix/builds");
+	let away = failed.fixture.path("away");
+	let prune = || -> Value {
+		serde_json::from_str(&ok(failed.fixture.noxi(&[
+			"build-replay",
+			"--prune",
+			"--json",
+		])))
+		.unwrap()
+	};
+	// As without its file system: nothing is there, or the empty directory it
+	// is mounted on.
+	fs::rename(&builds, &away).unwrap();
+	for mounted_on in [false, true] {
+		if mounted_on {
+			fs::create_dir(&builds).unwrap();
+		}
+		let report = prune();
+		assert_eq!(report["deletedRecords"], 0, "{report}");
+		let undecided = report["undecided"].as_array().unwrap();
+		assert_eq!(undecided.len(), 1, "{report}");
+		assert!(
+			undecided[0].as_str().unwrap().contains("is not known"),
+			"{report}"
+		);
+	}
+	// A build that fails meanwhile does not delete it either.
+	failed.build();
+	assert_eq!(failed.records().len(), 2);
+	fs::remove_dir_all(&builds).unwrap();
+	fs::rename(&away, &builds).unwrap();
+	let kept = failed.kept()[0].clone();
+	let replay = failed.fixture.noxi(&[
+		"build-replay",
+		kept.to_str().unwrap(),
+		"--command",
+		"cat",
+		"made",
+	]);
+	assert_eq!(ok(replay), "made");
+	// It is deleted once the directory is gone from where it was.
+	fs::remove_dir_all(&kept).unwrap();
+	assert_eq!(prune()["deletedRecords"], 1);
+}
+
+#[test]
+fn a_derivation_that_never_started_has_no_unwritten_record() {
+	let fixture = Fixture::new();
+	let bottom = fixture.derivation("bottom", "exit 3", "");
+	let top = fixture.derivation("top", "echo $bottom > $out", &format!("bottom = {bottom};"));
+	// It can be read, and no record can be written there.
+	let directory = fixture.path("root/nix/var/nix/noxi-replay");
+	fs::create_dir_all(&directory).unwrap();
+	fs::set_permissions(&directory, fs::Permissions::from_mode(0o555)).unwrap();
+	let replay = |expression: &str| {
+		fails(fixture.noxi(&[
+			"build-replay",
+			"--impure",
+			"--expr",
+			expression,
+			"--command",
+			"true",
+		]))
+	};
+	let error = replay(&top);
+	assert!(!error.contains("could not be written"), "{error}");
+	let error = replay(&bottom);
+	assert!(error.contains("could not be written"), "{error}");
+}
+
+#[test]
+fn a_flake_below_a_directory_with_a_date_in_its_name_is_evaluated() {
+	let fixture = Fixture::new();
+	let top = fixture.path("nix-2024-12");
+	let flake = top.join("flake");
+	fs::create_dir_all(top.join("build")).unwrap();
+	fs::create_dir(&flake).unwrap();
+	let broken = fixture.derivation("broken", "exit 4", "");
+	let write = |directory: &Path| {
+		fs::write(
+			directory.join("flake.nix"),
+			format!("{{ outputs = _: {{ packages.x86_64-linux.default = {broken}; }}; }}"),
+		)
+		.unwrap();
+	};
+	let replay =
+		|installable: &str| fixture.noxi(&["build-replay", "--impure", installable, "--rerun"]);
+	write(&flake);
+	let output = replay(flake.to_str().unwrap());
+	assert_eq!(output.status.code(), Some(4), "{}", text(&output.stderr));
+
+	// With nothing but `build` it is what a copy of a kept directory looks
+	// like. The message says how to evaluate a flake in it all the same.
+	fs::remove_dir_all(&flake).unwrap();
+	let build = top.join("build");
+	write(&build);
+	let error = fails(replay(build.to_str().unwrap()));
+	let named = format!("path:{}", build.display());
+	assert!(error.contains(&named), "{error}");
+	let output = replay(&named);
+	assert_eq!(output.status.code(), Some(4), "{}", text(&output.stderr));
+}
+
+/// Whether a process with `argument` on its command line runs, within a few
+/// seconds of it being expected to end.
+fn outlives(argument: &str) -> bool {
+	for _ in 0..50 {
+		let runs = fs::read_dir("/proc").unwrap().flatten().any(|entry| {
+			fs::read(entry.path().join("cmdline")).is_ok_and(|line| {
+				line.split(|byte| *byte == 0)
+					.any(|part| part == argument.as_bytes())
+			})
+		});
+		if !runs {
+			return false;
+		}
+		std::thread::sleep(std::time::Duration::from_millis(100));
+	}
+	true
+}
+
+/// Wait until the command prints a line that starts with `text`.
+fn wait_for(output: &mut impl Read, text: &str) {
+	let mut seen = Vec::new();
+	let mut byte = [0];
+	while !String::from_utf8_lossy(&seen).contains(text) {
+		assert_eq!(
+			output.read(&mut byte).unwrap(),
+			1,
+			"{}",
+			String::from_utf8_lossy(&seen)
+		);
+		seen.push(byte[0]);
+	}
+}
+
+#[test]
+fn a_builder_does_not_outlive_noxi() {
+	let fixture = Fixture::new();
+	// A time nobody else sleeps for.
+	let time = format!("{}.1", std::process::id());
+	let builder = fixture.derivation("waits", &format!("echo started; sleep {time}; true"), "");
+	let mut child = fixture
+		.command(Path::new(env!("CARGO_BIN_EXE_noxi")))
+		.args([
+			"build",
+			"--impure",
+			"--no-link",
+			"--print-build-logs",
+			"--expr",
+			&builder,
+		])
+		.stderr(Stdio::piped())
+		.spawn()
+		.unwrap();
+	wait_for(child.stderr.as_mut().unwrap(), "started");
+	child.kill().unwrap();
+	child.wait().unwrap();
+	assert!(!outlives(&time));
+}
+
+#[test]
+fn the_program_of_a_killed_replay_ends_before_its_copy_goes() {
+	let failed = Failed::new("");
+	failed.build();
+	let time = format!("{}.9", std::process::id());
+	let mut child = failed
+		.fixture
+		.command(Path::new(env!("CARGO_BIN_EXE_noxi")))
+		.arg("build-replay")
+		.arg(&failed.kept()[0])
+		.args([
+			"--command",
+			"sh",
+			"-c",
+			&format!("echo started; sleep {time}; true"),
+		])
+		.stdout(Stdio::piped())
+		.stderr(Stdio::null())
+		.spawn()
+		.unwrap();
+	wait_for(child.stdout.as_mut().unwrap(), "started");
+	child.kill().unwrap();
+	child.wait().unwrap();
+	assert!(!outlives(&time));
+	assert_eq!(copies(&failed).len(), 1);
+	ok(failed.fixture.noxi(&["build-replay", "--prune"]));
+	assert!(copies(&failed).is_empty());
+}

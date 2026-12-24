@@ -29,10 +29,11 @@ from the derivation and the settings as they are now.
   --phase PHASE         run another stdenv phase
   --prune               delete the records and partial outputs of failed builds
                         whose directory is gone from its place, and the copies
-                        that replays which were killed left
+                        that replays which were killed left. A record whose
+                        directory may only be out of reach stays and is named
   --json                print the output, exit status and differences as JSON
 
-What differs from the sandbox of the build is listed first. The exit status is
+What is known to differ from the sandbox of the build is listed first. The exit status is
 that of the command.";
 
 /// The record of the failed build `args` name, building it if none is kept.
@@ -158,10 +159,10 @@ fn record(args: &mut Arguments) -> Result<Record, Failure> {
 			let mut says =
 				format!("{error}\n\nThere is no record of the sandbox of this build of '{name}'");
 			let others = Record::since(&state_dir, start).unwrap_or_default();
-			if let Some(problem) = replay::not_kept() {
+			if let Some(problem) = replay::not_kept(&name) {
 				says += &format!(", as it could not be written: {problem}");
 			} else if !others.is_empty() {
-				says += ". Builds of these derivations failed after it began, and 'noxi build-replay' can replay them:";
+				says += ". Builds of these derivations failed after it began and left a record:";
 				for other in others {
 					says += &format!("\n  {other}");
 				}
@@ -199,6 +200,7 @@ fn prune(args: &Arguments) -> Result<ExitCode, Failure> {
 				"deletedReplays": pruned.replays,
 				"bytes": pruned.bytes,
 				"failed": pruned.failed,
+				"undecided": pruned.undecided,
 			}),
 		)?;
 	} else {
@@ -214,6 +216,9 @@ fn prune(args: &Arguments) -> Result<ExitCode, Failure> {
 		);
 		for error in &pruned.failed {
 			warn_line!("not deleted: {error}");
+		}
+		for reason in &pruned.undecided {
+			warn_line!("kept: {reason}");
 		}
 	}
 	Ok(if pruned.failed.is_empty() {
@@ -325,7 +330,7 @@ pub(super) fn run(mut args: Arguments) -> Result<ExitCode, Failure> {
 		.display()
 	);
 	warn_line!("running    {what}");
-	eprintln!("differences from the build's sandbox:");
+	eprintln!("known differences from the build's sandbox:");
 	for difference in replay.differences(&program) {
 		warn_line!("  - {difference}");
 	}
