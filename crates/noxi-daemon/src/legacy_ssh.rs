@@ -17,7 +17,9 @@ use crate::error::Error;
 use crate::nar_stream::copy_nar;
 use crate::peer::{BuildResult, NarSource, Peer, read_outputs, write_basic_derivation};
 use crate::ssh::{Process, SshMaster, close_write};
-use crate::wire::{Reader, Version, Writer, parse_content_address, parse_store_path, version};
+use crate::wire::{
+	Interruptible, Reader, Version, Writer, parse_content_address, parse_store_path, version,
+};
 
 pub const SERVE_MAGIC_1: u64 = 0x390c9deb;
 pub const SERVE_MAGIC_2: u64 = 0x5452eecb;
@@ -46,7 +48,7 @@ pub struct BuildOptions {
 }
 
 struct Connection {
-	from: Reader<BufReader<UnixStream>>,
+	from: Reader<BufReader<Interruptible<UnixStream>>>,
 	to: Writer<UnixStream>,
 	version: Version,
 	_process: Process,
@@ -70,7 +72,7 @@ fn store_error(error: Error) -> noxi_store::Error {
 
 /// Keeps what is read, for the message of a failed greeting.
 struct Tee<'a> {
-	from: &'a mut BufReader<UnixStream>,
+	from: &'a mut BufReader<Interruptible<UnixStream>>,
 	saved: Vec<u8>,
 }
 
@@ -100,7 +102,7 @@ impl LegacySshStore {
 
 	fn open(&self) -> Result<Connection> {
 		let (stream, process) = self.master.start_command(&self.command)?;
-		let mut from = BufReader::new(stream.try_clone()?);
+		let mut from = BufReader::new(Interruptible(stream.try_clone()?));
 		let mut to = Writer::new(stream);
 		let mut tee = Tee {
 			from: &mut from,

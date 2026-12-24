@@ -108,7 +108,7 @@ impl CacheStore {
 						NO_LOCAL_STORE,
 					));
 				}
-				Reply::Postpone => {
+				Reply::Postpone { .. } => {
 					let seconds = self
 						.settings
 						.config

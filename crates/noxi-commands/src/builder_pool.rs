@@ -10,8 +10,8 @@
 //!   machine, from which the `cost` policy estimates where a build ends
 //!   soonest;
 //! - `noxi/builder-slots/`: what the builds that hold the slots of
-//!   `current-load` are, and `noxi/builder-waits.json`: since when builds
-//!   wait for a machine that is expected to finish them sooner.
+//!   `current-load` are, and the files of [`crate::builder_waits`]: which
+//!   builds wait for which machine.
 //!
 //! Without the first file, which the `noxi builders` commands create, the
 //! hook behaves as CppNix's: nothing is recorded and machines are chosen by
@@ -30,7 +30,10 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
-use noxi_build::state_file::{self, Damaged, LOCK_WAIT, lock_within, noxi_dir, plain_text};
+use nix_compat::log::logger;
+use noxi_build::state_file::{
+	self, Damaged, LOCK_WAIT, SHORT_LOCK_WAIT, lock_within, noxi_dir, plain_text,
+};
 use noxi_store::lock::{LockType, lock_file, open_lock_file};
 use serde_json::{Map, Value, json};
 
@@ -65,6 +68,9 @@ const KEPT: usize = 5;
 /// How many derivations the history keeps, over all machines, dropping the
 /// oldest.
 const MAX_ENTRIES: usize = 4096;
+/// For how many seconds other builds may pass one that waits for memory on a
+/// machine, unless the pool says otherwise.
+pub const PASS_FOR: u64 = 60;
 /// The longest wait before an unreachable machine is tried again.
 const MAX_BACKOFF: u64 = 30 * 60;
 
@@ -81,6 +87,9 @@ pub struct MachineState {
 	pub drained_at: Option<u64>,
 	/// The memory the builds sent to the machine may need together.
 	pub memory: Option<u64>,
+	/// For how many seconds other builds may pass one that does not fit in
+	/// it, [`PASS_FOR`] if not given.
+	pub pass_for: Option<u64>,
 	/// Whether the last connection worked; `None` if none was made.
 	pub available: Option<bool>,
 	pub checked_at: Option<u64>,
@@ -100,6 +109,7 @@ impl MachineState {
 				.unwrap_or(false),
 			drained_at: number("drainedAt"),
 			memory: number("memoryBytes"),
+			pass_for: number("passForSeconds"),
 			available: value.get("available").and_then(Value::as_bool),
 			checked_at: number("checkedAt"),
 			failures: number("failures").unwrap_or(0),
@@ -261,10 +271,14 @@ impl History {
 
 /// Change the pool's file, creating it with the static policy. A file that
 /// cannot be used is left as it is.
-fn change(state_dir: &Path, edit: impl FnOnce(&mut Map<String, Value>)) -> Result<(), String> {
+fn change(
+	state_dir: &Path,
+	wait: Duration,
+	edit: impl FnOnce(&mut Map<String, Value>),
+) -> Result<(), String> {
 	// The object may lack what `load` needs; that is damage too.
 	Pool::load(state_dir)?;
-	state_file::update(&path(state_dir), Damaged::Refuse, |value| {
+	state_file::update(&path(state_dir), Damaged::Refuse, wait, |value| {
 		let mut value =
 			value.unwrap_or_else(|| json!({ "version": 1, "policy": "static", "machines": {} }));
 		if let Some(pool) = value.as_object_mut() {
@@ -286,25 +300,39 @@ fn entry<'a>(object: &'a mut Map<String, Value>, key: &str) -> &'a mut Map<Strin
 
 /// Set up the pool, if needed, and select how builders are chosen.
 pub fn set_policy(state_dir: &Path, policy: Policy) -> Result<(), String> {
-	change(state_dir, |pool| {
+	change(state_dir, LOCK_WAIT, |pool| {
 		pool.insert("policy".into(), policy.name().into());
 	})
 }
 
-/// Set the memory builds may use on the machine `uri`, or no limit.
-pub fn set_memory(state_dir: &Path, uri: &str, memory: Option<u64>) -> Result<(), String> {
-	change(state_dir, |pool| {
+/// Set the memory builds may use on the machine `uri`, or no limit, and for
+/// how many seconds others may pass a build that does not fit, if given.
+pub fn set_memory(
+	state_dir: &Path,
+	uri: &str,
+	memory: Option<u64>,
+	pass_for: Option<u64>,
+) -> Result<(), String> {
+	change(state_dir, LOCK_WAIT, |pool| {
 		let machine = entry(entry(pool, "machines"), uri);
 		match memory {
-			Some(bytes) => machine.insert("memoryBytes".into(), bytes.into()),
-			None => machine.remove("memoryBytes"),
+			Some(bytes) => {
+				machine.insert("memoryBytes".into(), bytes.into());
+				if let Some(seconds) = pass_for {
+					machine.insert("passForSeconds".into(), seconds.into());
+				}
+			}
+			None => {
+				machine.remove("memoryBytes");
+				machine.remove("passForSeconds");
+			}
 		};
 	})
 }
 
 /// Forget what is known about machines, except for their history.
 pub fn forget(state_dir: &Path, uris: &[String]) -> Result<(), String> {
-	change(state_dir, |pool| {
+	change(state_dir, LOCK_WAIT, |pool| {
 		let machines = entry(pool, "machines");
 		for uri in uris {
 			machines.remove(uri);
@@ -329,7 +357,8 @@ pub fn set_drained(
 		.map_err(|e| e.to_string())?
 		.ok_or_else(|| format!("cannot open '{}'", lock_path.display()))?;
 	hold(&lock, &lock_path)?;
-	change(state_dir, |pool| {
+	// Every hook waits meanwhile.
+	change(state_dir, SHORT_LOCK_WAIT, |pool| {
 		for uri in uris {
 			let machine = entry(entry(pool, "machines"), uri);
 			machine.insert("drained".into(), drained.into());
@@ -346,10 +375,10 @@ pub fn set_drained(
 /// Record a connection to `uri`: its latency, or why it failed. Only an
 /// existing pool records anything, and not in a file that cannot be used.
 pub fn record_connection(state_dir: &Path, uri: &str, result: Result<Duration, &str>) {
-	if !path(state_dir).exists() {
+	if !matches!(Pool::load(state_dir), Ok(Some(_))) {
 		return;
 	}
-	let _ = change(state_dir, |pool| {
+	let recorded = change(state_dir, SHORT_LOCK_WAIT, |pool| {
 		let machine = entry(entry(pool, "machines"), uri);
 		let failures = machine.get("failures").and_then(Value::as_u64).unwrap_or(0);
 		machine.insert("checkedAt".into(), now().into());
@@ -367,6 +396,16 @@ pub fn record_connection(state_dir: &Path, uri: &str, result: Result<Duration, &
 			}
 		}
 	});
+	not_recorded("the connection", uri, recorded);
+}
+
+/// Warn that a record of the pool is missing.
+fn not_recorded(what: &str, uri: &str, recorded: Result<(), String>) {
+	if let Err(error) = recorded {
+		logger::warn(&format!(
+			"{what} to '{uri}' is not recorded in the builder pool: {error}"
+		));
+	}
 }
 
 /// Whether the command was interrupted, which also ends its `ssh` and so
@@ -387,7 +426,9 @@ pub fn record_build(state_dir: &Path, uri: &str, name: &str, seconds: f64, succe
 	if !matches!(Pool::load(state_dir), Ok(Some(_))) {
 		return;
 	}
-	let _ = state_file::update(&History::path(state_dir), Damaged::Replace, |value| {
+	let history = History::path(state_dir);
+	let wait = SHORT_LOCK_WAIT;
+	let recorded = state_file::update(&history, Damaged::Replace, wait, |value| {
 		let mut value = value.unwrap_or_else(|| json!({ "version": 1, "machines": {} }));
 		let Some(document) = value.as_object_mut() else {
 			return value;
@@ -411,6 +452,7 @@ pub fn record_build(state_dir: &Path, uri: &str, name: &str, seconds: f64, succe
 		drop_oldest(machines);
 		value
 	});
+	not_recorded("the build sent", uri, recorded);
 }
 
 /// Keep the latest [`MAX_ENTRIES`] derivations of the history.
@@ -513,7 +555,7 @@ pub fn occupant(state_dir: &Path, slot: &str, lock: &File) -> Occupant {
 pub type Running = Vec<Occupant>;
 
 fn hold(lock: &File, path: &Path) -> Result<(), String> {
-	match lock_within(lock, LockType::Write, LOCK_WAIT) {
+	match lock_within(lock, path, LockType::Write, LOCK_WAIT) {
 		Ok(true) => Ok(()),
 		Ok(false) if noxi_build::interrupt::interrupted() => {
 			Err(noxi_build::interrupt::MESSAGE.to_owned())
@@ -547,8 +589,8 @@ pub fn running<T>(
 /// Count the locked slots of each machine, trying each lock without
 /// waiting. `main-lock` is held, so no hook takes a tried slot for a busy
 /// one. All the files of a URI's slots are looked at, whatever `max-jobs`
-/// its lines give now.
-fn count(state_dir: &Path, uris: &[String]) -> Result<Vec<Running>, String> {
+/// its lines give now. A slot this process has locked counts as well.
+pub fn count(state_dir: &Path, uris: &[String]) -> Result<Vec<Running>, String> {
 	let directory = current_load(state_dir);
 	let failed = |error: io::Error| format!("cannot read '{}': {error}", directory.display());
 	let mut files = Vec::new();
@@ -580,33 +622,6 @@ fn count(state_dir: &Path, uris: &[String]) -> Result<Vec<Running>, String> {
 			Ok(running)
 		})
 		.collect()
-}
-
-/// Since when a build of `drv` waits for a machine that is expected to
-/// finish it sooner, noting that it still does: the seconds waited so far.
-/// `None` if that cannot be recorded, and so not be bounded. A build that was
-/// not offered for `gap` seconds no longer waited. `main-lock` is held.
-pub fn waited(state_dir: &Path, drv: &str, gap: u64) -> Option<u64> {
-	let path = noxi_dir(state_dir).join("builder-waits.json");
-	let now = now();
-	let mut since = now;
-	state_file::update(&path, Damaged::Replace, |value| {
-		let mut value = value.unwrap_or_else(|| json!({}));
-		if let Some(waits) = value.as_object_mut() {
-			let field = |wait: &Value, key: &str| wait.get(key).and_then(Value::as_u64);
-			waits.retain(|_, wait| {
-				field(wait, "last").is_some_and(|last| last <= now && now - last <= gap)
-			});
-			since = waits
-				.get(drv)
-				.and_then(|wait| field(wait, "since"))
-				.map_or(now, |since| since.min(now));
-			waits.insert(drv.to_owned(), json!({ "since": since, "last": now }));
-		}
-		value
-	})
-	.ok()?;
-	Some(now - since)
 }
 
 #[cfg(test)]
@@ -714,24 +729,5 @@ mod tests {
 		assert_eq!(occupant(dir.path(), &slot, &first), Occupant::default());
 		drop(first);
 		assert_eq!(counts(), [1, 1]);
-	}
-
-	#[test]
-	fn waits_are_measured_from_their_start() {
-		let dir = tempfile::tempdir().unwrap();
-		assert_eq!(waited(dir.path(), "x", 60), Some(0));
-		let path = noxi_dir(dir.path()).join("builder-waits.json");
-		let write = |since: u64, last: u64| {
-			std::fs::write(
-				&path,
-				json!({ "x": { "since": since, "last": last } }).to_string(),
-			)
-			.unwrap()
-		};
-		write(now() - 100, now() - 5);
-		assert!(waited(dir.path(), "x", 60).unwrap() >= 100);
-		// It was given up in the meantime.
-		write(now() - 1000, now() - 500);
-		assert!(waited(dir.path(), "x", 60).unwrap() <= 1);
 	}
 }

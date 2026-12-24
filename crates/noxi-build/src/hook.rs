@@ -32,8 +32,9 @@ pub enum Reply {
 	Accept(Box<HookInstance>),
 	/// The hook does not build it.
 	Decline,
-	/// Every suitable machine is busy.
-	Postpone,
+	/// Every suitable machine is busy, or the hook waits for one of them
+	/// although the build could start here: a local slot was free then.
+	Postpone { slot_free: bool },
 }
 
 /// The build hook of one worker: `Worker::hook`, `Worker::tryBuildHook` and
@@ -331,7 +332,8 @@ impl Hooks {
 		};
 		let mut request = Vec::new();
 		put_string(&mut request, b"try");
-		put_u64(&mut request, self.slot_free(settings).into());
+		let slot_free = self.slot_free(settings);
+		put_u64(&mut request, slot_free.into());
 		put_string(&mut request, system);
 		put_string(&mut request, drv_path.to_absolute_path().as_bytes());
 		put_strings(&mut request, features.iter().map(String::as_bytes));
@@ -378,7 +380,7 @@ impl Hooks {
 			}
 			"postpone" => {
 				state.instance = Some(hook);
-				Ok(Reply::Postpone)
+				Ok(Reply::Postpone { slot_free })
 			}
 			_ => Err(BuildError::Other(format!("bad hook reply '{reply}'"))),
 		}

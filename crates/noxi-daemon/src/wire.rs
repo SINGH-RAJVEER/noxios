@@ -4,6 +4,7 @@
 
 use std::collections::BTreeSet;
 use std::io::{self, Read, Write};
+use std::os::fd::{AsFd, AsRawFd};
 
 use nix_compat::store_path::StorePath;
 
@@ -26,6 +27,41 @@ pub const fn from_wire(n: u64) -> Version {
 /// digests, as `ContentAddress::parse` does.
 pub fn parse_content_address(s: &str) -> Result<nix_compat::nixhash::CAHash> {
 	nix_compat::nixcpp::narinfo::parse_content_address(s).map_err(Error::Nix)
+}
+
+/// A connection whose reads fail once the command is interrupted, as
+/// CppNix's do: its handler thread interrupts the read of the main thread,
+/// which then calls `checkInterrupt`. Without this, a client would wait for a
+/// peer that has nothing to say, until the command is ended after some
+/// seconds.
+pub struct Interruptible<S>(pub S);
+
+impl<S: Read + AsFd> Read for Interruptible<S> {
+	fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+		if let Some(interrupt) = noxi_build::interrupt::descriptor() {
+			let mut fds = [self.0.as_fd().as_raw_fd(), interrupt].map(|fd| libc::pollfd {
+				fd,
+				events: libc::POLLIN,
+				revents: 0,
+			});
+			loop {
+				// SAFETY: two valid pollfds.
+				let polled = unsafe { libc::poll(fds.as_mut_ptr(), 2, -1) };
+				let error = io::Error::last_os_error();
+				if noxi_build::interrupt::interrupted() {
+					// `ErrorKind::Interrupted` would be tried again.
+					return Err(io::Error::other(noxi_build::interrupt::MESSAGE));
+				}
+				if polled != -1 {
+					break;
+				}
+				if error.kind() != io::ErrorKind::Interrupted {
+					return Err(error);
+				}
+			}
+		}
+		self.0.read(buf)
+	}
 }
 
 pub struct Reader<R> {

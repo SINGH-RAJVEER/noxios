@@ -10,6 +10,7 @@ mod allocator;
 pub mod build;
 pub mod build_remote;
 mod builder_pool;
+mod builder_waits;
 pub mod channel;
 pub mod cli;
 pub mod collect_garbage;

@@ -29,7 +29,7 @@ use crate::connection::{
 };
 use crate::error::{Error, Result};
 use crate::peer::BuildResult;
-use crate::wire::{Reader, Version, Writer, version};
+use crate::wire::{Interruptible, Reader, Version, Writer, version};
 
 /// The features this client offers: `WorkerProto::latest.features`, and
 /// `disable-set-options`, which lets a daemon that allows it skip
@@ -88,7 +88,7 @@ enum Transport {
 
 struct Connection {
 	/// Buffered, so a reply costs a few reads rather than one per field.
-	from: Reader<BufReader<UnixStream>>,
+	from: Reader<BufReader<Interruptible<UnixStream>>>,
 	to: Writer<UnixStream>,
 	version: Version,
 	features: BTreeSet<String>,
@@ -359,7 +359,7 @@ impl DaemonStore {
 		};
 		let read = stream.try_clone().map_err(|e| store_error(e.into()))?;
 		let mut conn = Connection {
-			from: Reader::new(BufReader::new(read)),
+			from: Reader::new(BufReader::new(Interruptible(read))),
 			to: Writer::new(stream),
 			version: PROTOCOL_VERSION,
 			features: BTreeSet::new(),
@@ -1289,7 +1289,7 @@ mod tests {
 		}
 		let store = DaemonStore::new(Path::new("unused.sock"), None, &ClientOptions::default());
 		*store.conn.borrow_mut() = Some(Connection {
-			from: Reader::new(BufReader::new(client.try_clone().unwrap())),
+			from: Reader::new(BufReader::new(Interruptible(client.try_clone().unwrap()))),
 			to: Writer::new(client),
 			version: version(1, 38),
 			info: ConnectionInfo::default(),

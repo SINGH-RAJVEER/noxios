@@ -19,6 +19,8 @@
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::os::unix::fs::{FileExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
@@ -31,7 +33,7 @@ use serde_json::{Map, Value, json};
 
 use crate::error::{BuildError, Result as BuildResult};
 use crate::running::{self, Build, Entry, Registry};
-use crate::state_file::{self, Damaged, noxi_dir};
+use crate::state_file::{self, noxi_dir};
 
 /// The environment variable that enables the policy.
 pub const VARIABLE: &str = "NOXI_ADAPTIVE_JOBS";
@@ -55,7 +57,7 @@ pub enum Cgroup {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Policy {
 	/// Hold while some task stalled on memory for more than this percentage
-	/// of the time since the last reading.
+	/// of the last ten seconds or of the time since the last reading.
 	pub memory_pressure: f64,
 	/// Hold while the one-minute load average is more than this many times
 	/// the number of CPUs; `None` ignores the load.
@@ -205,12 +207,20 @@ fn read_psi(path: &Path) -> Result<(f64, u64), String> {
 	Ok((avg10, total))
 }
 
-/// The share of time spent stalled on memory, from the growth of a
-/// pressure file's total between readings.
+/// How old the last reading of a pressure file may be for the growth since
+/// then to say what happens now. A stall after a longer time would vanish in
+/// it, and shows in the ten-second average.
+const STALL_WINDOW: Duration = Duration::from_secs(3);
+
+/// The share of time spent stalled on memory: the ten-second average of a
+/// pressure file, or the growth of its total since the last reading if that
+/// is more. The average alone would show a stall too late, the growth alone
+/// would miss one that has gaps.
 struct Stall {
 	path: PathBuf,
 	last: Option<(Instant, u64)>,
-	share: f64,
+	/// The share the growth gave at the last reading.
+	growth: f64,
 }
 
 impl Stall {
@@ -218,27 +228,35 @@ impl Stall {
 		Self {
 			path,
 			last: None,
-			share: 0.0,
+			growth: 0.0,
 		}
 	}
 
 	fn sample(&mut self) -> Result<f64, String> {
 		let (avg10, total) = read_psi(&self.path)?;
-		let now = Instant::now();
-		match self.last {
-			Some((at, before)) if now.duration_since(at) >= Duration::from_millis(200) => {
-				let elapsed = now.duration_since(at).as_micros().max(1) as f64;
-				self.share = (total.saturating_sub(before) as f64 / elapsed * 100.0).min(100.0);
-				self.last = Some((now, total));
+		Ok(self.share(Instant::now(), avg10, total))
+	}
+
+	/// The share at `now`, when the file says `avg10` and `total`.
+	fn share(&mut self, now: Instant, avg10: f64, total: u64) -> f64 {
+		match self
+			.last
+			.map(|(at, before)| (now.duration_since(at), before))
+		{
+			Some((elapsed, before)) if elapsed <= STALL_WINDOW => {
+				if elapsed >= Duration::from_millis(200) {
+					let stalled = total.saturating_sub(before) as f64;
+					self.growth = (stalled / elapsed.as_micros() as f64 * 100.0).min(100.0);
+					self.last = Some((now, total));
+				}
 			}
-			Some(_) => {}
-			// The first reading has nothing to compare with.
-			None => {
-				self.share = avg10;
+			// Nothing to compare with.
+			_ => {
+				self.growth = 0.0;
 				self.last = Some((now, total));
 			}
 		}
-		Ok(self.share)
+		self.growth.max(avg10)
 	}
 }
 
@@ -452,13 +470,13 @@ impl Monitor {
 
 	/// Why a build of `name`, which needs about `estimate`, may not
 	/// start next to running builds that will still take `committed` more
-	/// bytes; `None` if it may.
+	/// bytes, `None` if that is not known; `None` if it may.
 	pub fn hold(
 		&self,
 		readings: &Readings,
 		name: &str,
 		estimate: Estimate,
-		committed: u64,
+		committed: Option<u64>,
 	) -> Option<String> {
 		let policy = &self.policy;
 		if let Some(stall) = readings.stall()
@@ -472,7 +490,8 @@ impl Monitor {
 		if let Some(available) = readings.available() {
 			let reserve = self.reserve(readings);
 			let need = estimate.bytes();
-			if available < reserve.saturating_add(committed).saturating_add(need) {
+			let running = committed.unwrap_or(0);
+			if available < reserve.saturating_add(running).saturating_add(need) {
 				let needs = match estimate {
 					Estimate::Measured(bytes) => {
 						format!("'{name}' needed {} MiB before", bytes / MIB)
@@ -485,10 +504,16 @@ impl Monitor {
 						bytes / MIB
 					),
 				};
+				let running = match committed {
+					Some(bytes) => format!(
+						"the running builds are expected to take {} MiB more",
+						bytes / MIB
+					),
+					None => "what the running builds will still take is unknown".to_owned(),
+				};
 				return Some(format!(
-					"{} MiB of memory are available, the running builds are expected to take {} MiB more, {needs}, and {} MiB are kept free",
+					"{} MiB of memory are available, {running}, {needs}, and {} MiB are kept free",
 					available / MIB,
-					committed / MIB,
 					reserve / MIB
 				));
 			}
@@ -611,34 +636,119 @@ fn now() -> u64 {
 		.map_or(0, |time| time.as_secs())
 }
 
-/// Measurements of earlier local builds, by derivation name.
+/// Measurements of earlier local builds, by derivation name. They are kept
+/// in `build-history.json`. Each new one is appended to a journal next to it,
+/// `build-history.log`, a JSON object in a line of its own, so that a build
+/// does not have to read and write what is known of all others. The journal
+/// is merged into the file when it has grown to [`JOURNAL_SIZE`].
 #[derive(Clone, Debug, Default)]
 pub struct History {
 	pub derivations: BTreeMap<String, Measured>,
+	/// The time stamp and size of the file, and how much of the journal was
+	/// read.
+	file: Option<(SystemTime, u64)>,
+	journal: u64,
 }
+
+/// The size of the journal of measurements, in bytes, from which it is
+/// merged into the history: a few hundred builds.
+const JOURNAL_SIZE: u64 = 64 * 1024;
+
+/// How long a measurement waits for another process that records one.
+const HISTORY_WAIT: Duration = Duration::from_secs(2);
 
 impl History {
 	pub fn path(state_dir: &Path) -> PathBuf {
 		noxi_dir(state_dir).join("build-history.json")
 	}
 
+	fn journal_path(state_dir: &Path) -> PathBuf {
+		noxi_dir(state_dir).join("build-history.log")
+	}
+
 	pub fn load(state_dir: &Path) -> Self {
-		// Only measurements: a file that cannot be used counts as none.
-		let value = state_file::read(&Self::path(state_dir))
+		let mut history = Self::default();
+		history.refresh(state_dir);
+		history
+	}
+
+	/// Read what was recorded since the last time.
+	///
+	/// This takes no lock, as the files may belong to another user. While
+	/// another process merges the journal, its builds may be seen twice,
+	/// until the next reading.
+	fn refresh(&mut self, state_dir: &Path) {
+		let path = Self::path(state_dir);
+		let stamp = fs::metadata(&path)
 			.ok()
-			.flatten()
-			.unwrap_or(Value::Null);
-		let derivations = value
-			.get("derivations")
-			.and_then(Value::as_object)
-			.map(|entries| {
-				entries
-					.iter()
+			.and_then(|meta| Some((meta.modified().ok()?, meta.len())));
+		let journal = Self::journal_path(state_dir);
+		let length = fs::metadata(&journal).map_or(0, |meta| meta.len());
+		if stamp != self.file || length < self.journal {
+			// Only measurements: a file that cannot be used counts as none.
+			let value = state_file::read(&path).ok().flatten();
+			*self = Self {
+				derivations: value
+					.as_ref()
+					.and_then(|value| value.get("derivations"))
+					.and_then(Value::as_object)
+					.into_iter()
+					.flatten()
 					.map(|(name, entry)| (name.clone(), Measured::from_json(entry)))
-					.collect()
-			})
-			.unwrap_or_default();
-		Self { derivations }
+					.collect(),
+				file: stamp,
+				journal: 0,
+			};
+		}
+		if length > self.journal {
+			let mut text = Vec::new();
+			let read = fs::File::open(&journal).and_then(|mut file| {
+				file.seek(SeekFrom::Start(self.journal))?;
+				file.read_to_end(&mut text)
+			});
+			// The last line may still be written.
+			let end = text
+				.iter()
+				.rposition(|c| *c == b'\n')
+				.map_or(0, |at| at + 1);
+			if read.is_ok() {
+				self.journal += end as u64;
+				for line in text[..end].split(|c| *c == b'\n') {
+					if let Ok(line) = serde_json::from_slice(line) {
+						self.add(&line);
+					}
+				}
+			}
+		}
+	}
+
+	/// Add the measurement a line of the journal describes.
+	fn add(&mut self, line: &Value) {
+		let Some(name) = line.get("name").and_then(Value::as_str) else {
+			return;
+		};
+		let number = |key: &str| line.get(key).and_then(Value::as_u64);
+		let entry = self.derivations.entry(name.to_owned()).or_default();
+		entry.builds = entry.builds.saturating_add(1);
+		if let Some(bytes) = number("peakBytes") {
+			entry.peaks.push(bytes);
+			if let Some(source) = line.get("source").and_then(Value::as_str) {
+				entry.source = source.to_owned();
+			}
+		}
+		if let Some(bytes) = number("atMostBytes") {
+			entry.at_most = Some(bytes);
+		}
+		entry
+			.seconds
+			.extend(line.get("seconds").and_then(Value::as_f64));
+		if entry.peaks.len() > KEPT {
+			entry.peaks.remove(0);
+		}
+		if entry.seconds.len() > KEPT {
+			entry.seconds.remove(0);
+		}
+		entry.updated = number("updated").unwrap_or(0);
 	}
 
 	/// The memory a build of `name` needed before, if that is known.
@@ -660,53 +770,91 @@ impl History {
 		}
 	}
 
-	/// Add a measurement of `name`.
-	pub fn record(state_dir: &Path, name: &str, peak: Peak, seconds: f64) -> Result<(), String> {
-		state_file::update(&Self::path(state_dir), Damaged::Replace, |value| {
-			let mut value = value.unwrap_or_else(|| json!({ "version": 1, "derivations": {} }));
-			let entries = value
-				.as_object_mut()
-				.unwrap()
-				.entry("derivations")
-				.or_insert_with(|| Value::Object(Map::new()));
-			if !entries.is_object() {
-				*entries = Value::Object(Map::new());
+	/// Add a measurement of `name`, unless another process holds the lock
+	/// for `wait`.
+	pub fn record(
+		state_dir: &Path,
+		name: &str,
+		peak: Peak,
+		seconds: f64,
+		wait: Duration,
+	) -> Result<(), String> {
+		let _lock = state_file::lock(&Self::path(state_dir).with_extension("lock"), wait)?;
+		let mut line = json!({
+			"name": name,
+			"seconds": (seconds * 1000.0).round() / 1000.0,
+			"updated": now(),
+		});
+		match peak {
+			Peak::Known(bytes, source) => {
+				line["peakBytes"] = bytes.into();
+				line["source"] = source.into();
 			}
-			let entries = entries.as_object_mut().unwrap();
-			let mut entry = entries
-				.get(name)
-				.map(Measured::from_json)
-				.unwrap_or_default();
-			entry.builds = entry.builds.saturating_add(1);
-			match peak {
-				Peak::Known(bytes, source) => {
-					entry.peaks.push(bytes);
-					entry.source = source.to_owned();
-				}
-				Peak::AtMost(bytes) => entry.at_most = Some(bytes),
-				Peak::Unknown => {}
+			Peak::AtMost(bytes) => line["atMostBytes"] = bytes.into(),
+			Peak::Unknown => {}
+		}
+		let path = Self::journal_path(state_dir);
+		let append = || -> io::Result<u64> {
+			let mut file = fs::OpenOptions::new()
+				.read(true)
+				.append(true)
+				.create(true)
+				.mode(0o644)
+				.open(&path)?;
+			let length = file.metadata()?.len();
+			if length >= 16 * JOURNAL_SIZE {
+				return Err(io::Error::other("it cannot be merged and is too large"));
 			}
-			entry.seconds.push((seconds * 1000.0).round() / 1000.0);
-			if entry.peaks.len() > KEPT {
-				entry.peaks.remove(0);
+			let mut text = format!("{line}\n");
+			let mut last = *b"\n";
+			if length == 0 {
+				file.set_permissions(fs::Permissions::from_mode(0o644))?;
+			} else {
+				file.read_exact_at(&mut last, length - 1)?;
 			}
-			if entry.seconds.len() > KEPT {
-				entry.seconds.remove(0);
+			// A process that died may have left half a line.
+			if last != *b"\n" {
+				text.insert(0, '\n');
 			}
-			entry.updated = now();
-			entries.insert(name.to_owned(), entry.to_json());
-			while entries.len() > MAX_ENTRIES {
-				let oldest = entries
-					.iter()
-					.min_by_key(|(_, entry)| entry.get("updated").and_then(Value::as_u64))
-					.map(|(name, _)| name.clone());
-				match oldest {
-					Some(name) => entries.remove(&name),
-					None => break,
-				};
-			}
-			value
-		})
+			file.write_all(text.as_bytes())?;
+			Ok(length + text.len() as u64)
+		};
+		let length = append().map_err(|e| format!("cannot write '{}': {e}", path.display()))?;
+		if length >= JOURNAL_SIZE {
+			Self::merge(state_dir)?;
+		}
+		Ok(())
+	}
+
+	/// Merge the journal into the history, whose lock is held. A process that
+	/// ends in between leaves the journal, whose builds then count twice.
+	fn merge(state_dir: &Path) -> Result<(), String> {
+		let path = Self::path(state_dir);
+		// A damaged file is replaced, but not one that cannot be read.
+		if let Err(error) = fs::read(&path)
+			&& error.kind() != io::ErrorKind::NotFound
+		{
+			return Err(format!("cannot read '{}': {error}", path.display()));
+		}
+		let history = Self::load(state_dir);
+		let mut entries: Vec<_> = history.derivations.into_iter().collect();
+		entries.sort_by_key(|(_, entry)| std::cmp::Reverse(entry.updated));
+		entries.truncate(MAX_ENTRIES);
+		let entries: Map<String, Value> = entries
+			.into_iter()
+			.map(|(name, entry)| (name, entry.to_json()))
+			.collect();
+		state_file::replace(
+			&path,
+			&json!({ "version": 1, "derivations": entries }),
+			false,
+		)?;
+		let journal = Self::journal_path(state_dir);
+		fs::OpenOptions::new()
+			.write(true)
+			.open(&journal)
+			.and_then(|file| file.set_len(0))
+			.map_err(|e| format!("cannot write '{}': {e}", journal.display()))
 	}
 }
 
@@ -947,6 +1095,16 @@ impl Drop for Recursive {
 const INTERVAL: Duration = Duration::from_millis(50);
 /// How long a decision waits for another process that makes one.
 const REGISTRY_WAIT: Duration = Duration::from_secs(5);
+/// How long it waits once a process held the lock for that long.
+const STUCK_REGISTRY_WAIT: Duration = Duration::from_secs(1);
+
+/// Since when the policy holds a build back.
+#[derive(Clone)]
+struct Held {
+	since: Instant,
+	/// The kinds of reasons that were reported.
+	told: BTreeSet<String>,
+}
 
 /// A build that wants to start.
 struct Waiter {
@@ -954,8 +1112,10 @@ struct Waiter {
 	name: String,
 	/// `NIX_BUILD_CORES` if it ran alone.
 	cores: u32,
-	/// Since when the policy holds it back, and the reason last reported.
-	held: Option<(Instant, Option<String>)>,
+	held: Option<Held>,
+	/// It keeps its place, but could not start now, because it waits for
+	/// something else: it is neither admitted nor holds others up.
+	away: bool,
 	admitted: Option<Admission>,
 }
 
@@ -970,7 +1130,8 @@ struct State {
 	monitor: Monitor,
 	readings: Option<(Instant, Readings)>,
 	history: History,
-	history_stamp: Option<SystemTime>,
+	/// Another process held the registry's lock for [`REGISTRY_WAIT`].
+	registry_stuck: bool,
 	warned: BTreeSet<String>,
 	next: u64,
 	/// In the order in which they came.
@@ -1030,7 +1191,7 @@ impl Gate {
 				monitor: Monitor::new(policy),
 				readings: None,
 				history: History::default(),
-				history_stamp: None,
+				registry_stuck: false,
 				warned: BTreeSet::new(),
 				next: 0,
 				waiting: BTreeMap::new(),
@@ -1057,6 +1218,7 @@ impl Gate {
 				name: derivation_name(path),
 				cores,
 				held: None,
+				away: false,
 				admitted: None,
 			},
 		);
@@ -1072,12 +1234,23 @@ impl Gate {
 	/// state and on the store's registry held.
 	fn look(self: &Arc<Self>, state: &mut State) {
 		state.looked = Some(Instant::now());
-		if state.running.len() >= self.limit || state.waiting.values().all(|w| w.admitted.is_some())
+		if state.running.len() >= self.limit
+			|| state
+				.waiting
+				.values()
+				.all(|w| w.away || w.admitted.is_some())
 		{
 			return;
 		}
-		state.refresh(&self.state_dir);
-		let registry = match Registry::lock(&self.state_dir, true, REGISTRY_WAIT) {
+		state.history.refresh(&self.state_dir);
+		let wait = if state.registry_stuck {
+			STUCK_REGISTRY_WAIT
+		} else {
+			REGISTRY_WAIT
+		};
+		let registry = Registry::lock(&self.state_dir, true, wait);
+		state.registry_stuck = registry.is_err();
+		let registry = match registry {
 			Ok(registry) => registry,
 			Err(error) => {
 				state.warn_others(&error);
@@ -1115,7 +1288,7 @@ impl Gate {
 		let waiting: Vec<u64> = state
 			.waiting
 			.iter()
-			.filter(|(_, waiter)| waiter.admitted.is_none())
+			.filter(|(_, waiter)| !waiter.away && waiter.admitted.is_none())
 			.map(|(number, _)| *number)
 			.collect();
 		let mut first = true;
@@ -1126,7 +1299,7 @@ impl Gate {
 			let waiter = &state.waiting[&number];
 			let policy = &state.monitor.policy;
 			let estimate = state.history.expect(&waiter.name, policy.unmeasured);
-			let held_for = waiter.held.as_ref().map(|(since, _)| since.elapsed());
+			let held_for = waiter.held.as_ref().map(|held| held.since.elapsed());
 			let alone = state.running.is_empty();
 			let free = static_only
 				|| builds.is_empty()
@@ -1138,16 +1311,19 @@ impl Gate {
 				.then(|| {
 					state
 						.monitor
-						.hold(&readings, &waiter.name, estimate, committed)
+						.hold(&readings, &waiter.name, estimate, Some(committed))
 				})
 				.flatten();
 			if let Some(reason) = reason {
 				let starved = held_for.is_some_and(|held| held >= policy.pass_for);
 				let waiter = state.waiting.get_mut(&number).expect("not removed");
-				let (_, told) = waiter.held.get_or_insert_with(|| (Instant::now(), None));
-				// One line for the build that is next, and one if the reason
-				// changes, not one for each that waits behind it.
-				if first && told.as_deref().map(kind) != Some(kind(&reason)) {
+				let held = waiter.held.get_or_insert_with(|| Held {
+					since: Instant::now(),
+					told: BTreeSet::new(),
+				});
+				// One line for the build that is next, and one for each other
+				// kind of reason, not one for each that waits behind it.
+				if first && held.told.insert(kind(&reason).to_owned()) {
 					let others = match others.len() {
 						0 => String::new(),
 						1 => "; one build of another command runs on this store".to_owned(),
@@ -1160,7 +1336,6 @@ impl Gate {
 							waiter.path.to_absolute_path()
 						),
 					);
-					*told = Some(reason);
 				}
 				first = false;
 				if starved {
@@ -1208,13 +1383,9 @@ impl Gate {
 				path: waiter.path.clone(),
 				name: waiter.name.clone(),
 				cores,
+				wanted_cores: waiter.cores,
 				live,
-				// Only a build that was reported held is reported started.
-				held: waiter
-					.held
-					.as_ref()
-					.filter(|(_, told)| told.is_some())
-					.map(|(since, _)| *since),
+				held: waiter.held.clone(),
 			});
 			self.changed.notify_all();
 		}
@@ -1222,16 +1393,6 @@ impl Gate {
 }
 
 impl State {
-	fn refresh(&mut self, state_dir: &Path) {
-		let stamp = fs::metadata(History::path(state_dir))
-			.and_then(|meta| meta.modified())
-			.ok();
-		if stamp != self.history_stamp {
-			self.history = History::load(state_dir);
-			self.history_stamp = stamp;
-		}
-	}
-
 	/// What the sources say, read again at most every [`INTERVAL`], with a
 	/// warning for each that cannot be read.
 	fn readings(&mut self) -> Readings {
@@ -1279,10 +1440,39 @@ impl Ticket {
 	/// Whether the build may start now. The ticket is used up then.
 	pub(crate) fn poll(&self) -> Option<Admission> {
 		let mut state = locked(&self.gate.state);
+		self.queue(&mut state);
 		if state.waiting.get(&self.number)?.admitted.is_none() {
 			self.gate.look(&mut state);
 		}
 		self.take(&mut state)
+	}
+
+	/// Wait for something else than the policy, but keep the place in the
+	/// queue and the time the build was held back.
+	pub(crate) fn step_aside(&self) {
+		let mut state = locked(&self.gate.state);
+		let admission = state.waiting.get_mut(&self.number).and_then(|waiter| {
+			waiter.away = true;
+			waiter.admitted.take()
+		});
+		// Dropping it locks the state.
+		drop(state);
+		drop(admission);
+	}
+
+	/// Whether the build waits for something else.
+	pub(crate) fn aside(&self) -> bool {
+		locked(&self.gate.state)
+			.waiting
+			.get(&self.number)
+			.is_some_and(|waiter| waiter.away)
+	}
+
+	/// Wait in the queue again.
+	fn queue(&self, state: &mut State) {
+		if let Some(waiter) = state.waiting.get_mut(&self.number) {
+			waiter.away = false;
+		}
 	}
 
 	/// Take the permission, if there is one, and leave the queue, so that
@@ -1300,6 +1490,7 @@ impl Ticket {
 		cancelled: &dyn Fn() -> bool,
 	) -> BuildResult<Option<Admission>> {
 		let started = Instant::now();
+		self.queue(&mut locked(&self.gate.state));
 		loop {
 			if cancelled() {
 				return Err(BuildError::Cancelled);
@@ -1342,10 +1533,11 @@ pub(crate) struct Admission {
 	number: u64,
 	path: StorePath,
 	name: String,
+	/// `NIX_BUILD_CORES`, and what it would be if the build ran alone.
 	cores: u32,
+	wanted_cores: u32,
 	live: Arc<Live>,
-	/// Since when it was held back, if that was reported.
-	held: Option<Instant>,
+	held: Option<Held>,
 }
 
 impl Admission {
@@ -1354,9 +1546,29 @@ impl Admission {
 		self.cores
 	}
 
-	/// Report that a build that was held back starts.
+	/// Give the permission back for the place in the queue the build had. It
+	/// waits for something else first.
+	pub(crate) fn give_back(self) -> Ticket {
+		locked(&self.gate.state).waiting.insert(
+			self.number,
+			Waiter {
+				path: self.path.clone(),
+				name: self.name.clone(),
+				cores: self.wanted_cores,
+				held: self.held.clone(),
+				away: true,
+				admitted: None,
+			},
+		);
+		Ticket {
+			gate: self.gate.clone(),
+			number: self.number,
+		}
+	}
+
+	/// Report that a build that was reported held back starts.
 	pub(crate) fn announce(&mut self) {
-		if let Some(since) = self.held.take() {
+		if let Some(Held { since, .. }) = self.held.take().filter(|held| !held.told.is_empty()) {
 			logger::log(
 				VerbosityLevel::Info,
 				&format!(
@@ -1385,18 +1597,26 @@ impl Admission {
 
 	/// Record what the build, which succeeded, took.
 	pub(crate) fn record(&self) {
-		if let Err(error) = History::record(
+		// A process that holds the lock for long may hold it for ever, and
+		// other builds must not wait for it as well.
+		static STUCK: AtomicBool = AtomicBool::new(false);
+		let wait = if STUCK.load(Ordering::Relaxed) {
+			Duration::ZERO
+		} else {
+			HISTORY_WAIT
+		};
+		let recorded = History::record(
 			&self.gate.state_dir,
 			&self.name,
 			self.live.peak(),
 			*locked(&self.live.seconds),
-		) {
-			logger::log(
-				VerbosityLevel::Debug,
-				&format!(
-					"noxi: cannot record the measurement of '{}': {error}",
-					self.name
-				),
+			wait,
+		);
+		STUCK.store(recorded.is_err(), Ordering::Relaxed);
+		if let Err(error) = recorded {
+			locked(&self.gate.state).warn(
+				"history".to_owned(),
+				&format!("what builds need is not recorded: {error}"),
 			);
 		}
 	}
@@ -1449,28 +1669,37 @@ mod tests {
 	}
 
 	#[test]
-	fn pressure_is_the_growth_of_the_stall_total() {
+	fn pressure_is_the_average_or_the_growth_of_the_stall_total() {
+		let start = Instant::now();
+		let mut stall = Stall::new(PathBuf::from("missing"));
+		// The stall share at a time in milliseconds.
+		let mut share = |at: u64, avg10: f64, total: u64| {
+			stall.share(start + Duration::from_millis(at), avg10, total)
+		};
+		// The first reading has only the average.
+		assert_eq!(share(0, 50.0, 1_000_000), 50.0);
+		// No stall since then, but in the last ten seconds.
+		assert_eq!(share(250, 50.0, 1_000_000), 50.0);
+		assert_eq!(share(500, 0.0, 1_000_000), 0.0);
+		// A stall shows at once, and until the next comparison.
+		assert_eq!(share(750, 2.0, 10_000_000), 100.0);
+		assert_eq!(share(800, 3.0, 10_000_000), 100.0);
+		assert_eq!(share(1000, 3.0, 10_025_000), 10.0);
+		// Of a long time without a reading, only the average says when the
+		// stall was.
+		assert_eq!(share(46_000, 33.0, 14_025_000), 33.0);
+		assert_eq!(share(46_100, 33.0, 14_125_000), 33.0);
+		assert_eq!(share(46_250, 33.0, 14_275_000), 100.0);
+		assert!(stall.sample().unwrap_err().contains("cannot read"));
+
 		let dir = tempfile::tempdir().unwrap();
 		let psi = dir.path().join("memory");
-		let write = |total: u64| {
-			fs::write(
-				&psi,
-				format!("some avg10=50.00 avg60=0.00 avg300=0.00 total={total}\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=0\n"),
-			)
-			.unwrap()
-		};
-		write(1_000_000);
-		let mut stall = Stall::new(psi.clone());
-		// The first reading is the ten-second average.
-		assert_eq!(stall.sample().unwrap(), 50.0);
-		std::thread::sleep(Duration::from_millis(250));
-		// No stall since then.
-		assert_eq!(stall.sample().unwrap(), 0.0);
-		std::thread::sleep(Duration::from_millis(250));
-		write(10_000_000);
-		assert_eq!(stall.sample().unwrap(), 100.0);
-		fs::remove_file(&psi).unwrap();
-		assert!(stall.sample().unwrap_err().contains("cannot read"));
+		fs::write(
+			&psi,
+			"some avg10=50.00 avg60=0.00 avg300=0.00 total=5\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=0\n",
+		)
+		.unwrap();
+		assert_eq!(Stall::new(psi).sample(), Ok(50.0));
 	}
 
 	#[test]
@@ -1495,7 +1724,7 @@ mod tests {
 		assert_eq!(readings.available(), Some(2048 * MIB));
 		assert_eq!(readings.unreadable().len(), 1);
 		assert!(!readings.nothing_readable());
-		let hold = |estimate, committed| monitor.hold(&readings, "a", estimate, committed);
+		let hold = |estimate, committed| monitor.hold(&readings, "a", estimate, Some(committed));
 		let need = Estimate::Measured(512 * MIB);
 		assert_eq!(hold(Estimate::Assumed(1024 * MIB), 0), None);
 		assert_eq!(hold(need, 512 * MIB), None);
@@ -1546,8 +1775,11 @@ mod tests {
 	#[test]
 	fn the_history_keeps_recent_peaks() {
 		let dir = tempfile::tempdir().unwrap();
+		let record = |name: &str, peak, seconds| {
+			History::record(dir.path(), name, peak, seconds, Duration::ZERO).unwrap()
+		};
 		for peak in 1..=7 {
-			History::record(dir.path(), "x", Peak::Known(peak * MIB, "test"), 1.0).unwrap();
+			record("x", Peak::Known(peak * MIB, "test"), 1.0);
 		}
 		let history = History::load(dir.path());
 		let entry = &history.derivations["x"];
@@ -1556,11 +1788,76 @@ mod tests {
 		assert_eq!(history.estimate("x"), Some(7 * MIB));
 		assert_eq!(history.expect("x", 5), Estimate::Measured(7 * MIB));
 		assert_eq!(history.expect("y", 5), Estimate::Assumed(5));
-		History::record(dir.path(), "y", Peak::AtMost(3), 0.1).unwrap();
-		History::record(dir.path(), "z", Peak::Unknown, 0.1).unwrap();
+		record("y", Peak::AtMost(3), 0.1);
+		record("z", Peak::Unknown, 0.1);
 		let history = History::load(dir.path());
 		assert_eq!(history.expect("y", 5), Estimate::AtMost(3));
 		assert_eq!(history.expect("z", 5), Estimate::Assumed(5));
 		assert_eq!(history.derivations["z"].mean_seconds(), Some(0.1));
+	}
+
+	/// The journal continues a file of an older version, is merged into it,
+	/// and survives damage.
+	#[test]
+	fn measurements_are_added_to_the_history_with_a_journal() {
+		let dir = tempfile::tempdir().unwrap();
+		let (path, journal) = (History::path(dir.path()), History::journal_path(dir.path()));
+		let record = |name: &str, peak: u64| {
+			History::record(
+				dir.path(),
+				name,
+				Peak::Known(peak, "test"),
+				1.0,
+				Duration::ZERO,
+			)
+		};
+		fs::create_dir_all(path.parent().unwrap()).unwrap();
+		let old = r#"{"version": 1, "derivations": {"x": {"builds": 3, "peakBytes": [7, 8, 9], "seconds": [2.0], "updated": 5, "source": "old"}}}"#;
+		fs::write(&path, old).unwrap();
+		let mut kept = History::load(dir.path());
+		record("x", 5).unwrap();
+		assert_eq!(fs::read_to_string(&path).unwrap(), old);
+		// What was read before is not read again.
+		kept.derivations.get_mut("x").unwrap().builds = 10;
+		kept.refresh(dir.path());
+		assert_eq!(kept.derivations["x"].builds, 11);
+		assert_eq!(kept.derivations["x"].peaks, [7, 8, 9, 5]);
+		// Half a line of a process that died.
+		let mut file = fs::OpenOptions::new().append(true).open(&journal).unwrap();
+		file.write_all(b"{\"name\": \"x").unwrap();
+		record("y", 1).unwrap();
+		let history = History::load(dir.path());
+		assert_eq!(history.derivations["x"].builds, 4);
+		assert_eq!(history.derivations["y"].builds, 1);
+		// Until it is merged, at most `JOURNAL_SIZE` is appended.
+		let mut builds = 0;
+		while fs::metadata(&journal).unwrap().len() > 0 {
+			record("z", 1).unwrap();
+			builds += 1;
+			assert!(builds < 5000);
+		}
+		kept.refresh(dir.path());
+		for history in [&kept, &History::load(dir.path())] {
+			assert_eq!(history.derivations["x"].peaks, [7, 8, 9, 5]);
+			assert_eq!(history.derivations["x"].builds, 4);
+			assert_eq!(history.derivations["z"].builds, builds);
+		}
+		// The file keeps the latest names.
+		let mut names: Map<String, Value> = Map::new();
+		for n in 0..MAX_ENTRIES + 10 {
+			names.insert(format!("n{n}"), json!({ "updated": n }));
+		}
+		fs::write(&path, json!({ "derivations": names }).to_string()).unwrap();
+		History::merge(dir.path()).unwrap();
+		let history = History::load(dir.path());
+		assert_eq!(history.derivations.len(), MAX_ENTRIES);
+		assert!(!history.derivations.contains_key("n9"));
+		// Another process holds the lock.
+		let _lock = state_file::lock(&path.with_extension("lock"), Duration::ZERO).unwrap();
+		assert!(
+			record("x", 1)
+				.unwrap_err()
+				.contains("another process holds")
+		);
 	}
 }

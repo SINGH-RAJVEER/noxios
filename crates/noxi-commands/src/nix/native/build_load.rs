@@ -65,10 +65,11 @@ pub(super) fn run(args: Arguments) -> Result<ExitCode, Failure> {
 			|registry| registry.others(&BTreeSet::new()),
 		)
 	});
-	let committed = running
-		.iter()
-		.flatten()
-		.fold(0, |sum: u64, build| sum.saturating_add(build.outstanding()));
+	let committed = running.as_ref().ok().map(|running| {
+		running
+			.iter()
+			.fold(0, |sum: u64, build| sum.saturating_add(build.outstanding()))
+	});
 	let hold = monitor.hold(
 		&readings,
 		"a build",
@@ -79,6 +80,15 @@ pub(super) fn run(args: Arguments) -> Result<ExitCode, Failure> {
 	let mut measured: Vec<_> = history.derivations.iter().collect();
 	measured.sort_by(|(a, x), (b, y)| y.peak().cmp(&x.peak()).then_with(|| a.cmp(b)));
 	let static_only = readings.nothing_readable();
+	// What the running builds still take could hold it, if the readings alone
+	// do not.
+	let starts = if static_only {
+		Some(true)
+	} else if hold.is_some() {
+		Some(false)
+	} else {
+		running.is_ok().then_some(true)
+	};
 
 	if args.has("json") {
 		let policy = &monitor.policy;
@@ -108,7 +118,7 @@ pub(super) fn run(args: Arguments) -> Result<ExitCode, Failure> {
 				Err(error) => json!({ "error": error }),
 			},
 			"anotherBuild": {
-				"starts": hold.is_none() || static_only,
+				"starts": starts,
 				"reason": if static_only { None } else { hold.clone() },
 			},
 			"historyFile": History::path(&state_dir),
@@ -199,11 +209,14 @@ pub(super) fn run(args: Arguments) -> Result<ExitCode, Failure> {
 	if static_only {
 		println!("No pressure source can be read; builds use the static max-jobs limit.");
 	} else {
-		match &hold {
-			None => println!("Another build would start next to running ones now."),
-			Some(reason) => {
+		match (&hold, starts) {
+			(Some(reason), _) => {
 				println!("Another build would be held back while others run: {reason}.")
 			}
+			(None, Some(_)) => println!("Another build would start next to running ones now."),
+			(None, None) => println!(
+				"Whether another build would start next to running ones is unknown: the readings would let it, but what the running builds still take is not known."
+			),
 		}
 	}
 	if args.has("history") {

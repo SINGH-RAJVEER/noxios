@@ -27,6 +27,7 @@ use noxi_store::lock::{LockType, lock_file, open_lock_file};
 use noxi_store::{Realisation, Store, ValidPathInfo};
 
 use crate::builder_pool::{self, Occupant, Pool};
+use crate::builder_waits::{self, Wait, Waits};
 use crate::cli::Failure;
 use crate::machine;
 
@@ -60,13 +61,26 @@ struct Plan {
 	/// Under the cost policy, for a derivation that was built before: the
 	/// seconds it is expected to take on each machine, and the history.
 	costs: Option<(Vec<f64>, builder_pool::History)>,
-	/// The memory builds may use on each machine, where it is limited.
+	/// The memory builds may use on each machine, where it is limited, and
+	/// for how many seconds others may pass a build that does not fit.
 	limits: Vec<Option<u64>>,
+	pass_for: Vec<u64>,
 	/// The memory the derivation needed in earlier local builds.
 	measured: Option<u64>,
 	/// Whether some machine in question has room for the build when it is
 	/// idle. If none has, an idle one takes it all the same.
 	fits_somewhere: bool,
+}
+
+/// Why no build can be sent to a machine now.
+#[derive(Clone, Copy, PartialEq)]
+enum Busy {
+	/// All its slots are taken.
+	Slots,
+	/// The memory limit leaves no room for the build.
+	Memory,
+	/// The room is kept for a build that waited long enough for it.
+	Kept,
 }
 
 /// The least number of seconds worth waiting for a busy machine.
@@ -126,6 +140,8 @@ struct Hook {
 	machines: Vec<(Machine, bool)>,
 	/// The pool's state cannot be used, and a warning said so.
 	pool_unusable: bool,
+	/// Marks this hook as alive for the waits it noted.
+	waiter: Option<builder_waits::Owner>,
 }
 
 pub fn main(mut settings: Settings, args: Vec<String>) -> Result<ExitCode, Failure> {
@@ -135,6 +151,9 @@ pub fn main(mut settings: Settings, args: Vec<String>) -> Result<ExitCode, Failu
 	unsafe {
 		std::env::remove_var("DISPLAY");
 		std::env::remove_var("SSH_ASKPASS");
+		// The policy is for the builds of this store on this machine, not for
+		// those a machine runs, which may be a local store too.
+		std::env::remove_var(noxi_build::adaptive::VARIABLE);
 	}
 	let args = match args.split_first() {
 		Some((first, rest)) if first == "__build-remote" => rest,
@@ -221,6 +240,7 @@ pub fn main(mut settings: Settings, args: Vec<String>) -> Result<ExitCode, Failu
 		state_dir,
 		machines: machines.into_iter().map(|m| (m, true)).collect(),
 		pool_unusable: false,
+		waiter: None,
 	};
 	loop {
 		match source.read_string() {
@@ -248,6 +268,11 @@ pub fn main(mut settings: Settings, args: Vec<String>) -> Result<ExitCode, Failu
 				started.elapsed().as_secs_f64(),
 				result.is_ok(),
 			);
+			// The builds that wait are offered to another hook by now.
+			if let Some(waiter) = hook.waiter.take() {
+				let interval = hook.settings.get_int("build-poll-interval", 5).max(1) as u64;
+				waiter.hand_over(interval.saturating_mul(2).saturating_add(15));
+			}
 			return result;
 		}
 	}
@@ -285,6 +310,33 @@ fn drain_available(fd: i32) -> String {
 		out.extend(&chunk[..n]);
 	}
 	String::from_utf8_lossy(out.trim_ascii_end()).into_owned()
+}
+
+impl Plan {
+	/// Whether the builds that run on the machines matter for the choice.
+	fn looks_at_builds(&self) -> bool {
+		self.costs.is_some() || self.limits.iter().any(Option::is_some)
+	}
+
+	/// Whether the memory limit of a machine that runs `occupants` has room
+	/// for the build. An idle machine always has, unless the build fits on
+	/// another one.
+	fn has_room(&self, index: usize, occupants: &[Occupant]) -> bool {
+		self.limits[index].is_none_or(|limit| {
+			self.used_with_this(occupants) <= limit || occupants.is_empty() && !self.fits_somewhere
+		})
+	}
+
+	fn used_with_this(&self, occupants: &[Occupant]) -> u64 {
+		occupants.iter().fold(need(self.measured), |sum, o| {
+			sum.saturating_add(need(o.memory))
+		})
+	}
+
+	/// Whether the machine will have room at some time.
+	fn can_have_room(&self, index: usize) -> bool {
+		!self.fits_somewhere || self.limits[index].is_none_or(|limit| need(self.measured) <= limit)
+	}
 }
 
 impl Hook {
@@ -364,6 +416,13 @@ impl Hook {
 			})
 			.flatten();
 		let limits: Vec<Option<u64>> = uris.iter().map(|uri| pool.machine(uri).memory).collect();
+		let pass_for = uris
+			.iter()
+			.map(|uri| {
+				let pass_for = pool.machine(uri).pass_for;
+				pass_for.unwrap_or(builder_pool::PASS_FOR)
+			})
+			.collect();
 		let measured = limits
 			.iter()
 			.any(Option::is_some)
@@ -378,81 +437,175 @@ impl Hook {
 					&& limits[*index].is_none_or(|limit| limit >= need(measured))
 			}),
 			limits,
+			pass_for,
 			measured,
 		}
 	}
 
-	/// Whether to wait for a busy machine rather than build on the free
-	/// machine `free`: the expected ends of the builds that run there say
-	/// that it would finish the build in less than half the time, counting
-	/// what was already waited, which also bounds the wait. `busy` are the
-	/// machines without room and what they run.
+	fn uri(&self, index: usize) -> String {
+		self.machines[index].0.store_uri.render(true)
+	}
+
+	/// The builds of this store on each machine in question. Several lines
+	/// of the setting for one URI are one machine. `main-lock` is held, and
+	/// this process has locked no slot, which would count too.
+	fn occupants(
+		&self,
+		plan: &Plan,
+		request: &Request,
+	) -> Result<BTreeMap<String, Vec<Occupant>>, Failure> {
+		let mut uris: Vec<String> = (0..self.machines.len())
+			.filter(|index| {
+				let (machine, enabled) = &self.machines[*index];
+				*enabled && builds(machine, request) && !plan.skipped.contains_key(index)
+			})
+			.map(|index| self.uri(index))
+			.collect();
+		uris.sort();
+		uris.dedup();
+		let running = builder_pool::count(&self.state_dir, &uris).map_err(Failure::Error)?;
+		Ok(uris.into_iter().zip(running).collect())
+	}
+
+	/// The busy machine to wait for rather than build on the free machine
+	/// `free`, if there is one: the expected ends of the builds that run
+	/// there and of those that already wait for it say that it would finish
+	/// the build in less than half the time, counting what was `waited`,
+	/// which also bounds the wait. With the seconds until the expected end,
+	/// and whether a build there takes longer than before.
 	fn worth_waiting(
 		&self,
 		plan: &Plan,
-		drv_path: &StorePath,
+		occupants: &BTreeMap<String, Vec<Occupant>>,
+		waits: &Waits,
+		mine: Option<&Wait>,
 		free: usize,
-		busy: &[(usize, Vec<Occupant>)],
-	) -> bool {
-		let Some((estimates, history)) = &plan.costs else {
-			return false;
-		};
-		let uri = |index: usize| self.machines[index].0.store_uri.render(true);
+		busy: &[(usize, Busy)],
+	) -> Option<(usize, f64, bool)> {
+		let (estimates, history) = plan.costs.as_ref()?;
 		let now = builder_pool::now();
 		let here = estimates[free];
-		let soonest = busy
-			.iter()
-			.filter(|(index, _)| uri(*index) != uri(free))
-			.filter_map(|(index, occupants)| {
-				let used: u64 = occupants
+		let waited = mine
+			.and_then(|wait| wait.since)
+			.map_or(0, |since| now.saturating_sub(since)) as f64;
+		busy.iter()
+			.filter(|(index, _)| self.uri(*index) != self.uri(free))
+			.filter(|(index, _)| plan.can_have_room(*index))
+			.filter_map(|(index, _)| {
+				let uri = self.uri(*index);
+				let slots = self
+					.machines
 					.iter()
-					.fold(0, |sum, o| need(o.memory).saturating_add(sum));
-				let left = occupants
+					.filter(|(machine, _)| machine.store_uri.render(true) == uri)
+					.map(|(machine, _)| machine.max_jobs)
+					.max()?;
+				let mut late = false;
+				let running: Vec<(f64, u64)> = occupants
+					.get(&uri)?
 					.iter()
-					.filter(|occupant| {
-						plan.limits[*index].is_none_or(|limit| {
-							(used - need(occupant.memory)).saturating_add(need(plan.measured))
-								<= limit
-						})
+					.map(|occupant| {
+						let name = occupant.name.as_deref();
+						let left = name.and_then(|name| history.mean(&uri, name)).map_or(
+							f64::INFINITY,
+							|mean| {
+								let left = mean - now.saturating_sub(occupant.started) as f64;
+								late |= left <= 0.0;
+								// One that takes longer than before may end at
+								// any time. The time waited bounds the wait.
+								left.max(0.0)
+							},
+						);
+						(left, need(occupant.memory))
 					})
-					.filter_map(|occupant| {
-						let mean = history.mean(&uri(*index), occupant.name.as_deref()?)?;
-						let left = mean - now.saturating_sub(occupant.started) as f64;
-						// One that takes longer than before may take any time.
-						(left > 0.0).then_some(left)
-					})
-					.reduce(f64::min)?;
-				Some((*index, left + estimates[*index]))
+					.collect();
+				let start = builder_waits::start(
+					slots as usize,
+					plan.limits[*index],
+					&running,
+					&waits.before(&uri, mine, plan.pass_for[*index]),
+					need(plan.measured),
+				)?;
+				Some((*index, start + estimates[*index], late))
 			})
-			.min_by(|(_, a), (_, b)| a.total_cmp(b));
-		let Some((index, there)) = soonest else {
-			return false;
-		};
-		let worth = |waited: f64| {
-			let there = waited + there;
-			there * 2.0 <= here && here - there >= WORTH_WAITING
-		};
-		if !worth(0.0) {
+			.min_by(|(_, a, _), (_, b, _)| a.total_cmp(b))
+			.filter(|(_, there, _)| {
+				let there = waited + there;
+				there * 2.0 <= here && here - there >= WORTH_WAITING
+			})
+	}
+
+	/// The machine on which the build is to wait for room below the memory
+	/// limit, if it waits for that: the one it waited for before, or else the
+	/// one that is closest to having room.
+	fn waits_for_room(
+		&self,
+		plan: &Plan,
+		occupants: &BTreeMap<String, Vec<Occupant>>,
+		mine: Option<&Wait>,
+		busy: &[(usize, Busy)],
+	) -> Option<usize> {
+		let before = mine
+			.filter(|wait| wait.room_since.is_some())
+			.and_then(|wait| wait.machine.as_deref());
+		if let Some((index, _)) = busy.iter().find(|(index, _)| {
+			before == Some(self.uri(*index).as_str())
+				&& plan.limits[*index].is_some()
+				&& plan.can_have_room(*index)
+		}) {
+			return Some(*index);
+		}
+		busy.iter()
+			.filter(|(index, why)| {
+				*why == Busy::Memory && plan.limits[*index].is_some() && plan.can_have_room(*index)
+			})
+			.min_by_key(|(index, _)| {
+				let occupants = occupants.get(&self.uri(*index));
+				plan.used_with_this(occupants.map_or(&[][..], Vec::as_slice))
+					.saturating_sub(plan.limits[*index].unwrap_or(0))
+			})
+			.map(|(index, _)| *index)
+	}
+
+	/// Note that the build waits for the machine `index`: for room there with
+	/// `room`, and as one that is faster than a free machine with `faster`.
+	/// `false` if that cannot be recorded.
+	fn wait_for(
+		&mut self,
+		plan: &Plan,
+		waits: &mut Waits,
+		mine: Option<Wait>,
+		drv: &str,
+		index: usize,
+		(room, faster): (bool, bool),
+	) -> bool {
+		let now = builder_pool::now();
+		let uri = self.uri(index);
+		let mut wait = mine.unwrap_or_default();
+		// Also while no other machine is free, so that the bound holds.
+		wait.since = wait.since.or(faster.then_some(now)).map(|at| at.min(now));
+		wait.room_since = room.then(|| wait.room_since.unwrap_or(now).min(now));
+		wait.announced &= wait.machine.as_deref() == Some(uri.as_str());
+		wait.machine = Some(uri.clone());
+		wait.seconds = plan.costs.as_ref().map(|(estimates, _)| estimates[index]);
+		wait.memory = need(plan.measured);
+		if !waits.note(drv, wait.clone(), &mut self.waiter) {
 			return false;
 		}
-		let drv = drv_path.to_absolute_path();
-		let interval = self.settings.get_int("build-poll-interval", 5).max(1) as u64;
-		// Without a record of when the wait began there would be no bound.
-		let Some(waited) = builder_pool::waited(&self.state_dir, &drv, 60 + 4 * interval) else {
-			return false;
-		};
-		if !worth(waited as f64) {
-			return false;
-		}
-		if waited == 0 {
+		if !wait.announced
+			&& let Some(since) = wait.room_since
+			&& waits.kept_for(&uri, plan.pass_for[index]) == Some(drv)
+		{
 			print(
 				VerbosityLevel::Info,
 				&format!(
-					"noxi: '{drv}' waits for the busy machine '{}', where it is expected to end in {there:.0} s, against {here:.0} s on '{}'",
-					uri(index),
-					uri(free)
+					"noxi: '{uri}' now keeps room for '{drv}', which counts with {} MiB and has waited {} s for it",
+					wait.memory >> 20,
+					now - since
 				),
 			);
+			wait.announced = true;
+			let _ = waits.take(drv);
+			waits.note(drv, wait, &mut self.waiter);
 		}
 		true
 	}
@@ -474,13 +627,27 @@ impl Hook {
 			&& request.features.iter().all(available);
 		let can_build_locally = request.willing && could_build_locally;
 		let _ = std::fs::create_dir(&self.current_load);
+		let drv = request.drv_path.to_absolute_path();
+		// How long a build that waits counts without being offered again.
+		let interval = self.settings.get_int("build-poll-interval", 5).max(1) as u64;
+		let gap = interval.saturating_mul(4).saturating_add(60);
+		// Since when this build waits, kept if a machine cannot be reached.
+		let mut mine: Option<Wait> = None;
 		loop {
 			let main_lock = open_lock(&self.current_load.join("main-lock"))?;
 			lock_file(&main_lock, LockType::Write, true)?;
 			let plan = self
 				.pool()
 				.map(|pool| self.plan(&pool, request, could_build_locally));
-			let mut busy = Vec::new();
+			let mut occupants = BTreeMap::new();
+			let mut waits = None;
+			if let Some(plan) = plan.as_ref().filter(|plan| plan.looks_at_builds()) {
+				occupants = self.occupants(plan, request)?;
+				let mut read = Waits::load(&self.state_dir, builder_pool::now(), gap);
+				mine = read.take(&drv).or(mine);
+				waits = Some(read);
+			}
+			let mut busy: Vec<(usize, Busy)> = Vec::new();
 			let mut right_type = false;
 			let mut best: Option<(usize, f32, (u32, File))> = None;
 			for (index, (machine, enabled)) in self.machines.iter().enumerate() {
@@ -500,32 +667,35 @@ impl Hook {
 				right_type = true;
 				let mut free = None;
 				let mut load = 0u64;
-				let mut occupants = Vec::new();
 				for slot in 0..machine.max_jobs {
 					let name = builder_pool::slot_name(&uri, slot);
 					let lock = open_lock(&self.current_load.join(&name))?;
 					if !lock_file(&lock, LockType::Write, false)? {
 						load += 1;
-						if plan.is_some() {
-							occupants.push(builder_pool::occupant(&self.state_dir, &name, &lock));
-						}
 					} else if free.is_none() {
 						free = Some((slot, lock));
 					}
 				}
-				// Memory the pool sets aside for builds there. An idle machine
-				// always has room, unless the build fits on another one.
-				let room = plan.as_ref().is_none_or(|plan| {
-					plan.limits[index].is_none_or(|limit| {
-						let used = occupants
-							.iter()
-							.fold(0, |sum: u64, o| sum.saturating_add(need(o.memory)));
-						used.saturating_add(need(plan.measured)) <= limit
-							|| occupants.is_empty() && !plan.fits_somewhere
-					})
+				// Memory the pool sets aside for builds there, and for one that
+				// has waited for it long enough.
+				let refused = plan.as_ref().zip(waits.as_ref()).and_then(|(plan, waits)| {
+					let there = occupants.get(&uri).map_or(&[][..], Vec::as_slice);
+					if !plan.has_room(index, there) {
+						Some(Busy::Memory)
+					} else if let Some(limit) = plan.limits[index]
+						&& let Some(kept) =
+							waits.kept_for_another(&uri, mine.as_ref(), plan.pass_for[index])
+						// This one may pass if the other one fits next to it,
+						// which then waits for a slot at most.
+						&& plan.used_with_this(there).saturating_add(kept) > limit
+					{
+						Some(Busy::Kept)
+					} else {
+						None
+					}
 				});
-				let Some(free) = free.filter(|_| room) else {
-					busy.push((index, occupants));
+				let Some(free) = free.filter(|_| refused.is_none()) else {
+					busy.push((index, refused.unwrap_or(Busy::Slots)));
 					continue;
 				};
 				let load = load as f32;
@@ -558,8 +728,34 @@ impl Hook {
 			}
 			let Some((index, _, slot)) = best else {
 				if right_type && !can_build_locally {
+					if let (Some(plan), Some(waits)) = (&plan, &mut waits) {
+						let before = mine.take();
+						match self.waits_for_room(plan, &occupants, before.as_ref(), &busy) {
+							Some(index) => {
+								self.wait_for(plan, waits, before, &drv, index, (true, false));
+							}
+							// It still waits for a machine that is faster than
+							// one that was free, which another build took.
+							None => match before.filter(|wait| {
+								wait.since.is_some()
+									&& busy.iter().any(|(index, _)| {
+										wait.machine.as_deref() == Some(self.uri(*index).as_str())
+									})
+							}) {
+								Some(wait) => {
+									waits.note(&drv, wait, &mut self.waiter);
+								}
+								None => {
+									waits.save();
+								}
+							},
+						}
+					}
 					reply("# postpone");
 				} else {
+					if let Some(waits) = &waits {
+						waits.save();
+					}
 					print(
 						if could_build_locally {
 							VerbosityLevel::Chatty
@@ -583,11 +779,43 @@ impl Hook {
 				return Ok(None);
 			};
 			let (number, slot) = slot;
-			if let Some(plan) = &plan
-				&& self.worth_waiting(plan, &request.drv_path, index, &busy)
-			{
-				reply("# postpone");
-				return Ok(None);
+			if let (Some(plan), Some(waits)) = (&plan, &mut waits) {
+				if let Some((there, seconds, late)) =
+					self.worth_waiting(plan, &occupants, waits, mine.as_ref(), index, &busy)
+				{
+					let begins = mine.as_ref().is_none_or(|wait| wait.since.is_none());
+					// Its room there is kept for it as for any other.
+					let room = plan.limits[there].is_some()
+						&& busy.iter().any(|(at, why)| {
+							*at == there
+								&& (*why == Busy::Memory
+									|| mine.as_ref().is_some_and(|wait| wait.room_since.is_some()))
+						});
+					// Without a record of when the wait began there would be
+					// no bound.
+					if self.wait_for(plan, waits, mine.clone(), &drv, there, (room, true)) {
+						if begins {
+							let here = plan.costs.as_ref().map_or(0.0, |(costs, _)| costs[index]);
+							print(
+								VerbosityLevel::Info,
+								&format!(
+									"noxi: '{drv}' waits for the busy machine '{}', where it is expected to end in {seconds:.0} s, against {here:.0} s on '{}'{}",
+									self.uri(there),
+									self.uri(index),
+									if late {
+										"; a build there already takes longer than before, so it may be later"
+									} else {
+										""
+									}
+								),
+							);
+						}
+						reply("# postpone");
+						return Ok(None);
+					}
+					let _ = waits.take(&drv);
+				}
+				waits.save();
 			}
 			let _ = slot.set_modified(SystemTime::now());
 			if let Some(plan) = &plan {
@@ -638,6 +866,9 @@ impl Hook {
 							&uri,
 							Err(&format!("{error}{said}")),
 						);
+					}
+					if noxi_build::interrupt::interrupted() {
+						return Err(Failure::Error(noxi_build::interrupt::MESSAGE.to_owned()));
 					}
 					self.machines[index].1 = false;
 				}

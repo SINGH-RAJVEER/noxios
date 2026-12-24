@@ -9,11 +9,17 @@ use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use nix_compat::log::{VerbosityLevel, logger};
 use noxi_store::lock::{LockType, lock_file, open_lock_file};
 use serde_json::Value;
 
-/// How long a change waits for another process that holds a lock.
+/// How long a command waits for another process that holds a lock. The locks
+/// are held for milliseconds, unless their holder is stopped.
 pub const LOCK_WAIT: Duration = Duration::from_secs(30);
+/// How long a change waits that a build or a hook must not wait for.
+pub const SHORT_LOCK_WAIT: Duration = Duration::from_secs(5);
+/// How long a lock is waited for without a word.
+const SILENT_WAIT: Duration = Duration::from_secs(2);
 
 /// The directory of noxi's own state in a store's state directory.
 pub fn noxi_dir(state_dir: &Path) -> PathBuf {
@@ -51,16 +57,33 @@ pub fn read(path: &Path) -> Result<Option<Value>, String> {
 	}
 }
 
-/// Take a lock, waiting at most `wait` for processes that hold it. `false`
-/// if it was not free by then or the command was interrupted.
-pub fn lock_within(file: &fs::File, kind: LockType, wait: Duration) -> io::Result<bool> {
-	let deadline = Instant::now() + wait;
+/// Take the lock on `file`, which was opened from `path`, waiting at most
+/// `wait` for processes that hold it, and saying so if that takes long.
+/// `false` if it was not free by then or the command was interrupted.
+pub fn lock_within(
+	file: &fs::File,
+	path: &Path,
+	kind: LockType,
+	wait: Duration,
+) -> io::Result<bool> {
+	let started = Instant::now();
+	let mut told = false;
 	loop {
 		if lock_file(file, kind, false)? {
 			return Ok(true);
 		}
-		if Instant::now() >= deadline || crate::interrupt::interrupted() {
+		if started.elapsed() >= wait || crate::interrupt::interrupted() {
 			return Ok(false);
+		}
+		if !told && started.elapsed() >= SILENT_WAIT {
+			told = true;
+			logger::log(
+				VerbosityLevel::Info,
+				&format!(
+					"noxi: waiting for another process that holds '{}'",
+					path.display()
+				),
+			);
 		}
 		std::thread::sleep(Duration::from_millis(10));
 	}
@@ -75,33 +98,47 @@ pub enum Damaged {
 	Refuse,
 }
 
-/// Change the JSON object at `path` under its lock file and replace it
-/// whole, so that other processes see one version or the other. `change`
-/// gets `None` if there is no file yet.
+/// Open the lock file `path`, in a directory that is created if needed, and
+/// take its lock within `wait`.
+pub fn lock(path: &Path, wait: Duration) -> Result<fs::File, String> {
+	let failed = |error: io::Error| format!("cannot lock '{}': {error}", path.display());
+	create_dir(path.parent().unwrap_or(Path::new("."))).map_err(failed)?;
+	let lock = open_lock_file(path, true)
+		.map_err(failed)?
+		.ok_or_else(|| format!("cannot open '{}'", path.display()))?;
+	if !lock_within(&lock, path, LockType::Write, wait).map_err(failed)? {
+		return Err(format!(
+			"another process holds '{}'; nothing was changed",
+			path.display()
+		));
+	}
+	Ok(lock)
+}
+
+/// Change the JSON object at `path` under its lock file, which is waited for
+/// at most `wait`, and replace it whole, so that other processes see one
+/// version or the other. `change` gets `None` if there is no file yet.
 pub fn update(
 	path: &Path,
 	damaged: Damaged,
+	wait: Duration,
 	change: impl FnOnce(Option<Value>) -> Value,
 ) -> Result<(), String> {
-	let failed = |error: io::Error| format!("cannot write '{}': {error}", path.display());
-	create_dir(path.parent().unwrap_or(Path::new("."))).map_err(failed)?;
-	let lock_path = path.with_extension("lock");
-	let lock = open_lock_file(&lock_path, true)
-		.map_err(failed)?
-		.ok_or_else(|| format!("cannot open '{}'", lock_path.display()))?;
-	if !lock_within(&lock, LockType::Write, LOCK_WAIT).map_err(failed)? {
-		return Err(format!(
-			"another process holds '{}'; nothing was changed",
-			lock_path.display()
-		));
-	}
+	let _lock = lock(&path.with_extension("lock"), wait)?;
 	let value = match read(path) {
 		Ok(value) => value,
 		// A file that cannot even be read is never replaced.
 		Err(error) if damaged == Damaged::Refuse || fs::read(path).is_err() => return Err(error),
 		Err(_) => None,
 	};
-	let value = change(value);
+	// A state that must not be lost is on the disk before it replaces the
+	// old one.
+	replace(path, &change(value), damaged == Damaged::Refuse)
+}
+
+/// Replace the file at `path` with `value`, with `durable` after that is on
+/// the disk. The caller keeps other processes from changing it meanwhile.
+pub fn replace(path: &Path, value: &Value, durable: bool) -> Result<(), String> {
 	let temporary = path.with_extension(format!("tmp-{}", std::process::id()));
 	let write = || -> io::Result<()> {
 		let mut file = fs::OpenOptions::new()
@@ -111,18 +148,16 @@ pub fn update(
 			.mode(0o644)
 			.open(&temporary)?;
 		file.set_permissions(fs::Permissions::from_mode(0o644))?;
-		file.write_all(serde_json::to_string_pretty(&value)?.as_bytes())?;
+		file.write_all(serde_json::to_string_pretty(value)?.as_bytes())?;
 		file.write_all(b"\n")?;
-		// A state that must not be lost is on the disk before it replaces
-		// the old one.
-		if damaged == Damaged::Refuse {
+		if durable {
 			file.sync_data()?;
 		}
 		fs::rename(&temporary, path)
 	};
 	write().map_err(|error| {
 		let _ = fs::remove_file(&temporary);
-		failed(error)
+		format!("cannot write '{}': {error}", path.display())
 	})
 }
 
@@ -174,7 +209,7 @@ mod tests {
 		let dir = tempfile::tempdir().unwrap();
 		let path = dir.path().join("noxi/x.json");
 		assert_eq!(read(&path), Ok(None));
-		update(&path, Damaged::Refuse, |old| {
+		update(&path, Damaged::Refuse, SHORT_LOCK_WAIT, |old| {
 			assert_eq!(old, None);
 			json!({ "a": 1 })
 		})
@@ -185,10 +220,10 @@ mod tests {
 		for text in ["", "{\"a\": ", "[1]"] {
 			fs::write(&path, text).unwrap();
 			assert!(read(&path).unwrap_err().contains("is damaged"));
-			assert!(update(&path, Damaged::Refuse, |_| unreachable!()).is_err());
+			assert!(update(&path, Damaged::Refuse, SHORT_LOCK_WAIT, |_| unreachable!()).is_err());
 			assert_eq!(fs::read_to_string(&path).unwrap(), text);
 		}
-		update(&path, Damaged::Replace, |old| {
+		update(&path, Damaged::Replace, SHORT_LOCK_WAIT, |old| {
 			assert_eq!(old, None);
 			json!({ "b": 2 })
 		})

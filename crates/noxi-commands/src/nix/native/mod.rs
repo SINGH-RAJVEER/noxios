@@ -300,7 +300,7 @@ const COMMANDS: &[Native] = &[
 	Native {
 		words: &["builders", "memory"],
 		usage: builders::MEMORY_USAGE,
-		flags: &[],
+		flags: &[("pass-for", Takes::Value)],
 		installables: false,
 		run: builders::memory,
 	},

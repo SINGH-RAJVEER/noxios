@@ -39,6 +39,19 @@ fn short_memory(dir: &Path) -> String {
 	format!("meminfo={d}/meminfo,psi={d}/no-psi,load=off,cgroup=none,reserve=1G")
 }
 
+/// Replace a pressure file whole, so that nobody reads half of it.
+fn write_psi(path: &Path, avg10: f64, total: u64) {
+	let temporary = path.with_extension("new");
+	fs::write(
+		&temporary,
+		format!(
+			"some avg10={avg10:.2} avg60=0.00 avg300=0.00 total={total}\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=0\n"
+		),
+	)
+	.unwrap();
+	fs::rename(&temporary, path).unwrap();
+}
+
 struct Fixture {
 	dir: noxi_test_support::TempDir,
 }
@@ -78,6 +91,9 @@ impl Fixture {
 in rec {{
 	first = mk "a-first" "{wait}";
 	second = mk "second" "{second}; echo > $out";
+	other = mk "other" "touch {d}/other-started; i=0; while [ ! -e {d}/release-other ] && [ $i -lt 1200 ]; do sleep 0.1; i=$((i+1)); done; echo > $out";
+	other2 = mk "other2" "touch {d}/other2-started; i=0; while [ ! -e {d}/release ] && [ $i -lt 1200 ]; do sleep 0.1; i=$((i+1)); done; echo > $out";
+	last = mk "z-last" "{last}; echo > $out";
 	alloc = mk "alloc" "dd if=/dev/zero of=/dev/null bs=64M count=1 2> /dev/null; echo > $out";
 	alloc2 = mk "alloc" "{alloc2}; dd if=/dev/zero of=/dev/null bs=64M count=1 2> /dev/null; echo 2 > $out";
 	# Needs more than there is, says a history the test writes.
@@ -101,6 +117,7 @@ in rec {{
 }}
 "#,
 			big = order("order-big"),
+			last = order("order-last"),
 			nix_build = env!("CARGO_BIN_EXE_nix-build"),
 			bin = Path::new(env!("CARGO_BIN_EXE_nix"))
 				.parent()
@@ -182,6 +199,20 @@ in rec {{
 			.to_owned()
 	}
 
+	/// What the pressure file says: the ten-second average and the total.
+	fn psi(&self, avg10: f64, total: u64) {
+		write_psi(&self.path("psi"), avg10, total);
+	}
+
+	/// A policy that reads only the pressure file, next to enough memory.
+	fn pressure(&self) -> String {
+		format!(
+			"psi={},meminfo={},load=off,cgroup=none",
+			self.path("psi").display(),
+			self.meminfo(8192)
+		)
+	}
+
 	fn meminfo(&self, available_mib: u64) -> String {
 		let path = self.path("meminfo");
 		fs::write(
@@ -254,46 +285,46 @@ fn builds_wait_while_memory_is_short_and_start_once_it_is_not() {
 	);
 }
 
-/// Memory pressure, from the growth of the stall total, holds builds back.
+/// Memory pressure holds builds back, also while the kernel does not get to
+/// update what it shows: the writer pauses for longer than the scheduler
+/// needs between two readings.
 #[test]
 fn memory_pressure_holds_builds_back() {
 	let Some(fixture) = Fixture::new() else {
 		return;
 	};
-	let psi = fixture.path("psi");
-	let stalling = Arc::new(AtomicBool::new(true));
+	fixture.psi(0.0, 0);
+	let (stalling, paused, done) = (
+		Arc::new(AtomicBool::new(true)),
+		Arc::new(AtomicBool::new(false)),
+		Arc::new(AtomicBool::new(false)),
+	);
 	let writer = {
-		let (psi, stalling) = (psi.clone(), stalling.clone());
+		let psi = fixture.path("psi");
+		let (stalling, paused, done) = (stalling.clone(), paused.clone(), done.clone());
 		std::thread::spawn(move || {
 			let mut total = 0u64;
-			for _ in 0..6000 {
-				// Stalled the whole time, as the kernel shows it: the first
-				// reading has only the average, later ones the growth.
-				let avg10 = if stalling.load(Ordering::Relaxed) {
-					total += 100_000;
-					100
-				} else {
-					0
-				};
-				let text = format!(
-					"some avg10={avg10}.00 avg60=0.00 avg300=0.00 total={total}\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=0\n"
-				);
-				let temporary = psi.with_extension("new");
-				fs::write(&temporary, text).unwrap();
-				fs::rename(&temporary, &psi).unwrap();
+			while !done.load(Ordering::Relaxed) {
+				if !paused.load(Ordering::Relaxed) {
+					// Stalled the whole time, as the kernel shows it.
+					let stalled = stalling.load(Ordering::Relaxed);
+					total += if stalled { 100_000 } else { 0 };
+					write_psi(&psi, if stalled { 100.0 } else { 0.0 }, total);
+				}
 				std::thread::sleep(Duration::from_millis(20));
 			}
 		})
 	};
 	std::thread::sleep(Duration::from_millis(300));
-	let policy = format!(
-		"psi={},meminfo={},load=off,cgroup=none",
-		psi.display(),
-		fixture.meminfo(8192)
-	);
+	let policy = fixture.pressure();
 	let mut build = fixture.build(&policy, &["first", "second"]);
 	fixture.wait_for("first-started", &mut build);
-	std::thread::sleep(Duration::from_millis(1500));
+	for _ in 0..2 {
+		std::thread::sleep(Duration::from_millis(300));
+		paused.store(true, Ordering::Relaxed);
+		std::thread::sleep(Duration::from_millis(600));
+		paused.store(false, Ordering::Relaxed);
+	}
 	assert!(!fixture.path("order").exists(), "the second build started");
 	stalling.store(false, Ordering::Relaxed);
 	fixture.wait_for("order", &mut build);
@@ -305,7 +336,218 @@ fn memory_pressure_holds_builds_back() {
 		output.contains("memory pressure is 100.0%, above 10%"),
 		"{output}"
 	);
-	drop(writer);
+	done.store(true, Ordering::Relaxed);
+	writer.join().unwrap();
+}
+
+/// The ten-second average counts where the growth of the total says nothing:
+/// while a stall has gaps, and after a time in which all local slots were
+/// taken, so that nothing was read.
+#[test]
+fn pressure_that_is_not_continuous_holds_builds_back() {
+	let Some(fixture) = Fixture::new() else {
+		return;
+	};
+	// A gap lasts for the whole time here.
+	fixture.psi(44.0, 5_000_000);
+	let policy = fixture.pressure();
+	let mut build = fixture.build(&policy, &["first", "second"]);
+	fixture.wait_for("first-started", &mut build);
+	std::thread::sleep(Duration::from_millis(1000));
+	assert!(!fixture.path("order").exists(), "the second build started");
+	fixture.psi(0.0, 5_000_000);
+	fixture.wait_for("order", &mut build);
+	assert_eq!(fixture.read("order"), "during");
+
+	// Both slots are taken for five seconds without a stall, then all wait
+	// for 0.4 s: 8% of that time, but 33% on average.
+	let mut full = fixture.build(&policy, &["last", "other", "other2"]);
+	fixture.wait_for("other-started", &mut full);
+	fixture.wait_for("other2-started", &mut full);
+	std::thread::sleep(Duration::from_secs(5));
+	fixture.psi(33.0, 5_400_000);
+	fs::write(fixture.path("release-other"), "").unwrap();
+	std::thread::sleep(Duration::from_millis(1000));
+	assert!(
+		!fixture.path("order-last").exists(),
+		"the last build started"
+	);
+	fixture.psi(0.0, 5_400_000);
+	fixture.wait_for("order-last", &mut full);
+	assert_eq!(fixture.read("order-last"), "during");
+	fs::write(fixture.path("release"), "").unwrap();
+	for build in [&mut build, &mut full] {
+		let output = build.wait_with_output_ref();
+		assert!(output.starts_with("exit status: 0"), "{output}");
+	}
+}
+
+/// Reasons that alternate are reported once each.
+#[test]
+fn each_kind_of_reason_is_reported_once() {
+	let Some(fixture) = Fixture::new() else {
+		return;
+	};
+	fixture.meminfo(100);
+	fixture.psi(0.0, 0);
+	let policy = format!(
+		"psi={d}/psi,meminfo={d}/meminfo,load=off,cgroup=none",
+		d = fixture.dir.path().display()
+	);
+	let mut build = fixture.build(&policy, &["first", "second"]);
+	fixture.wait_for("first-started", &mut build);
+	for round in 1..=6 {
+		fixture.psi(
+			if round % 2 == 0 { 0.0 } else { 90.0 },
+			u64::div_ceil(round, 2) * 10_000_000,
+		);
+		std::thread::sleep(Duration::from_millis(500));
+	}
+	fs::write(fixture.path("release"), "").unwrap();
+	let output = build.wait_with_output_ref();
+	assert!(output.starts_with("exit status: 0"), "{output}");
+	assert_eq!(output.matches("holding back").count(), 2, "{output}");
+}
+
+/// A stopped process that holds a lock of the policy's files costs some
+/// seconds once, and noxi says what it waits for.
+#[test]
+fn held_locks_do_not_stop_builds() {
+	use noxi_store::lock::{LockType, lock_file, open_lock_file};
+	let Some(fixture) = Fixture::new() else {
+		return;
+	};
+	fixture.meminfo(8192);
+	let policy = short_memory(fixture.dir.path());
+	fs::create_dir_all(fixture.path("var/noxi")).unwrap();
+	let locks: Vec<fs::File> = ["running.lock", "build-history.lock"]
+		.iter()
+		.map(|name| {
+			let path = fixture.path("var/noxi").join(name);
+			let lock = open_lock_file(&path, true).unwrap().unwrap();
+			assert!(lock_file(&lock, LockType::Write, false).unwrap());
+			lock
+		})
+		.collect();
+	fs::write(fixture.path("release"), "").unwrap();
+	let started = Instant::now();
+	let output = fixture
+		.build(&policy, &["first", "second", "alloc", "big"])
+		.wait_with_output_ref();
+	assert!(output.starts_with("exit status: 0"), "{output}");
+	assert!(started.elapsed() < Duration::from_secs(60), "{output}");
+	for line in [
+		"noxi: waiting for another process that holds",
+		"builds of other commands on this store are not counted: another process holds",
+		"what builds need is not recorded: another process holds",
+	] {
+		assert_eq!(output.matches(line).count(), 1, "{output}");
+	}
+	drop(locks);
+}
+
+/// A build that is held back keeps its place, and the time it was held, while
+/// another process holds the lock of its output.
+#[test]
+fn a_locked_output_does_not_lose_the_place() {
+	use noxi_store::lock::{LockType, lock_file, open_lock_file};
+	let Some(fixture) = Fixture::new() else {
+		return;
+	};
+	fixture.meminfo(100);
+	let policy = short_memory(fixture.dir.path());
+	let tool = |name: &str, args: &[&str]| {
+		let program = Path::new(env!("CARGO_BIN_EXE_nix")).with_file_name(name);
+		let output = fixture.command(&program, "").args(args).output().unwrap();
+		assert!(output.status.success(), "{output:?}");
+		String::from_utf8(output.stdout).unwrap().trim().to_owned()
+	};
+	let drv = tool("nix-instantiate", &["x.nix", "-A", "second"]);
+	let out = tool("nix-store", &["--query", "--outputs", &drv]);
+
+	let program = Path::new(env!("CARGO_BIN_EXE_nix-build"));
+	let mut build = fixture
+		.command(program, &policy)
+		.args(["--option", "build-poll-interval", "1", "--no-out-link"])
+		.args(["x.nix", "-A", "first", "-A", "second"])
+		.stdout(Stdio::null())
+		.stderr(fs::File::create(fixture.path("stderr")).unwrap())
+		.spawn()
+		.unwrap();
+	let log = || fs::read_to_string(fixture.path("stderr")).unwrap();
+	let deadline = Instant::now() + Duration::from_secs(60);
+	while !log().contains("noxi: holding back") {
+		assert!(Instant::now() < deadline, "{}", log());
+		std::thread::sleep(Duration::from_millis(20));
+	}
+	// A held build has no lock. It tries this one every second.
+	let lock = open_lock_file(Path::new(&format!("{out}.lock")), true)
+		.unwrap()
+		.unwrap();
+	while !lock_file(&lock, LockType::Write, false).unwrap() {
+		assert!(Instant::now() < deadline, "{}", log());
+		std::thread::sleep(Duration::from_millis(1));
+	}
+	std::thread::sleep(Duration::from_secs(3));
+	drop(lock);
+	std::thread::sleep(Duration::from_millis(1500));
+	fs::write(fixture.path("release"), "").unwrap();
+	assert!(build.wait().unwrap().success(), "{}", log());
+	let log = log();
+	assert_eq!(log.matches("noxi: holding back").count(), 1, "{log}");
+	let held: f64 = log
+		.split_once("after holding it back for ")
+		.and_then(|(_, rest)| rest.split(' ').next()?.parse().ok())
+		.unwrap_or_else(|| panic!("{log}"));
+	assert!(held >= 4.5, "{log}");
+}
+
+/// Whether another build starts is unknown if the running builds are, unless
+/// the readings alone hold it.
+#[test]
+fn unknown_running_builds_make_the_decision_unknown() {
+	use std::os::unix::fs::PermissionsExt;
+	let Some(fixture) = Fixture::new() else {
+		return;
+	};
+	fixture.meminfo(8192);
+	let policy = short_memory(fixture.dir.path());
+	fs::create_dir_all(fixture.path("var/noxi")).unwrap();
+	let lock = fixture.path("var/noxi/running.lock");
+	fs::write(&lock, "").unwrap();
+	fs::set_permissions(&lock, fs::Permissions::from_mode(0o000)).unwrap();
+	if fs::File::open(&lock).is_ok() {
+		eprintln!("skipping: root reads every file");
+		return;
+	}
+	let report = |args: &[&str]| {
+		let output = fixture.noxi(&policy, args);
+		assert!(output.status.success());
+		String::from_utf8_lossy(&output.stdout).into_owned()
+	};
+	let another = || -> Value {
+		serde_json::from_str::<Value>(&report(&["build-load", "--json"])).unwrap()["anotherBuild"]
+			.clone()
+	};
+	assert_eq!(
+		another(),
+		serde_json::json!({ "starts": null, "reason": null })
+	);
+	let text = report(&["build-load"]);
+	assert!(
+		text.contains("Whether another build would start next to running ones is unknown"),
+		"{text}"
+	);
+	fixture.meminfo(100);
+	let another = another();
+	assert_eq!(another["starts"], false, "{another}");
+	assert!(
+		another["reason"]
+			.as_str()
+			.unwrap()
+			.contains("what the running builds will still take is unknown"),
+		"{another}"
+	);
 }
 
 /// The peak memory of a build is recorded, and a later build of the same

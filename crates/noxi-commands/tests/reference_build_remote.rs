@@ -112,6 +112,12 @@ in rec {
 	timedA = mk { name = "timed"; script = "echo a > $out"; };
 	timedB = mk { name = "timed"; script = "${busybox} sleep 2; echo b > $out"; };
 	timedC = mk { name = "timed"; script = "echo c > $out"; };
+	# Builds of a second, in the order of their names, and one among them that
+	# needs much memory, says a history the test writes.
+	jobs = map (n: mk { name = "job-${n}"; script = "${busybox} sleep 1; echo ${n} > $out"; }) [ "a" "b" "c" "d" "e" "f" "g" "h" "i" "j" "k" "l" ];
+	bulkies = map (n: mk { name = "job-c-bulky"; script = "${busybox} sleep 1; echo bulky ${n} > $out"; }) [ "a" "b" ];
+	# Each runs until the test opens the gate; see `GATE`.
+	gates = map (n: mk { name = "gated"; script = "i=0; while [ ! -e /gate/open ] && [ $i -lt 3000 ]; do ${busybox} sleep 0.1; i=$((i+1)); done; echo gated ${n} > $out"; }) [ "a" "b" "c" ];
 }
 "#;
 
@@ -350,7 +356,7 @@ fn load_and_speed_choose_machines() {
 fn a_busy_machine_postpones_the_build() {
 	same(&[
 		"mkdir -p $ROOT/m0/nix/var/nix/current-load",
-		"f=$ROOT/m0/nix/var/nix/current-load/local:___$(echo $ROOT/b | tr / _ | cut -c2-)-0; (exec 9> $f; flock 9; sleep 4) & sleep 1; nix-build x.nix -A one --no-out-link --store $ROOT/m0 -j0 --option build-poll-interval 1 --builders $ROOT/b",
+		"f=$ROOT/m0/nix/var/nix/current-load/local:___$(echo $ROOT/b | tr / _ | cut -c2-)-0; exec 9> $f; flock 9; nix-build x.nix -A one --no-out-link --store $ROOT/m0 -j0 --option build-poll-interval 1 --builders $ROOT/b > log 2>&1 9>&- & p=$!; i=0; until grep -q '^waiting for a machine' log 2> /dev/null || [ $i -gt 1200 ]; do sleep 0.1; i=$((i+1)); done; exec 9>&-; wait $p; s=$?; cat log; exit $s",
 	]);
 }
 
@@ -782,6 +788,11 @@ fn pool_session(steps: &[&str]) -> Option<(PathBuf, Vec<String>, noxi_test_suppo
 	Some((root, outputs, scratch))
 }
 
+/// For steps that start something and go on once it is in a certain state,
+/// however long the host needs for that: `gated` of [`EXPR`] runs until
+/// `gate/open` exists, and `until_seen TEXT FILE` waits for a line.
+const GATE: &str = "mkdir -p gate; rm -f gate/open *.log; export NIX_CONFIG=\"extra-sandbox-paths = /gate=$ROOT/gate\"; until_seen() { i=0; until grep -q -- \"$1\" $2 2> /dev/null || [ $i -gt 1200 ]; do sleep 0.1; i=$((i+1)); done; };";
+
 /// The status (`Some(0)`) and output of a step of [`session`].
 fn split(output: &str) -> (&str, &str) {
 	let mut lines = output.splitn(3, '\n');
@@ -1122,10 +1133,10 @@ fn memory_and_expected_ends_choose_machines() {
 		format!(
 			"{NOXI} build -A leafB --builders \"$ROOT/a - - 4 1\" > /dev/null 2>&1; build -A leafC --builders \"$ROOT/a - - 4 1; $ROOT/b - - 1 1\" > /dev/null 2>&1; noxib memory $ROOT/a none --option builders $ROOT/a"
 		),
-		// `leaf-d` takes 600 s on the free `b` and 1 s on `a`, which is busy
-		// for a few more seconds.
+		// `leaf-d` takes 600 s on the free `b` and 1 s on `a`, which is
+		// expected to be busy for 200 s more.
 		format!(
-			"{NOXI} noxib policy cost > /dev/null; echo \"{{\\\"machines\\\": {{\\\"local://$ROOT/a\\\": {{\\\"slow\\\": {{\\\"seconds\\\": [6]}}, \\\"leaf-d\\\": {{\\\"seconds\\\": [1]}}}}, \\\"local://$ROOT/b\\\": {{\\\"leaf-d\\\": {{\\\"seconds\\\": [600]}}}}}}}}\" > $D/builder-history.json; nix-store --store $ROOT/m0 --delete $(ls -d m0/nix/store/*-slow | sed 's/^m0//') > /dev/null 2>&1; nix-store --store $ROOT/a --delete $(ls -d a/nix/store/*-slow | sed 's/^a//') > /dev/null 2>&1; build -A slow --builders $ROOT/a > /dev/null 2>&1 & sleep 2; build -A leafD --builders \"$ROOT/a - - 1 1; $ROOT/b - - 1 1\"; wait"
+			"{NOXI} {GATE} noxib policy cost > /dev/null; echo \"{{\\\"machines\\\": {{\\\"local://$ROOT/a\\\": {{\\\"gated\\\": {{\\\"seconds\\\": [200]}}, \\\"leaf-d\\\": {{\\\"seconds\\\": [1]}}}}, \\\"local://$ROOT/b\\\": {{\\\"leaf-d\\\": {{\\\"seconds\\\": [600]}}}}}}}}\" > $D/builder-history.json; build -A gates.0 --builders $ROOT/a > gated.log 2>&1 & until_seen ' on ' gated.log; build -A leafD --builders \"$ROOT/a - - 1 1; $ROOT/b - - 1 1\" > leaf.log 2>&1 & until_seen 'waits for the busy machine\\|building' leaf.log; touch gate/open; wait; cat leaf.log"
 		),
 		// Nothing is known of when `a` is free.
 		format!(
@@ -1160,11 +1171,16 @@ fn memory_and_expected_ends_choose_machines() {
 /// machines, and a machine that becomes free takes a build held here.
 #[test]
 fn held_builds_go_to_a_machine_that_becomes_free() {
-	let Some((root, outputs, _scratch)) = pool_session(&[
-		"printf 'MemTotal: 16777216 kB\\nMemAvailable: 102400 kB\\n' > meminfo; mkdir -p m0/nix/var/nix/current-load",
-		// `other` cannot build here, and the slot of `a` is taken for 3 s.
-		"export NOXI_ADAPTIVE_JOBS=meminfo=$ROOT/meminfo,psi=$ROOT/none,load=off,cgroup=none; f=$ROOT/m0/nix/var/nix/current-load/local:___$(echo $ROOT/a | tr / _ | cut -c2-)-0; (exec 9> $f; flock 9; sleep 3) & sleep 0.5; nix-build x.nix -A slow -A timedB --no-out-link --store $ROOT/m0 -j2 --option build-poll-interval 1 --builders \"$ROOT/other riscv64-linux; $ROOT/a - - 1 1\"",
-	]) else {
+	let steps = [
+		"printf 'MemTotal: 16777216 kB\\nMemAvailable: 102400 kB\\n' > meminfo; mkdir -p m0/nix/var/nix/current-load".to_owned(),
+		// `other` cannot build here. The slot of `a` is taken until a build
+		// is held, and the build that runs here ends after that one started.
+		format!(
+			"{GATE} export NOXI_ADAPTIVE_JOBS=meminfo=$ROOT/meminfo,psi=$ROOT/none,load=off,cgroup=none; exec 9> $ROOT/m0/nix/var/nix/current-load/local:___$(echo $ROOT/a | tr / _ | cut -c2-)-0; flock 9; nix-build x.nix -A gates.0 -A timedB --no-out-link --store $ROOT/m0 -j2 --option build-poll-interval 1 --builders \"$ROOT/other riscv64-linux; $ROOT/a - - 1 1\" > log 2>&1 9>&- & p=$!; until_seen 'holding back' log; exec 9>&-; until_seen '-timed.drv.* on \\|starting' log; touch gate/open; wait $p; s=$?; cat log; exit $s"
+		),
+	];
+	let steps: Vec<&str> = steps.iter().map(String::as_str).collect();
+	let Some((root, outputs, _scratch)) = pool_session(&steps) else {
 		return;
 	};
 	let (status, out) = split(&outputs[1]);
@@ -1174,7 +1190,7 @@ fn held_builds_go_to_a_machine_that_becomes_free() {
 		.filter(|line| line.starts_with("building '"))
 		.collect();
 	assert!(
-		building[0].contains("-slow.drv'") && !building[0].contains(" on '"),
+		building[0].contains("-gated.drv'") && !building[0].contains(" on '"),
 		"{out}"
 	);
 	assert!(out.contains("noxi: holding back '"), "{out}");
@@ -1184,4 +1200,189 @@ fn held_builds_go_to_a_machine_that_becomes_free() {
 	);
 	// It did not start here, so nothing says so.
 	assert!(!out.contains("noxi: starting"), "{out}");
+}
+
+/// The place of the first line of `out` about building `drv` among those
+/// about building anything.
+fn place(out: &str, drv: &str) -> (usize, usize) {
+	// A machine reports the build too, so each counts once.
+	let mut builds: Vec<&str> = Vec::new();
+	for path in out
+		.lines()
+		.filter_map(|line| line.split_once("building '")?.1.split('\'').next())
+	{
+		if !builds.contains(&path) {
+			builds.push(path);
+		}
+	}
+	let at = builds.iter().position(|path| path.contains(drv));
+	(at.unwrap_or(usize::MAX), builds.len())
+}
+
+/// A build that is held back keeps its place while the hook postpones it, so
+/// that later builds do not pass it for ever.
+#[test]
+fn held_builds_keep_their_place_next_to_a_busy_machine() {
+	let Some((_root, outputs, _scratch)) = pool_session(&[
+		"printf 'MemTotal: 16777216 kB\nMemAvailable: 3072000 kB\n' > meminfo; mkdir -p m0/nix/var/nix/current-load m0/nix/var/nix/noxi; echo '{\"derivations\": {\"job-c-bulky\": {\"peakBytes\": [4194304000]}}}' > m0/nix/var/nix/noxi/build-history.json",
+		"export NOXI_ADAPTIVE_JOBS=meminfo=$ROOT/meminfo,psi=$ROOT/none,load=off,cgroup=none,reserve=1G,unmeasured=10M,pass-for=2; exec 9> $ROOT/m0/nix/var/nix/current-load/local:___$(echo $ROOT/a | tr / _ | cut -c2-)-0; flock 9; nix-build x.nix -A jobs -A bulkies.0 --no-out-link --store $ROOT/m0 -j2 --option build-poll-interval 1 --builders \"$ROOT/a - - 1 1\" 9>&-",
+	]) else {
+		return;
+	};
+	let (status, out) = split(&outputs[1]);
+	assert_eq!(status, "Some(0)", "{out}");
+	let (at, all) = place(out, "-job-c-bulky.drv");
+	assert_eq!(all, 13, "{out}");
+	assert!(at < 11, "it started as number {} of {all}\n{out}", at + 1);
+	let told = |what: &str| {
+		out.lines()
+			.filter(|line| line.contains(what) && line.contains("-job-c-bulky.drv'"))
+			.count()
+	};
+	assert_eq!(told("noxi: holding back"), 1, "{out}");
+	assert_eq!(told("noxi: starting"), 1, "{out}");
+}
+
+/// A machine whose memory limit leaves no room for a build keeps room for it
+/// once that has waited for a while, unless the waiting command is gone.
+#[test]
+fn a_machine_makes_room_for_a_build_that_waits() {
+	const NOXI: &str = "D=m0/nix/var/nix/noxi; M=\"$ROOT/a - - 3 1\"; build() { nix-build x.nix \"$@\" --no-out-link --store $ROOT/m0 -j0 --option build-poll-interval 1 --builders \"$M\"; };";
+	let steps = [
+		format!(
+			"{NOXI} noxi builders memory --pass-for 1 $ROOT/a 2G --store $ROOT/m0 --option builders \"$M\"; echo \"{{\\\"derivations\\\": {{$(for n in a b c d e f g h i j k l; do printf '\"job-%s\": {{\"peakBytes\": [314572800]}}, ' $n; done) \\\"gated\\\": {{\\\"peakBytes\\\": [314572800]}}, \\\"job-c-bulky\\\": {{\\\"peakBytes\\\": [1992294400]}}}}}}\" > $D/build-history.json"
+		),
+		format!("{NOXI} build -A jobs -A bulkies.0"),
+		// `one` counts as 1 GiB and fits next to `gated`, but not next to
+		// `bulky`, which waits for `gated`.
+		format!(
+			"{NOXI} {GATE} build -A gates.0 > gated.log 2>&1 & until_seen ' on ' gated.log; build -A bulkies.1 > bulky.log 2>&1 & w=$!; until_seen 'now keeps room for' bulky.log; build -A one > one.log 2>&1 & o=$!; until_seen 'waiting for' one.log; sleep 2; echo \"kept: $(grep -c ' on ' one.log)\"; kill -9 $w; wait $o; echo \"ended with $? $(grep -c ' on ' one.log)\"; echo \"still running: $(grep -c gated$ gated.log)\"; touch gate/open; wait"
+		),
+		"noxi builders memory --pass-for 1 $ROOT/a none --store $ROOT/m0 --option builders $ROOT/a"
+			.to_owned(),
+	];
+	let steps: Vec<&str> = steps.iter().map(String::as_str).collect();
+	let Some((_root, outputs, _scratch)) = pool_session(&steps) else {
+		return;
+	};
+	let all = outputs.join("\n");
+	assert!(
+		outputs[0].contains("others pass one that does not fit for 1 s"),
+		"{all}"
+	);
+	let (status, out) = split(&outputs[1]);
+	assert_eq!(status, "Some(0)", "{all}");
+	let (at, builds) = place(out, "-job-c-bulky.drv");
+	assert_eq!(builds, 13, "{all}");
+	assert!(at < 10, "it started as number {}\n{all}", at + 1);
+	assert_eq!(
+		out.lines()
+			.filter(|line| line.contains("now keeps room for") && line.contains("-job-c-bulky.drv'"))
+			.count(),
+		1,
+		"{all}"
+	);
+	assert!(
+		outputs[2].contains("kept: 0\nended with 0 1\nstill running: 0"),
+		"{all}"
+	);
+	assert_eq!(split(&outputs[3]).0, "Some(1)", "{all}");
+}
+
+/// The memory limit of a machine counts the builds of all lines for its URI.
+#[test]
+fn lines_for_one_uri_share_a_memory_limit() {
+	const NOXI: &str = "D=m0/nix/var/nix/noxi; M=\"$ROOT/a - - 1 1; $ROOT/a - - 4 1\";";
+	let steps = [
+		format!(
+			"{NOXI} noxi builders memory $ROOT/a 1500M --store $ROOT/m0 --option builders \"$M\"; echo '{{\"derivations\": {{\"leaf-a\": {{\"peakBytes\": [1048576]}}}}}}' > $D/build-history.json"
+		),
+		// `leaf-a` has the slot that both lines have, `slow` the next one.
+		// Once `leaf-a` has ended, the first line runs nothing.
+		format!(
+			"{NOXI} nix-build x.nix -A leafA -A slow -A timedB --no-out-link --store $ROOT/m0 -j0 --option build-poll-interval 1 --builders \"$M\" 2>&1 | while read -r l; do echo \"$l\"; case $l in *building*-timed.drv*) echo \"slow ended: $(ls m0/nix/store | grep -c -- '-slow$')\";; esac; done"
+		),
+	];
+	let steps: Vec<&str> = steps.iter().map(String::as_str).collect();
+	let Some((_root, outputs, _scratch)) = pool_session(&steps) else {
+		return;
+	};
+	assert!(outputs[1].contains("slow ended: 1"), "{}", outputs[1]);
+}
+
+/// Under the cost policy, a wait goes on when a build takes longer than
+/// before, builds that wait already count, and an interrupted wait is
+/// forgotten.
+#[test]
+fn waits_for_faster_machines_count_what_is_known() {
+	const NOXI: &str = "D=m0/nix/var/nix/noxi; A=\"local://$ROOT/a\"; B=\"local://$ROOT/b\"; M=\"$ROOT/a - - 1 1; $ROOT/b - - 1 1\"; build() { nix-build x.nix \"$@\" --no-out-link --store $ROOT/m0 -j0 --option build-poll-interval 1; };";
+	let steps = [
+		// `gated` takes longer than the 1 s it took before.
+		format!(
+			"{NOXI} {GATE} noxi builders policy cost --store $ROOT/m0; echo \"{{\\\"machines\\\": {{\\\"$A\\\": {{\\\"gated\\\": {{\\\"seconds\\\": [1]}}, \\\"leaf-d\\\": {{\\\"seconds\\\": [1]}}}}, \\\"$B\\\": {{\\\"leaf-d\\\": {{\\\"seconds\\\": [600]}}}}}}}}\" > $D/builder-history.json; build -A gates.0 --builders $ROOT/a > gated.log 2>&1 & until_seen ' on ' gated.log; sleep 2; build -A leafD --builders \"$M\" > leaf.log 2>&1 & until_seen 'waits for the busy machine\\|building' leaf.log; sleep 2; touch gate/open; wait; cat leaf.log"
+		),
+		// Three builds are expected to end on `a` within half of the 4000 s
+		// that each takes on `b`, the fourth is not.
+		format!(
+			"{NOXI} {GATE} echo \"{{\\\"machines\\\": {{\\\"$A\\\": {{\\\"gated\\\": {{\\\"seconds\\\": [1000]}}, \\\"job-a\\\": {{\\\"seconds\\\": [300]}}, \\\"job-b\\\": {{\\\"seconds\\\": [300]}}, \\\"job-c\\\": {{\\\"seconds\\\": [300]}}, \\\"job-d\\\": {{\\\"seconds\\\": [300]}}}}, \\\"$B\\\": {{\\\"job-a\\\": {{\\\"seconds\\\": [4000]}}, \\\"job-b\\\": {{\\\"seconds\\\": [4000]}}, \\\"job-c\\\": {{\\\"seconds\\\": [4000]}}, \\\"job-d\\\": {{\\\"seconds\\\": [4000]}}}}}}}}\" > $D/builder-history.json; build -A gates.1 --builders $ROOT/a > gated.log 2>&1 & until_seen ' on ' gated.log; build -A jobs.0 -A jobs.1 -A jobs.2 -A jobs.3 --builders \"$M\" > jobs.log 2>&1 & until_seen ' on ' jobs.log; touch gate/open; wait; cat jobs.log"
+		),
+		format!(
+			"{NOXI} {GATE} echo \"{{\\\"machines\\\": {{\\\"$A\\\": {{\\\"gated\\\": {{\\\"seconds\\\": [100]}}, \\\"leaf-e\\\": {{\\\"seconds\\\": [1]}}}}, \\\"$B\\\": {{\\\"leaf-e\\\": {{\\\"seconds\\\": [600]}}}}}}}}\" > $D/builder-history.json; build -A gates.2 --builders $ROOT/a > gated.log 2>&1 & until_seen ' on ' gated.log; for n in 1 2; do build -A leafE --builders \"$M\" > wait$n.log 2>&1 & p=$!; until_seen 'waits for the busy machine\\|building' wait$n.log; kill -INT $p; wait $p; echo \"$n: $(grep -c 'waits for the busy machine' wait$n.log)\"; done; touch gate/open; wait"
+		),
+	];
+	let steps: Vec<&str> = steps.iter().map(String::as_str).collect();
+	let Some((root, outputs, _scratch)) = pool_session(&steps) else {
+		return;
+	};
+	let on = |machine: &str| format!("' on 'local://{}/{machine}'", root.display());
+	let all = outputs.join("\n");
+	let out: Vec<&str> = outputs.iter().map(|output| split(output).1).collect();
+	assert!(out[0].contains("waits for the busy machine"), "{all}");
+	assert!(out[0].contains(&format!("-leaf-d.drv{}", on("a"))), "{all}");
+	let mut ends: Vec<&str> = out[1]
+		.lines()
+		.filter_map(|line| line.split_once("expected to end in ")?.1.split(' ').next())
+		.collect();
+	assert_eq!(ends.len(), 3, "{all}");
+	ends.sort();
+	ends.dedup();
+	assert_eq!(ends.len(), 3, "{all}");
+	assert_eq!(out[1].matches(&on("b")).count(), 1, "{all}");
+	assert!(out[2].contains("1: 1\n2: 1"), "{all}");
+}
+
+/// The adaptive policy is about builds on this machine's own account: a local
+/// store that acts as a machine neither holds nor measures what it is sent.
+#[test]
+fn local_stores_that_are_machines_do_not_hold_builds_back() {
+	let Some((_root, outputs, _scratch)) = pool_session(&[
+		"printf 'MemTotal: 16777216 kB\nMemAvailable: 102400 kB\n' > meminfo; export NOXI_ADAPTIVE_JOBS=meminfo=$ROOT/meminfo,psi=$ROOT/none,load=off,cgroup=none; nix-build x.nix -A slow -A timedB --no-out-link --store $ROOT/m0 -j0 --builders \"$ROOT/a - - 2 1\"; ls -d a/nix/var/nix/noxi",
+	]) else {
+		return;
+	};
+	assert!(!outputs[0].contains("holding back"), "{}", outputs[0]);
+	assert!(
+		!outputs[0].contains("\na/nix/var/nix/noxi"),
+		"{}",
+		outputs[0]
+	);
+	assert_eq!(outputs[0].matches("' on 'local://").count(), 2);
+}
+
+/// The client of a daemon ends at once when it is interrupted, although the
+/// daemon has nothing to say while its hook waits for `ssh`.
+#[test]
+fn interrupted_clients_of_a_daemon_end_at_once() {
+	let steps = [
+		"echo \"trusted-users = $(id -un)\" >> etc/nix.conf; touch ssh.hang-host; nix-store --init --store $ROOT/m0; NIX_DAEMON_SOCKET_PATH=$ROOT/sock nix-daemon --store local?root=$ROOT/m0 > daemon.log 2>&1 & d=$!; while [ ! -S sock ]; do sleep 0.1; done; nix-build x.nix -A one --no-out-link --store unix://$ROOT/sock?root=$ROOT/m0 -j0 --builders ssh-ng://host & p=$!; i=0; until grep -q host ssh.log 2> /dev/null || [ $i -gt 600 ]; do sleep 0.1; i=$((i+1)); done; sleep 1; s=$(date +%s%N); kill -INT $p; wait $p; echo \"ended with $?\"; [ $(( ($(date +%s%N) - s) / 1000000 )) -lt 4500 ] && echo at once; kill $d; wait $d",
+	];
+	let Some((_root, outputs, _scratch)) = pool_session(&steps) else {
+		return;
+	};
+	assert!(
+		outputs[0].contains("ended with 1\nat once"),
+		"{}",
+		outputs[0]
+	);
+	same(&steps);
 }

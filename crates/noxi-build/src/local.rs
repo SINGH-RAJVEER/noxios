@@ -1620,8 +1620,16 @@ impl LocalBuilder<'_> {
 			.as_deref()
 			.map(|hooks| hooks.turn((turn != NO_TURN).then_some(turn)));
 		// The place in the queue of the adaptive policy, and its permission.
+		// The place is kept while the build waits for something else.
 		let mut ticket: Option<Ticket> = None;
 		let mut admission: Option<Admission> = None;
+		let step_aside = |admission: &mut Option<Admission>, ticket: &mut Option<Ticket>| {
+			if let Some(admission) = admission.take() {
+				*ticket = Some(admission.give_back());
+			} else if let Some(ticket) = ticket {
+				ticket.step_aside();
+			}
+		};
 		loop {
 			let cancelled = || self.is_cancelled();
 			if let Some(turn) = &turn {
@@ -1631,7 +1639,7 @@ impl LocalBuilder<'_> {
 			// others go first.
 			let held = turn.as_ref().is_some_and(|turn| turn.held());
 			// So does one in the queue, which might be admitted meanwhile.
-			let wait = !held && admission.is_none() && ticket.is_none();
+			let wait = !held && admission.is_none() && ticket.as_ref().is_none_or(Ticket::aside);
 			let mut locks = match self.prepare(drv_path, build_drv, outputs, wait)? {
 				Prepared::Valid(paths) => return Ok(paths),
 				Prepared::Locked(locks) => locks,
@@ -1640,8 +1648,7 @@ impl LocalBuilder<'_> {
 						turn.release();
 					}
 					// Other builds may start while this one waits.
-					admission = None;
-					ticket = None;
+					step_aside(&mut admission, &mut ticket);
 					continue;
 				}
 			};
@@ -1666,11 +1673,10 @@ impl LocalBuilder<'_> {
 							events,
 						);
 					}
-					Reply::Postpone => {
+					Reply::Postpone { slot_free } => {
 						use nix_compat::log::{ActivityType, VerbosityLevel, logger};
 						locks.unlock();
-						admission = None;
-						ticket = None;
+						step_aside(&mut admission, &mut ticket);
 						if let Some(turn) = &mut turn {
 							turn.release();
 						}
@@ -1688,7 +1694,21 @@ impl LocalBuilder<'_> {
 								0,
 							)
 						});
-						self.wait_for_a_while()?;
+						match &self.gate {
+							// The local slots are taken as well. The build
+							// waits for one in its turn, so that later ones
+							// do not pass it for ever.
+							Some(gate) if !slot_free && rejection.is_none() => {
+								let queued = ticket.get_or_insert_with(|| {
+									gate.enter(drv_path, self.settings.effective_cores())
+								});
+								admission = queued.wait(self.poll_interval(), &cancelled)?;
+								if admission.is_some() {
+									ticket = None;
+								}
+							}
+							_ => self.wait_for_a_while()?,
+						}
 						continue;
 					}
 					Reply::Decline => {}
@@ -1724,7 +1744,7 @@ impl LocalBuilder<'_> {
 					None => {
 						locks.unlock();
 						drop(turn.take());
-						admission = None;
+						step_aside(&mut admission, &mut ticket);
 						turn = Some(hooks.wait_for_slot(&key, &cancelled)?);
 						continue;
 					}

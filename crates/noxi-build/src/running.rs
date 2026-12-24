@@ -119,7 +119,9 @@ impl Registry {
 		let Some(lock) = open_lock_file(&path, create).map_err(|e| e.to_string())? else {
 			return Ok(None);
 		};
-		if !state_file::lock_within(&lock, LockType::Write, wait).map_err(|e| e.to_string())? {
+		if !state_file::lock_within(&lock, &path, LockType::Write, wait)
+			.map_err(|e| e.to_string())?
+		{
 			return Err(format!("another process holds '{}'", path.display()));
 		}
 		Ok(Some(Self {

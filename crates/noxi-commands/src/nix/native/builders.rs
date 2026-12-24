@@ -53,13 +53,16 @@ record whether they can be reached. A machine that does not answer within
 the limit, 15 seconds unless --limit gives another, counts as unreachable.
 Exits with 1 if one cannot be reached.";
 
-pub(super) const MEMORY_USAGE: &str = "Usage: noxi builders memory MACHINE [SIZE|none]
+pub(super) const MEMORY_USAGE: &str =
+	"Usage: noxi builders memory [--pass-for SECONDS] MACHINE [SIZE|none]
 
 Show or set the memory that builds sent to the machine may need together,
 with an optional K, M or G suffix. The build hook then counts each build
 with the peak its derivation reached in local builds measured with
 NOXI_ADAPTIVE_JOBS, or 1G if there is none, and sends the machine no further
-build that does not fit. 'none' removes the limit.";
+build that does not fit. 'none' removes the limit. Later builds that fit may
+pass one that does not, but once it has waited for the time --pass-for gives,
+60 seconds by default, the machine gets only builds that leave room for it.";
 
 pub(super) const POLICY_USAGE: &str = "Usage: noxi builders policy [static|cost]
 
@@ -205,6 +208,7 @@ pub(super) fn status(args: Arguments) -> Result<ExitCode, Failure> {
 			"drained": state.drained,
 			"drainedAt": state.drained_at,
 			"memoryBytes": state.memory,
+			"passForSeconds": state.memory.map(|_| state.pass_for.unwrap_or(builder_pool::PASS_FOR)),
 			"available": state.available,
 			"checkedAt": state.checked_at,
 			"failures": state.failures,
@@ -612,6 +616,23 @@ pub(super) fn memory(args: Arguments) -> Result<ExitCode, Failure> {
 			));
 		}
 	};
+	let pass_for = args
+		.own
+		.get("pass-for")
+		.and_then(|values| values.first())
+		.map(|value| {
+			value.parse::<u64>().map_err(|_| {
+				Failure::Usage(format!(
+					"'{value}' is not a number of seconds for --pass-for"
+				))
+			})
+		})
+		.transpose()?;
+	if pass_for.is_some() && size.is_none_or(|size| size == "none") {
+		return Err(Failure::Usage(
+			"--pass-for needs a memory limit: give the size as well".into(),
+		));
+	}
 	let mut pool = load(&state_dir)?;
 	let uris = find(&machines, None, std::slice::from_ref(name))?;
 	if let Some(size) = size {
@@ -626,18 +647,24 @@ pub(super) fn memory(args: Arguments) -> Result<ExitCode, Failure> {
 			),
 		};
 		for uri in &uris {
-			builder_pool::set_memory(&state_dir, uri, bytes).map_err(change)?;
+			builder_pool::set_memory(&state_dir, uri, bytes, pass_for).map_err(change)?;
 		}
 		pool = load(&state_dir)?;
 	}
 	for uri in uris {
-		let memory = pool.as_ref().and_then(|pool| pool.machine(&uri).memory);
+		let state = pool
+			.as_ref()
+			.map(|pool| pool.machine(&uri))
+			.unwrap_or_default();
 		println!(
 			"{uri}: {}",
-			memory.map_or("no memory limit for builds".into(), |bytes| format!(
-				"{} MiB of memory for builds",
-				bytes / MIB
-			))
+			state
+				.memory
+				.map_or("no memory limit for builds".into(), |bytes| format!(
+					"{} MiB of memory for builds; others pass one that does not fit for {} s",
+					bytes / MIB,
+					state.pass_for.unwrap_or(builder_pool::PASS_FOR)
+				))
 		);
 	}
 	Ok(ExitCode::SUCCESS)

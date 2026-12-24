@@ -15,6 +15,8 @@ use std::sync::Mutex;
 use nix_compat::nixcpp::url::{Authority, Query};
 use noxi_store::{Error, Result};
 
+use crate::wire::Interruptible;
+
 /// The parameters of `CommonSSHStoreConfig`.
 #[derive(Clone, Debug)]
 pub struct SshConfig {
@@ -180,8 +182,27 @@ pub fn shell_split(s: &str) -> std::result::Result<Vec<String>, String> {
 #[derive(Debug)]
 pub struct Process(Child);
 
+/// How long the remote program of an interrupted command may take to stop its
+/// builders.
+const STOPPING: std::time::Duration = std::time::Duration::from_secs(3);
+
 impl Drop for Process {
 	fn drop(&mut self) {
+		// An interrupted command no longer waits for a reply, so the program
+		// at the other end may still be stopping a build. That is what the
+		// signal asks of it, if the interruption did not already.
+		if noxi_build::interrupt::interrupted()
+			&& let Ok(pid) = libc::pid_t::try_from(self.0.id())
+			&& matches!(self.0.try_wait(), Ok(None))
+		{
+			// SAFETY: signalling this process's own child, which has not been
+			// waited for.
+			unsafe { libc::kill(pid, libc::SIGTERM) };
+			let deadline = std::time::Instant::now() + STOPPING;
+			while matches!(self.0.try_wait(), Ok(None)) && std::time::Instant::now() < deadline {
+				std::thread::sleep(std::time::Duration::from_millis(5));
+			}
+		}
 		let _ = self.0.kill();
 		let _ = self.0.wait();
 	}
@@ -312,7 +333,7 @@ impl SshMaster {
 			.stdout(Stdio::piped())
 			.spawn()
 			.map_err(io_error("unable to execute 'ssh'".to_owned()))?;
-		let mut stdout = child.stdout.take().expect("piped output");
+		let mut stdout = Interruptible(child.stdout.take().expect("piped output"));
 		let process = Process(child);
 		let reply = read_line(&mut stdout);
 		if reply != b"started" {
@@ -386,7 +407,7 @@ impl SshMaster {
 		drop(process);
 		// Wait for the connection, whose local command says so.
 		if !self.fake && !self.use_master() && !self.master_is_running()? {
-			let reply = read_line(&mut (&local));
+			let reply = read_line(&mut Interruptible(&local));
 			if reply != b"started" {
 				nix_compat::log::logger::log(
 					nix_compat::log::VerbosityLevel::Talkative,
