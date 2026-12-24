@@ -330,6 +330,11 @@ impl<'a> Scopes<'a> {
 		out
 	}
 
+	/// What is merged into a `rec` literal from outside it.
+	pub fn members(&self, set: &ast::AttrSet<'a>) -> Vec<crate::merge::Member<'a>> {
+		self.merges.members(set)
+	}
+
 	/// The `with` node of a `with` scope.
 	pub fn with_node(&self, scope: ScopeId) -> Option<ast::With<'a>> {
 		self.scopes[scope].node.and_then(|node| node.cast())

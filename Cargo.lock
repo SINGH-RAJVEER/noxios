@@ -1852,6 +1852,7 @@ dependencies = [
 name = "noxi-analysis"
 version = "0.0.1"
 dependencies = [
+ "libc",
  "noxi-compat",
  "noxi-eval",
  "rnix 0.14.0",

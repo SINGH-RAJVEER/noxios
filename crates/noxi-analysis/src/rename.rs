@@ -4,6 +4,7 @@ use noxi_eval::syntax::ast::{self, AstNode, HasEntry};
 use rnix::TextRange;
 
 use crate::diag::Edit;
+use crate::guard::is_operator_name;
 use crate::names::{apply_checked, is_plain_identifier};
 use crate::scope::{Def, DefId, DefKind, Resolution, Scopes, static_attr};
 use crate::supply::Supply;
@@ -85,6 +86,21 @@ pub fn references(scopes: &Scopes<'_>, offset: u32, declaration: bool) -> Vec<Te
 	found
 }
 
+/// Why no rename may add or remove a binding of `name`: `1 - 2` calls the
+/// `__sub` in scope, and `__curPos` is a position whatever binds it. The uses
+/// that this gives a name are not written as the name.
+fn reserved(name: &str) -> Result<(), String> {
+	if is_operator_name(name) {
+		return Err(format!(
+			"`{name}` is a name that Nix syntax uses by itself, so a rename from or to it can change what other code means"
+		));
+	}
+	if name == "__curPos" {
+		return Err("`__curPos` always is the position in the file".to_owned());
+	}
+	Ok(())
+}
+
 /// The binding that a rename at `offset` changes, or why there is none that
 /// can be renamed by changing only this file.
 fn renamable(scopes: &Scopes<'_>, offset: u32) -> Result<DefId, String> {
@@ -92,6 +108,7 @@ fn renamable(scopes: &Scopes<'_>, offset: u32) -> Result<DefId, String> {
 	let Resolution::Lexical(id) = resolution else {
 		return Err(format!("`{name}` is not bound in this file"));
 	};
+	reserved(&name)?;
 	let def = &scopes.defs[id];
 	match def.kind {
 		DefKind::Formal => Err(format!(
@@ -129,6 +146,7 @@ pub fn rename(scopes: &Scopes<'_>, src: &str, offset: u32, new: &str) -> Result<
 	if new == old {
 		return Ok(Vec::new());
 	}
+	reserved(new)?;
 	if scopes.scopes[def.scope].names.contains_key(new) {
 		return Err(format!("`{new}` is already bound beside `{old}`"));
 	}

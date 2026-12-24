@@ -11,7 +11,9 @@ pub mod db;
 pub mod diag;
 pub mod eval;
 pub mod flake;
+pub mod guard;
 pub mod ide;
+pub mod interpreter;
 pub mod interrupt;
 pub mod lsp;
 pub mod merge;
@@ -23,6 +25,7 @@ pub mod scope;
 pub mod search;
 pub mod shell;
 pub mod supply;
+pub mod variables;
 pub mod walk;
 pub mod write;
 
@@ -410,7 +413,13 @@ fn fix(args: Vec<String>) -> ExitCode {
 		eprintln!("{FIX_USAGE}");
 		return ExitCode::from(2);
 	};
-	with_stack(move || fix_with(&path, position, style, write))
+	// Only the thread that writes takes signals, which it holds as well while
+	// it replaces the file.
+	let held = write::Held::new();
+	with_stack(|| {
+		held.released();
+		fix_with(&path, position, style, write)
+	})
 }
 
 /// A `with` that `noxi fix` works on.

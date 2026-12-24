@@ -17,16 +17,11 @@ use rnix::SyntaxKind;
 
 use crate::diag::{Diagnostic, Edit, Severity};
 use crate::eval::strip_parens;
+use crate::interpreter::{Context, context, service_sets};
 use crate::quoting::Script;
 use crate::scope::{DefKind, Resolution, Scopes, call, static_attr};
 use crate::supply::{Supplier, Supply};
-
-/// Whether the shell can have a variable `s`.
-fn is_name(s: &str) -> bool {
-	!s.is_empty()
-		&& s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
-		&& !s.starts_with(|c: char| c.is_ascii_digit())
-}
+use crate::variables::{is_name, may_set};
 
 /// Bash parameter expansion syntax that is not Nix: what `text`, the code
 /// right after `${`, means to the shell.
@@ -90,74 +85,6 @@ fn upper_shell_name(name: &str) -> bool {
 		&& name
 			.chars()
 			.all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
-}
-
-/// What runs the code in a string.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Context {
-	/// A derivation's builder: a phase or hook, or `runCommand`. The
-	/// derivation's attributes and outputs are shell variables.
-	Builder,
-	/// A script that does not run in a builder.
-	Script,
-	/// Nothing says it is shell code.
-	Other,
-}
-
-/// What the place of a string says about it: the value of a phase, hook or
-/// script attribute, or the argument of a script writer.
-fn context(node: ast::AnyNode<'_>) -> Context {
-	let mut current = node.parent();
-	// `text = ''...''`, which is code or not depending on what it is part of.
-	let mut text = false;
-	while let Some(parent) = current {
-		if let Some(binding) = parent.cast::<ast::AttrpathValue>() {
-			let path: Vec<&str> = binding
-				.attrpath()
-				.into_iter()
-				.flat_map(|p| p.attrs())
-				.map(|a| a.text())
-				.collect();
-			let name = path.last().copied().unwrap_or_default();
-			if name.ends_with("Phase") || name.ends_with("Hook") || name == "buildCommand" {
-				return Context::Builder;
-			}
-			// `preFixup`, `postInstall`, but not `prefix` or `postgresql`.
-			let phase = |prefix: &str| {
-				name.strip_prefix(prefix)
-					.is_some_and(|rest| rest.starts_with(|c: char| c.is_ascii_uppercase()))
-			};
-			if phase("pre") || phase("post") {
-				return Context::Builder;
-			}
-			if path.iter().any(|a| a.contains("cript")) || name.contains("ommand") {
-				return Context::Script;
-			}
-			if name != "text" {
-				return Context::Other;
-			}
-			text = true;
-		}
-		if let Some(apply) = parent.cast::<ast::Apply>()
-			&& let Some(function) = call(apply).0
-		{
-			if !text && function.starts_with("runCommand") {
-				return Context::Builder;
-			}
-			if function == "writeShellApplication"
-				|| !text
-					&& (function.starts_with("writeShellScript")
-						|| function.starts_with("writeScript"))
-			{
-				return Context::Script;
-			}
-		}
-		if parent.cast::<ast::Lambda>().is_some() || parent.cast::<ast::LetIn>().is_some() {
-			return Context::Other;
-		}
-		current = parent.parent();
-	}
-	Context::Other
 }
 
 /// The escape for a literal `${` in a string.
@@ -249,12 +176,13 @@ fn variable(
 		},
 	};
 	let meant = !plain
-		|| upper_shell_name(name) && (!possible || context(string.any()) != Context::Other)
+		|| upper_shell_name(name)
+			&& (!possible || matches!(context(string), Context::Builder | Context::Script))
 		|| if possible {
 			let start = usize::from(interpol.text_range().start());
-			shell_sets(script.before(start), name) && !passes_on(string, script, name)
+			script.assigns(name, script.position(start)) && !passes_on(string, script, name)
 		} else {
-			shell_sets(&script.text, name)
+			script.assigns(name, usize::MAX)
 		};
 	meant.then(|| {
 		let ident = ident.text();
@@ -298,6 +226,7 @@ fn forward(
 	out: &mut Vec<Diagnostic>,
 ) {
 	let multiline = string.is_multiline();
+	let mut foreign = None;
 	for child in string.child_nodes() {
 		let Some(interpol) = child.cast::<ast::Interpol>() else {
 			continue;
@@ -362,6 +291,10 @@ fn forward(
 		let Some((meaning, consequence)) = meaning else {
 			continue;
 		};
+		// `${...}` in another language means nothing to a shell.
+		if *foreign.get_or_insert_with(|| context(string) == Context::Foreign) {
+			return;
+		}
 		let start = usize::from(interpol.text_range().start());
 		let end = usize::from(interpol.text_range().end());
 		out.push(escaped(
@@ -377,52 +310,14 @@ fn forward(
 	}
 }
 
-/// Whether the shell code in `text` sets `name` itself.
-fn shell_sets(text: &str, name: &str) -> bool {
-	let is_name = |word: &str| word.split('=').next() == Some(name);
-	// `${name:=word}` and `${name=word}`
-	let assigned = text.split("${").skip(1).any(|expansion| {
-		expansion
-			.strip_prefix(name)
-			.is_some_and(|rest| rest.starts_with(":=") || rest.starts_with('='))
-	});
-	assigned
-		|| text
-			.replace("\\\n", " ")
-			.split(['\n', ';', '(', ')', '|', '&', '{', '}', '`'])
-			.any(|command| {
-				let words: Vec<&str> = command.split_whitespace().collect();
-				words.iter().enumerate().any(|(i, word)| {
-					if word
-						.strip_prefix(name)
-						.is_some_and(|rest| ["=", "+=", "["].iter().any(|op| rest.starts_with(op)))
-					{
-						return true;
-					}
-					let rest = &words[i + 1..];
-					match *word {
-						"for" | "read" | "let" | "local" | "export" | "declare" | "typeset"
-						| "readonly" | "select" | "mapfile" | "readarray" | "getopts" => {
-							rest.iter().any(|w| is_name(w))
-						}
-						"printf" => rest
-							.iter()
-							.zip(rest.iter().skip(1))
-							.any(|(option, variable)| *option == "-v" && *variable == name),
-						_ => false,
-					}
-				})
-			})
-}
-
-/// Whether the shell code in a string or in the text interpolated into it sets
-/// `name`.
+/// Whether the shell code in a string or in the text interpolated into it may
+/// set `name`.
 fn string_sets(string: ast::Str<'_>, name: &str) -> bool {
 	string
 		.any()
 		.descendants()
 		.filter_map(|node| node.cast::<ast::Str>())
-		.any(|string| shell_sets(&Script::new(string).text, name))
+		.any(|string| may_set(&Script::new(string).text, name))
 }
 
 /// The variables every builder of `mkDerivation` and `runCommand` has.
@@ -452,7 +347,32 @@ fn defines(expr: ast::Expr<'_>, name: &str) -> Option<bool> {
 			for entry in set.entries() {
 				match entry {
 					ast::Entry::AttrpathValue(binding) => {
-						let mut path = binding.attrpath().into_iter().flat_map(|p| p.attrs());
+						let path: Vec<ast::Attr<'_>> = binding
+							.attrpath()
+							.into_iter()
+							.flat_map(|path| path.attrs())
+							.collect();
+						// `systemd.services.x.environment.name = ...` as well.
+						let environment = path
+							.iter()
+							.position(|attr| {
+								static_attr(attr)
+									.is_some_and(|a| ENVIRONMENTS.contains(&a.as_ref()))
+							})
+							.filter(|at| *at > 0);
+						if let Some(at) = environment {
+							let inner = match path.get(at + 1) {
+								Some(attr) => static_attr(attr).map(|a| a == name),
+								None => binding.value().and_then(|value| defines(value, name)),
+							};
+							match inner {
+								Some(true) => return Some(true),
+								Some(false) => {}
+								None => unknown = true,
+							}
+							continue;
+						}
+						let mut path = path.into_iter();
 						match path.next().and_then(|a| static_attr(&a)) {
 							Some(found) if found == name => return Some(true),
 							Some(found) if ENVIRONMENTS.contains(&found.as_ref()) => {
@@ -561,7 +481,7 @@ fn phases_set(set: ast::AttrSet<'_>, own: ast::AnyNode<'_>, name: &str) -> bool 
 		})
 		.filter_map(|node| node.cast::<ast::Str>())
 		.map(Script::new)
-		.any(|script| script.runs_other_code() || shell_sets(&script.text, name))
+		.any(|script| script.runs_other_code() || may_set(&script.text, name))
 }
 
 /// Whether the environment of the code in `node` may have `name`: an
@@ -576,6 +496,7 @@ fn exported(node: ast::AnyNode<'_>, name: &str, context: Context) -> bool {
 	while let Some(parent) = child.parent() {
 		if let Some(set) = parent.cast::<ast::AttrSet>()
 			&& (defines(ast::Expr::AttrSet(set), name) != Some(false)
+				|| service_sets(set, name)
 				|| context == Context::Builder && phases_set(set, child, name))
 		{
 			return true;
@@ -650,8 +571,11 @@ fn reverse(scopes: &Scopes<'_>, string: ast::Str<'_>, script: &Script, out: &mut
 	if script.escaped.is_empty() {
 		return;
 	}
-	let context = context(string.any());
-	if context == Context::Other || literal_context(string.any()) || script.runs_other_code() {
+	let context = context(string);
+	if !matches!(context, Context::Builder | Context::Script)
+		|| literal_context(string.any())
+		|| script.runs_other_code()
+	{
 		return;
 	}
 	let Some(literal_parts) = script.literal_parts() else {

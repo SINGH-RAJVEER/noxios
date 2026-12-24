@@ -2,6 +2,7 @@
 //! the shell expands: not single-quoted text, comments or here-documents with
 //! a quoted delimiter.
 
+use std::cell::OnceCell;
 use std::ops::Range;
 
 use noxi_eval::syntax::ast;
@@ -12,6 +13,12 @@ const VALUE: char = '\u{fffc}';
 /// Stands for an interpolated value whose expression has text in it, so that
 /// the code it adds, if it is code, can be read.
 const WRITTEN: char = '\u{fffd}';
+
+/// Whether a word of shell code is one interpolated Nix value.
+pub fn is_value(word: &str) -> bool {
+	let mut chars = word.trim_matches('"').chars();
+	matches!((chars.next(), chars.next()), (Some(VALUE | WRITTEN), None))
+}
 
 /// An escaped `''${name}` or `\${name}`.
 pub struct Escaped {
@@ -30,6 +37,7 @@ pub struct Script {
 	pub escaped: Vec<Escaped>,
 	/// The offset in the file of each interpolation, and in the shell code.
 	interpolations: Vec<(usize, usize)>,
+	assigned: OnceCell<Vec<(usize, String)>>,
 }
 
 impl Script {
@@ -41,6 +49,7 @@ impl Script {
 			text: String::new(),
 			escaped: Vec::new(),
 			interpolations: Vec::new(),
+			assigned: OnceCell::new(),
 		};
 		for part in string.parts() {
 			let token = match part {
@@ -103,20 +112,46 @@ impl Script {
 		script
 	}
 
-	/// The shell code before the interpolation at `offset` of the file.
-	pub fn before(&self, offset: usize) -> &str {
-		let at = self
-			.interpolations
+	/// The offset in the shell code of the interpolation at `offset` of the
+	/// file.
+	pub fn position(&self, offset: usize) -> usize {
+		self.interpolations
 			.iter()
 			.find(|(start, _)| *start == offset)
-			.map_or(0, |(_, at)| *at);
-		&self.text[..at]
+			.map_or(0, |(_, at)| *at)
+	}
+
+	/// The shell code before the interpolation at `offset` of the file.
+	pub fn before(&self, offset: usize) -> &str {
+		&self.text[..self.position(offset)]
 	}
 
 	/// The parts of the code that the shell does not expand; `None` if its
 	/// quotes do not match up, so this cannot be told.
 	pub fn literal_parts(&self) -> Option<Vec<Range<usize>>> {
-		Lexer::new(&self.text).run()
+		Some(Lexer::new(&self.text).run()?.literal)
+	}
+
+	/// Whether the code sets the shell variable `name` before offset `end` of
+	/// the code.
+	pub fn assigns(&self, name: &str, end: usize) -> bool {
+		self.assigned
+			.get_or_init(|| crate::variables::assigned(&self.commands(), &self.text))
+			.iter()
+			.any(|(at, assigned)| *at < end && assigned == name)
+	}
+
+	/// The code with `%` for each byte of quoted text, comments and
+	/// here-documents, so that only commands are left to read.
+	fn commands(&self) -> String {
+		let mut bytes = self.text.clone().into_bytes();
+		// Without matching quotes, every line may be a command.
+		if let Some(lexed) = Lexer::new(&self.text).run() {
+			for part in lexed.literal.into_iter().chain(lexed.quoted) {
+				bytes[part].fill(b'%');
+			}
+		}
+		String::from_utf8(bytes).unwrap_or_default()
 	}
 
 	/// Whether the code runs other code in the same shell, which may set any
@@ -173,7 +208,10 @@ struct HereDocument {
 struct Lexer<'t> {
 	text: &'t str,
 	at: usize,
+	/// What the shell does not expand.
 	literal: Vec<Range<usize>>,
+	/// What the shell expands, but does not read as commands.
+	quoted: Vec<Range<usize>>,
 	contexts: Vec<Context>,
 	documents: Vec<HereDocument>,
 }
@@ -184,6 +222,7 @@ impl<'t> Lexer<'t> {
 			text,
 			at: 0,
 			literal: Vec::new(),
+			quoted: Vec::new(),
 			contexts: vec![Context::Commands {
 				nested: false,
 				open: 0,
@@ -202,47 +241,60 @@ impl<'t> Lexer<'t> {
 		self.at += length;
 	}
 
-	fn run(mut self) -> Option<Vec<Range<usize>>> {
+	/// Read all of the text; `None` if its quotes do not match up.
+	fn run(mut self) -> Option<Self> {
+		let inside =
+			|contexts: &[Context]| contexts.iter().any(|c| matches!(c, Context::DoubleQuotes));
 		while let Some(c) = self.rest().chars().next() {
-			let rest = self.rest();
-			match c {
-				'\\' => {
-					let next = rest[1..].chars().next().map_or(0, char::len_utf8);
-					self.skip_literal(1 + next);
-					continue;
-				}
-				'`' => {
-					if matches!(self.contexts.last(), Some(Context::Backquotes)) {
-						self.contexts.pop();
-					} else {
-						self.contexts.push(Context::Backquotes);
-					}
-				}
-				'$' if rest.starts_with("$(") => {
-					self.contexts.push(Context::Commands {
-						nested: true,
-						open: 0,
-					});
-					self.at += 2;
-					continue;
-				}
-				'"' => {
-					if matches!(self.contexts.last(), Some(Context::DoubleQuotes)) {
-						self.contexts.pop();
-					} else {
-						self.contexts.push(Context::DoubleQuotes);
-					}
-				}
-				_ if !matches!(self.contexts.last(), Some(Context::DoubleQuotes))
-					&& self.command(c)? =>
-				{
-					continue;
-				}
-				_ => {}
+			let (start, quoted) = (self.at, inside(&self.contexts));
+			self.step(c)?;
+			if quoted && inside(&self.contexts) {
+				self.quoted.push(start..self.at);
 			}
-			self.at += c.len_utf8();
 		}
-		(self.contexts.len() == 1 && self.documents.is_empty()).then_some(self.literal)
+		(self.contexts.len() == 1 && self.documents.is_empty()).then_some(self)
+	}
+
+	/// Read what `c`, the next character, starts.
+	fn step(&mut self, c: char) -> Option<()> {
+		let rest = self.rest();
+		match c {
+			'\\' => {
+				let next = rest[1..].chars().next().map_or(0, char::len_utf8);
+				self.skip_literal(1 + next);
+				return Some(());
+			}
+			'`' => {
+				if matches!(self.contexts.last(), Some(Context::Backquotes)) {
+					self.contexts.pop();
+				} else {
+					self.contexts.push(Context::Backquotes);
+				}
+			}
+			'$' if rest.starts_with("$(") => {
+				self.contexts.push(Context::Commands {
+					nested: true,
+					open: 0,
+				});
+				self.at += 2;
+				return Some(());
+			}
+			'"' => {
+				if matches!(self.contexts.last(), Some(Context::DoubleQuotes)) {
+					self.contexts.pop();
+				} else {
+					self.contexts.push(Context::DoubleQuotes);
+				}
+			}
+			_ if !matches!(self.contexts.last(), Some(Context::DoubleQuotes))
+				&& self.command(c)? =>
+			{
+				return Some(());
+			}
+			_ => {}
+		}
+		self.at += c.len_utf8();
+		Some(())
 	}
 
 	/// A character outside double quotes. Returns whether it was taken.
@@ -342,6 +394,7 @@ impl<'t> Lexer<'t> {
 				for (at, _) in line.match_indices("\\$") {
 					self.literal.push(self.at + at..self.at + at + 2);
 				}
+				self.quoted.push(self.at..self.at + length);
 				self.at += length;
 			}
 			if self.rest().starts_with('\n') && !ends {
@@ -358,7 +411,7 @@ impl<'t> Lexer<'t> {
 mod tests {
 	/// The code with every part the shell does not expand left out.
 	fn expanded(text: &str) -> Option<String> {
-		let literal = super::Lexer::new(text).run()?;
+		let literal = super::Lexer::new(text).run()?.literal;
 		Some(
 			text.char_indices()
 				.filter(|(at, _)| !literal.iter().any(|part| part.contains(at)))

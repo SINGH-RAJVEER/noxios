@@ -461,6 +461,14 @@ impl<'a, 'd> Eval<'a, 'd> {
 		}
 	}
 
+	/// Whether a binding replaces a function that the operator calls:
+	/// `let __sub = a: b: 9; in 1 - 2` is 9.
+	pub fn is_rebound(&self, operator: ast::Expr<'a>, env: EnvId) -> bool {
+		crate::guard::operator_names(operator.any())
+			.iter()
+			.any(|name| self.binding(name, env).is_some())
+	}
+
 	/// The sets of the `with` scopes around `env`, innermost first.
 	pub fn with_sets(&self, env: EnvId) -> Vec<ThunkId> {
 		let mut out = Vec::new();
@@ -1277,6 +1285,11 @@ impl<'a, 'd> Eval<'a, 'd> {
 				_ => Value::Path(None),
 			},
 			ast::Expr::PathHome(_) => Value::Path(None),
+			ast::Expr::PathSearch(_) | ast::Expr::BinOp(_) | ast::Expr::UnaryOp(_)
+				if self.is_rebound(expr, env) =>
+			{
+				Value::Unknown
+			}
 			ast::Expr::PathSearch(path) => Value::Path(
 				path.content()
 					.filter(|_| self.lenient)

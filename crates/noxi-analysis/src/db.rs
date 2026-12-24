@@ -128,10 +128,109 @@ impl File<'_> {
 	}
 }
 
-/// A file's text and the tree that borrows it.
+/// The arguments that the function a file starts with takes.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Header {
+	names: Vec<String>,
+	/// It has `...`.
+	open: bool,
+}
+
+impl Header {
+	/// Whether the function takes an argument with this name.
+	pub fn accepts(&self, name: &str) -> bool {
+		self.open || self.names.iter().any(|accepted| accepted == name)
+	}
+
+	/// Read the arguments without parsing the file: `None` if it does not
+	/// start with a set pattern, or with one that needs a parser.
+	fn read(src: &str) -> Option<Self> {
+		fn skip(mut rest: &str) -> Option<&str> {
+			loop {
+				rest = rest.trim_start_matches([' ', '\t', '\r', '\n']);
+				rest = if rest.starts_with('#') {
+					&rest[rest.find('\n')?..]
+				} else if let Some(comment) = rest.strip_prefix("/*") {
+					&comment[comment.find("*/")? + 2..]
+				} else {
+					return Some(rest);
+				};
+			}
+		}
+		fn name(rest: &str) -> Option<(&str, &str)> {
+			let end =
+				rest.find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '\'' | '-')))?;
+			(end > 0).then(|| rest.split_at(end))
+		}
+		/// What follows a default: a comma or brace outside all brackets ends
+		/// it.
+		fn default(rest: &str) -> Option<&str> {
+			let mut depth = 0;
+			let mut at = 0;
+			loop {
+				let after = &rest[at..];
+				match after.chars().next()? {
+					',' | '}' if depth == 0 => return Some(after),
+					'(' | '[' | '{' => depth += 1,
+					')' | ']' | '}' => depth -= 1,
+					'"' => {
+						let end = after[1..].find('"')?;
+						if after[1..=end].contains(['\\', '$']) {
+							return None;
+						}
+						at += end + 1;
+					}
+					'#' => at += after.find('\n')?,
+					'/' if after.starts_with("/*") => at += after.find("*/")? + 1,
+					// A comma can be part of a URI.
+					':' if after.starts_with("://") => return None,
+					'\'' if after.starts_with("''") => return None,
+					_ => {}
+				}
+				at += rest[at..].chars().next()?.len_utf8();
+			}
+		}
+		let mut header = Self {
+			names: Vec::new(),
+			open: false,
+		};
+		let mut rest = skip(src)?;
+		let mut bound = false;
+		if let Some((_, after)) = name(rest) {
+			bound = true;
+			rest = skip(skip(after)?.strip_prefix('@')?)?;
+		}
+		rest = skip(rest.strip_prefix('{')?)?;
+		while !rest.starts_with('}') {
+			if let Some(after) = rest.strip_prefix("...") {
+				header.open = true;
+				rest = skip(after)?;
+				break;
+			}
+			let (accepted, after) = name(rest)?;
+			header.names.push(accepted.to_owned());
+			rest = skip(after)?;
+			if rest.starts_with('?') {
+				rest = default(rest)?;
+			}
+			match rest.strip_prefix(',') {
+				Some(after) => rest = skip(after)?,
+				None => break,
+			}
+		}
+		rest = skip(rest.strip_prefix('}')?)?;
+		if let (false, Some(after)) = (bound, rest.strip_prefix('@')) {
+			rest = skip(name(skip(after)?)?.1)?;
+		}
+		rest.starts_with(':').then_some(header)
+	}
+}
+
+/// A file's text and the tree that borrows it, parsed when first needed.
 pub struct Source {
 	/// Borrows `text`, so it is dropped before the text is freed.
-	tree: Option<Tree<'static>>,
+	tree: OnceCell<Option<Tree<'static>>>,
+	header: OnceCell<Option<Header>>,
 	/// Allocated by `Box::into_raw`, freed when the source is dropped.
 	text: NonNull<str>,
 	lines: Rc<LineIndex>,
@@ -139,16 +238,11 @@ pub struct Source {
 
 impl Source {
 	fn new(text: String) -> Self {
-		let text = NonNull::from(Box::leak(text.into_boxed_str()));
-		// SAFETY: `text` was just allocated, is never written to and is freed
-		// only by `drop`, after the tree that borrows it. The `'static`
-		// lifetime does not leave this type: `tree` and `text` below hand out
-		// references that live no longer than the source.
-		let src: &'static str = unsafe { text.as_ref() };
 		Self {
-			tree: parse(src),
-			text,
-			lines: Rc::new(LineIndex::new(src)),
+			tree: OnceCell::new(),
+			header: OnceCell::new(),
+			lines: Rc::new(LineIndex::new(&text)),
+			text: NonNull::from(Box::leak(text.into_boxed_str())),
 		}
 	}
 
@@ -158,13 +252,24 @@ impl Source {
 	}
 
 	fn tree(&self) -> Option<&Tree<'_>> {
-		self.tree.as_ref()
+		// SAFETY: `text` is never written to and is freed only by `drop`,
+		// after the tree that borrows it. The `'static` lifetime does not
+		// leave this type: `tree` and `text` hand out references that live no
+		// longer than the source.
+		let src: &'static str = unsafe { self.text.as_ref() };
+		self.tree.get_or_init(|| parse(src)).as_ref()
+	}
+
+	fn header(&self) -> Option<&Header> {
+		self.header
+			.get_or_init(|| Header::read(self.text()))
+			.as_ref()
 	}
 }
 
 impl Drop for Source {
 	fn drop(&mut self) {
-		self.tree = None;
+		self.tree.take();
 		// SAFETY: `text` came from `Box::leak` and nothing borrows it any more:
 		// the tree is gone and references from `text()` borrow `self`.
 		drop(unsafe { Box::from_raw(self.text.as_ptr()) });
@@ -476,17 +581,32 @@ impl<'a> Db<'a> {
 		if let Some(&id) = self.by_path.borrow().get(&target) {
 			return Some(id);
 		}
+		let source = self.source(&target)?;
+		Some(self.add_source(Some(target.clone()), Some(target), source))
+	}
+
+	/// Whether the function in the file an `import` of `path` reads takes all
+	/// of these arguments. `false` also means that only parsing the file can
+	/// tell.
+	pub fn takes<'n>(&self, path: &Path, mut names: impl Iterator<Item = &'n str>) -> bool {
+		let Some(source) = self.source(&import_target(path)) else {
+			return false;
+		};
+		source
+			.header()
+			.is_some_and(|header| names.all(|name| header.accepts(name)))
+	}
+
+	/// The text of the file `target`: from its open document if it has one,
+	/// else from disk.
+	fn source(&self, target: &Path) -> Option<Rc<Source>> {
 		let mut open = None;
 		if !self.store.open.is_empty() {
-			let identity = identity(&target);
+			let identity = identity(target);
 			open = self.store.open.get(&identity).map(|open| open.source());
 			self.asked.borrow_mut().insert(identity);
 		}
-		let source = match open {
-			Some(source) => source,
-			None => read_cached(&target)?,
-		};
-		Some(self.add_source(Some(target.clone()), Some(target), source))
+		open.or_else(|| read_cached(target))
 	}
 
 	/// The files imports asked for, if the store has open documents.
@@ -503,5 +623,49 @@ impl<'a> Db<'a> {
 			.borrow()
 			.get(&(tree as *const Tree as usize))
 			.copied()
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::Header;
+
+	#[test]
+	fn the_header_of_a_function_is_read_without_parsing() {
+		let read = |src| {
+			Header::read(src).map(|header| {
+				let names = header.names.join(" ");
+				if header.open { names + " ..." } else { names }
+			})
+		};
+		for (src, names) in [
+			("{ }: 1", ""),
+			(
+				"# a, b\n{\n\tlib, # c: d\n\tx' ? null,\n\ty-z ? lib.x or 1,\n}:\n1",
+				"lib x' y-z",
+			),
+			("/* x */ args@{ a, ... }: a", "a ..."),
+			("{ a, b } @ args : a", "a b"),
+			("{ ... }: 1", " ..."),
+			(
+				"{ a ? \"},b\", c ? { d = [ 1 ]; }, e ? f: g, h ? ({ i, j }: i) /* k, */, l ? { } # }\n }: 1",
+				"a c e h l",
+			),
+		] {
+			assert_eq!(read(src).as_deref(), Some(names), "{src}");
+		}
+		// A set, another function, and what only a parser can read.
+		for src in [
+			"{ a = 1; }",
+			"{ }",
+			"a: 1",
+			"let a = 1; in { b }: b",
+			"{ a ? \"${b}\", c }: 1",
+			"{ a ? ''}, b'', c }: 1",
+			"{ a ? http://b,c, d }: 1",
+			"{ a",
+		] {
+			assert_eq!(read(src), None, "{src}");
+		}
 	}
 }

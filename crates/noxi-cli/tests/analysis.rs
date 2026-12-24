@@ -1,7 +1,7 @@
 //! `noxi lint`, `noxi names`, `noxi fix --with` and `noxi lsp`: static
 //! analysis on the evaluator's parser, run through the real executable.
 
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Output, Stdio};
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -546,6 +546,43 @@ fn fix_write_replaces_the_file_or_leaves_it() {
 	}
 }
 
+/// A signal stops a fix before or after it replaces the file.
+#[cfg(unix)]
+#[test]
+fn fix_write_leaves_no_temporary_file_when_a_signal_stops_it() {
+	let source = format!(
+		"let l = {{ a = 1; }}; in with l; [ a ]\n# {}\n",
+		"x".repeat(8 << 20)
+	);
+	let root = project(&[]);
+	let file = root.path().join("real/f.nix");
+	std::fs::create_dir(root.path().join("real")).unwrap();
+	let mut hits = 0;
+	for _ in 0..8 {
+		std::fs::write(&file, &source).unwrap();
+		let mut child = noxi(root.path())
+			.args(["fix", "--with", "--write", "real/f.nix"])
+			.stderr(Stdio::null())
+			.spawn()
+			.unwrap();
+		let entries = || std::fs::read_dir(root.path().join("real")).unwrap().count();
+		while entries() == 1 && child.try_wait().unwrap().is_none() {}
+		hits += usize::from(entries() == 2);
+		// SAFETY: the child is not waited for if it still runs.
+		unsafe { libc::kill(child.id() as i32, libc::SIGTERM) };
+		child.wait().unwrap();
+		assert_eq!(entries(), 1, "a temporary file is left");
+		let now = std::fs::read_to_string(&file).unwrap();
+		assert!(
+			now == source || now.starts_with("let l = { a = 1; }; in let inherit (l) a; in [ a ]")
+		);
+		if hits == 2 {
+			return;
+		}
+	}
+	eprintln!("the signal came during {hits} replacements");
+}
+
 const SHELL: &str = r#"let
 	tag = "v1";
 in
@@ -684,6 +721,93 @@ fn lint_merges_definitions_as_the_parser_does() {
 	}
 }
 
+/// Arguments that the function of another file does not accept, or cannot use.
+#[test]
+fn lint_checks_functions_of_other_files_with_their_arguments() {
+	let root = project(&[
+		("p.nix", "{ stdenv, port ? 1 }: { inherit stdenv port; }\n"),
+		("open.nix", "{ stdenv, ... }: stdenv\n"),
+		("g.nix", "{ cfg }: cfg.port\n"),
+		(
+			"when.nix",
+			"{ cfg, on }: { r = if on then cfg.port else 0; }\n",
+		),
+		("deep.nix", "x: import ./g.nix { cfg = x; }\n"),
+		// These fail for any argument, which is not the fault of a call.
+		("bad.nix", "{ cfg }: [ cfg (null.x) ]\n"),
+		("worse.nix", "{ cfg }: let f = x: x.y; in [ cfg (f { }) ]\n"),
+		("loop.nix", "{ n }: import ./loop.nix { n = n; }\n"),
+		("a.nix", "import ./g.nix { cfg = { prot = 1; }; }\n"),
+		("b.nix", "let g = import ./g.nix; in g { cfg = null; }\n"),
+		("c.nix", "import ./deep.nix { prot = 1; }\n"),
+		(
+			"d.nix",
+			"{ pkgs }: pkgs.callPackage ./p.nix { prot = 1; }\n",
+		),
+		(
+			"e.nix",
+			"{ callPackage }: callPackage ({ stdenv }: stdenv) { port = 1; }\n",
+		),
+		// Only an attribute of what it returns fails.
+		("ok10.nix", "import ./when.nix { cfg = { }; on = true; }\n"),
+		("ok1.nix", "import ./g.nix { cfg = { port = 1; }; }\n"),
+		("ok2.nix", "{ cfg }: import ./g.nix { inherit cfg; }\n"),
+		("ok3.nix", "import ./when.nix { cfg = { }; on = false; }\n"),
+		(
+			"ok4.nix",
+			"{ callPackage }: callPackage ./p.nix { port = 2; }\n",
+		),
+		(
+			"ok5.nix",
+			"{ callPackage }: callPackage ./open.nix { port = 2; }\n",
+		),
+		("ok6.nix", "import ./bad.nix { cfg = { }; }\n"),
+		("ok7.nix", "import ./worse.nix { cfg = { }; }\n"),
+		("ok8.nix", "import ./loop.nix { n = 1; }\n"),
+		// Another `callPackage`, which leaves arguments out.
+		(
+			"ok9.nix",
+			"let callPackage = f: a: import f { stdenv = a.prot; }; in callPackage ./p.nix { prot = 1; }\n",
+		),
+	]);
+	for (file, code, place) in [
+		("a.nix", "missing-attribute", Some("g.nix:1:14")),
+		("b.nix", "select-non-set", Some("g.nix:1:14")),
+		("c.nix", "missing-attribute", Some("g.nix:1:14")),
+		("d.nix", "unexpected-argument", None),
+		("e.nix", "unexpected-argument", None),
+	] {
+		let (status, report) = lint_json(root.path(), &[file]);
+		assert_eq!(status, Some(1), "{file}: {report:#}");
+		assert_eq!(codes(&report), [(1, code.to_owned())], "{file}: {report:#}");
+		let text = report["diagnostics"][0]["notes"].to_string();
+		assert!(place.is_none_or(|place| text.contains(place)), "{text}");
+		if place.is_some() {
+			let output = run(root.path(), &["eval", "--json", "--file", file]);
+			assert!(!output.status.success(), "{file}");
+		}
+	}
+	let quiet: Vec<String> = (1..=10).map(|i| format!("ok{i}.nix")).collect();
+	for file in &quiet {
+		let (_, report) = lint_json(root.path(), &[file]);
+		assert_eq!(codes(&report), [], "{file}: {report:#}");
+	}
+}
+
+#[test]
+fn lint_names_the_fault_of_nested_calls_once() {
+	let source = "let f = x: { a = x.y; }; g = x: { b = f x; }; h = x: { c = g x; }; in h { }\n";
+	let root = project(&[("n.nix", source)]);
+	let (_, report) = lint_json(root.path(), &["n.nix"]);
+	let found = report["diagnostics"].as_array().unwrap();
+	assert_eq!(found.len(), 1, "{report:#}");
+	let message = found[0]["message"].as_str().unwrap();
+	assert_eq!(message.matches("this call returns").count(), 1, "{message}");
+	let notes = found[0]["notes"].to_string();
+	assert_eq!(notes.matches("the fault is at").count(), 1, "{notes}");
+	assert!(notes.contains("n.nix:1:20"), "{notes}");
+}
+
 /// Code whose faulty part a condition keeps from being evaluated.
 const GUARDED: &[&str] = &[
 	"let s = { a = 1; }; in if s ? b then s.b else 0",
@@ -724,6 +848,9 @@ const GUARDED: &[&str] = &[
 	"let x = null; f = c: s: if !c then \"\" else s; g = c: s: f c s; in g (x != null) x.y",
 	"let x = null; f = c: s: let r = if c then s else \"\"; in r; in f (x != null) x.y",
 	"let s = rec { x = null; a = if x != null then b else \"\"; b = \"${x}\"; }; in s.a",
+	// The call passes the argument whose default would read the other one.
+	"let x = { }; f = { a, b ? a }: b; in f { a = x.y; b = 1; }",
+	"let x = { }; s = { a = x.y; }; in s ? a",
 ];
 
 /// Code that sets attributes in ways the analysis has to follow.
@@ -732,6 +859,11 @@ const OVERRIDES: &[&str] = &[
 	"{ a = rec { __overrides = { b = 1; }; }; a.c = 2; }.a.b",
 	"let { __overrides = { b = 1; body = 3; }; a = 2; body = 1; }",
 	"rec { __overrides = { a = { z = 1; }; }; a = 2; b = a.z; }.b",
+	// Functions that operators call.
+	"let __div = a: b: { v = 8; }; in (\"a\" / 2).v",
+	"let __sub = a: b: { v = 8; }; in (- \"a\").v",
+	"let __lessThan = a: b: { v = 1; }; in (2 < 1).v",
+	"let __findFile = a: b: { v = b; }; in <nixpkgs>.v",
 ];
 
 #[test]
@@ -771,6 +903,120 @@ fn lint_follows_overrides_links_and_parent_directories() {
 		std::os::unix::fs::symlink("../dir/default.nix", root.path().join("sub/link.nix")).unwrap();
 		up(root.path(), "sub/link.nix");
 	}
+}
+
+/// Places for a condition `@C` and a faulty value `@F` that shares bindings,
+/// sets and functions with it.
+const PLACES: &[&str] = &[
+	"if @C then @F else 0",
+	"if @C then 0 else @F",
+	"let q = @F; in [ (if @C then q else 0) q ]",
+	"let q = @F; in [ q (if @C then q else 0) ]",
+	"let q = @F; r = [ (if @C then q else 0) q ]; in r",
+	"let q = @F; r = [ (if @C then q else 0) (if @C then 0 else q) ]; in r",
+	"let q = @F; r = if @C then [ q 1 ] else { v = q; }; in r",
+	"let q = @F; r = { v = if @C then q else 1; w = q; }; in r.v",
+	"let q = @F; r = { v = if @C then q else 1; w = q; }; z = r; in z",
+	"{ c = @C; v = @F; }",
+	"{ c = @C; v = @F; }.c",
+	"let o = { c = @C; v = @F; }; in if o.c then o.v else 0",
+	"let o = { c = @C; v = @F; }; in if o.c then 0 else o.v",
+	"let o = rec { c = @C; v = @F; r = if c then v else 0; }; in [ o.c o.r ]",
+	"with { c = @C; v = @F; }; if c then v else 0",
+	"let f = c: v: let r = (if c then v else 0); in r; in f @C @F",
+	"let f = c: v: let r = (if c then v else 0); in [ r v ]; in f @C @F",
+	"let f = c: v: let r = v; in if c then r else [ r ]; in f @C @F",
+	"let f = { c, v, w ? v }: if c then w else 0; in f { c = @C; v = @F; }",
+	"let f = { c, v, w ? v }: w; in f { c = @C; v = @F; w = 1; }",
+	"let f = a: if a.c then a.v else 0; in f { c = @C; v = @F; }",
+	"let s = { a = @F; }; in [ @C (s ? a) (s ? b.c) ]",
+	"let s = { a = @F; }; in @C && s ? a.b",
+];
+
+/// Conditions that test the faulty value, another one, or an unknown one, and
+/// whether the analysis knows the result.
+const CONDITIONS: &[(&str, bool)] = &[
+	("(x != null)", true),
+	("(x == null)", true),
+	("(cfg.kind == \"k\")", true),
+	("(cfg.kind != \"k\")", true),
+	("(cfg ? prot)", true),
+	("(cfg ? port)", true),
+	("(u == 1)", false),
+	("(u == 2)", false),
+	("(x != null || u == 1)", false),
+];
+
+/// What lint says about a fault is compared with a trace in the evaluator.
+#[test]
+fn lint_notes_agree_with_what_is_evaluated() {
+	let mut programs = Vec::new();
+	for place in PLACES {
+		for (condition, known) in CONDITIONS {
+			for fault in ["cfg.prot", "x.y"] {
+				let program = |fault: &str| {
+					format!(
+						"let x = null; cfg = {{ kind = \"k\"; port = 1; }}; u = builtins.stringLength (builtins.toJSON 1); in {}\n",
+						place.replace("@C", condition).replace("@F", fault),
+					)
+				};
+				programs.push((
+					program(&format!("({fault})")),
+					program(&format!("(builtins.trace \"reached\" {fault})")),
+					*known,
+				));
+			}
+		}
+	}
+	let root = project(&[]);
+	let names: Vec<String> = (0..programs.len()).map(|i| format!("p{i}.nix")).collect();
+	for (name, (plain, traced, _)) in names.iter().zip(&programs) {
+		std::fs::write(root.path().join(name), plain).unwrap();
+		std::fs::write(root.path().join(format!("t{name}")), traced).unwrap();
+	}
+	let arguments: Vec<&str> = names.iter().map(String::as_str).collect();
+	let (_, report) = lint_json(root.path(), &arguments);
+	let found = report["diagnostics"].as_array().unwrap();
+	let check = |name: &str, plain: &str, known: bool| {
+		let output = noxi(root.path())
+			.args(["eval", "--json", "--file", &format!("t{name}")])
+			// These run at the same time, and need no store.
+			.env("NIX_CONFIG", "store = dummy://")
+			.output()
+			.unwrap();
+		let reached = stderr(&output).contains("reached");
+		assert_eq!(
+			reached,
+			!output.status.success(),
+			"{plain}{}",
+			stderr(&output)
+		);
+		if !reached {
+			return;
+		}
+		let mine: Vec<_> = found.iter().filter(|d| d["file"] == *name).collect();
+		assert!(!mine.is_empty(), "nothing reported: {plain}");
+		if mine.iter().any(|d| d["severity"] == "error") {
+			return;
+		}
+		// A warning has to say which condition it depends on.
+		let notes = mine[0]["notes"].to_string();
+		assert!(!notes.contains("it is not evaluated"), "{plain}{notes}");
+		assert!(
+			notes.contains("beside it") || (!known && notes.contains("it fails only if")),
+			"{plain}{notes}"
+		);
+	};
+	std::thread::scope(|scope| {
+		for part in 0..8 {
+			let (names, programs, check) = (&names, &programs, &check);
+			scope.spawn(move || {
+				for (name, (plain, _, known)) in names.iter().zip(programs).skip(part).step_by(8) {
+					check(name, plain, *known);
+				}
+			});
+		}
+	});
 }
 
 #[test]
@@ -841,6 +1087,62 @@ fn lint_keeps_errors_that_guards_do_not_cover() {
 			"let s = { a = 1; }; in { has = s ? a; v = s.b; }.v",
 			"missing-attribute",
 		),
+		// A second use of the binding is live, in either order, also behind
+		// another binding and in a function.
+		(
+			"let c = { host = \"a\"; }; ssl = false; addr = \"${c.hots}:80\"; vhost = { listen = if ssl then [ addr \"443\" ] else [ addr ]; }; in { services.x = vhost; }",
+			"missing-attribute",
+		),
+		(
+			"let x = null; p = x.y; q = p + (if x != null then p else 0); in q",
+			"select-non-set",
+		),
+		(
+			"let x = null; p = x.y; q = (if x != null then p else 0) + p; in q",
+			"select-non-set",
+		),
+		(
+			"let f = c: v: let r = (if c then v else 0) + v; in r; in f false (null.x)",
+			"select-non-set",
+		),
+		// Both branches of a test that nothing decides use it.
+		(
+			"let s = { a = 1; }; u = builtins.stringLength (builtins.toJSON 1); p = s.b; in if u == 1 then [ p ] else { v = p; }",
+			"missing-attribute",
+		),
+		// A test of another attribute of the same set guards nothing.
+		(
+			"let cfg = { kind = \"k\"; port = 1; }; in { enable = cfg.kind == \"k\"; port = cfg.prot; }",
+			"missing-attribute",
+		),
+		(
+			"let v = { major = \"1\"; }; in { isNew = v.major == \"2\"; name = \"x-${v.minor}\"; }",
+			"missing-attribute",
+		),
+		(
+			"let cfg = { kind = \"k\"; q = builtins.fromJSON \"\\\"z\\\"\"; }; in if cfg.q == \"z\" then cfg.prot else 0",
+			"missing-attribute",
+		),
+		// The test beside it is true, or nothing reads the test.
+		(
+			"let n = 2; o = { c = n > 1; v = !n; }; in if o.c then o.v else 0",
+			"invalid-operand",
+		),
+		(
+			"let x = null; g = a: a.v; in g { c = x != null; v = x.y; }",
+			"select-non-set",
+		),
+		// Looking for `b` in `s.a` evaluates `s.a`.
+		(
+			"let x = { }; s = { a = x.y; }; in s ? a.b",
+			"missing-attribute",
+		),
+		(
+			"let x = { }; f = { a, b ? a }: b; in f { a = x.y; }",
+			"missing-attribute",
+		),
+		// `inherit` uses a name that is written as a string.
+		("let a = null.x; in { inherit \"a\"; }", "select-non-set"),
 		// Faults in a function for the arguments of a call.
 		("let f = x: x.y; in f { }", "missing-attribute"),
 		("let f = { a }: a.b; in f { a = 1; }", "select-non-set"),
@@ -1168,6 +1470,81 @@ let flag = "f"; in
 	assert_eq!(codes(&report), expected, "{report:#}");
 }
 
+/// Code in other languages, arguments that look like assignments, and
+/// variables that only arithmetic, a helper or a service sets.
+#[test]
+fn shell_diagnostics_need_shell_code_and_real_assignments() {
+	let quiet = r#"{ pkgs, writeScript, writeText, mkDerivation, cmake }:
+let version = "1"; in
+{
+	a = writeScript "x.js" ''
+		#!/usr/bin/env node
+		const version = 2; console.log(`v''${version} ${"1"}`);
+	'';
+	b = writeScript "x" ''
+		#!${pkgs.nodejs}/bin/node
+		console.log(`v''${version}`);
+	'';
+	c = writeScript "x.js" "console.log(`v\${version}`)";
+	javascript = "f(`\${version}`)";
+	userscript = "f(`\${version}`)";
+	transcript = "f(`\${version}`)";
+	subscription = "f(`\${version}`)";
+	testScript = "f('\${version}')";
+	d = mkDerivation { installPhase = ''(( version = 1 + 2 )); echo ''${version}''; };
+	e = mkDerivation { installPhase = ''concatTo version flags; echo ''${version}''; };
+	f = { script = ''echo ''${version}''; serviceConfig.EnvironmentFile = "/e"; };
+	g = { script = ''echo ''${version}''; serviceConfig = { Environment = "version=2"; }; };
+	h = { script = ''echo ''${version}''; serviceConfig = cmake; };
+	i.systemd.services.x = { script = ''echo ''${version}''; environment.version = "1"; };
+	k = readAll: mkDerivation { installPhase = ''${readAll} version; echo ''${version}''; };
+	j = with pkgs; mkDerivation {
+		installPhase = ''
+			cmake -D openssl=yes ${openssl}
+			make f=1 ${f}
+			# g=1
+			echo "h=1" 'i=1' ${g} ${h} ${i}
+			k=1 make ${k}
+			export PATH=${l}/bin l=1
+		'';
+	};
+}
+"#;
+	let loud = r#"{ pkgs, writeText, mkDerivation }:
+let version = "1"; in
+{
+	a = writeText "run" ''
+		#!${pkgs.runtimeShell} -e
+		echo ''${version}
+	'';
+	b = { startScript = ''echo ''${version}''; };
+	c = { script = ''echo ''${version}''; serviceConfig.User = "x"; };
+	d = with pkgs; mkDerivation {
+		installPhase = ''
+			f=1; echo ${f}
+			if true; then export g=1; fi; echo ${g}
+			(( h = 1 )); echo ${h}
+		'';
+	};
+}
+"#;
+	let root = project(&[("quiet.nix", quiet), ("loud.nix", loud)]);
+	let (_, report) = lint_json(root.path(), &["quiet.nix"]);
+	assert_eq!(codes(&report), [], "{report:#}");
+	let (_, report) = lint_json(root.path(), &["loud.nix"]);
+	let expected: Vec<_> = [
+		(6, "escaped-interpolation"),
+		(8, "escaped-interpolation"),
+		(9, "escaped-interpolation"),
+		(12, "shell-expansion"),
+		(13, "shell-expansion"),
+		(14, "shell-expansion"),
+	]
+	.map(|(line, code)| (line, code.to_owned()))
+	.into();
+	assert_eq!(codes(&report), expected, "{report:#}");
+}
+
 #[cfg(unix)]
 #[test]
 fn lint_reads_each_directory_once_and_prints_safe_text() {
@@ -1203,8 +1580,6 @@ const ERROR_CODES: &str = "undefined-variable,not-a-function,select-non-set,miss
 const TRUE_POSITIVES: &[(&str, u64, &str)] = &[
 	// `"${ipv6Pieces}"` with `ipv6Pieces = 8`, in a `throw` message.
 	("lib/network/internal.nix", 109, "invalid-interpolation"),
-	// `types.null` does not exist ("Did you mean nullOr?").
-	("lib/tests/misc.nix", 4701, "missing-attribute"),
 	// `systems.examples.iphone32` was removed ("Did you mean iphone64?").
 	("pkgs/top-level/release-cross.nix", 205, "missing-attribute"),
 	// Files outside the two directories, from a sweep of all of Nixpkgs.
@@ -1268,7 +1643,7 @@ fn nixpkgs_lib_and_top_level_have_no_false_positives() {
 		return;
 	};
 	let mut paths = vec!["lib", "pkgs/top-level"];
-	paths.extend(TRUE_POSITIVES[3..].iter().map(|(file, ..)| *file));
+	paths.extend(TRUE_POSITIVES[2..].iter().map(|(file, ..)| *file));
 	paths.dedup();
 	let mut found: Vec<(String, u64, String)> = paths
 		.into_iter()
@@ -2103,6 +2478,14 @@ in
 		(5, 13, "z"),
 		(9, 11, "z"),
 		(10, 33, "z"),
+		// Names that operators and `<x>` look up, and one that is syntax.
+		(1, 1, "__sub"),
+		(1, 1, "__mul"),
+		(1, 1, "__div"),
+		(1, 1, "__lessThan"),
+		(1, 1, "__findFile"),
+		(1, 1, "__nixPath"),
+		(1, 1, "__curPos"),
 	] {
 		let response = rename(line, character, name);
 		assert!(
@@ -2120,6 +2503,25 @@ in
 			.contains("`rec` set"),
 		"{refused:#}"
 	);
+	// `1 - 2` uses `__sub` without naming it.
+	let special = root.path().join("special.nix");
+	std::fs::write(&special, "let __sub = x: y: 9; in 1 - 2\n").unwrap();
+	assert_eq!(evaluate(root.path(), "special.nix").trim(), "9");
+	let uri = server.open(&special);
+	let mut params = at(&uri, 0, 5);
+	params["newName"] = json!("a");
+	for (method, params) in [
+		("textDocument/prepareRename", at(&uri, 0, 5)),
+		("textDocument/rename", params),
+	] {
+		let refused = server.request(method, params);
+		assert!(
+			refused["error"]["message"]
+				.as_str()
+				.is_some_and(|message| message.contains("Nix syntax uses")),
+			"{refused:#}"
+		);
+	}
 	server.shutdown();
 }
 

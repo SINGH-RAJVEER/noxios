@@ -18,6 +18,65 @@ impl Drop for Temporary {
 	}
 }
 
+/// Holds back the signals that a thread gets, so that Ctrl-C or `kill` stops
+/// the program before or after a replacement and leaves no temporary file.
+/// `SIGKILL` cannot be held back.
+///
+/// The system gives a signal to any thread that takes it, so every other
+/// thread has to hold them too: see [`Held::released`].
+pub struct Held {
+	#[cfg(unix)]
+	before: libc::sigset_t,
+}
+
+impl Held {
+	pub fn new() -> Self {
+		#[cfg(unix)]
+		{
+			// SAFETY: both sets are written before they are read, and the
+			// mask of the thread is put back by `restore`.
+			unsafe {
+				let mut all = std::mem::zeroed();
+				let mut before = std::mem::zeroed();
+				libc::sigfillset(&raw mut all);
+				libc::pthread_sigmask(libc::SIG_SETMASK, &raw const all, &raw mut before);
+				Self { before }
+			}
+		}
+		#[cfg(not(unix))]
+		Self {}
+	}
+
+	fn restore(&self) {
+		// SAFETY: `before` is the mask that `new` read.
+		#[cfg(unix)]
+		unsafe {
+			libc::pthread_sigmask(
+				libc::SIG_SETMASK,
+				&raw const self.before,
+				std::ptr::null_mut(),
+			);
+		}
+	}
+
+	/// Take signals in a thread that a thread holding them has started.
+	pub fn released(&self) {
+		self.restore();
+	}
+}
+
+impl Default for Held {
+	fn default() -> Self {
+		Self::new()
+	}
+}
+
+impl Drop for Held {
+	fn drop(&mut self) {
+		self.restore();
+	}
+}
+
 fn create_beside(target: &Path) -> Result<(File, Temporary)> {
 	let directory = target.parent().unwrap_or(Path::new("/"));
 	let name = target.file_name().unwrap_or_default().to_string_lossy();
@@ -48,6 +107,8 @@ fn create_beside(target: &Path) -> Result<(File, Temporary)> {
 /// still there, unchanged.
 pub fn replace(path: &Path, original: &str, text: &str) -> Result<()> {
 	let target = path.canonicalize()?;
+	// Dropped after the temporary file is removed or renamed.
+	let _held = Held::new();
 	// Renaming needs no permission to write the file itself. One that is
 	// read-only stays as it is.
 	let mut old = OpenOptions::new().read(true).write(true).open(&target)?;
