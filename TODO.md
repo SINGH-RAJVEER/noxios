@@ -359,14 +359,14 @@ These items close the partial and missing rows of [the comparison](NIX-PAIN-POIN
 
 ### Nix language
 
-- [ ] L02 Laziness: explain why a value was forced, with `noxi why`. (merged, fixing review findings)
+- [ ] L02 Laziness: explain why a value was forced, with `noxi why`. (fixes merged, tests running)
 - [ ] L03 Static checks: `noxi lint` reports wrong argument and attribute shapes before they run. (merged, fixing review findings)
-- [ ] L04 Recursion: `noxi why` shows the steps of a cycle, also through modules. (merged, fixing review findings)
+- [ ] L04 Recursion: `noxi why` shows the steps of a cycle, also through modules. (fixes merged, tests running)
 - [x] L05 Name resolution: `noxi names` shows which binding or `with` supplied a name.
-- [ ] L06 Long traces: lead with the line that failed. (merged, fixing review findings)
+- [ ] L06 Long traces: lead with the line that failed. (fixes merged, tests running)
 - [ ] L07 Editor support: `noxi lsp` with navigation and completion from the pinned inputs. (merged, options from pinned inputs deferred)
 - [x] L08 Shell code in Nix strings: find wrong escapes and show the right ones.
-- [ ] L09 String context: show where a dependency of a string came from. (merged, fixing review findings)
+- [ ] L09 String context: show where a dependency of a string came from. (fixes merged, tests running)
 
 ### Package manager and Nixpkgs
 
