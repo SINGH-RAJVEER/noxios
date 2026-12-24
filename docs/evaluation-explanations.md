@@ -64,28 +64,50 @@ A directory is a Nixpkgs tree if its `lib` holds `fixed-points.nix`, `modules.ni
 
 The first expression shown is always the last one in your files. If it did not fail itself, the report says where the error was raised on its behalf. Consecutive steps in the other groups are collapsed into one entry with the number of steps, the files, and the `addErrorContext` messages among them, which name the options and files the module system was working on. `--full` lists every step, and the `frames` of the JSON report always do. If none of your files take part, the code of the innermost group that does is shown under `Last expression shown` instead, and the report says so.
 
-The module system reports a wrong definition by the names of the option and the file, without a position. The report finds the definitions of that option in the files the evaluation read and shows them first. A definition is one whose path reaches the top of the module through sets, `let` bodies and wrappers such as `mkIf`, `mkMerge` and `mkForce`. The elements of `imports` and of a `modules` list, also when lists are joined with `++`, are modules themselves, so the definitions of a module written there are found too. A set passed to another function, an element of any other list, or the body of an inner function is not one, and neither is a set that is only selected from, tested or opened by `with`. If the message names no file, as for a module written inline without `_file`, all your files are searched. Definitions that a function makes, as `genAttrs` or `mapAttrs` does, have no such path, so the report says that it could not locate them in the files the message names. The heading `Last expression in your files` is used only for an expression in your files, and `Last expression shown` otherwise.
+The module system reports a wrong definition by the option, the file and the value, without a position. The report looks for that definition in the files the evaluation read, from where modules start: the top of a file, the elements of a `modules` list in the argument of a call, and the elements of `imports` at the top of a module or submodule. From there it follows sets, `let` bodies, names bound in the same file, `inherit`, `//`, both branches of an `if`, submodules written as functions, wrappers such as `mkIf`, `mkMerge` and `mkForce`, and lists joined with `++`, `optional` and `optionals`. A set that is passed to another function, or stands anywhere else, is not a definition.
+
+What is found is compared with the file and the value in the message, and one that is written with another value is left out. The heading `Definitions in your files that the message is about` is used only if the message names the file, exactly as many are left there as it lists, and nothing else can be meant: no module of that file that only evaluating it could read, none that takes its name from `_file`, and not the default of the option, which a message gives as a definition in the file that declares it. A message that says `<unknown-file>` does not tell which of several evaluations it is about. In all these cases they are listed as `Definitions of … in your files`, which says that it is not known if the message is about any of them. The same heading lists the definitions of the options that a failed assertion names in its text. A definition that the message lists and the report cannot find, as one made by `genAttrs`, is given under `Not determined`.
+
+The heading `Last expression in your files` is used only for an expression in your files, and `Last expression shown` otherwise.
 
 ### Values used
 
-For a wrong type, a missing attribute, a call of something that is not a function, and similar errors, the values of the failing expression are followed to where they were written: names to their bindings, parameters to the argument of the recorded call, or to their default where the argument is a literal set without them, selections into literal sets, and `import` of a literal path into the file. Where the argument is not a literal set, a parameter with a default could be either, and the report says so. Where the source does not lead further, the sets the failing code had at hand still know where each of their attributes was written. If exactly one position is possible, it is shown. A value that is an attribute of the expression at a position is described as such, as in `` `port` is the attribute `port` of `{ port = 80; }` ``. A selection from a value that is not a set, such as `cfg.foo.bar` where `foo` is `null`, is followed from the value that was selected from, here `cfg.foo`.
+For a wrong type, a missing attribute, a call of something that is not a function, and similar errors, the values of the failing expression are followed to where they were written. If the evaluator knows which operand is at fault, only that one is listed. Each step is taken only if something proves it:
 
-A selection from `config` is the value of an option, which any module can define. The definitions found by its name are listed, or its declaration if there are none. The report does not say which definition took effect.
+| Step | What proves it |
+|---|---|
+| A name to its binding, or to the set of `inherit (set) name;` | The scopes in the source |
+| A name from `with` to one of the sets | The sets as they were in the failing code, or a set written in the source that has or lacks the name |
+| A parameter to the argument of a call | The call is that of the failing code, or the one that made the deferred value, or it was given this very value |
+| A parameter or `x.y or z` to its default | The set lacks the attribute, by its value or as written |
+| An `if` to one of its branches | The value of the condition, or that the other branch writes down a value that this is not |
+| A selection into a set or through `//` | The set as written, or the side that has the attribute by its value |
+| `import` of a literal path into the file | The file was read |
+
+The expression this ends at is compared with the value the code had. If it cannot have given that value, it is not shown. Where the source does not lead further, the evaluator still knows where the attribute that was selected is written, and the report says `was set by`. For a set that lacks an attribute, it names one of the attributes the set does have. Otherwise it says `origin not determined`, with the reason. If a call that is still running was given an equal number, string or `null`, but a call that has returned may have made the value, both the place and that doubt are shown.
+
+A value that is an attribute of the expression at a position is described as such, as in `` `port` is the attribute `port` of `{ port = 80; }` ``. A selection that fails, such as `cfg.foo.bar` where `foo` is `null` or has no `bar`, is followed from what it selected from, here `cfg.foo`.
+
+A selection from the `config` of a module is the value of an option, which any module can define. The definitions found by its name are listed, without those written with another value, or its declaration if there are none. In a submodule, the name is that below the option the submodule belongs to. The report does not say which definition took effect.
 
 ### Cycles
 
-The entries of a cycle are the values that each need the next, with the place each was written. The last one needs the first. The cycle starts in your files if any of them take part. The evaluator computes a value that only names another one, such as `a = with extra; b;`, `inherit (q) z;` or `v = w;`, without a frame of its own. The report adds such values by following the names in the source from each recorded entry to the next, so they count as steps. This also finds the cycle if one of them is the value that needs itself. Where the source does not lead from one entry to the next, as through a function's argument, the report says that the cycle can have more steps than are shown. A cycle through the module system's fixed point has the option names of the collapsed steps:
+The entries of a cycle are the values and calls that were being computed when a value turned out to need itself, from that value on. The cycle starts in your files if any of them take part. The evaluator notes each value it computes while `noxi why` runs, those that turn out to be another one included, such as `a = with extra; b;` or `v = if c then w else x;`.
+
+A name that only stands for a value already in scope, such as `b` in `let a = "${b}"; b = a; in a`, is that value itself and is never computed. Such names are added between two entries by following what the first one waits for, with the steps of the table above, and only if that ends at the expression the evaluator computed next. An attribute can also be followed by the position the evaluator keeps with it. If neither is possible, the report says that not all names could be followed, so the cycle can have more steps than are shown, and gives their number as `at least`. An attribute of what a call gives back, such as `(f 1).v`, is one it cannot follow. The entries that are shown are part of the cycle either way.
+
+If the value that needs itself is not among the steps, the report says that it does not know which of them form the cycle, and shows no cycle. A cycle through the module system's fixed point has the option names of the collapsed steps:
 
 ```text
-Cycle (22 steps, each needing the next, and the last needing the first):
+Cycle (at least 25 steps, each needing the next, and the last needing the first):
    1. `web.host` = `"${config.web.url}.local"`  extra.nix:1:48
       needs `config.web.url`  extra.nix:1:51
-   2. 9 steps outside your files: source/lib/modules.nix (9)
+   2. 10 steps outside your files: source/lib/modules.nix (10)
       while evaluating the option `web.url':
       while evaluating definitions from `options.nix':
    3. `config.web.url` = `"http://${config.web.host}:${toString config.web.port}"`  options.nix:9:19
       needs `config.web.host`  options.nix:9:29
-   4. 11 steps outside your files: source/lib/modules.nix (11)
+   4. 13 steps outside your files: source/lib/modules.nix (13)
       while evaluating the option `web.host':
        back to 1.
 ```
@@ -110,17 +132,21 @@ Each dependency is followed back through the interpolations, concatenations and 
 
 A dependency that a string was made from but does not have is listed under `Dropped on the way`, with the builtin that removed it: `unsafeDiscardStringContext`, `unsafeDiscardOutputDependency`, `hashString`, `match`, `split`, and similar ones.
 
-Strings with dependencies are recognised by their text and dependencies, since equal strings have no identity of their own. Of a text longer than 4096 bytes, only the length and 3072 of its bytes are compared, and the report says so if it followed such a string. A string without dependencies is recognised by its place in memory, so another string with the same text, such as one read from a file, is not taken for it. A copy that an interpolation or a builtin such as `toString` makes counts as the same string. Literals and texts of up to 32 bytes share their memory and cannot be told apart, so if such a text is only a part of the string, a drop by an operation that produced it is not mentioned. If no recorded operation is known to have produced the string, or a part of it, a drop by an operation that produced the same text is listed under `Not determined` rather than `Dropped on the way`. If several places produced the same text, one of them is shown, with the number of the others. Past eight, the number is a lower bound. A step that leaves the text and the dependencies as they were, such as `toString` of a derivation, may not be listed. Where no recorded step leads to a dependency, its origin is given as `origin not determined`.
+Strings with dependencies are recognised by their text and dependencies, since equal strings have no identity of their own. If several places produced the same text, one of them is shown, with the number of the others. Past eight, the number is a lower bound. If equal strings with dependencies were made from different ones, a dependency that only some of those lost is given under `Not determined`. Of a text longer than 4096 bytes, only the length and 3072 of its bytes are compared, and the report says so if it followed such a string.
+
+A string without dependencies is recognised by its place in memory, so another string with the same text, such as a literal or one read from a file, is not taken for it. The second evaluation gives short strings, which otherwise share their memory, a place of their own for that. A copy that an interpolation or a builtin such as `toString` makes counts as the same string. If no recorded operation is known to have produced the string, or a part of it, and it is no literal, a drop by an operation that produced the same text is listed under `Not determined` rather than `Dropped on the way`.
+
+A step that leaves the text and the dependencies as they were, such as `toString` of a derivation, may not be listed. Where no recorded step leads to a dependency, its origin is given as `origin not determined`.
 
 ## What is not determined
 
 Whatever cannot be worked out is listed, with the reason, under `Not determined`, or as `origin not determined` beside the value. The common reasons are:
 
 - The code did not compile, so nothing was being computed.
-- A value used comes from a `with`, or an attribute name is computed.
-- A value is the result of a call that already returned, and more than one set at hand has such an attribute.
+- A value used comes from a `with` over a set that is not known, or an attribute name is computed from a value that is not known.
+- A value is an argument of a call that has returned, or that a builtin such as `map` made.
 - The failed value was first computed inside `builtins.tryEval`. The chain leads to that computation. What read the value again is not recorded.
-- Names that only stand for each other, as in `let a = b; b = a; in a`, are found without computing a value, so there are no steps of a cycle. The names are listed instead.
+- The names between two values of a cycle could not be followed, as when the value was returned by a function that has finished.
 - More than 4096 errors were caught by `builtins.tryEval` after the failure was first raised, so its chain is no longer kept. The most recent 4096 are. The position where it was raised is still shown.
 
 ## JSON
@@ -133,8 +159,9 @@ Whatever cannot be worked out is listed, with the reason, under `Not determined`
 | `cause` | The expression of yours to look at first: `location`, `binding`, and whether it failed itself (`direct`) |
 | `raised_at` | Where the error was raised, in whoever's code |
 | `definitions` | The definitions the message is about |
-| `operands` | The values used: `expression`, `through`, `set_at`, `definitions`, `unknown` |
-| `cycle` | `null`, or `links`, `reached_through`, `steps` and `in_user_files` |
+| `candidates` | Definitions of an option the message names, by `option`, where it is not known whether it is about them |
+| `operands` | The values used: `expression`, `through`, `set_at`, `set_at_attribute`, `definitions`, `unknown`. `set_at_attribute` is true if `set_at` is that of one attribute of a set, and not of the value itself |
+| `cycle` | `null`, or `links`, `reached_through`, `steps`, `complete` and `in_user_files`. `complete` is false if there can be more steps than `links` has |
 | `chain` | Steps with the code of others collapsed. Each entry has a `type` of `step`, `collapsed` or `repeated` |
 | `frames` | Every step |
 | `unknown` | What was not determined, and why |
@@ -143,7 +170,7 @@ Whatever cannot be worked out is listed, with the reason, under `Not determined`
 |---|---|
 | `kind`, `value` | `string`, `derivation` or the type of the value, and its text or name |
 | `dependencies` | `attribute`, `kind` (`path`, `output` or `derivation`), `path`, `output`, `through` and `source`. `null` if they could not be followed |
-| `dropped` | `path`, `output`, `builtin`, `location`, `called_from` and `source` |
+| `dropped` | `kind`, `path`, `output`, `builtin`, `location`, `called_from` and `source` |
 | `unknown` | What was not determined, and why |
 
 Each entry of `through` is an operation with `operation`, `location`, `part`, `called_from`, `other_parts`, `other_places` and `more_places`, the last true when more places produced the same text than `other_places` counts.
@@ -152,7 +179,7 @@ A value that is neither a string nor a derivation has only `version` and `status
 
 ## Implementation
 
-The evaluator's frame stack already holds the whole chain of values and calls when an error is raised. `noxi why` starts a recording on its thread, and the code that builds an error copies the stack if one is running. That code runs only for errors. Names, places and the origin of values are worked out afterwards, by parsing the files again. No value, thunk, chunk or frame has a field for it, and an evaluation that is not recorded does no work for it beyond reading a thread-local flag when an error is raised or a file is loaded. The error of a caught failure carries the number of its record in three bytes that were padding before.
+The evaluator's frame stack already holds the chain of values and calls when an error is raised. `noxi why` starts a recording on its thread, and the code that builds an error copies the stack if one is running, for an error that ends the evaluation with the values its code could use. That code runs only for errors. Names, places and the origin of values are worked out afterwards, by parsing the files again. A value that turns out to be another deferred one gives up its frame to that one. The evaluator notes those as it computes them, only while recording. No value, thunk, chunk or frame has a field for it. An evaluation that is not recorded does no work for it beyond reading a thread-local flag when an error is raised, a file is loaded, or a value is computed by a builtin or stands for another. The error of a caught failure carries the number of its record in three bytes that were padding before.
 
 `removeAttrs`, `intersectAttrs` and `listToAttrs` keep the positions of attributes, as CppNix does, in every evaluation, so `builtins.unsafeGetAttrPos` answers the same under `noxi why` as under `noxi eval`, and `--show-trace` gives the position of an attribute of such a set, as CppNix does.
 

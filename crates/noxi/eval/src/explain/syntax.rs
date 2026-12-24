@@ -2,14 +2,17 @@
 //!
 //! The evaluator keeps only spans. The questions asked here (which binding an
 //! expression belongs to, where the name it uses was bound) are asked after an
-//! evaluation ended, so each one parses the file again instead of making the
+//! evaluation ended, so they parse the file again instead of making the
 //! compiler record the answer for every expression.
 
-use codemap::Span;
+use std::cell::RefCell;
 
-use crate::SourceCode;
-use crate::syntax::ast::{self, AstNode, Cast};
+use codemap::{File, Span};
+use rustc_hash::FxHashMap;
+
+use crate::syntax::ast::{self, AstNode, Cast, HasEntry};
 use crate::syntax::{NodeId, Tree};
+use crate::{SourceCode, Value};
 
 /// Functions of the Nixpkgs library that wrap a definition without changing
 /// where it belongs, so the path of a definition continues through a call.
@@ -41,8 +44,57 @@ pub(super) enum Place {
 	Element,
 	/// The result of the file.
 	File,
+	/// The set that these names are inherited from. The value is that of one
+	/// of them.
+	Inherited(Vec<String>),
+	/// The default of this parameter.
+	Default(String),
 	/// Anything else.
 	Expression,
+}
+
+thread_local! {
+	/// The trees of the files of one explanation that are not being read, by
+	/// where the text of the file is.
+	static TREES: RefCell<Option<FxHashMap<usize, Vec<Tree<'static>>>>> = const { RefCell::new(None) };
+}
+
+/// Keeps the trees of files that are parsed until it is dropped: a long chain
+/// asks thousands of questions about a few files.
+pub(super) struct KeptTrees;
+
+impl KeptTrees {
+	pub(super) fn new() -> Self {
+		TREES.set(Some(FxHashMap::default()));
+		Self
+	}
+}
+
+impl Drop for KeptTrees {
+	fn drop(&mut self) {
+		TREES.take();
+	}
+}
+
+/// Read the tree of `file`. `None` if it does not parse.
+pub(super) fn with_file<T>(
+	file: &File,
+	read: impl for<'t> FnOnce(&'t Tree<'t>) -> Option<T>,
+) -> Option<T> {
+	let text = file.source();
+	let key = text.as_ptr() as usize;
+	let kept = TREES.with_borrow_mut(|trees| trees.as_mut()?.get_mut(&key)?.pop());
+	let tree = match kept {
+		Some(tree) => tree.with_source(text),
+		None => crate::syntax::parse(text)?,
+	};
+	let result = read(&tree);
+	TREES.with_borrow_mut(|trees| {
+		if let Some(trees) = trees {
+			trees.entry(key).or_default().push(tree.with_source(""));
+		}
+	});
+	result
 }
 
 /// Parse the file `span` is in and read the tree with the byte range of
@@ -56,8 +108,7 @@ pub(super) fn with_tree<T>(
 	let file = source.get_file(span);
 	let base = file.span.low();
 	let range = (span.low() - base) as u32..(span.high() - base) as u32;
-	let tree = crate::syntax::parse(file.source())?;
-	read(&tree, range)
+	with_file(&file, |tree| read(tree, range))
 }
 
 /// The outermost expression that covers exactly `range`, or else the smallest
@@ -98,24 +149,19 @@ pub(super) fn expression_at<'t>(
 	}
 }
 
-/// The whole binding whose name is at `span`.
-pub(super) fn binding_at(source: &SourceCode, span: Span) -> Option<Span> {
-	let file = source.get_file(source.original_span(span));
-	let range = with_tree(source, span, |tree, range| {
-		tree.expr()
-			.descendants()
-			.filter(|node| node.cast::<ast::AttrpathValue>().is_some())
-			.filter(|node| {
-				let whole = node.text_range();
-				u32::from(whole.start()) <= range.start && range.end <= u32::from(whole.end())
-			})
-			.last()
-			.map(|node| node.text_range())
-	})?;
-	Some(file.span.subspan(
-		u32::from(range.start()).into(),
-		u32::from(range.end()).into(),
-	))
+/// The whole binding whose name is at `range`.
+pub(super) fn binding_around<'t>(
+	tree: &'t Tree<'t>,
+	range: &std::ops::Range<u32>,
+) -> Option<ast::AttrpathValue<'t>> {
+	tree.expr()
+		.descendants()
+		.filter(|node| {
+			let whole = node.text_range();
+			u32::from(whole.start()) <= range.start && range.end <= u32::from(whole.end())
+		})
+		.filter_map(|node| node.cast::<ast::AttrpathValue>())
+		.last()
 }
 
 /// What the evaluator's position stands for: the whole operation for that of
@@ -211,45 +257,16 @@ fn function_text<'t>(apply: ast::Apply<'t>) -> Option<&'t str> {
 /// Where the expression `node` stands: the binding, call or list it is a
 /// direct part of.
 pub(super) fn place_of(node: ast::AnyNode<'_>) -> Place {
-	place_in(node, false)
-}
-
-/// Whether `list` is the value of `imports` or `modules`, maybe as an operand
-/// of `++`, so that each of its elements is a module.
-fn holds_modules(list: ast::AnyNode<'_>) -> bool {
-	let mut child = list;
-	while let Some(parent) = child.parent() {
-		let concatenated = parent
-			.cast::<ast::BinOp>()
-			.is_some_and(|op| op.operator() == Some(rnix::ast::BinOpKind::Concat));
-		if concatenated || parent.cast::<ast::Paren>().is_some() {
-			child = parent;
-			continue;
-		}
-		return parent.cast::<ast::AttrpathValue>().is_some_and(|binding| {
-			binding
-				.value()
-				.is_some_and(|value| value.id() == child.id())
-				&& binding
-					.attrpath()
-					.and_then(|path| attrpath_text(path).pop())
-					.is_some_and(|name| name == "imports" || name == "modules")
-		});
-	}
-	false
-}
-
-/// The place of `node` as in [`place_of`], except that if `module` is set, a
-/// binding is only one whose path reaches the top of a module through the
-/// parts that keep it: sets, `//`, `let` and `with` bodies, branches and
-/// module wrappers. A module is a file, or an element of a list of `imports`
-/// or `modules`. A set passed to another function, an element of another
-/// list, the body of an inner function, or a set selected from, tested or
-/// used as a `with` or `assert` is not a definition.
-fn place_in(node: ast::AnyNode<'_>, module: bool) -> Place {
 	let mut path: Vec<String> = vec![];
 	let mut current = node;
 	// `inherit` binds names rather than a value expression.
+	if let Some(from) = current
+		.parent()
+		.filter(|parent| parent.kind() == rnix::SyntaxKind::NODE_INHERIT_FROM)
+		&& let Some(inherit) = from.parent().and_then(|node| node.cast::<ast::Inherit>())
+	{
+		return Place::Inherited(inherit.attrs().map(attribute_text).collect());
+	}
 	let inherited = if matches!(
 		current.kind(),
 		rnix::SyntaxKind::NODE_INHERIT | rnix::SyntaxKind::NODE_INHERIT_FROM
@@ -271,14 +288,6 @@ fn place_in(node: ast::AnyNode<'_>, module: bool) -> Place {
 			Place::Binding(path)
 		}
 	};
-	// Where the path is cut short: no definition in a module.
-	let cut = |path: Vec<String>, otherwise: Place| {
-		if module {
-			otherwise
-		} else {
-			done(path, otherwise)
-		}
-	};
 	loop {
 		let Some(parent) = current.parent() else {
 			return done(path, Place::File);
@@ -286,7 +295,7 @@ fn place_in(node: ast::AnyNode<'_>, module: bool) -> Place {
 		let id = current.id();
 		if let Some(binding) = parent.cast::<ast::AttrpathValue>() {
 			if binding.value().is_none_or(|value| value.id() != id) {
-				return cut(path, Place::Expression);
+				return done(path, Place::Expression);
 			}
 			if let Some(names) = binding.attrpath() {
 				path.splice(0..0, attrpath_text(names));
@@ -295,22 +304,22 @@ fn place_in(node: ast::AnyNode<'_>, module: bool) -> Place {
 			// Transparent: the parent's place is this one's.
 		} else if let Some(binding) = parent.cast::<ast::LetIn>() {
 			if binding.body().is_none_or(|body| body.id() != id) {
-				return cut(path, Place::Expression);
+				return done(path, Place::Expression);
 			}
 		} else if let Some(with) = parent.cast::<ast::With>() {
 			if with.body().is_none_or(|body| body.id() != id) {
-				return cut(path, Place::Expression);
+				return done(path, Place::Expression);
 			}
 		} else if let Some(branch) = parent.cast::<ast::IfElse>() {
 			if branch
 				.condition()
 				.is_some_and(|condition| condition.id() == id)
 			{
-				return cut(path, Place::Expression);
+				return done(path, Place::Expression);
 			}
 		} else if let Some(assert) = parent.cast::<ast::Assert>() {
 			if assert.body().is_none_or(|body| body.id() != id) {
-				return cut(path, Place::Expression);
+				return done(path, Place::Expression);
 			}
 		} else if let Some(apply) = parent.cast::<ast::Apply>() {
 			let is_argument = apply.argument().is_some_and(|argument| argument.id() == id);
@@ -321,13 +330,10 @@ fn place_in(node: ast::AnyNode<'_>, module: bool) -> Place {
 					let place = function_text(apply).map_or(Place::Expression, |function| {
 						Place::Argument(function.to_owned())
 					});
-					if module {
-						return place;
-					}
 					return done(path, place);
 				}
 			} else {
-				return cut(path, Place::Expression);
+				return done(path, Place::Expression);
 			}
 		} else if parent.cast::<ast::List>().is_some() {
 			// `mkMerge [ { ... } ]` keeps the path of its definitions.
@@ -337,46 +343,80 @@ fn place_in(node: ast::AnyNode<'_>, module: bool) -> Place {
 				.and_then(function_name)
 				.is_some_and(|name| name == "mkMerge");
 			if !merged {
-				// An inline module starts a path of its own.
-				if module && holds_modules(parent) {
-					return done(path, Place::Element);
-				}
-				return cut(path, Place::Element);
+				return done(path, Place::Element);
 			}
-		} else if module
-			&& parent
-				.cast::<ast::BinOp>()
-				.is_some_and(|op| op.operator() == Some(rnix::ast::BinOpKind::Update))
-		{
-			// Both sides of `//` define what the whole defines.
 		} else if parent.cast::<ast::Lambda>().is_some() {
 			// The body of a file's outermost functions belongs to the file.
 			let mut outer = Some(parent);
 			while let Some(lambda) = outer.filter(|node| node.cast::<ast::Lambda>().is_some()) {
 				outer = lambda.parent();
 			}
-			if module && let Some(outer) = outer {
-				// A function in a list of modules is one.
-				let mut holder = outer;
-				while holder.cast::<ast::Paren>().is_some() {
-					match holder.parent() {
-						Some(up) => holder = up,
-						None => break,
-					}
-				}
-				if holder.cast::<ast::List>().is_some() && holds_modules(holder) {
-					return done(path, Place::Element);
-				}
-				return Place::Expression;
-			}
 			if !path.is_empty() || outer.is_some() {
 				return done(path, Place::Expression);
 			}
+		} else if let Some(entry) = parent.cast::<ast::PatEntry>() {
+			let place = entry.ident().map_or(Place::Expression, |name| {
+				Place::Default(name.text().to_owned())
+			});
+			return done(path, place);
 		} else {
-			return cut(path, Place::Expression);
+			return done(path, Place::Expression);
 		}
 		current = parent;
 	}
+}
+
+/// The names of the bindings from inside the function at `function` down to
+/// the expression at `at` within it, if it is written as a part of what the
+/// function returns.
+pub(super) fn path_within(
+	tree: &Tree<'_>,
+	function: &std::ops::Range<u32>,
+	at: &std::ops::Range<u32>,
+) -> Option<Vec<String>> {
+	let mut path: Vec<String> = vec![];
+	let mut node = expression_at(tree, at)?.any();
+	loop {
+		let parent = node.parent()?;
+		if let Some(binding) = parent.cast::<ast::AttrpathValue>() {
+			if binding.value()?.id() != node.id() {
+				return None;
+			}
+			let names = binding.attrpath()?.attrs().map(static_name);
+			path.splice(0..0, names.collect::<Option<Vec<_>>>()?);
+		} else if let Some(scope) = parent.cast::<ast::LetIn>() {
+			// A value of the `let`, which any part of the result can use.
+			if scope.body()?.id() != node.id() {
+				return None;
+			}
+		} else if parent.cast::<ast::Lambda>().is_some() {
+			let range = parent.text_range();
+			let here = u32::from(range.start())..u32::from(range.end());
+			return (here == *function).then_some(path);
+		}
+		node = parent;
+	}
+}
+
+/// Whether the expression at `part` is evaluated by the code of the one at
+/// `whole` around it, and not by that of a function written there.
+pub(super) fn is_same_code(source: &SourceCode, whole: Span, part: Span) -> bool {
+	let file = source.get_file(whole);
+	let whole = (whole.low() - file.span.low()) as u32..(whole.high() - file.span.low()) as u32;
+	with_tree(source, part, |tree, at| {
+		let mut node = expression_at(tree, &at)?.any();
+		loop {
+			let range = super::origins::range(node);
+			if range.start <= whole.start && whole.end <= range.end {
+				return Some(true);
+			}
+			if node.cast::<ast::Lambda>().is_some() {
+				return Some(false);
+			}
+			node = node.parent()?;
+		}
+	})
+	.unwrap_or(false)
 }
 
 /// The place of the expression at `span`.
@@ -386,48 +426,178 @@ pub(super) fn place(source: &SourceCode, span: Span) -> Option<Place> {
 	})
 }
 
-/// The byte ranges, within `code`, of the names of the definitions whose path
-/// is `option` or below it. A leading `config` is not part of an option path,
-/// and `*` in `option` stands for any name.
-pub(super) fn definitions(code: &str, option: &[String]) -> Vec<std::ops::Range<u32>> {
-	let Some(tree) = crate::syntax::parse(code) else {
-		return vec![];
-	};
-	let mut found = vec![];
-	for node in tree.expr().descendants() {
-		let Some(binding) = node.cast::<ast::AttrpathValue>() else {
-			continue;
-		};
-		// A `let` binding is not a definition.
-		if binding
-			.parent()
-			.is_none_or(|parent| parent.kind() != rnix::SyntaxKind::NODE_ATTR_SET)
-		{
-			continue;
+/// Whether the function at `span` is the value of a binding called `name`, or
+/// what such a function returns for its first parameters. The evaluator also
+/// gives a function that is only written somewhere in the binding its name.
+pub(super) fn is_called(source: &SourceCode, span: Span, name: &str) -> bool {
+	with_tree(source, span, |tree, range| {
+		let mut node = expression_at(tree, &range)?.any();
+		loop {
+			let parent = node.parent()?;
+			if let Some(binding) = parent.cast::<ast::AttrpathValue>() {
+				let last = binding.attrpath()?.attrs().last()?;
+				return Some(binding.value()?.id() == node.id() && attribute_text(last) == name);
+			}
+			if parent.cast::<ast::Lambda>().is_none() && parent.cast::<ast::Paren>().is_none() {
+				return None;
+			}
+			node = parent;
 		}
-		let Some(value) = binding.value() else {
-			continue;
-		};
-		let Place::Binding(mut path) = place_in(value.any(), true) else {
-			continue;
-		};
-		if path.first().is_some_and(|name| name == "config") {
-			path.remove(0);
+	})
+	.unwrap_or(false)
+}
+
+/// The name an attribute is written with, unless it is computed.
+pub(super) fn static_name(attr: ast::Attr<'_>) -> Option<String> {
+	match attr {
+		ast::Attr::Ident(ident) => Some(ident.text().to_owned()),
+		ast::Attr::Str(string) => text(string),
+		ast::Attr::Dynamic(attr) => match attr.expr()? {
+			ast::Expr::Str(string) => text(string),
+			_ => None,
+		},
+	}
+}
+
+/// The text of a string without interpolations.
+fn text(string: ast::Str<'_>) -> Option<String> {
+	match string.normalized_parts().as_slice() {
+		[] => Some(String::new()),
+		[ast::InterpolPart::Literal(text)] => Some(text.clone()),
+		_ => None,
+	}
+}
+
+/// What the source says about the value of an expression that needs no
+/// computation.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) enum Literal {
+	Null,
+	Bool(bool),
+	Integer(i64),
+	Float(f64),
+	Text(String),
+	/// A string with interpolations.
+	Interpolated,
+	Path,
+	List(usize),
+	/// The names that are not computed, and whether those are all.
+	Set(Vec<String>, bool),
+	Function,
+}
+
+/// The value that `expr` writes down. The names `null`, `true` and `false`
+/// must not be bound to anything else.
+pub(super) fn literal(expr: ast::Expr<'_>) -> Option<Literal> {
+	Some(match expr {
+		ast::Expr::Paren(paren) => return literal(paren.expr()?),
+		ast::Expr::Ident(name) => match name.text() {
+			"null" => Literal::Null,
+			"true" => Literal::Bool(true),
+			"false" => Literal::Bool(false),
+			_ => return None,
+		},
+		ast::Expr::Literal(literal) => match literal.kind() {
+			ast::LiteralKind::Integer(token) => Literal::Integer(token.value().ok()?),
+			ast::LiteralKind::Float(token) => Literal::Float(token.value().ok()?),
+			ast::LiteralKind::Uri(token) => Literal::Text(token.text().to_owned()),
+		},
+		ast::Expr::Str(string) => text(string).map_or(Literal::Interpolated, Literal::Text),
+		ast::Expr::PathRel(_)
+		| ast::Expr::PathAbs(_)
+		| ast::Expr::PathHome(_)
+		| ast::Expr::PathSearch(_) => Literal::Path,
+		ast::Expr::List(list) => Literal::List(list.items().count()),
+		ast::Expr::AttrSet(set) => {
+			let mut names = vec![];
+			let mut all = true;
+			let mut add = |name: Option<String>| match name {
+				Some(name) => names.push(name),
+				None => all = false,
+			};
+			for entry in set.entries() {
+				match entry {
+					ast::Entry::AttrpathValue(binding) => {
+						add(static_name(binding.attrpath()?.attrs().next()?));
+					}
+					ast::Entry::Inherit(inherit) => {
+						inherit.attrs().for_each(|attr| add(static_name(attr)))
+					}
+				}
+			}
+			Literal::Set(names, all)
 		}
-		// Only the binding that completes the path, not those nested in it.
-		let own = binding.attrpath().map_or(0, |path| path.attrs().count());
-		let matches = path.len() >= option.len()
-			&& path.len() < option.len() + own
-			&& option
-				.iter()
-				.zip(&path)
-				.all(|(wanted, name)| wanted == "*" || wanted == name);
-		if matches {
-			let range = binding.text_range();
-			found.push(range.start().into()..range.end().into());
+		ast::Expr::Lambda(_) => Literal::Function,
+		_ => return None,
+	})
+}
+
+impl Literal {
+	/// Whether an evaluation that computed this expression can have given
+	/// `value`.
+	pub(super) fn can_be(&self, value: &Value) -> bool {
+		match (self, value) {
+			(Literal::Null, Value::Null) => true,
+			(Literal::Bool(a), Value::Bool(b)) => a == b,
+			(Literal::Integer(a), Value::Integer(b)) => a == b,
+			(Literal::Float(a), Value::Float(b)) => a == b,
+			(Literal::Text(a), Value::String(b)) => a.as_bytes() == b.as_bytes(),
+			(Literal::Interpolated, Value::String(_)) => true,
+			(Literal::Path, Value::Path(_)) => true,
+			(Literal::List(length), Value::List(list)) => list.len() == *length,
+			(Literal::Set(names, all), Value::Attrs(set)) => {
+				let distinct: std::collections::BTreeSet<&String> = names.iter().collect();
+				names.iter().all(|name| set.select(name.as_str()).is_some())
+					&& (!all || set.len() == distinct.len())
+			}
+			(Literal::Function, Value::Closure(_)) => true,
+			_ => false,
 		}
 	}
-	found
+
+	/// Whether this can be a definition of an option that has `value`. Other
+	/// definitions can add to it, and a type can convert it.
+	pub(super) fn can_define(&self, value: &Value) -> bool {
+		match (self, value) {
+			(Literal::Bool(a), Value::Bool(b)) => a == b,
+			(Literal::Integer(a), Value::Integer(b)) => a == b,
+			(Literal::Float(a), Value::Float(b)) => a == b,
+			(Literal::Text(a), Value::String(b)) => bstr::ByteSlice::contains_str(b.as_bytes(), a),
+			_ => true,
+		}
+	}
+
+	/// Whether a message that prints the value of this expression can print
+	/// `text`.
+	pub(super) fn can_print(&self, text: &str) -> bool {
+		match self {
+			Literal::Null => text == "null",
+			Literal::Bool(value) => text == value.to_string(),
+			Literal::Integer(value) => text == value.to_string(),
+			Literal::Float(value) => text.parse() == Ok(*value),
+			Literal::Text(value) => {
+				let mut quoted = String::from('"');
+				for c in value.chars() {
+					match c {
+						'"' => quoted.push_str("\\\""),
+						'\\' => quoted.push_str("\\\\"),
+						'\n' => quoted.push_str("\\n"),
+						'\r' => quoted.push_str("\\r"),
+						'\t' => quoted.push_str("\\t"),
+						c => quoted.push(c),
+					}
+				}
+				quoted.push('"');
+				// `toPretty` shows several lines as an indented string.
+				text == quoted.replace("${", "\\${") || text.starts_with("''")
+			}
+			Literal::Interpolated => text.starts_with(['"', '\'']),
+			Literal::Path => text.starts_with('/'),
+			Literal::List(_) => text.starts_with('['),
+			Literal::Set(..) => text.starts_with(['{', '<']),
+			Literal::Function => text.starts_with('<'),
+		}
+	}
 }
 
 /// Split an option path as `lib.showOption` prints it: names separated by
@@ -487,6 +657,10 @@ mod tests {
 			Place::Argument("f".into())
 		);
 		assert_eq!(place_of_text("[ (1 + 2) ]", "1 + 2"), Place::Element);
+		assert_eq!(
+			place_of_text("{ a, b ? 1 + 2 }: b", "1 + 2"),
+			Place::Default("b".into())
+		);
 		assert_eq!(place_of_text("x: { a = 1; }", "{ a = 1; }"), Place::File);
 		let tree = crate::syntax::parse("{ inherit (a) b; }").expect("valid source");
 		let from = tree
@@ -495,25 +669,6 @@ mod tests {
 			.find(|node| node.kind() == rnix::SyntaxKind::NODE_INHERIT_FROM)
 			.expect("the set to inherit from");
 		assert_eq!(place_of(from), Place::Expression);
-	}
-
-	#[test]
-	fn finds_definitions_by_option_path() {
-		let code = "{ lib, ... }: let services.web.port = 0; in { services.web = { port = 1; host = \"x\"; }; config.services.web.port = lib.mkForce 2; services.db.port = 3; }";
-		let wanted = option_path("services.web.port");
-		let found: Vec<&str> = definitions(code, &wanted)
-			.into_iter()
-			.map(|range| &code[range.start as usize..range.end as usize])
-			.collect();
-		assert_eq!(
-			found,
-			["port = 1;", "config.services.web.port = lib.mkForce 2;"]
-		);
-		assert_eq!(definitions(code, &option_path("services.web")).len(), 2);
-		assert_eq!(
-			definitions(code, &option_path("services.<name>.port")).len(),
-			3
-		);
 	}
 
 	#[test]

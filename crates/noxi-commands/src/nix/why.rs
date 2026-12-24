@@ -617,9 +617,12 @@ fn write_unknown(out: &mut String, unknown: &[String]) {
 fn write_cycle(out: &mut String, cycle: &Cycle) {
 	let _ = writeln!(
 		out,
-		"\nCycle ({}):",
-		if cycle.steps == 1 {
+		"\nCycle ({}{}):",
+		if cycle.complete { "" } else { "at least " },
+		if cycle.steps == 1 && cycle.complete {
 			"1 step, which needs its own value".to_owned()
+		} else if cycle.steps == 1 {
+			"1 step".to_owned()
 		} else {
 			format!(
 				"{} steps, each needing the next, and the last needing the first",
@@ -671,11 +674,7 @@ fn write_operands(out: &mut String, operands: &[Operand], direct: bool) {
 			}
 		}
 		if let Some(set) = &operand.set_at {
-			let whole = operand
-				.expression
-				.chars()
-				.all(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | '\''));
-			let verb = if whole {
+			let verb = if operand.set_at_attribute {
 				"is the set with"
 			} else {
 				"was set by"
@@ -703,6 +702,17 @@ fn failure_text(failure: &Explanation, full: bool) -> String {
 				"\nDefinitions in your files that the message is about:"
 			);
 			for definition in &failure.definitions {
+				let _ = writeln!(out, "  {}", at(definition));
+				excerpt(out, definition, "  ");
+			}
+		}
+		for known in &failure.candidates {
+			let _ = writeln!(
+				out,
+				"\nDefinitions of `{}` in your files (it is not known if the message is about any of these):",
+				known.option
+			);
+			for definition in &known.definitions {
 				let _ = writeln!(out, "  {}", at(definition));
 				excerpt(out, definition, "  ");
 			}
@@ -940,15 +950,10 @@ fn report_text(report: &ContextReport) -> String {
 	if !report.dropped.is_empty() {
 		let _ = writeln!(out, "\nDropped on the way, so it does not depend on them:");
 		for dropped in &report.dropped {
-			let kind = if dropped.output.is_some() {
-				"output"
-			} else {
-				"path"
-			};
 			let _ = writeln!(
 				out,
 				"\n  {}",
-				dependency_name(kind, &dropped.path, dropped.output.as_ref())
+				dependency_name(dropped.kind, &dropped.path, dropped.output.as_ref())
 			);
 			let _ = writeln!(
 				out,

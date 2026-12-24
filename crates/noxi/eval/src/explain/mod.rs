@@ -11,19 +11,22 @@
 //! separately with [`Recording::with_contexts`].
 
 mod context;
+mod environment;
 mod failure;
 mod files;
+mod modules;
 mod origins;
 mod syntax;
 
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
+use std::rc::Rc;
 use std::sync::Arc;
 
 use codemap::Span;
 
 use crate::errors::{Error, ErrorKind};
-use crate::value::NixAttrs;
+use crate::value::{Lambda, NixString};
 use crate::{SourceCode, Value};
 
 pub(crate) use context::ContextObserver;
@@ -54,6 +57,9 @@ pub(crate) enum Captured {
 		deferred: bool,
 		/// The identity of the thunk, to recognise a cycle.
 		id: Option<usize>,
+		/// The values that turned out to be this one, outermost first, and
+		/// wait for it without a frame of their own.
+		aliases: Vec<Alias>,
 	},
 	/// A function being called.
 	Call {
@@ -62,13 +68,46 @@ pub(crate) enum Captured {
 		call_site: Option<Span>,
 	},
 	/// What the code of the entry before is waiting for.
-	At(Span),
+	At {
+		span: Span,
+		/// Kept for a fatal error only.
+		code: Option<Box<Code>>,
+	},
+	/// The code that failed, if it was running then.
+	Running(Box<Code>),
 	Builtin {
 		name: &'static str,
 		call_site: Option<Span>,
 	},
 	/// `builtins.addErrorContext`, with its message once it was computed.
 	Context { text: Option<String> },
+}
+
+/// A value whose code returned another value that was not computed yet.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Alias {
+	pub(crate) id: usize,
+	/// Where it was written, if its code was seen to run.
+	pub(crate) written: Option<Span>,
+}
+
+/// A deferred value whose code a `force` generator entered.
+#[derive(Clone, Debug)]
+pub(crate) struct Entered {
+	pub(crate) id: usize,
+	pub(crate) written: Span,
+	pub(crate) aliases: Vec<Alias>,
+}
+
+/// The code of a frame, with the values it can use.
+#[derive(Clone, Debug)]
+pub(crate) struct Code {
+	pub(crate) lambda: Rc<Lambda>,
+	pub(crate) captures: Vec<Value>,
+	/// The sets of the `with` expressions around it, outermost first.
+	pub(crate) with: Vec<Value>,
+	/// Its part of the stack.
+	pub(crate) locals: Vec<Value>,
 }
 
 /// The number of a [`Capture`], as an error carries it. Three bytes fill the
@@ -101,8 +140,9 @@ pub(crate) struct Capture {
 	pub(crate) span: Span,
 	/// The thunk whose value needed itself, for an infinite recursion.
 	pub(crate) repeated: Option<usize>,
-	/// The computed sets the failing code could use.
-	pub(crate) scope: Vec<NixAttrs>,
+	/// The values that led from the last frame to that thunk without a frame
+	/// of their own.
+	pub(crate) trailing: Vec<Alias>,
 	/// The record of the same error from when `tryEval` first caught it.
 	pub(crate) earlier: Option<u32>,
 	pub(crate) fatal: bool,
@@ -122,7 +162,12 @@ struct State {
 	/// The record of the last error that nothing could catch, which ends the
 	/// evaluation.
 	fatal: Option<Capture>,
-	repeated: Option<usize>,
+	repeated: Option<(usize, Vec<Alias>)>,
+	/// The code that `force` generators are waiting for, outermost first.
+	forcing: Vec<Entered>,
+	/// The values found to be the thunk with this identity, which is forced
+	/// next.
+	aliases: Option<(usize, Vec<Alias>)>,
 	/// Whether to follow string contexts, and for the derivation at which
 	/// `.drv` path, if the value is one.
 	follow_contexts: Option<Option<String>>,
@@ -146,7 +191,10 @@ fn with_state<T>(update: impl FnOnce(&mut State) -> T) -> Option<T> {
 
 pub(crate) fn record(mut capture: Capture) -> Option<u32> {
 	with_state(|state| {
-		capture.repeated = state.repeated.take();
+		if let Some((repeated, trailing)) = state.repeated.take() {
+			capture.repeated = Some(repeated);
+			capture.trailing = trailing;
+		}
 		if capture.fatal {
 			state.fatal = Some(capture);
 			return None;
@@ -167,6 +215,15 @@ pub(crate) fn record(mut capture: Capture) -> Option<u32> {
 }
 
 impl State {
+	/// The values found to be `thunk`.
+	fn aliases_of(&mut self, thunk: usize) -> Vec<Alias> {
+		self.aliases
+			.take()
+			.filter(|(of, _)| *of == thunk)
+			.map(|(_, aliases)| aliases)
+			.unwrap_or_default()
+	}
+
 	/// The record numbered `id`, if it is still kept.
 	fn capture(&self, id: u32) -> Option<&Capture> {
 		self.captures.get(id.checked_sub(self.first)? as usize)
@@ -194,7 +251,78 @@ impl State {
 /// Note the thunk that needed its own value, just before the error is made.
 #[cold]
 pub(crate) fn repeated_force(thunk: usize) {
-	with_state(|state| state.repeated = Some(thunk));
+	with_state(|state| {
+		let aliases = state.aliases_of(thunk);
+		state.repeated = Some((thunk, aliases));
+	});
+}
+
+// The evaluator forces a value that only stands for another one, such as `b`
+// in `b = c;`, by giving its place to the other one. The functions below note
+// that, as no frame does. They are called only while recording, and what they
+// note lasts only as long as the values are being computed.
+
+/// The code of `thunk`, written at `written`, runs for a `force` generator.
+#[cold]
+pub(crate) fn entered(thunk: usize, written: Span) {
+	with_state(|state| {
+		let aliases = state.aliases_of(thunk);
+		state.forcing.push(Entered {
+			id: thunk,
+			written,
+			aliases,
+		});
+	});
+}
+
+/// The code entered last returned, with another thunk if `thunk` is set.
+#[cold]
+pub(crate) fn returned(thunk: bool) {
+	with_state(|state| {
+		let Some(entered) = state.forcing.pop() else {
+			return;
+		};
+		state.aliases = thunk.then(|| {
+			let mut aliases = entered.aliases;
+			aliases.push(Alias {
+				id: entered.id,
+				written: Some(entered.written),
+			});
+			(entered.id, aliases)
+		});
+	});
+}
+
+/// The code of `thunk`, which had a frame of its own, returned another thunk.
+#[cold]
+pub(crate) fn named(thunk: usize, written: Span) {
+	with_state(|state| {
+		let alias = Alias {
+			id: thunk,
+			written: Some(written),
+		};
+		state.aliases = Some((thunk, vec![alias]));
+	});
+}
+
+/// `thunk` stands for `other`, which is forced next.
+#[cold]
+pub(crate) fn forwarded(thunk: usize, other: usize) {
+	with_state(|state| {
+		let mut aliases = state.aliases_of(thunk);
+		if aliases.last().is_none_or(|last| last.id != thunk) {
+			aliases.push(Alias {
+				id: thunk,
+				written: None,
+			});
+		}
+		state.aliases = Some((other, aliases));
+	});
+}
+
+/// The code `force` generators are waiting for, outermost first.
+pub(crate) fn forcing() -> Vec<Entered> {
+	with_state(|state| state.forcing.clone()).unwrap_or_default()
 }
 
 /// Fill in the message of the `addErrorContext` frame at `index`. `failure`
@@ -264,6 +392,7 @@ impl Recording {
 	pub fn with_contexts(target: Option<String>) -> Self {
 		let recording = Self::start();
 		with_state(|state| state.follow_contexts = Some(target));
+		NixString::share_short(false);
 		recording
 	}
 
@@ -289,6 +418,7 @@ impl Recording {
 			.and_then(|capture| capture.earlier)
 			.and_then(|id| state.capture(id))
 			.cloned();
+		let _trees = syntax::KeptTrees::new();
 		failure::explain(error, capture, earlier, missing, state.files)
 	}
 
@@ -296,6 +426,7 @@ impl Recording {
 	/// `None` if the recording did not follow contexts.
 	pub fn dependencies(self, value: &Value) -> Option<ContextReport> {
 		let state = self.finish();
+		let _trees = syntax::KeptTrees::new();
 		Some(context::report(
 			&state.source?,
 			state.contexts?,
@@ -308,6 +439,7 @@ impl Recording {
 impl Drop for Recording {
 	fn drop(&mut self) {
 		RECORDING.set(false);
+		NixString::share_short(true);
 		STATE.take();
 	}
 }

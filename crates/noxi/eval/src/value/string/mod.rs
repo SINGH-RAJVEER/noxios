@@ -362,6 +362,9 @@ impl NixStringInner {
 struct InternerInner {
 	/// Each interned string with the order in which it was first interned.
 	map: hashbrown::HashTable<(NonNull<c_void>, u32)>,
+	/// Whether each string gets an allocation of its own all the same: see
+	/// [`NixString::share_short`].
+	separate: bool,
 	#[cfg(feature = "no_leak")]
 	#[allow(clippy::disallowed_types)] // Not using the default hasher
 	interned_strings: FxHashSet<NonNull<c_void>>,
@@ -382,6 +385,9 @@ impl InternerInner {
 	pub fn intern(&mut self, contents: &[u8]) -> NixString {
 		let hashed = hash(contents);
 		if let Some((s, _)) = self.map.find(hashed, |(m, _)| NixString(*m) == contents) {
+			if self.separate {
+				return NixString::new_inner(contents, None);
+			}
 			return NixString(*s);
 		}
 
@@ -395,6 +401,9 @@ impl InternerInner {
 			});
 		#[cfg(feature = "no_leak")]
 		self.interned_strings.insert(string.0);
+		if self.separate {
+			return NixString::new_inner(contents, None);
+		}
 		string
 	}
 
@@ -800,10 +809,11 @@ impl NixString {
 		BStr::new(self.as_bytes())
 	}
 
-	/// Whether the text is interned, as literals in the source and short
-	/// strings are.
-	pub(crate) fn interned_text(&self) -> bool {
-		INTERNER.with(|interner| interner.order(self.as_bytes()).is_some())
+	/// Whether equal short strings made by this thread share an allocation,
+	/// as they do at first. Without that, the address of a string tells which
+	/// operation made it. They compare and order the same either way.
+	pub(crate) fn share_short(share: bool) {
+		INTERNER.with(|interner| interner.0.borrow_mut().separate = !share);
 	}
 
 	/// The address of the allocation. A string without context is shared

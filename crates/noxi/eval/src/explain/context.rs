@@ -5,9 +5,9 @@
 //! strings while the evaluation runs a second time. Strings with dependencies
 //! are recognised by their text and dependencies, since equal strings have
 //! no identity of their own. The report says so where the same text was
-//! produced at more than one place. A string without dependencies whose text
-//! is also written in the source, as interned texts are, is not known to
-//! come from any operation.
+//! produced at more than one place. Strings without dependencies are told
+//! apart by their addresses, for which short ones are not shared while the
+//! observer watches.
 
 use std::collections::VecDeque;
 use std::hash::Hasher;
@@ -23,7 +23,7 @@ use serde::Serialize;
 use super::files::{Files, Location, Origin, shorten};
 use super::syntax;
 use crate::observer::RuntimeObserver;
-use crate::opcode::{CodeIdx, Op};
+use crate::opcode::{CodeIdx, ConstantIdx, Op};
 use crate::syntax::ast::{self, AstNode};
 use crate::value::{Builtin, Lambda, NixContextElement, NixString};
 use crate::{SourceCode, Value};
@@ -103,6 +103,8 @@ pub enum Source {
 /// A dependency a builtin removed.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Dropped {
+	/// As that of a [`Dependency`].
+	pub kind: &'static str,
 	pub path: String,
 	pub output: Option<String>,
 	/// The builtin that returned a string without it.
@@ -170,6 +172,8 @@ const MAX_PLACES: usize = 8;
 const MAX_CALLERS: usize = 12;
 /// The most values looked at in the arguments of one builtin.
 const MAX_ARGUMENTS: usize = 256;
+/// The most values among which one that a builtin returned is looked for.
+const MAX_RETURNED: usize = 4096;
 
 /// The identity of a text.
 type Text = u64;
@@ -209,15 +213,11 @@ enum Identity {
 	/// By the address of its allocation. A string without dependencies is
 	/// shared rather than copied, so this is the string itself.
 	Address(usize),
-	/// Not at all: an interned text, which literals share.
-	Interned,
 }
 
 fn identity(string: &NixString, context: &[Element]) -> Identity {
 	if !context.is_empty() {
 		Identity::Context
-	} else if string.interned_text() {
-		Identity::Interned
 	} else {
 		Identity::Address(string.address())
 	}
@@ -241,7 +241,20 @@ struct Input {
 	operand: usize,
 	text: Text,
 	identity: Identity,
+	/// The event that produced it, for a string without dependencies.
+	made_by: Option<u32>,
 	context: Box<[Element]>,
+}
+
+impl Input {
+	/// Whether an operation could not tell this operand from `other`, down to
+	/// what they were made from.
+	fn equals(&self, other: &Input) -> bool {
+		self.operand == other.operand
+			&& self.text == other.text
+			&& self.made_by == other.made_by
+			&& self.context == other.context
+	}
 }
 
 struct Event {
@@ -252,12 +265,17 @@ struct Event {
 	inputs: Box<[Input]>,
 	context: Box<[Element]>,
 	length: usize,
-	/// Whether the same operation at the same place ran again later, with
-	/// other callers, which are not noted.
+	/// Whether the same operation at the same place ran again later on equal
+	/// operands, with other callers, which are not noted.
 	repeated: bool,
 }
 
 impl Event {
+	/// Whether `other` gave its result from equal operands.
+	fn same_inputs(&self, other: &[Input]) -> bool {
+		self.inputs.len() == other.len() && self.inputs.iter().zip(other).all(|(a, b)| a.equals(b))
+	}
+
 	/// Whether this is a builtin that left out dependencies of its input.
 	fn drops(&self) -> bool {
 		matches!(self.operation, Operation::Builtin(name) if DROPPING.contains(&name))
@@ -318,8 +336,9 @@ pub(crate) struct ContextObserver {
 	pinned: Vec<NixString>,
 	/// Texts produced at more places than are noted.
 	crowded: FxHashSet<Text>,
-	/// Texts that a builtin which left out dependencies produced, other than
-	/// interned ones. Those are too common for an equal text to mean much.
+	/// The addresses of the strings written in the source, and those strings.
+	literals: FxHashMap<usize, NixString>,
+	/// Texts that a builtin which left out dependencies produced.
 	stripped: FxHashSet<Text>,
 	/// The lengths of strings without dependencies that operations produced.
 	/// Only a string of such a length can be one of them, so others are not
@@ -384,14 +403,27 @@ impl ContextObserver {
 		}
 	}
 
-	/// Whether the event `id`, which produced the same text, produced the
-	/// string with `identity` and `context`.
-	fn produced(&self, id: u32, identity: Identity, context: &[Element]) -> bool {
+	/// The events that can have produced the string with `text`, `identity`
+	/// and `context`. For one without dependencies that is the one that did.
+	fn produced(&self, text: Text, identity: Identity, context: &[Element]) -> Vec<u32> {
 		match identity {
-			Identity::Address(address) => self.by_address.get(&address) == Some(&id),
-			Identity::Context => *self.events[id as usize].context == *context,
-			Identity::Interned => false,
+			Identity::Address(address) => {
+				self.by_address.get(&address).copied().into_iter().collect()
+			}
+			Identity::Context => self
+				.by_text
+				.get(&text)
+				.into_iter()
+				.flatten()
+				.copied()
+				.filter(|&id| *self.events[id as usize].context == *context)
+				.collect(),
 		}
+	}
+
+	/// Whether the string is one written in the source.
+	fn is_literal(&self, identity: Identity) -> bool {
+		matches!(identity, Identity::Address(address) if self.literals.contains_key(&address))
 	}
 
 	/// Note that the event `id` produced `output`.
@@ -431,18 +463,16 @@ impl ContextObserver {
 		}
 		let identity = identity(string, &context);
 		let text = text_of(string);
-		let produced = || {
-			self.by_text.get(&text).is_some_and(|places| {
-				places
-					.iter()
-					.any(|&place| self.produced(place, identity, &context))
-			})
+		let made_by = match identity {
+			Identity::Address(address) => self.by_address.get(&address).copied(),
+			Identity::Context => None,
 		};
-		let stripped = identity != Identity::Interned && self.stripped.contains(&text);
-		(!context.is_empty() || stripped || produced()).then_some(Input {
+		let stripped = || self.stripped.contains(&text) && !self.is_literal(identity);
+		(!context.is_empty() || made_by.is_some() || stripped()).then_some(Input {
 			operand,
 			text,
 			identity,
+			made_by,
 			context,
 		})
 	}
@@ -475,6 +505,33 @@ impl ContextObserver {
 			}
 		}
 		found
+	}
+
+	/// Whether `output`, which has no dependencies, is one of the strings
+	/// within evaluated `values`, which a builtin such as `seq` returned.
+	fn returned(values: &[Value], output: &NixString) -> bool {
+		let mut queue: VecDeque<Value> = values.iter().cloned().collect();
+		let mut budget = MAX_RETURNED;
+		while let Some(value) = queue.pop_front() {
+			if budget == 0 {
+				break;
+			}
+			budget -= 1;
+			match ready(&value) {
+				Some(Value::String(string)) if string.address() == output.address() => return true,
+				Some(Value::List(list)) => queue.extend(list.iter().take(budget).cloned()),
+				Some(Value::Attrs(attrs)) => {
+					queue.extend(
+						attrs
+							.iter_sorted()
+							.take(budget)
+							.map(|(_, item)| item.clone()),
+					);
+				}
+				_ => {}
+			}
+		}
+		false
 	}
 
 	fn callers(&self) -> Box<[Span]> {
@@ -512,7 +569,10 @@ impl ContextObserver {
 		if let Some(places) = self.by_text.get(&text) {
 			let repeated = places.iter().copied().find(|&place| {
 				let event = &self.events[place as usize];
-				event.site == site && event.operation == operation && *event.context == *context
+				event.site == site
+					&& event.operation == operation
+					&& *event.context == *context
+					&& event.same_inputs(&inputs)
 			});
 			if let Some(place) = repeated {
 				self.events[place as usize].repeated = true;
@@ -521,12 +581,18 @@ impl ContextObserver {
 			}
 			if places.len() >= MAX_PLACES {
 				self.crowded.insert(text);
-				return;
+				// One without dependencies is still found by its address.
+				if identity == Identity::Context {
+					return;
+				}
 			}
 		}
 		self.pin(id, output, identity);
 		let callers = self.callers();
-		self.by_text.entry(text).or_default().push(id);
+		let places = self.by_text.entry(text).or_default();
+		if places.len() < MAX_PLACES {
+			places.push(id);
+		}
 		let event = Event {
 			operation,
 			site,
@@ -536,7 +602,7 @@ impl ContextObserver {
 			length: output.as_bytes().len(),
 			repeated: false,
 		};
-		if identity != Identity::Interned && event.drops() {
+		if event.drops() {
 			self.stripped.insert(text);
 			self.plain_lengths.insert(event.length);
 		}
@@ -637,12 +703,14 @@ impl ContextObserver {
 					let identity = identity(&output, &context);
 					let inside = !DROPPING.contains(&name)
 						&& !introduces(name)
-						&& self.by_text.get(&text).is_some_and(|places| {
-							places.iter().any(|&place| {
-								place as usize >= since && self.produced(place, identity, &context)
-							})
-						});
-					if inside {
+						&& self
+							.produced(text, identity, &context)
+							.iter()
+							.any(|&place| {
+								// An operation that ran again keeps its first event.
+								place as usize >= since || identity != Identity::Context
+							});
+					if inside || !output.has_context() && Self::returned(&arguments, &output) {
 						continue;
 					}
 					let introduced =
@@ -763,6 +831,15 @@ impl RuntimeObserver for ContextObserver {
 				}
 				if !inputs.is_empty() {
 					self.expect(site, Awaited::Joined(Operation::Concatenation, inputs));
+				}
+			}
+			Op::Constant => {
+				let (index, _) = chunk.read_uvarint(ip.0);
+				if let Some(Value::String(text)) = chunk.get_constant(ConstantIdx(index as usize))
+					&& !self.literals.contains_key(&text.address())
+				{
+					let text = text.clone();
+					self.literals.insert(text.address(), text);
 				}
 			}
 			Op::CoerceToString => {
@@ -995,25 +1072,6 @@ impl Reporter {
 		let start = (text_of(string), identity(string, &kept), kept.clone());
 		let mut found: Vec<Dropped> = vec![];
 		let mut seen = FxHashSet::from_iter([(start.0, start.1)]);
-		let produced = |(text, identity, context): &(Text, Identity, Box<[Element]>)| {
-			let found = self
-				.observer
-				.by_text
-				.get(text)
-				.into_iter()
-				.flatten()
-				.copied()
-				.filter(|&id| self.observer.produced(id, *identity, context))
-				.collect::<Vec<u32>>();
-			if *identity == Identity::Context
-				&& found
-					.iter()
-					.any(|&id| self.observer.events[id as usize].length > SAMPLED_TEXT)
-			{
-				self.sampled.set(true);
-			}
-			found
-		};
 		// The operations that produced a string of this text without some
 		// dependencies of theirs, for one that none is known to have produced.
 		let elsewhere = |text: &Text| {
@@ -1035,19 +1093,29 @@ impl Reporter {
 				number => format!("{number} operations"),
 			};
 			format!(
-				"{operations} that produced the same text as {subject} dropped store dependencies, but no recorded operation produced {itself}, so whether it lost any is not known; literals are not recorded"
+				"{operations} that produced the same text as {subject} dropped store dependencies, but no recorded operation produced {itself}, so whether it lost any is not known"
 			)
 		};
 		let mut notes: Vec<String> = vec![];
 		let mut parts = 0;
-		let mut queue = VecDeque::from([(start, true)]);
-		while let Some((node, whole)) = queue.pop_front() {
+		// Whether operations that need not have led to this string dropped
+		// dependencies.
+		let mut unclear = false;
+		let mut queue = VecDeque::from([(start, true, true)]);
+		while let Some(((text, identity, context), whole, certain)) = queue.pop_front() {
 			if seen.len() > MAX_HOPS * MAX_PLACES {
+				self.unknown.push(format!(
+					"{subject} was made by more operations than are looked at, so it can have lost more store dependencies than are shown"
+				));
 				break;
 			}
-			let ids = produced(&node);
-			if ids.is_empty() && node.2.is_empty() {
-				match elsewhere(&node.0) {
+			let ids = self.observer.produced(text, identity, &context);
+			let events = || ids.iter().map(|&id| &self.observer.events[id as usize]);
+			if identity == Identity::Context && events().any(|event| event.length > SAMPLED_TEXT) {
+				self.sampled.set(true);
+			}
+			if ids.is_empty() && context.is_empty() && !self.observer.is_literal(identity) {
+				match elsewhere(&text) {
 					0 => {}
 					number if whole => {
 						notes.push(note(number, &subject, &format!("{subject} itself")));
@@ -1055,12 +1123,20 @@ impl Reporter {
 					number => parts += number,
 				}
 			}
-			for id in ids {
+			// Several operations that gave equal strings with dependencies
+			// cannot be told apart. That matters if they had other operands.
+			let agree = events()
+				.next()
+				.is_none_or(|first| events().all(|event| first.same_inputs(&event.inputs)));
+			let certain = certain
+				&& agree
+				&& !(identity == Identity::Context && self.observer.crowded.contains(&text));
+			for &id in &ids {
 				let event = &self.observer.events[id as usize];
 				for input in &event.inputs {
 					if seen.insert((input.text, input.identity)) {
 						let part = (input.text, input.identity, input.context.clone());
-						queue.push_back((part, false));
+						queue.push_back((part, false, certain));
 					}
 					let Operation::Builtin(name) = event.operation else {
 						continue;
@@ -1074,9 +1150,14 @@ impl Reporter {
 						{
 							continue;
 						}
-						let (_, path, output) = self.describe(element);
+						if !certain {
+							unclear = true;
+							continue;
+						}
+						let (kind, path, output) = self.describe(element);
 						let location = self.locate(event.site);
 						let dropped = Dropped {
+							kind,
 							path,
 							output,
 							builtin: name.into(),
@@ -1096,6 +1177,11 @@ impl Reporter {
 				parts,
 				&format!("a part of {subject}"),
 				"that part itself",
+			));
+		}
+		if unclear {
+			notes.push(format!(
+				"several operations produced a text that {subject} was made from, from different operands, and some of them dropped store dependencies; which of them led to {subject} is not known"
 			));
 		}
 		self.unknown.extend(notes);
@@ -1271,5 +1357,27 @@ pub(super) fn report(
 		dependencies,
 		dropped,
 		unknown: reporter.unknown,
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	/// A string built piece by piece is identified at every step. That stays
+	/// cheap only if the work does not grow with the text.
+	#[test]
+	fn reads_no_more_of_a_long_text_than_a_sample() {
+		let length = 4 * SAMPLED_TEXT;
+		let mut bytes = vec![b'a'; length];
+		let whole = text_of(&NixString::from(bytes.as_slice()));
+		let mut read = 0;
+		for index in 0..length {
+			bytes[index] = b'b';
+			read += usize::from(text_of(&NixString::from(bytes.as_slice())) != whole);
+			bytes[index] = b'a';
+		}
+		assert!(read > SAMPLE, "only {read} bytes tell texts apart");
+		assert!(read <= 3 * SAMPLE + 1, "{read} bytes are read");
 	}
 }

@@ -6,10 +6,12 @@ use codemap::Span;
 use rustc_hash::FxHashMap;
 use serde::Serialize;
 
+use super::environment::Environment;
 use super::files::{Files, Location, Origin};
-use super::origins::{self, Bound, Operand};
+use super::modules::{self, Root};
+use super::origins::{self, Operand, Situation};
 use super::syntax::{self, Meant, Place};
-use super::{Capture, Captured};
+use super::{Alias, Capture, Captured};
 use crate::diagnostics;
 use crate::errors::{CatchableErrorKind, Error, ErrorKind};
 
@@ -30,6 +32,9 @@ pub struct Failure {
 	pub operands: Vec<Operand>,
 	/// The definitions in the user's files that the message is about.
 	pub definitions: Vec<Location>,
+	/// Definitions in the user's files of options the message names, where it
+	/// is not known which of them it is about.
+	pub candidates: Vec<Candidates>,
 	/// The dependency cycle of an infinite recursion.
 	pub cycle: Option<Cycle>,
 	/// How the failing expression was reached, from the first consumer to the
@@ -39,6 +44,13 @@ pub struct Failure {
 	pub frames: Vec<Step>,
 	/// What could not be determined, and why.
 	pub unknown: Vec<String>,
+}
+
+/// Definitions of an option, found by its name.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Candidates {
+	pub option: String,
+	pub definitions: Vec<Location>,
 }
 
 /// The expression in the user's files behind a failure.
@@ -78,12 +90,28 @@ pub struct Step {
 	/// The part of it being computed, which the next step belongs to.
 	pub waiting_for: Option<Location>,
 	#[serde(skip)]
-	pub(super) id: Option<usize>,
-	#[serde(skip)]
-	pub(super) function: Option<super::files::SpanKey>,
-	#[serde(skip)]
-	pub(super) call_site: Option<super::files::SpanKey>,
+	pub(super) record: Record,
 }
+
+/// What was recorded of a step that is not shown. Steps that differ in
+/// nothing else are the same to a reader.
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct Record {
+	id: Option<usize>,
+	call_site: Option<Span>,
+	/// What its code is waiting for, and which recorded code that is.
+	waiting: Option<(Span, Option<usize>)>,
+	/// Whether its code has returned the value of the next step.
+	returned: bool,
+}
+
+impl PartialEq for Record {
+	fn eq(&self, _: &Self) -> bool {
+		true
+	}
+}
+
+impl Eq for Record {}
 
 impl Step {
 	/// Whose code the step runs.
@@ -136,6 +164,20 @@ pub struct Cycle {
 	pub in_user_files: bool,
 	/// The number of steps in the cycle, collapsed ones included.
 	pub steps: usize,
+	/// Whether these are known to be all of them, in the code of others too.
+	pub complete: bool,
+}
+
+/// Name a value for the attribute `name` it is of the set at `location`.
+fn inherit(shown: &mut String, location: &mut Location, name: String) {
+	let name = binding_name(&[name]);
+	let set = &location.expression;
+	location.expression = if set.contains(char::is_whitespace) && !set.starts_with('(') {
+		format!("({set}).{name}")
+	} else {
+		format!("{set}.{name}")
+	};
+	*shown = format!("`{name}`");
 }
 
 struct Explainer {
@@ -187,7 +229,102 @@ impl Explainer {
 			Some(Place::Argument(function)) => format!("an argument of `{function}`"),
 			Some(Place::Element) => format!("the list element `{}`", location.expression),
 			Some(Place::File) => "the value of the file".into(),
+			Some(Place::Default(name)) => format!("the default of `{name}`"),
+			Some(Place::Inherited(_)) => format!("a name inherited from `{}`", location.expression),
 			Some(Place::Expression) | None => format!("`{}`", location.expression),
+		}
+	}
+
+	/// Say which of the names of an `inherit` the value of `step` is, if its
+	/// `code` tells.
+	fn name_inherited(&mut self, step: &mut Step, code: &super::Code) {
+		if let Some(written) = &mut step.written
+			&& self.files.source.original_span(code.lambda.thunk_span()) == written.span.0
+			&& let Some(Place::Inherited(names)) = self.place(written.span.0)
+			&& names.len() > 1
+			&& let Some(name) = super::environment::inherited_name(&code.lambda)
+			&& names.contains(&name)
+		{
+			inherit(&mut step.name, written, name);
+		}
+	}
+
+	/// The name and location of the value written at `written`.
+	fn value(&mut self, written: Span) -> Option<(String, Location)> {
+		let mut location = self.files.locate(written)?;
+		let mut name = self.value_name(written, &location);
+		if let Some(Place::Inherited(names)) = self.place(written)
+			&& let [only] = names.as_slice()
+		{
+			inherit(&mut name, &mut location, only.clone());
+		}
+		Some((name, location))
+	}
+
+	/// Whether the value written at `location`, which the expression at
+	/// `needed` needed, is a part of the expression that `step` computes, and
+	/// not a value of its own.
+	fn is_part(
+		&mut self,
+		step: &Step,
+		written: Span,
+		location: &Location,
+		needed: Option<&Location>,
+	) -> bool {
+		let Some(whole) = &step.written else {
+			return false;
+		};
+		let file = self.files.source.get_file(whole.span.0);
+		if step.kind == StepKind::Builtin || !file.span.contains(location.span.0) {
+			return false;
+		}
+		let within = whole.span.0.contains(location.span.0) && whole.span != location.span;
+		match self.place(written) {
+			Some(Place::Expression) if step.record.returned => within,
+			Some(Place::Expression) => {
+				needed == Some(location)
+					|| within
+						&& syntax::is_same_code(&self.files.source, whole.span.0, location.span.0)
+			}
+			// The value of `with set; name` is that of `name`.
+			Some(Place::Binding(_)) => {
+				within && step.record.returned && step.name == self.value_name(written, location)
+			}
+			_ => false,
+		}
+	}
+
+	/// Add steps for values that turned out to be the one after them.
+	fn aliases(&mut self, steps: &mut Vec<Step>, aliases: &[Alias], mut needed: Option<Location>) {
+		for alias in aliases {
+			let Some(written) = alias.written else {
+				continue;
+			};
+			let Some((name, location)) = self.value(written) else {
+				continue;
+			};
+			let part = steps
+				.last()
+				.cloned()
+				.is_some_and(|step| self.is_part(&step, written, &location, needed.as_ref()));
+			if part && let Some(step) = steps.last_mut() {
+				step.record.waiting = Some((written, step.record.waiting.and_then(|at| at.1)));
+				step.waiting_for = Some(location);
+				continue;
+			}
+			steps.push(Step {
+				kind: StepKind::Value,
+				name,
+				written: Some(location),
+				needed_at: needed.take(),
+				waiting_for: None,
+				record: Record {
+					id: Some(alias.id),
+					waiting: Some((written, None)),
+					returned: true,
+					..Record::default()
+				},
+			});
 		}
 	}
 
@@ -196,9 +333,22 @@ impl Explainer {
 		let mut steps: Vec<Step> = vec![];
 		// Where the code that is running now is waiting.
 		let mut waiting: Option<Location> = None;
+		// The number of the code among those recorded.
+		let mut codes = 0..;
 		for (_, frame) in &capture.frames {
 			match frame {
-				Captured::At(span) => {
+				Captured::Running(running) => {
+					let code = codes.next();
+					if let Some(step) = steps.last_mut()
+						&& matches!(step.kind, StepKind::Value | StepKind::Call)
+						&& !step.record.returned
+					{
+						self.name_inherited(step, running);
+						step.record.waiting = Some((capture.span, code));
+					}
+				}
+				Captured::At { span, code: known } => {
+					let code = known.as_ref().and_then(|_| codes.next());
 					let Some((location, _)) = self.running(*span) else {
 						continue;
 					};
@@ -217,6 +367,11 @@ impl Explainer {
 							});
 						if same {
 							step.waiting_for = Some(location);
+							step.record.waiting = Some((*span, code));
+							step.record.returned = false;
+							if let Some(known) = known {
+								self.name_inherited(step, known);
+							}
 						}
 					}
 				}
@@ -225,47 +380,46 @@ impl Explainer {
 					forced_at,
 					deferred,
 					id,
+					aliases,
 				} => {
 					if !deferred {
 						continue;
 					}
-					let Some(location) = self.files.locate(*written) else {
-						continue;
-					};
-					let needed_at = forced_at
+					let mut needed_at = forced_at
 						.and_then(|span| self.running(span))
 						.map(|(location, _)| location)
 						.or_else(|| waiting.clone());
+					let before = steps.len();
+					self.aliases(&mut steps, aliases, needed_at.clone());
+					if steps.len() > before {
+						needed_at = None;
+					}
+					let Some((name, location)) = self.value(*written) else {
+						continue;
+					};
 					// A deferred part of the expression the last step computes
 					// only says what that step waits for.
 					let part = (id.is_none() || *id != capture.repeated)
-						&& self.place(*written) == Some(Place::Expression);
-					if part
-						&& let Some(step) = steps.last_mut()
-						&& step.kind != StepKind::Builtin
-						&& step.written.as_ref().is_some_and(|whole| {
-							self.files
-								.source
-								.get_file(whole.span.0)
-								.span
-								.contains(location.span.0)
-						})
-						&& needed_at.as_ref().is_none_or(|needed| *needed == location)
-					{
+						&& steps.last().cloned().is_some_and(|step| {
+							self.is_part(&step, *written, &location, needed_at.as_ref())
+						});
+					if part && let Some(step) = steps.last_mut() {
 						waiting = Some(location.clone());
+						step.record.waiting = Some((*written, None));
+						step.record.returned = false;
 						step.waiting_for = Some(location);
 						continue;
 					}
-					let name = self.value_name(*written, &location);
 					steps.push(Step {
 						kind: StepKind::Value,
 						name,
 						written: Some(location),
 						needed_at,
 						waiting_for: None,
-						id: *id,
-						function: None,
-						call_site: None,
+						record: Record {
+							id: *id,
+							..Record::default()
+						},
 					});
 				}
 				Captured::Call {
@@ -280,15 +434,21 @@ impl Explainer {
 						kind: StepKind::Call,
 						name: name
 							.as_ref()
+							.filter(|name| {
+								function.is_some_and(|function| {
+									syntax::is_called(&self.files.source, function, name)
+								})
+							})
 							.map_or("an anonymous function".into(), |name| format!("`{name}`")),
 						written: Some(written),
 						needed_at: call_site
 							.and_then(|span| self.running(span))
 							.map(|(location, _)| location),
 						waiting_for: None,
-						id: None,
-						function: function.map(super::files::SpanKey),
-						call_site: call_site.map(super::files::SpanKey),
+						record: Record {
+							call_site: *call_site,
+							..Record::default()
+						},
 					});
 				}
 				Captured::Builtin { name, call_site } => {
@@ -303,9 +463,10 @@ impl Explainer {
 						written: None,
 						needed_at: Some(needed_at),
 						waiting_for: None,
-						id: None,
-						function: None,
-						call_site: call_site.map(super::files::SpanKey),
+						record: Record {
+							call_site: *call_site,
+							..Record::default()
+						},
 					});
 				}
 				Captured::Context { text } => {
@@ -316,14 +477,128 @@ impl Explainer {
 						written: None,
 						needed_at: None,
 						waiting_for: None,
-						id: None,
-						function: None,
-						call_site: None,
+						record: Record::default(),
 					});
 				}
 			}
 		}
+		let needed = waiting.filter(|_| !capture.trailing.is_empty());
+		self.aliases(&mut steps, &capture.trailing, needed);
 		steps
+	}
+
+	/// The steps of a cycle with those added that no code ran for: the
+	/// compiler gives `b` in `b = a;` the value of `a` itself. They are found
+	/// by following the names one step waits for, and hold if that leads to
+	/// just what the evaluator computed next. Also whether that is known of
+	/// all steps, and of those in the user's files.
+	fn complete(
+		&mut self,
+		steps: Vec<Step>,
+		environment: Environment<'_>,
+		raised: Option<Span>,
+	) -> (Vec<Step>, bool, bool) {
+		let order: Vec<usize> = (0..steps.len())
+			.filter(|index| steps[*index].kind != StepKind::Context)
+			.collect();
+		let mut between: Vec<Vec<Span>> = vec![vec![]; steps.len()];
+		let mut named: Vec<Option<String>> = vec![None; steps.len()];
+		let (mut complete, mut own_complete) = (true, true);
+		let situation = Situation {
+			files: &self.files,
+			environment,
+			option: None,
+		};
+		for (position, &index) in order.iter().enumerate() {
+			let next = order[(position + 1) % order.len()];
+			let (step, needed) = (&steps[index], &steps[next]);
+			let (StepKind::Value, Some(to)) = (needed.kind, &needed.written) else {
+				continue;
+			};
+			let from = match step.kind {
+				StepKind::Builtin => step.record.call_site.map(|span| (span, None)),
+				_ => step.record.waiting.or(raised
+					.filter(|_| index == *order.last().expect("a step"))
+					.map(|span| (span, None))),
+			};
+			let known = from.and_then(|(from, code)| {
+				let from = self.files.source.original_span(from);
+				let to = self.files.source.original_span(to.span.0);
+				if index != next && from == to {
+					return Some((vec![], None));
+				}
+				// An argument or element written right there.
+				if from.contains(to)
+					&& !matches!(
+						syntax::place(&self.files.source, to),
+						Some(Place::Binding(_))
+					) {
+					return Some((vec![], None));
+				}
+				origins::route(&situation, from, code, to)
+			});
+			match known {
+				Some((names, inherited)) => {
+					between[index] = names;
+					named[next] = inherited;
+				}
+				None => {
+					complete = false;
+					own_complete &= !self.is_own(step.origin());
+				}
+			}
+		}
+		let mut out: Vec<Step> = vec![];
+		let mut added_before = false;
+		for (index, mut step) in steps.into_iter().enumerate() {
+			if let Some(name) = named[index].take()
+				&& let Some(written) = &mut step.written
+				&& let Some(Place::Inherited(names)) = self.place(written.span.0)
+				&& names.len() > 1
+				&& !step.name.starts_with('`')
+			{
+				inherit(&mut step.name, written, name);
+			}
+			// The name before it is what needs it.
+			if std::mem::take(&mut added_before) {
+				step.needed_at = None;
+			}
+			let mut last = step.clone();
+			let consumer = step.waiting_for.clone();
+			out.push(step);
+			let mut added = false;
+			for written in std::mem::take(&mut between[index]) {
+				if !matches!(self.place(written), Some(Place::Binding(_))) {
+					continue;
+				}
+				let Some((name, location)) = self.value(written) else {
+					continue;
+				};
+				let same = last.name == name
+					&& last
+						.written
+						.as_ref()
+						.is_some_and(|whole| whole.span.0.contains(location.span.0));
+				if same {
+					continue;
+				}
+				last = Step {
+					kind: StepKind::Value,
+					name,
+					written: Some(location),
+					needed_at: (!added).then(|| consumer.clone()).flatten(),
+					waiting_for: None,
+					record: Record {
+						returned: true,
+						..Record::default()
+					},
+				};
+				added = true;
+				out.push(last.clone());
+			}
+			added_before = added;
+		}
+		(out, complete, own_complete)
 	}
 
 	/// `steps` with consecutive ones outside the user's code collapsed, and
@@ -441,15 +716,150 @@ fn quoted<'a>(text: &'a str, open: &'a str) -> impl Iterator<Item = &'a str> {
 	})
 }
 
-/// The definitions the module system's message is about. Its messages name
-/// the option and the files defining it, but no position in them.
-/// The definitions in the user's files that the message is about, found by
-/// the option's name, and the user's files the message names.
-fn named_definitions(
-	explainer: &Explainer,
-	message: &str,
-	steps: &[Step],
-) -> (Vec<Location>, Vec<String>) {
+/// A definition the module system's message prints.
+#[derive(Debug, PartialEq, Eq)]
+struct Entry<'a> {
+	/// `None` for a module without a file name.
+	file: Option<&'a str>,
+	/// The value as printed, if it is.
+	value: Option<String>,
+}
+
+/// The definitions that `message` lists.
+fn entries(message: &str) -> Vec<Entry<'_>> {
+	let mut entries = vec![];
+	let mut lines = message.lines().peekable();
+	while let Some(line) = lines.next() {
+		let Some((file, rest)) = line
+			.trim_start()
+			.strip_prefix("- In `")
+			.and_then(|rest| rest.split_once('\''))
+		else {
+			continue;
+		};
+		let value = match rest.strip_prefix(':').map(str::trim) {
+			None => None,
+			Some("") => {
+				let mut value = String::new();
+				while let Some(line) = lines.next_if(|line| line.starts_with("    ")) {
+					if !value.is_empty() {
+						value.push('\n');
+					}
+					value.push_str(line.trim_start());
+				}
+				(!value.is_empty()).then_some(value)
+			}
+			Some(value) => Some(value.to_owned()),
+		};
+		entries.push(Entry {
+			// `<unknown-file>` names no file.
+			file: Some(file).filter(|file| !file.starts_with('<')),
+			value,
+		});
+	}
+	entries
+}
+
+/// The options that the message of failed assertions names.
+fn asserted_options(message: &str) -> Vec<&str> {
+	/// The most options looked for.
+	const MAX_OPTIONS: usize = 8;
+	let Some((_, assertions)) = message.split_once("Failed assertions:") else {
+		return vec![];
+	};
+	let mut found: Vec<&str> = vec![];
+	for word in assertions.split(|c: char| {
+		c.is_whitespace() || matches!(c, '`' | '\'' | ',' | '(' | ')' | '=' | ';' | '{' | '}')
+	}) {
+		let word = word.trim_matches(['.', ':', '!', '?']);
+		let name = |part: &str| {
+			part.starts_with(|c: char| c.is_ascii_alphabetic() || c == '"' || c == '_')
+				&& !part.contains('/')
+		};
+		if word.contains('.')
+			&& word.split('.').all(name)
+			&& !found.contains(&word)
+			&& found.len() < MAX_OPTIONS
+		{
+			found.push(word);
+		}
+	}
+	found
+}
+
+/// What is known of the definitions a message is about.
+#[derive(Default)]
+struct Named {
+	definitions: Vec<Location>,
+	candidates: Vec<Candidates>,
+	/// The user's files that the message names.
+	files: Vec<String>,
+	unknown: Vec<String>,
+}
+
+impl Named {
+	/// Note `definitions` of `option` that the message can be about.
+	fn suggest(&mut self, option: &[String], definitions: Vec<Location>) {
+		if definitions.is_empty() {
+			return;
+		}
+		let option = binding_name(option);
+		let index = match self
+			.candidates
+			.iter()
+			.position(|known| known.option == option)
+		{
+			Some(index) => index,
+			None => {
+				self.candidates.push(Candidates {
+					option,
+					definitions: vec![],
+				});
+				self.candidates.len() - 1
+			}
+		};
+		let known = &mut self.candidates[index].definitions;
+		for definition in definitions {
+			if !known.contains(&definition) {
+				known.push(definition);
+			}
+		}
+	}
+}
+
+/// Find the definitions the module system's message is about. It names the
+/// option, and the file and value of each definition that counts, but no
+/// position. A definition in the source is the one meant if nothing else in
+/// the modules of that file can have given the entry.
+fn named_definitions(explainer: &Explainer, message: &str, steps: &[Step]) -> Named {
+	let mut named = Named::default();
+	let own_files = || {
+		explainer
+			.files
+			.loaded
+			.iter()
+			.filter(|file| explainer.is_own(Some(explainer.files.origin(file.name()))))
+	};
+	let locate = |file: &codemap::File, range: &std::ops::Range<u32>| {
+		explainer
+			.files
+			.locate(file.span.subspan(range.start.into(), range.end.into()))
+	};
+	let everywhere = |option: &[String]| -> Vec<Location> {
+		own_files()
+			.flat_map(|file| {
+				modules::definitions(file, option)
+					.found
+					.into_iter()
+					.filter_map(|found| locate(file, &found.range))
+					.collect::<Vec<_>>()
+			})
+			.collect()
+	};
+	for option in asserted_options(message) {
+		let option = syntax::option_path(option);
+		named.suggest(&option, everywhere(&option));
+	}
 	let contexts = || {
 		steps
 			.iter()
@@ -466,41 +876,126 @@ fn named_definitions(
 			.flatten()
 	});
 	let Some(option) = option else {
-		return (vec![], vec![]);
+		return named;
 	};
 	let option = syntax::option_path(option);
-	// A module without `_file` is `<unknown-file>`, which names no file.
-	let known = |name: &&str| !name.starts_with('<');
-	let mut named: Vec<&str> = quoted(message, "In `").filter(known).collect();
-	if named.is_empty() {
-		named = contexts()
-			.flat_map(|text| quoted(text, "definitions from `"))
-			.filter(known)
-			.take(1)
-			.collect();
+	let mut entries = entries(message);
+	if entries.is_empty() {
+		// The message of a failed definition names its file around it.
+		entries.extend(
+			contexts()
+				.flat_map(|text| quoted(text, "definitions from `"))
+				.take(1)
+				.map(|file| Entry {
+					file: Some(file).filter(|file| !file.starts_with('<')),
+					value: None,
+				}),
+		);
 	}
-	let mut found = vec![];
-	let mut own = vec![];
-	for file in &explainer.files.loaded {
-		if !explainer.is_own(Some(explainer.files.origin(file.name()))) {
+	if entries.is_empty() {
+		named.suggest(&option, everywhere(&option));
+		return named;
+	}
+	let mut seen: Vec<&Entry<'_>> = vec![];
+	for entry in &entries {
+		if seen.contains(&entry) {
 			continue;
 		}
-		let shown = explainer.files.source.display_name(file);
-		let is_named = named
-			.iter()
-			.any(|name| *name == file.name() || *name == shown.as_ref());
-		if is_named && !own.contains(&shown.to_string()) {
-			own.push(shown.to_string());
+		seen.push(entry);
+		let times = entries.iter().filter(|other| *other == entry).count();
+		let mut matches: Vec<Location> = vec![];
+		let mut elsewhere: Vec<Location> = vec![];
+		// A message without a file name does not tell which of several
+		// evaluations it is about, and these can have equal definitions.
+		let mut certain = entry.file.is_some();
+		let mut is_own = entry.file.is_none();
+		for file in own_files() {
+			let shown = explainer.files.source.display_name(file);
+			let is_named = entry
+				.file
+				.is_some_and(|name| name == file.name() || name == shown.as_ref());
+			if is_named {
+				is_own = true;
+				if !named.files.contains(&shown.to_string()) {
+					named.files.push(shown.to_string());
+				}
+			}
+			let definitions = modules::definitions(file, &option);
+			// One that cannot be read can have the same value and be the one in
+			// effect, by its priority or as part of another evaluation.
+			certain &= !definitions
+				.opaque
+				.iter()
+				.any(|root| is_named || *root == Root::Renamed);
+			for found in definitions.found {
+				let printed = match (&found.value, &entry.value) {
+					(Some(literal), Some(value)) => literal.can_print(value),
+					_ => true,
+				};
+				if !printed {
+					continue;
+				}
+				let Some(location) = locate(file, &found.range) else {
+					continue;
+				};
+				let meant = match entry.file {
+					Some(_) => is_named,
+					None => found.root == Root::Unnamed,
+				};
+				if meant {
+					// The default of the option has the name of the file too.
+					certain &= !(definitions.declared && found.guarded);
+					if !matches.contains(&location) {
+						matches.push(location);
+					}
+				} else if found.root == Root::Renamed || entry.file.is_none() {
+					// It can have that name, or be imported as a value.
+					certain = false;
+					elsewhere.push(location);
+				}
+			}
 		}
-		if !named.is_empty() && !is_named {
+		if !is_own {
+			// Defined in someone else's code.
 			continue;
 		}
-		for range in syntax::definitions(file.source(), &option) {
-			let span = file.span.subspan(range.start.into(), range.end.into());
-			found.extend(explainer.files.locate(span));
+		if matches.len() == times && certain {
+			for location in matches {
+				if !named.definitions.contains(&location) {
+					named.definitions.push(location);
+				}
+			}
+			continue;
 		}
+		let mut possible = matches;
+		possible.extend(elsewhere);
+		if possible.is_empty() {
+			let value = entry
+				.value
+				.as_ref()
+				.map(|value| format!(" `{}`", super::files::shorten(value)))
+				.unwrap_or_default();
+			let place = match entry.file {
+				Some(file) => format!("in `{}`", super::files::file_name(file)),
+				None => "in a module without a file name".to_owned(),
+			};
+			named.unknown.push(format!(
+				"the definition{value} {place} that the message names could not be located by the option's name"
+			));
+		}
+		named.suggest(&option, possible);
 	}
-	(found, own)
+	// What the message is about is not listed as a mere possibility as well.
+	let certain = &named.definitions;
+	for known in &mut named.candidates {
+		known
+			.definitions
+			.retain(|definition| !certain.contains(definition));
+	}
+	named
+		.candidates
+		.retain(|known| !known.definitions.is_empty());
+	named
 }
 
 /// Whether the error is about the values the failing expression used.
@@ -554,9 +1049,9 @@ pub(super) fn explain(
 				.then(|| origin_steps.last())
 				.flatten()
 				.filter(|step| step.kind == StepKind::Builtin)
-				.and_then(|step| step.call_site);
+				.and_then(|step| step.record.call_site);
 			info.span
-				.or(thrown_at.map(|span| span.0))
+				.or(thrown_at)
 				.or_else(|| {
 					earlier
 						.as_ref()
@@ -596,25 +1091,32 @@ pub(super) fn explain(
 					.any(|location| explainer.is_own(Some(location.origin)))
 			})
 	};
-	let (definitions, named_files) = named_definitions(&explainer, &info.message, &steps);
-	if definitions.is_empty() && !named_files.is_empty() {
-		unknown.push(format!(
-			"the definitions in {} that the message names could not be located by the option's name, which happens when they are made by a function such as `genAttrs` or `mapAttrs`",
-			named_files
-				.iter()
-				.map(|file| format!("`{}`", super::files::file_name(file)))
-				.collect::<Vec<_>>()
-				.join(", ")
-		));
-	}
+	let Named {
+		definitions,
+		candidates,
+		files: named_files,
+		unknown: unlocated,
+	} = named_definitions(&explainer, &info.message, &steps);
+	unknown.extend(unlocated);
+	let found_any = !definitions.is_empty() || !candidates.is_empty();
 	let mut operands = match raised {
-		Some(raised) if raised_at.is_some() && concerns_operands(&inner.kind) => origins::operands(
-			&explainer.files,
-			raised,
-			&inner.kind,
-			&steps,
-			capture.as_ref().map_or(&[], |capture| &capture.scope),
-		),
+		Some(raised) if raised_at.is_some() && concerns_operands(&inner.kind) => {
+			let option = steps
+				.iter()
+				.rev()
+				.filter(|step| step.kind == StepKind::Context)
+				.find_map(|step| quoted(&step.name, "while evaluating the option `").next())
+				.map(syntax::option_path);
+			let situation = Situation {
+				files: &explainer.files,
+				environment: capture
+					.as_ref()
+					.map(|capture| Environment::new(capture, &error.source))
+					.unwrap_or_default(),
+				option,
+			};
+			origins::operands(&situation, raised, &inner.kind)
+		}
 		_ => vec![],
 	};
 	// Of the values someone else's code used, only the user's matter.
@@ -642,7 +1144,7 @@ pub(super) fn explain(
 				.any(|location| location.origin == Origin::User)
 		});
 		// A file of the user's that the message names takes part.
-		if touches(&explainer) || named || !definitions.is_empty() || !named_files.is_empty() {
+		if touches(&explainer) || named || found_any || !named_files.is_empty() {
 			break;
 		}
 		explainer.own.push(origin);
@@ -702,7 +1204,7 @@ pub(super) fn explain(
 		&steps,
 	);
 	if cause.is_none()
-		&& definitions.is_empty()
+		&& !found_any
 		&& named_files.is_empty()
 		&& operands.is_empty()
 		&& capture.is_some()
@@ -714,105 +1216,49 @@ pub(super) fn explain(
 		(ErrorKind::InfiniteRecursion { suspended_at, .. }, Some(capture)) => {
 			let first = steps
 				.iter()
-				.rposition(|step| step.id.is_some() && step.id == capture.repeated)
+				.position(|step| step.record.id.is_some() && step.record.id == capture.repeated)
 				.or_else(|| {
 					// A value the evaluator computes itself has no identity
-					// here, but it was written at the position it repeats.
-					steps.iter().rposition(|step| {
+					// here. It is one of those being computed, so it is the
+					// one written at the position it repeats, if that is one.
+					let at = super::files::SpanKey(error.source.original_span((*suspended_at)?));
+					let mut written = steps.iter().enumerate().filter(|(_, step)| {
 						step.kind == StepKind::Value
-							&& step.written.as_ref().map(|written| written.span)
-								== suspended_at.map(|span| {
-									super::files::SpanKey(error.source.original_span(span))
-								})
-					})
+							&& step.written.as_ref().map(|written| written.span) == Some(at)
+					});
+					let (index, step) = written.next()?;
+					(written.next().is_none() && step.record.id.is_none()).then_some(index)
 				});
-			// A value that only names another one is computed without a
-			// record. Where it is the one that needs itself, the names from
-			// the raise lead through it to the outermost recorded step of the
-			// cycle, or around a cycle of names alone.
-			let by_names = match first {
-				Some(_) => None,
-				None if steps.is_empty() => None,
-				None => raised_at
-					.as_ref()
-					.and_then(|raised| names_around(&mut explainer, &error.source, raised, &steps)),
-			};
-			// Failing that, it starts after the outermost step that selects
-			// it.
-			let named = match first {
-				Some(_) => None,
-				None if steps.is_empty() || by_names.is_some() => None,
-				None => raised_at.as_ref().and_then(|raised| {
-					let (step, bound) =
-						named_binding(&mut explainer, &error.source, raised.span.0, &[])?;
-					let last = bound.name;
-					let selects = |location: &Option<Location>| {
-						location.as_ref().is_some_and(|location| {
-							let text = location.expression.trim_end_matches(')');
-							text == last || text.ends_with(&format!(".{last}"))
-						})
-					};
-					// If no step selects it, only names lead to it, and the
-					// cycle is that of names.
-					let selected = steps
-						.iter()
-						.position(|step| selects(&step.written) || selects(&step.waiting_for))
-						.unwrap_or(steps.len().saturating_sub(1));
-					Some((
-						selected + 1,
-						Step {
-							waiting_for: None,
-							..step
-						},
-					))
-				}),
-			};
-			match (first, &named) {
-				(None, None) if by_names.is_some() => {}
-				(None, None) => unknown.push(
+			let parts = first.map(|first| {
+				let (before, steps) = steps.split_at(first);
+				(before.to_vec(), steps.to_vec())
+			});
+			if parts.is_none() {
+				unknown.push(
 					if steps.is_empty() {
 						"the evaluator found the recursion before it computed any value, so there is no recorded cycle"
 					} else {
-						"the value that needs itself was not among the recorded values, so the cycle could not be determined"
+						"the value that needs itself is not among the recorded steps, so it is not known which of them the cycle consists of"
 					}
 					.into(),
-				),
-				(None, Some(_)) => unknown.push(
-					"values that only name another value are computed without a record, so the cycle can pass through more of them than are shown"
-						.into(),
-				),
-				_ => {}
+				);
 			}
-			let parts = match (first, named) {
-				(Some(first), _) => {
-					let (before, steps) = steps.split_at(first);
-					Some((before.to_vec(), steps.to_vec()))
-				}
-				(None, Some((start, step))) => {
-					let (before, steps) = steps.split_at(start);
-					Some((
-						before.to_vec(),
-						std::iter::once(step).chain(steps.iter().cloned()).collect(),
-					))
-				}
-				(None, None) => by_names,
-			};
-			let parts = parts.map(|(before, mut steps)| {
-				if complete_by_names(&mut explainer, &error.source, &mut steps, raised_at.as_ref()) {
+			parts.map(|(before, steps)| {
+				let (steps, complete, own_complete) =
+					explainer.complete(steps, Environment::new(capture, &error.source), Some(capture.span));
+				if !own_complete {
 					unknown.push(
-						"the cycle passes through values that only name another, which could not all be followed to the next step, so it can have more steps than are shown"
+						"not all names between the steps of the cycle could be followed, so it can have more steps than are shown: those of names that only stand for another value, as `b` in `b = c;`"
 							.into(),
 					);
 				}
-				(before, steps)
-			});
-			parts.map(|(before, steps)| {
 				let own = steps
 					.iter()
 					.position(|step| explainer.is_own(step.origin()));
 				let mut closed = close(&steps, &raised_at);
 				closed.rotate_left(own.unwrap_or(0));
 				Cycle {
+					complete,
 					in_user_files: steps.iter().any(|step| step.origin() == Some(Origin::User)),
 					steps: steps
 						.iter()
@@ -846,6 +1292,7 @@ pub(super) fn explain(
 		cause,
 		operands,
 		definitions,
+		candidates,
 		cycle,
 		chain,
 		frames: steps,
@@ -863,6 +1310,7 @@ fn close(steps: &[Step], raised_at: &Option<Location>) -> Vec<Step> {
 		.find(|step| step.kind != StepKind::Context)
 		&& last.waiting_for.is_none()
 		&& last.kind != StepKind::Builtin
+		&& !last.record.returned
 	{
 		last.waiting_for = raised_at.clone();
 	}
@@ -875,203 +1323,6 @@ fn close(steps: &[Step], raised_at: &Option<Location>) -> Vec<Step> {
 		first.needed_at = consumer;
 	}
 	steps
-}
-
-/// The most bindings followed from one name to the value it stands for.
-const MAX_NAMES: usize = 16;
-
-/// The binding that the attribute at `path` of the expression at `span`
-/// stands for, as a step of a cycle.
-fn named_binding(
-	explainer: &mut Explainer,
-	source: &crate::SourceCode,
-	span: Span,
-	path: &[String],
-) -> Option<(Step, Bound)> {
-	let bound = origins::binding_of(source, span, path)?;
-	let mut location = explainer.files.locate(bound.value)?;
-	let name = match explainer.place(bound.value) {
-		Some(Place::Binding(path)) => binding_name(&path),
-		_ => bound.name.clone(),
-	};
-	if !bound.path.is_empty() {
-		location.attribute = Some(binding_name(&bound.path));
-	}
-	let step = Step {
-		kind: StepKind::Value,
-		name: format!("`{name}`"),
-		written: Some(location.clone()),
-		needed_at: None,
-		// Its value is the name of the next one.
-		waiting_for: Some(location),
-		id: None,
-		function: None,
-		call_site: None,
-	};
-	Some((step, bound))
-}
-
-/// Where the value of `binding` is among `steps`.
-fn written_at(steps: &[Step], binding: &Step) -> Option<usize> {
-	steps
-		.iter()
-		.position(|step| step.kind == StepKind::Value && step.written == binding.written)
-}
-
-/// The steps before a cycle and the cycle, when the value that needs itself
-/// only names another and so has no step: from the name at the raise, the
-/// bindings it stands for, up to the first of `steps` whose value one of them
-/// names, which starts the recorded rest of the cycle, or back to one of them.
-fn names_around(
-	explainer: &mut Explainer,
-	source: &crate::SourceCode,
-	raised: &Location,
-	steps: &[Step],
-) -> Option<(Vec<Step>, Vec<Step>)> {
-	let mut chain: Vec<Step> = vec![];
-	let mut current = (raised.span.0, vec![]);
-	for _ in 0..MAX_NAMES {
-		let (binding, bound) = named_binding(explainer, source, current.0, &current.1)?;
-		if let Some(at) = written_at(&chain, &binding) {
-			// Names that stand for each other.
-			let cycle = chain.split_off(at);
-			let mut before = steps.to_vec();
-			before.extend(chain);
-			return Some((before, cycle));
-		}
-		if let Some(at) = written_at(steps, &binding) {
-			let (before, recorded) = steps.split_at(at);
-			chain.extend(recorded.iter().cloned());
-			return (chain.len() > recorded.len()).then(|| (before.to_vec(), chain));
-		}
-		current = (bound.value, bound.path);
-		chain.push(binding);
-	}
-	None
-}
-
-/// How a step of a cycle leads to the next one.
-enum Lead {
-	/// Through these bindings, which only name another one.
-	Through(Vec<Step>),
-	/// Nothing says that there is a binding in between.
-	Direct,
-	/// Through names that could not be followed to the next step.
-	Lost,
-}
-
-/// Follow the names from the attribute at `path` of the expression at `start`
-/// to the value of `target`.
-fn lead(
-	explainer: &mut Explainer,
-	source: &crate::SourceCode,
-	(start, path): (Span, Vec<String>),
-	target: &Step,
-	cycle: &[Step],
-) -> Lead {
-	let mut current = (start, path);
-	let mut names: Vec<Step> = vec![];
-	for _ in 0..MAX_NAMES {
-		let Some((binding, bound)) = named_binding(explainer, source, current.0, &current.1) else {
-			break;
-		};
-		if binding.written == target.written {
-			return Lead::Through(names);
-		}
-		if written_at(&names, &binding).is_some() || written_at(cycle, &binding).is_some() {
-			return Lead::Lost;
-		}
-		current = (bound.value, bound.path);
-		names.push(binding);
-	}
-	if !names.is_empty() {
-		return Lead::Lost;
-	}
-	// A name the source does not bind, such as an attribute of a parameter,
-	// does not stand for a binding of another name directly.
-	let own = |explainer: &Explainer, span: Span| {
-		let location = explainer.files.locate(span);
-		explainer.is_own(location.map(|location| location.origin))
-	};
-	let (Some(name), Some(written)) = (origins::name_at(source, start), &target.written) else {
-		return Lead::Direct;
-	};
-	if !own(explainer, start) || !explainer.is_own(Some(written.origin)) {
-		return Lead::Direct;
-	}
-	match explainer.place(written.span.0) {
-		Some(Place::Binding(path)) if path.last() != Some(&name) => Lead::Lost,
-		_ => Lead::Direct,
-	}
-}
-
-/// Insert into `cycle`, between each step and the next, the bindings that
-/// only name another, which the evaluator passes through without a record.
-/// Returns whether a link went through names that could not be followed to
-/// the next step.
-fn complete_by_names(
-	explainer: &mut Explainer,
-	source: &crate::SourceCode,
-	cycle: &mut Vec<Step>,
-	raised: Option<&Location>,
-) -> bool {
-	let ends: Vec<usize> = (0..cycle.len())
-		.filter(|&index| cycle[index].kind != StepKind::Context)
-		.collect();
-	let mut lost = false;
-	let mut inserts: Vec<(usize, Vec<Step>)> = vec![];
-	for (order, &index) in ends.iter().enumerate() {
-		let last = order + 1 == ends.len();
-		let target = &cycle[ends[(order + 1) % ends.len()]];
-		if target.kind != StepKind::Value {
-			continue;
-		}
-		let step = &cycle[index];
-		// What the step was computing when it needed the next one: the part
-		// it waits for, the raise for the last one, or else its own value.
-		let start = step
-			.waiting_for
-			.as_ref()
-			.or(if last { raised } else { None })
-			.or(if step.kind == StepKind::Value {
-				step.written.as_ref()
-			} else {
-				None
-			});
-		let Some(start) = start else {
-			continue;
-		};
-		let mut through: Vec<Vec<Step>> = vec![];
-		let mut direct = false;
-		let mut unclear = false;
-		let path = start
-			.attribute
-			.as_deref()
-			.map(syntax::option_path)
-			.unwrap_or_default();
-		for part in origins::needed_parts(source, start.span.0) {
-			match lead(explainer, source, (part, path.clone()), target, cycle) {
-				Lead::Through(names) => through.push(names),
-				Lead::Direct => direct = true,
-				Lead::Lost => unclear = true,
-			}
-		}
-		match through.len() {
-			1 => {
-				let names = through.remove(0);
-				if !names.is_empty() {
-					inserts.push((index + 1, names));
-				}
-			}
-			0 => lost |= unclear && !direct,
-			// Which of them the value came through is not known.
-			_ => lost |= through.iter().any(|names| !names.is_empty()),
-		}
-	}
-	for (at, names) in inserts.into_iter().rev() {
-		cycle.splice(at..at, names);
-	}
-	lost
 }
 
 /// The innermost expression in the user's files.

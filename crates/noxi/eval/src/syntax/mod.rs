@@ -135,6 +135,19 @@ pub fn parse(src: &str) -> Option<Tree<'_>> {
 }
 
 impl<'s> Tree<'s> {
+	/// The same tree for `src`, which has to be the text it was parsed from.
+	/// A tree can be kept without its text that way.
+	pub(crate) fn with_source(self, src: &str) -> Tree<'_> {
+		Tree {
+			src,
+			tokens: self.tokens,
+			nodes: self.nodes,
+			children: self.children,
+			parents: self.parents,
+			root: self.root,
+		}
+	}
+
 	/// The expression the file consists of.
 	pub fn expr(&self) -> ast::Expr<'_> {
 		ast::Expr::new(self, self.root)

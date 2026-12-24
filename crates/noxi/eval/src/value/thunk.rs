@@ -447,7 +447,15 @@ impl Thunk {
 					// be turned into a tailcall to vm::execute_bytecode() by
 					// passing `also_update` to it.
 					let span = lambda.thunk_span();
-					generators::request_enter_lambda(co, lambda, upvalues, span).await
+					let recording = crate::explain::recording();
+					if recording {
+						crate::explain::entered(myself.as_ptr() as usize, span);
+					}
+					let value = generators::request_enter_lambda(co, lambda, upvalues, span).await;
+					if recording {
+						crate::explain::returned(matches!(value, Value::Thunk(_)));
+					}
+					value
 				}
 
 				// nested thunks -- try to flatten before forcing
@@ -472,6 +480,12 @@ impl Thunk {
 									.0
 									.replace(ThunkRepr::Evaluated(inner_thunk.value().clone()));
 								continue;
+							}
+							if crate::explain::recording() {
+								crate::explain::forwarded(
+									myself.as_ptr() as usize,
+									inner_thunk.as_ptr() as usize,
+								);
 							}
 							also_update.push(myself.0.clone());
 							myself = inner_thunk;

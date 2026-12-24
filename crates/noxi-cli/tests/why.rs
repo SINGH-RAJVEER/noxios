@@ -20,6 +20,14 @@ fn project(files: &[(&str, &str)]) -> TempDir {
 	directory
 }
 
+/// The settings of a command with the store at `store`.
+fn settings(store: &Path) -> String {
+	format!(
+		"store = local?root={}\nexperimental-features =\nsubstituters =\nflake-registry =\nbuild-users-group =\n",
+		store.display(),
+	)
+}
+
 fn noxi(root: &Path) -> Command {
 	let mut command = Command::new(env!("CARGO_BIN_EXE_noxi"));
 	command
@@ -28,13 +36,7 @@ fn noxi(root: &Path) -> Command {
 		.env_remove("NIX_PATH")
 		.env("NIX_CONF_DIR", root.join(".config"))
 		.env("NIX_USER_CONF_FILES", "")
-		.env(
-			"NIX_CONFIG",
-			format!(
-				"store = local?root={}\nexperimental-features =\nsubstituters =\nflake-registry =\nbuild-users-group =\n",
-				root.join(".store").display(),
-			),
-		);
+		.env("NIX_CONFIG", settings(&root.join(".store")));
 	command
 }
 
@@ -170,33 +172,34 @@ fn shows_a_recursion_across_files_as_a_cycle() {
 		&[
 			"error: infinite recursion encountered",
 			"Raised at b.nix:1:41, in `base`",
-			"Cycle (4 steps, each needing the next, and the last needing the first):",
+			"Cycle (3 steps, each needing the next, and the last needing the first):",
 			"1. `total` = `b.count + 1`  a.nix:1:18",
 			"needs `b.count`  a.nix:1:18",
 			"2. `count` = `base * 2`  b.nix:1:22",
 			"3. `base` = `a.total - 1`  b.nix:1:39",
-			"4. `a.total`  b.nix:1:39",
+			"needs `a.total`  b.nix:1:39",
 			"back to 1.",
 			"How the cycle was reached",
 			"`a.total`  default.nix:5:1",
 		],
 	);
+	assert!(!text.contains("Not determined"), "{text}");
 }
 
 #[test]
-fn says_when_a_recursion_leaves_no_cycle_to_show() {
+fn shows_a_cycle_of_nothing_but_names() {
 	let project = project(&[]);
 	let text = failure(project.path(), &["--expr", "let a = b; b = a; in a"]);
 	contains_in_order(
 		&text,
 		&[
-			"`b` is `a`  «string»:1:16",
-			"from `b`  «string»:1:9",
-			"Not determined:",
-			"so there is no recorded cycle",
+			"Cycle (2 steps",
+			"1. `a` = `b`  «string»:1:9",
+			"2. `b` = `a`  «string»:1:16",
+			"back to 1.",
 		],
 	);
-	assert!(!text.contains("Cycle ("), "{text}");
+	assert!(!text.contains("Not determined"), "{text}");
 }
 
 #[test]
@@ -229,10 +232,17 @@ fn states_what_it_cannot_determine() {
 	let project = project(&[]);
 	let root = project.path();
 	contains_in_order(
-		&failure(root, &["--expr", "with { a = { }; }; a.b + 1"]),
+		&failure(
+			root,
+			&[
+				"--expr",
+				"with builtins.fromJSON \"{\\\"a\\\":{}}\"; a.b + 1",
+			],
+		),
 		&[
 			"Values it used:",
-			"origin not determined: `a` comes from a `with`",
+			"`a` is the attribute `a` of `builtins.fromJSON",
+			"origin not determined: it is computed by `builtins.fromJSON",
 		],
 	);
 	contains_in_order(
@@ -415,6 +425,29 @@ fn finds_where_dependencies_were_dropped_or_added() {
 
 /// The builtin is called by another builtin, and not by code.
 #[test]
+fn tells_a_derivation_from_all_it_needs() {
+	let project = project(&[]);
+	let text = success(
+		project.path(),
+		&[
+			"--expr",
+			&format!("builtins.unsafeDiscardOutputDependency ({TOOL}).drvPath"),
+		],
+	);
+	contains_in_order(
+		&text,
+		&[
+			"has 1 store dependency:",
+			"-tool.drv\n",
+			"added by `builtins.unsafeDiscardOutputDependency`",
+			"Dropped on the way",
+			"-tool.drv and everything needed to build it\n",
+			"dropped by `builtins.unsafeDiscardOutputDependency`",
+		],
+	);
+}
+
+#[test]
 fn follows_store_dependencies_through_builtins_called_by_builtins() {
 	let project = project(&[(
 		"default.nix",
@@ -528,10 +561,7 @@ fn follows_a_parameter_to_its_default() {
 	// Whether the argument made by a call has the attribute is not known.
 	contains_in_order(
 		&failure(root, &["--file", "default.nix", "computed"]),
-		&[
-			"`port`",
-			"origin not determined: `port` is the argument's attribute if it has one, and otherwise the default `80` at default.nix:2:26",
-		],
+		&["Values it used:", "`port` is `80`  default.nix:2:26"],
 	);
 }
 
@@ -586,7 +616,12 @@ fn shows_a_cycle_through_a_name_from_with_on_its_own_set() {
 fn shows_a_cycle_of_names_in_a_recursive_set() {
 	shows_a_cycle_through_names(
 		"let h = { n }: rec { v = w; w = g'; g' = v; }; in (h { n = 1; }).v",
-		&["1. `g'` = `v`  «string»:1:42"],
+		&[
+			"Cycle (3 steps",
+			"`v` = `w`  «string»:1:26",
+			"`w` = `g'`  «string»:1:33",
+			"`g'` = `v`  «string»:1:42",
+		],
 	);
 }
 
@@ -603,15 +638,9 @@ fn strings_that_lost_dependencies() -> TempDir {
 fn does_not_take_a_literal_for_a_string_that_lost_dependencies() {
 	let project = strings_that_lost_dependencies();
 	let text = success(project.path(), &["--file", "default.nix", "literal"]);
-	contains_in_order(
-		&text,
-		&[
-			"The string `run` has no store dependencies.",
-			"Not determined:",
-			"literals are not recorded",
-		],
-	);
+	contains_in_order(&text, &["The string `run` has no store dependencies."]);
 	assert!(!text.contains("Dropped on the way"), "{text}");
+	assert!(!text.contains("Not determined"), "{text}");
 }
 
 #[test]
@@ -800,9 +829,9 @@ fn starts_a_cycle_at_the_step_the_names_lead_back_to() {
 		&text,
 		&[
 			"Cycle (3 steps",
-			"`cfg.group` = `user`  default.nix:5:11",
 			"`cfg.user` = `with settings; owner`  default.nix:3:10",
 			"`cfg.settings.owner` = `\"u-${group}\"`  default.nix:4:24",
+			"`cfg.group` = `user`  default.nix:5:11",
 			"back to 1.",
 			"How the cycle was reached",
 			"the value of the file",
@@ -846,6 +875,25 @@ fn completes_a_cycle_between_recorded_values() {
 }
 
 #[test]
+fn names_only_functions_that_have_the_name() {
+	let project = project(&[]);
+	let text = failure(
+		project.path(),
+		&[
+			"--expr",
+			"let mk = x: builtins.all (y: y + x) [ 1 ]; in mk null",
+		],
+	);
+	contains_in_order(
+		&text,
+		&[
+			"call of `mk`",
+			"call of an anonymous function  «string»:1:27",
+		],
+	);
+}
+
+#[test]
 fn completes_a_cycle_at_its_last_step() {
 	contains_in_order(
 		&cycle(
@@ -862,22 +910,22 @@ fn completes_a_cycle_at_its_last_step() {
 }
 
 #[test]
-fn hedges_a_cycle_whose_names_cannot_be_followed() {
-	// What `self` is cannot be read from the source, and `b` has no record.
+fn completes_a_cycle_through_a_fixed_point() {
+	// What `self` is cannot be read from the source.
 	let text = cycle(
 		"let\n\tfix = f: let x = f x; in x;\nin (fix (self: rec {\n\ta = \"x${self.b}\";\n\tb = c;\n\tc = \"y${a}\";\n})).a\n",
 	);
 	contains_in_order(
 		&text,
 		&[
-			"Cycle (",
+			"Cycle (3 steps",
 			"`a` = `\"x${self.b}\"`  default.nix:4:6",
+			"`b` = `c`  default.nix:5:6",
+			"`c` = `\"y${a}\"`  default.nix:6:6",
 			"back to 1.",
-			"Not determined:",
-			"it can have more steps than are shown",
 		],
 	);
-	// Without such a name in between, the cycle is complete.
+	assert!(!text.contains("Not determined"), "{text}");
 	let text = cycle(
 		"let\n\tfix = f: let x = f x; in x;\nin (fix (self: {\n\ta = \"x${self.c}\";\n\tc = \"y${self.a}\";\n})).a\n",
 	);
@@ -1108,12 +1156,26 @@ fn points_at_the_expression_after_an_escape_sequence_in_its_line() {
 }
 
 #[test]
-fn documents_the_exit_status_of_a_failed_import() {
+fn exits_as_eval_does_after_a_failed_import() {
 	let text = success(Path::new("."), &["--help"]);
 	assert!(
 		text.contains("the exit status is that of `noxi eval`, such as 1, or 100"),
 		"{text}"
 	);
+	// The builder does not exist, so the build fails.
+	let project = project(&[(
+		"default.nix",
+		"import (derivation { name = \"bad\"; system = builtins.currentSystem; builder = \"/nonexistent\"; })\n",
+	)]);
+	let args = ["--impure", "--file", "default.nix"];
+	let eval = noxi(project.path())
+		.arg("eval")
+		.args(args)
+		.output()
+		.expect("run noxi");
+	let why = why(project.path(), &args);
+	assert_eq!(eval.status.code(), Some(100), "{eval:?}");
+	assert_eq!(why.status.code(), Some(100), "{why:?}");
 }
 
 /// A module evaluation in several files, `extra` being one more module.
@@ -1294,7 +1356,7 @@ fn says_when_definitions_made_by_a_function_cannot_be_located() {
 		&[
 			"error: A definition for option `web.port' is not of type",
 			"Not determined:",
-			"the definitions in `extra.nix` that the message names could not be located by the option's name",
+			"the definition `\"eighty\"` in `extra.nix` that the message names could not be located by the option's name",
 		],
 	);
 	assert!(!text.contains("none of your files take part"), "{text}");
@@ -1343,7 +1405,7 @@ fn finds_definitions_in_the_modules_of_an_evaluation() {
 		),
 		&[
 			"In `<unknown-file>': \"eighty\"",
-			"Definitions in your files that the message is about:",
+			"Definitions of `web.port` in your files (it is not known if the message is about any of these):",
 			"default.nix:4:30",
 		],
 	);
@@ -1370,4 +1432,712 @@ fn ignores_sets_that_define_nothing() {
 		);
 		assert_eq!(text.matches("extra.nix:").count(), 1, "{text}");
 	}
+}
+
+/// Evaluate `select` for the JSON reports on each of `codes`, all at once.
+///
+/// Each is a file of the directory `cases`, which is evaluated with the
+/// arguments `args` gives for its index, or by itself if there are none.
+fn reports(
+	root: &Path,
+	codes: &[String],
+	args: impl Fn(usize) -> Vec<String> + Sync,
+	select: &str,
+) -> Vec<String> {
+	std::fs::create_dir_all(root.join("cases")).unwrap();
+	let next = std::sync::atomic::AtomicUsize::new(0);
+	std::thread::scope(|scope| {
+		for worker in 0..4 {
+			let next = &next;
+			let args = &args;
+			scope.spawn(move || {
+				// A store has one writer at a time.
+				let store = root.join(format!(".store{worker}"));
+				std::fs::create_dir_all(&store).unwrap();
+				loop {
+					let index = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+					let Some(code) = codes.get(index) else { break };
+					let file = format!("cases/{index}.nix");
+					std::fs::write(root.join(&file), code).unwrap();
+					let mut given = args(index);
+					if given.is_empty() {
+						given = vec!["--file".into(), file];
+					}
+					let mut all = vec!["--impure", "--json"];
+					all.extend(given.iter().map(String::as_str));
+					let output = noxi(root)
+						.env("NIX_CONFIG", settings(&store))
+						.arg("why")
+						.args(&all)
+						.output()
+						.expect("run noxi");
+					assert!(!output.stdout.is_empty(), "{code}: {output:?}");
+					let text = String::from_utf8_lossy(&output.stdout);
+					assert!(!text.contains("did not compile"), "{code}: {text}");
+					std::fs::write(root.join(format!("cases/{index}.json")), output.stdout)
+						.unwrap();
+				}
+			});
+		}
+	});
+	let output = noxi(root)
+		.args(["eval", "--impure", "--raw", "--expr"])
+		.arg(format!(
+			"builtins.concatStringsSep \"\\n\" (builtins.genList (n: ({select}) (builtins.fromJSON (builtins.readFile (./cases + \"/${{toString n}}.json\")))) {})",
+			codes.len()
+		))
+		.output()
+		.expect("run noxi");
+	assert!(
+		output.status.success(),
+		"{}",
+		String::from_utf8_lossy(&output.stderr)
+	);
+	let text = String::from_utf8(output.stdout).unwrap();
+	text.split('\n').map(str::to_owned).collect()
+}
+
+/// Compare what is reported on each case with what is expected of it, and
+/// name all that differ.
+#[track_caller]
+fn assert_cases(codes: &[String], reported: &[String], expected: &[String]) {
+	let differ: Vec<String> = codes
+		.iter()
+		.zip(reported)
+		.zip(expected)
+		.filter(|((_, reported), expected)| reported != expected)
+		.map(|((code, reported), expected)| {
+			format!("{code}\n  reported: {reported}\n  expected: {expected}")
+		})
+		.collect();
+	assert_eq!(reported.len(), expected.len());
+	assert!(differ.is_empty(), "{}", differ.join("\n"));
+}
+
+/// Shapes a value can come through, with where each value used by the failing
+/// expression ends: at the expression that wrote it, or `?` if that is said
+/// not to be known. A wrong place is worse than none.
+const ORIGINS: &[(&str, &str)] = &[
+	// Defaults of selections.
+	(
+		"let d = { }; in (d.port or null) + 1",
+		"d.port or null = null",
+	),
+	(
+		"let c = { port = null; }; d = { }; in (d.port or c.port) + 1",
+		"d.port or c.port = null",
+	),
+	(
+		"let d = { port = \"p\"; }; in 1 + (d.port or 2)",
+		"d.port or 2 = \"p\"",
+	),
+	(
+		"let d = 4; in (d.port or null) + 1",
+		"d.port or null = null",
+	),
+	(
+		"let d.a = { x = 1; }; in (d.a.y.z or null) + 1",
+		"d.a.y.z or null = null",
+	),
+	(
+		"let f = d: (d.port or null) + 1; in f (builtins.fromJSON \"{}\")",
+		"d.port or null = null",
+	),
+	// Computed names.
+	(
+		"let k = \"foo\"; bar = 5; cfg = { foo = null; }; in cfg.${k}.bar",
+		"cfg.${k} = null",
+	),
+	(
+		"let f = k: cfg: cfg.${k}.bar; bar = 5; in f \"foo\" { foo = null; }",
+		"cfg.${k} = null",
+	),
+	(
+		"let k = \"v\"; s = { ${k} = null; }; in s.v + 1",
+		"s.v = ${k} = null;",
+	),
+	// Inherited names.
+	(
+		"let a = 1; x = null; s = { inherit (x) a; }; in s.a",
+		"x = null",
+	),
+	(
+		"let x = { b = 8; }; s = { inherit (x) a; }; in s.a",
+		"x = { b = 8; }",
+	),
+	(
+		"let s = { v = null; }; in let inherit (s) v; in v + 1",
+		"v = null",
+	),
+	("let v = null; s = { inherit v; }; in s.v + 1", "s.v = null"),
+	(
+		"let s = rec { p = null; q = p; }; t = { inherit (s) q; }; u = t // { z = 1; }; in \"a\" + u.q",
+		"u.q = null",
+	),
+	// Sets written in several places.
+	(
+		"let c = { a = { x = 1; }; a.y = null; }; in c.a.y.z",
+		"c.a.y = null",
+	),
+	("let c.a.x = 1; c.a.y = null; in c.a.y + 1", "c.a.y = null"),
+	(
+		"let defaults = { port = 80; }; f = cfg: \"u\" + cfg.port; in f (defaults // { host = \"a\"; })",
+		"cfg.port = 80",
+	),
+	(
+		"let defaults = { port = \"80\"; }; f = user: let cfg = defaults // user; in \"u\" + cfg.port; in f { port = 80; }",
+		"cfg.port = 80",
+	),
+	(
+		"let cfg = { web = { host = \"a\"; port = 80; }; }; in cfg.web.prot",
+		"cfg.web = { host = \"a\"; port = 80; }",
+	),
+	// `with`, whose sets are looked up from the inside, after all other names.
+	("with { a = { }; }; with { b = 1; }; a.b + 1", "a = { }"),
+	(
+		"with { v = \"outer\"; }; with { v = null; }; v + 1",
+		"v = null",
+	),
+	("let v = null; in with { v = 3; }; v + 1", "v = null"),
+	("let s = { v = null; }; in with s; v + 1", "v = null"),
+	(
+		"let f = s: with s; with { w = 1; }; v + 1; in f { v = null; }",
+		"v = null",
+	),
+	(
+		"with builtins.fromJSON \"{\\\"v\\\":null}\"; v + 1",
+		"v = ?",
+	),
+	// Parameters and their defaults.
+	("let f = x: x + 1; in f null", "x = null"),
+	(
+		"let x = \"o\"; f = { x }: x + 1; in f { x = null; }",
+		"x = null",
+	),
+	("let f = { a ? 1 }: a + 1; in f { a = null; }", "a = null"),
+	("let f = { a ? null }: a + 1; in f { }", "a = null"),
+	(
+		"let f = { a ? null }: a + 1; g = _: { }; in f (g 1)",
+		"a = null",
+	),
+	(
+		"let f = { a, ... }@all: all.a + 1; in f { a = null; }",
+		"all.a = null",
+	),
+	("let f = x: let y = x + 1; in y + 2; in f null", "x = null"),
+	(
+		"let f = { x ? \"d${y}\", y ? null }: x; in f { }",
+		"y = null",
+	),
+	(
+		"let mk = { config }: { r = \"p\" + config.port; }; in (mk { config = { port = null; }; }).r",
+		"config.port = port = null;",
+	),
+	// A call that has returned made the value, and another one is running.
+	(
+		"let node = value: prev: builtins.seq prev.out { out = \"x\" + value; }; bad = node null { out = \"\"; }; good = node \"ok\" bad; in good.out",
+		"value = ?",
+	),
+	(
+		"let node = value: prev: builtins.seq prev.out { out = \"x\" + value; }; bad = node null { out = \"\"; }; good = node null bad; in good.out",
+		"value = ?",
+	),
+	(
+		"let f = c: if c ? prev then c.prev.v + 1 else { v = c.foo.bar; }; bad = f { foo = null; }; in f { foo = { bar = 1; }; prev = bad; }",
+		"c.foo = foo = null;",
+	),
+	// Calls whose last argument is not the one asked for.
+	("let f = x: y: x + y; h = f null; in h 3", "x = ?"),
+	(
+		"let f = a: b: a + b; mk = x: f (x + 1); in mk 1 \"s\"",
+		"b = \"s\"",
+	),
+	("let f = x: y: x + y; in f null 3", "x = null"),
+	("let f = x: y: z: x + y + z; in f 1 null 3", "y = null"),
+	("let f = x: y: z: x + y + z; in (f 1 2) null", "z = null"),
+	(
+		"let f = x: y: z: x + y + z; g = f 1; in g null 3",
+		"y = null",
+	),
+	("let f = x: y: x + y; in (f 1) null", "y = null"),
+	("let f = x: y: x + y; in (f null) null", "x = null"),
+	(
+		"let f = a: b: a + b; mk = x: f (x + 1); in (mk 1) \"s\"",
+		"b = \"s\"",
+	),
+	(
+		"let g = a: b: c: a; f = x: (y: z: x + y + z); in f (g 1 2 3) null 3",
+		"y = null",
+	),
+	(
+		"let s = { __functor = self: x: x + null; }; in s 26",
+		"x = ?",
+	),
+	("builtins.head (map (x: x + 1) [ null ])", "x = ?"),
+	// Branches.
+	(
+		"let on = false; v = if on then \"a\" else null; in v + 1",
+		"v = null",
+	),
+	(
+		"let on = 1 == 2; v = if on then \"a\" else null; in builtins.seq on (v + 1)",
+		"v = null",
+	),
+	(
+		"let on = 1 == 2; v = if on then w else x; w = 2; x = null; in v + 1",
+		"v = ?",
+	),
+	(
+		"let on = 1 == 2; v = if on then \"a\" else null; in \"x${v}\"",
+		"if on then \"a\" else null = null",
+	),
+	("let v = if v2 then 1 else 2; v2 = null; in v", "v2 = null"),
+	("let v = let w = null; in w; in v + 1", "v = null"),
+	// Values that are computed.
+	("let f = x: x; v = f null; in v + 1", "v = ?"),
+	// The part of an expression that failed.
+	(
+		"let path = null; in \"/srv/${path}\" != \"\"",
+		"path = null",
+	),
+	// Only the operand at fault, since another one may not have been computed.
+	("let a = \"x\"; b = null; in a && b", "a = \"x\""),
+	("let a = \"x\"; b = \"x\"; in a || b", "a = \"x\""),
+	("let a = true; b = 2; in a -> b", "b = 2"),
+	("let f = a: b: a // b; in f { } null", "b = null"),
+	("let f = a: b: a - b; in f \"x\" 3", "a = \"x\""),
+	(
+		"let ok = \"a\"; path = null; in \"/srv/${ok}/${path}\"",
+		"path = null",
+	),
+	("rec { v = null; w = v + 1; }.w", "v = null"),
+];
+
+/// Where each value used ends.
+const ENDS: &str = "r: builtins.concatStringsSep \", \" (map (o:
+	let
+		last = builtins.elemAt o.through (builtins.length o.through - 1);
+		end =
+			if o.unknown != null then \"?\"
+			else if o.through != [ ] then last.expression + (if last ? attribute then \".${last.attribute}\" else \"\")
+			else o.set_at.expression;
+	in \"${o.expression} = ${end}\") r.operands)";
+
+/// The arguments that evaluate `code` from the command line.
+fn given(code: &str) -> Vec<String> {
+	vec!["--expr".to_owned(), code.to_owned()]
+}
+
+#[test]
+fn names_the_right_origin_or_none() {
+	let project = project(&[]);
+	let codes: Vec<String> = ORIGINS.iter().map(|(code, _)| (*code).to_owned()).collect();
+	let expected: Vec<String> = ORIGINS.iter().map(|(_, end)| (*end).to_owned()).collect();
+	let reported = reports(project.path(), &codes, |_| vec![], ENDS);
+	assert_cases(&codes, &reported, &expected);
+	// Code from the command line has positions of its own.
+	let reported = reports(project.path(), &codes, |index| given(&codes[index]), ENDS);
+	assert_cases(&codes, &reported, &expected);
+}
+
+/// The names of the values of a cycle, and of those of them that are said to
+/// lead to it, which none can.
+const CYCLE: &str = "r:
+	let
+		names = links: builtins.concatMap (l: if l.type == \"step\" && l.kind == \"value\" then [ l.name ] else [ ]) links;
+		cycle = if r.cycle == null then [ ] else names r.cycle.links;
+	in builtins.concatStringsSep \" \" (builtins.sort builtins.lessThan cycle)
+		+ (if r.cycle == null then \"unknown\" else if r.cycle.complete then \"\" else \" or more\")
+		+ builtins.concatStringsSep \"\" (map (note: \" note: ${note}\") (builtins.filter (note: r.cycle.complete or true || builtins.match \"not all names between .*\" note == null) r.unknown))
+		+ builtins.concatStringsSep \"\" (map (n: \" outside: ${n}\") (builtins.filter (n: builtins.elem n cycle) (names (r.cycle.reached_through or [ ]))))";
+
+#[test]
+fn shows_all_of_a_cycle_and_only_that() {
+	let project = project(&[]);
+	let mut codes: Vec<String> = vec![];
+	let mut expected: Vec<String> = vec![];
+	// Cycles of one to five values, each of which computes something with the
+	// next one, only names it, or does so in turns.
+	for length in 1..=5 {
+		for style in 0..3 {
+			let bindings = |prefix: &str| -> String {
+				(0..length)
+					.map(|index| {
+						let next = format!("{prefix}v{}", (index + 1) % length);
+						if style == 0 || style == 1 && index % 2 == 0 {
+							format!("v{index} = \"x${{{next}}}\"; ")
+						} else if index == 0 {
+							format!("v{index} = \"y${{{next}}}\"; ")
+						} else {
+							format!("v{index} = {next}; ")
+						}
+					})
+					.collect()
+			};
+			let names: Vec<String> = (0..length).map(|index| format!("`v{index}`")).collect();
+			for code in [
+				format!("let {}top = v0; in top", bindings("")),
+				format!("rec {{ {}top = v0; }}.top", bindings("")),
+				format!(
+					"let fix = f: let x = f x; in x; in (fix (self: {{ {}top = self.v0; }})).top",
+					bindings("self.")
+				),
+				format!(
+					"let fix = f: let x = f x; in x; over = final: prev: {{ {}}}; in (fix (final: let prev = {{ top = \"t${{final.v0}}\"; }}; in prev // over final prev)).top",
+					bindings("final.")
+				),
+			] {
+				codes.push(code);
+				expected.push(names.join(" "));
+			}
+		}
+	}
+	for (code, names) in [
+		(
+			"rec { flag = false; a = if flag then b else c; b = a; c = \"x${a}\"; }.a",
+			"`a` `c`",
+		),
+		(
+			"rec { a = if true then b else \"n\"; b = m; m = \"m${d}\"; d = \"d${a}\"; }.a",
+			"`a` `b` `d` `m`",
+		),
+		(
+			"rec { outer = { host = target; }; inner = { other = 1; }; target = \"t${url}\"; url = with outer; with inner; host; }.url",
+			"`outer.host` `target` `url`",
+		),
+		(
+			"rec { flag = 1 == 2; a = if flag then b else c; b = d; d = \"n\"; c = \"x${a}\"; }.a",
+			"`a` `c`",
+		),
+		(
+			"let c = { a = { x = c.b; }; a.y = c.a.x; b = \"b${c.a.y}\"; }; in c.a.y",
+			"`c.a.x` `c.a.y` `c.b`",
+		),
+		("rec { a = let z = 1; in c; c = \"x${a}\"; }.a", "`a` `c`"),
+		("rec { a = assert true; c; c = \"x${a}\"; }.a", "`a` `c`"),
+		("let d = { }; a = d.p or b; b = \"b\" + a; in a", "`a` `b`"),
+		("let a = b * 2; b = c - 1; c = -a; in a", "`a` `b` `c`"),
+		(
+			"let f = a: rec { n = m * 2; m = a.n / 1; }; x = f x; in x.n",
+			"`m` `n`",
+		),
+		(
+			"let p = { x ? \"d${y}\", y ? \"e${x}\" }: x; in p { }",
+			"the default of `x` the default of `y`",
+		),
+		(
+			"let p = { x ? \"d${y}\", y ? \"e${z}\", z ? \"f${x}\" }: x; in p { }",
+			"the default of `x` the default of `y` the default of `z`",
+		),
+		(
+			"let v = builtins.head [ (\"a\" + v) ]; in v",
+			"`v` the list element `\"a\" + v`",
+		),
+		// Names that only calls lead to.
+		("let v = builtins.head [ v ]; in v", "`v` or more"),
+		(
+			"let f = _: { v = v; }; v = \"a${(f 1).v}\"; in v",
+			"`v` or more",
+		),
+		(
+			"let k = \"a\"; s = { a = \"p${t}\"; }; t = s.${k}; in s.a",
+			"`s.a` `t`",
+		),
+	] {
+		codes.push(code.to_owned());
+		expected.push(names.to_owned());
+	}
+	let reported = reports(project.path(), &codes, |_| vec![], CYCLE);
+	assert_cases(&codes, &reported, &expected);
+	let reported = reports(project.path(), &codes, |index| given(&codes[index]), CYCLE);
+	assert_cases(&codes, &reported, &expected);
+}
+
+/// Shapes a string loses store dependencies in, with the derivations of
+/// those that are reported and the number of notes on what is not known.
+/// All tools have names of the same length, so that the texts cut from their
+/// paths are equal.
+const LOSSES: &[(&str, &str)] = &[
+	// One operation that runs for two derivations with equal results.
+	(
+		"let f = d: strip (tail \"${d}/share/applications/browser.desktop\"); in second (map f [ a b ])",
+		"bbb 0",
+	),
+	(
+		"let f = d: \"cp \" + strip (tail \"${d}/share/applications/browser.desktop\"); in second (map f [ a b ])",
+		"bbb 0",
+	),
+	(
+		"let f = d: \"cp ${strip (tail \"${d}/x\")}\"; in builtins.seq (f a) (f b)",
+		"bbb 0",
+	),
+	// More of them than are told apart by their text.
+	(
+		"let l = map (n: strip (tail \"${tool \"t${toString n}\"}/bin/run\")) (builtins.genList (n: n + 10) 12); in builtins.deepSeq l (builtins.elemAt l 10)",
+		"t20 0",
+	),
+	// Short strings, whole and as a part.
+	("strip (tail \"${a}/bin/run\")", "aaa 0"),
+	("\"exec ${strip (tail \"${a}/bin/run\")}\"", "aaa 0"),
+	("\"exec \" + strip (tail \"${a}/bin/run\")", "aaa 0"),
+	(
+		"builtins.concatStringsSep \":\" [ (strip (tail \"${a}/bin\")) (strip (tail \"${b}/bin\")) ]",
+		"aaa bbb 0",
+	),
+	// A literal is not the string that lost them.
+	("builtins.seq (strip (tail \"${a}/bin\")) \"/bin\"", "0"),
+	(
+		"builtins.seq (strip (tail \"${a}/bin\")) (builtins.trace \"t\" (\"x\" + \"y\"))",
+		"0",
+	),
+	(
+		"builtins.head [ (\"x\" + \"y\") (strip (tail \"${a}/bin\")) ]",
+		"0",
+	),
+	(
+		"builtins.seq (strip (tail \"${a}/bin\")) (\"x\" + \"/bin\")",
+		"0",
+	),
+	// Equal strings with dependencies, made from different ones.
+	(
+		"let f = d: \"${c}\" + strip (tail \"${d}/share/x\"); in second (map f [ a b ])",
+		"1",
+	),
+	(
+		"let f = d: \"${c}\" + strip (tail \"${d}/share/x\"); in f a",
+		"aaa 0",
+	),
+];
+
+#[test]
+fn credits_a_loss_to_the_right_derivation_or_none() {
+	let project = project(&[]);
+	let codes: Vec<String> = LOSSES
+		.iter()
+		.map(|(code, _)| {
+			format!(
+				"let
+	tool = name: derivation {{ inherit name; system = \"x86_64-linux\"; builder = \"/bin/sh\"; }};
+	a = tool \"aaa\"; b = tool \"bbb\"; c = tool \"ccc\";
+	strip = builtins.unsafeDiscardStringContext;
+	tail = s: builtins.substring (builtins.stringLength \"${{a}}\") (-1) s;
+	second = l: builtins.deepSeq l (builtins.elemAt l 1);
+in {code}\n"
+			)
+		})
+		.collect();
+	let expected: Vec<String> = LOSSES.iter().map(|(_, lost)| (*lost).to_owned()).collect();
+	let reported = reports(
+		project.path(),
+		&codes,
+		|_| vec![],
+		"r: builtins.concatStringsSep \" \" (builtins.sort builtins.lessThan (map (d: d.source.name) r.dropped) ++ [ (toString (builtins.length r.unknown)) ])",
+	);
+	assert_cases(&codes, &reported, &expected);
+}
+
+/// Modules with a definition that is wrong, with the definitions said to be
+/// meant, those that are only possible, and the number of notes.
+const DEFINITIONS: &[(&str, &str)] = &[
+	(
+		"{ lib, ... }: lib.mkMerge [ { web.port = lib.mkDefault 80; } (lib.mkIf false { web.port = 81; }) { web.port = lib.mkForce \"e\"; } ]",
+		"web.port = lib.mkForce \"e\"; | | 0",
+	),
+	(
+		"{ hosts.a = { config, ... }: { port = \"e\"; }; port = 1; }",
+		"port = \"e\"; | | 0",
+	),
+	(
+		"let common = { web.port = \"e\"; }; in { imports = [ common ]; }",
+		"web.port = \"e\"; | | 0",
+	),
+	(
+		"let port = \"e\"; web = { inherit port; }; in { inherit web; }",
+		"port | | 0",
+	),
+	(
+		"{ lib, ... }: { config = lib.mkMerge ([ { web.name = \"n\"; } ] ++ lib.optional true { web.port = \"e\"; }); }",
+		"web.port = \"e\"; | | 0",
+	),
+	(
+		"{ extra.home.imports = [ { web.port = 1; } ]; web.port = \"e\"; }",
+		"web.port = \"e\"; | | 0",
+	),
+	(
+		"{ imports = [ { web.name = \"a\"; } ]; web.name = \"b\"; }",
+		"web.name = \"a\"; web.name = \"b\"; | | 0",
+	),
+	(
+		"{ web = if true then { port = \"e\"; } else { port = \"other\"; }; }",
+		"port = \"e\"; | | 0",
+	),
+	// Two with the value of the message, one of which is turned off.
+	(
+		"{ lib, ... }: { imports = [ { web.port = lib.mkIf false \"e\"; } ]; web.port = \"e\"; }",
+		"| web.port = lib.mkIf false \"e\"; web.port = \"e\"; | 0",
+	),
+	// One that is not in effect, with the value of one that is.
+	(
+		"{ lib, ... }: let f = v: { web.port = lib.mkForce v; }; in { imports = [ (f \"e\") ]; web.port = \"e\"; }",
+		"| web.port = \"e\"; | 0",
+	),
+	// The default of an option, which the message gives as a definition.
+	(
+		"{ lib, ... }: { options.own = lib.mkOption { type = lib.types.port; default = \"e\"; }; config = { own = lib.mkIf false \"e\"; web.port = 1; }; }",
+		"| own = lib.mkIf false \"e\"; | 0",
+	),
+	(
+		"{ lib, ... }: { options.own = lib.mkOption { type = lib.types.port; default = \"e\"; }; config = { own = \"e\"; web.port = 1; }; }",
+		"own = \"e\"; | | 0",
+	),
+	// Made by a function.
+	(
+		"{ lib, ... }: { web = lib.genAttrs [ \"port\" ] (name: \"e\"); }",
+		"| | 1",
+	),
+	(
+		"{ imports = map (x: x) [ { web.port = \"e\"; } ]; }",
+		"| | 1",
+	),
+];
+
+/// The same for whole evaluations, given `lib`.
+const EVALUATIONS: &[(&str, &str)] = &[
+	// Another evaluation in the same file.
+	(
+		"let ok = lib.evalModules { modules = [ ../options.nix { web.port = 80; } ]; }; bad = lib.evalModules { modules = [ ../options.nix { web.port = \"e\"; } ]; }; in builtins.seq ok.config.web.port bad.config.web.port",
+		"| web.port = \"e\"; | 0",
+	),
+	// One whose definition is equal to one that only a call gives.
+	(
+		"let mk = n: { web.name = n; }; ok = lib.evalModules { modules = [ ../options.nix { web.name = \"a\"; } ]; }; bad = lib.evalModules { modules = [ ../options.nix (mk \"a\") { web.name = \"b\"; } ]; }; in builtins.seq ok.config.web.name bad.config.web.name",
+		"| web.name = \"b\"; web.name = \"a\"; | 0",
+	),
+	(
+		"let ok = lib.evalModules { modules = [ ../options.nix { web.port = \"w\"; } ]; }; in (lib.evalModules { modules = [ ../options.nix (import ../wrong.nix) ]; }).config.web.port",
+		"| web.port = \"w\"; web.port = \"w\"; | 0",
+	),
+	(
+		"let ok = lib.evalModules { modules = [ ../options.nix { web.port = \"e\"; } ]; }; in (lib.evalModules (builtins.listToAttrs [ { name = \"modules\"; value = [ ../options.nix ] ++ map (v: { web.port = v; }) [ \"e\" ]; } ])).config.web.port",
+		"| web.port = \"e\"; | 0",
+	),
+	// A module that is turned off.
+	(
+		"(lib.evalModules { modules = [ ../options.nix ../off.nix { disabledModules = [ ../off.nix ]; web.port = \"e\"; } ]; }).config.web.port",
+		"| web.port = \"e\"; | 0",
+	),
+	// One definition in a file and one in a module without a name.
+	(
+		"(lib.evalModules { modules = [ ../options.nix ../named.nix { web.name = \"b\"; } ]; }).config.web.name",
+		"web.name = \"a\"; | web.name = \"b\"; | 0",
+	),
+	(
+		"(lib.evalModules { modules = [ ../options.nix { imports = lib.optionals true [ { web.port = \"e\"; } ]; } ]; }).config.web.port",
+		"| web.port = \"e\"; | 0",
+	),
+	// NixOS names modules without a name by the file that passes them.
+	(
+		"(import ../system.nix lib { modules = [ ../named.nix { web.port = \"e\"; } ]; }).config.web.port",
+		"web.port = \"e\"; | | 0",
+	),
+	(
+		"let mk = v: { modules = [ { web = lib.genAttrs [ \"port\" ] (_: v); } ]; }; ok = import ../system.nix lib { modules = [ { web.port = \"e\"; } ]; }; in (import ../system.nix lib (mk \"e\")).config.web.port",
+		"| web.port = \"e\"; | 0",
+	),
+	// A module without a name that is written in a file.
+	(
+		"(lib.evalModules { modules = [ ../options.nix (import ../wrong.nix) ]; }).config.web.port",
+		"| web.port = \"w\"; | 0",
+	),
+];
+
+#[test]
+#[ignore = "needs NOXI_NIXPKGS set to a Nixpkgs source tree"]
+fn lists_the_definitions_a_message_is_about_and_no_others() {
+	let nixpkgs = std::env::var("NOXI_NIXPKGS").expect("NOXI_NIXPKGS");
+	let project = project(&[
+		(
+			"options.nix",
+			"{ lib, ... }: {\n\toptions.port = lib.mkOption { type = lib.types.port; default = 1; };\n\toptions.web.port = lib.mkOption { type = lib.types.port; };\n\toptions.web.name = lib.mkOption { type = lib.types.str; };\n\toptions.extra = lib.mkOption { type = lib.types.anything; default = { }; };\n\toptions.hosts = lib.mkOption { default = { }; type = lib.types.attrsOf (lib.types.submodule {\n\t\toptions.port = lib.mkOption { type = lib.types.port; };\n\t\toptions.url = lib.mkOption { type = lib.types.str; };\n\t}); };\n}\n",
+		),
+		("off.nix", "{ web.port = 7; }\n"),
+		("named.nix", "{ web.name = \"a\"; }\n"),
+		("wrong.nix", "{ web.port = \"w\"; }\n"),
+		(
+			"system.nix",
+			"lib: args: lib.evalModules { modules = [ ./options.nix ] ++ map (lib.setDefaultModuleLocation (builtins.unsafeGetAttrPos \"modules\" args).file) args.modules; }\n",
+		),
+		(
+			"run.nix",
+			"{ nixpkgs, case }:\nlet config = ((import (nixpkgs + \"/lib\")).evalModules { modules = [ ./options.nix (./cases + \"/${case}.nix\") ]; }).config; in\nbuiltins.seq (if config.hosts == { } then null else config.hosts.a.port) (builtins.seq (if case == \"6\" then config.web.name else null) (builtins.seq (config.own or null) config.web.port))\n",
+		),
+	]);
+	let select = "r: let list = l: map (d: d.expression) l; in builtins.concatStringsSep \" \" (list r.definitions ++ [ \"|\" ] ++ builtins.concatMap (c: list c.definitions) r.candidates ++ [ \"|\" (toString (builtins.length r.unknown)) ])";
+	let codes: Vec<String> = DEFINITIONS
+		.iter()
+		.map(|(code, _)| (*code).to_owned())
+		.collect();
+	let expected: Vec<String> = DEFINITIONS
+		.iter()
+		.map(|(_, end)| (*end).to_owned())
+		.collect();
+	let reported = reports(
+		project.path(),
+		&codes,
+		|index| {
+			[
+				"--file",
+				"run.nix",
+				"--argstr",
+				"case",
+				&index.to_string(),
+				"--arg",
+				"nixpkgs",
+				&nixpkgs,
+			]
+			.map(str::to_owned)
+			.to_vec()
+		},
+		select,
+	);
+	assert_cases(&codes, &reported, &expected);
+	let codes: Vec<String> = EVALUATIONS
+		.iter()
+		.map(|(code, _)| format!("let lib = import {nixpkgs}/lib; in {code}"))
+		.collect();
+	let expected: Vec<String> = EVALUATIONS
+		.iter()
+		.map(|(_, end)| (*end).to_owned())
+		.collect();
+	let reported = reports(project.path(), &codes, |_| vec![], select);
+	assert_cases(&codes, &reported, &expected);
+}
+
+/// `config` in a submodule is not that of the whole system.
+#[test]
+#[ignore = "needs NOXI_NIXPKGS set to a Nixpkgs source tree"]
+fn reads_config_of_the_module_it_is_an_argument_of() {
+	let nixpkgs = std::env::var("NOXI_NIXPKGS").expect("NOXI_NIXPKGS");
+	let project = project(&[]);
+	let options = "({ lib, ... }: { options.port = lib.mkOption { type = lib.types.port; }; options.hosts = lib.mkOption { type = lib.types.attrsOf (lib.types.submodule { options.port = lib.mkOption { type = lib.types.port; }; options.url = lib.mkOption { type = lib.types.str; }; }); }; })";
+	let codes: Vec<String> = [
+		"{ port = 9; hosts.a = { config, ... }: { port = 8080; url = \"http://\" + config.port; }; }",
+		"{ hosts.a = { config, ... }: { port = 8080; url = \"http://\" + config.port; }; }",
+		"({ config, ... }: { port = 9; hosts.a = { port = 8080; url = \"http://\" + config.port; }; })",
+	]
+	.map(|module| {
+		format!(
+			"((import {nixpkgs}/lib).evalModules {{ modules = [ {options} {module} ]; }}).config.hosts.a.url"
+		)
+	})
+	.to_vec();
+	let reported = reports(
+		project.path(),
+		&codes,
+		|_| vec![],
+		"r: builtins.concatStringsSep \", \" (builtins.concatMap (o: map (d: \"${o.expression} = ${d.expression}\") o.definitions ++ (if o.unknown == null then [ ] else [ o.unknown ])) r.operands)",
+	);
+	let expected = ["port = 8080;", "port = 8080;", "port = 9;"]
+		.map(|definition| format!("config.port = {definition}"));
+	assert_cases(&codes, &reported, &expected);
 }

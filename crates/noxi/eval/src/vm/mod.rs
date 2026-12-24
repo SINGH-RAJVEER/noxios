@@ -913,6 +913,9 @@ where
 			// The value is another thunk, which the generator forces.
 			None => {
 				let thunk = pending.expect("a pending force retains its thunk");
+				if crate::explain::recording() {
+					crate::explain::named(thunk.as_ptr() as usize, span);
+				}
 				let forced_at = forced_at.unwrap_or_else(|| match self.frames.last() {
 					Some(Frame::BytecodeFrame { bytecode_frame, .. }) => {
 						bytecode_frame.current_span()
