@@ -254,7 +254,10 @@ fn closure<S: Served>(
 	include_outputs: bool,
 ) -> Result<BTreeSet<StorePath>> {
 	let mut closure = store.store().compute_closure(&paths)?;
-	while include_outputs {
+	if !include_outputs {
+		return Ok(closure);
+	}
+	loop {
 		let mut outputs = BTreeSet::new();
 		for drv in closure.iter().filter(|path| path.name().ends_with(".drv")) {
 			for path in store
