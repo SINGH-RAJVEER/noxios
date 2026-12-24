@@ -374,8 +374,8 @@ These items close the partial and missing rows of [the comparison](NIX-PAIN-POIN
 - [ ] P07 Duplicated flake inputs: `noxi inputs duplicates`, tested before anything is written. (merged, fixing review findings)
 - [x] P10 Package search: fast, and from the revision that is pinned.
 - [x] P11 Command index: which package provides a program.
-- [ ] P12 Installed programs: why a package is still there after its removal. (merged, in review)
-- [ ] P13 Updating one application: pin and unpin it, in every file or in none. (merged, in review)
+- [ ] P12 Installed programs: why a package is still there after its removal. (merged, fixing review findings)
+- [ ] P13 Updating one application: pin and unpin it, in every file or in none. (merged, fixing review findings)
 - [x] P14 Cache misses: say why something is built locally.
 - [x] P15 Comparing upgrades: which packages and versions change beyond the lock.
 - [ ] P16 Working offline: `noxi offline check` proves that a command can run without a network. (merged, fixing review findings)
@@ -384,13 +384,13 @@ These items close the partial and missing rows of [the comparison](NIX-PAIN-POIN
 - [ ] P21 Reproducibility: `noxi build-diff` explains why two builds differ. (merged, fixing review findings)
 - [ ] P22 Overloaded machines: hold back local builds under memory pressure. (merged, in review)
 - [ ] P23 Remote builders: drain them, and choose them by availability and measured cost. (merged, in review)
-- [ ] P27 Missing or stale packages: show their status and alternatives. (merged, in review; upkeep of Nixpkgs is outside noxi)
+- [x] P27 Missing or stale packages: show their status and alternatives. (upkeep of Nixpkgs is outside noxi)
 - [x] P30 Custom flake outputs: `noxi outputs show` and `check` with the schemas of a flake.
 - [ ] P31 Sandbox failures: `noxi build-replay` opens the sandbox of a failed build. (merged, fixing review findings)
 
 ### NixOS
 
-- [ ] O02 One application without a system rebuild, for a user, a machine or a project. (merged, in review)
+- [ ] O02 One application without a system rebuild, for a user, a machine or a project. (merged, fixing review findings)
 - [ ] O08 Home Manager and Nixpkgs releases: `noxi inputs releases` finds a mismatch and tries a migration. (merged, fixing review findings)
 - [ ] O12 Boot partition: estimate the space before a switch and say what can go. (merged, fixing review findings)
 - [ ] O15 Previews: `noxi system candidate` leaves the configuration as it was when a build fails. (fixes merged, tests running)
