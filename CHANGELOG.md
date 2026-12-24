@@ -6,6 +6,7 @@ Changes that have not reached a version yet go under an `Unreleased` heading for
 
 ## noxi-eval - Unreleased
 
+- A parenthesis closed by another token, such as `(1 + 2 ]`, and an attribute name such as `${"a"; "b"}` are syntax errors. Both were accepted before. `(a /*`, `(a ^` and `x.${}` report a syntax error instead of a panic, and a comment that never ends is reported as CppNix reports it (2026-12-24).
 - Source text is tokenized from its bytes, without the `String` rnix allocates for each token, which takes a further 3.9% to 6.9% off the instructions of two Nixpkgs evaluations (2026-12-23).
 - Interpolating a path into a path literal no longer copies it into the store, and `unsafeGetAttrPos`, `__curPos` and source positions count columns in bytes, both as CppNix does (2026-12-23).
 

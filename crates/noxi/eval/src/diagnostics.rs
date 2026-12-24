@@ -485,6 +485,7 @@ fn parse_message(
 		.find(|token| {
 			token.kind() == TOKEN_ERROR
 				&& token.text().ends_with('/')
+				&& !token.text().starts_with("/*")
 				&& token.text().len() > 1
 				&& !token.text().chars().any(char::is_whitespace)
 		}) {
@@ -519,6 +520,28 @@ fn parse_message(
 		.descendants_with_tokens()
 		.filter_map(|node| node.into_token())
 		.find(|token| usize::from(token.text_range().end()) > offset);
+	// CppNix reads the start of a comment that never ends as two operators.
+	if token
+		.as_ref()
+		.is_some_and(|token| token.kind() == TOKEN_ERROR && token.text().starts_with("/*"))
+	{
+		// After an expression the division is valid and its operand is not.
+		let after_expression = extra
+			|| matches!(
+				*wanted,
+				[TOKEN_R_PAREN | TOKEN_INTERPOL_END | TOKEN_SEMICOLON | TOKEN_THEN | TOKEN_ELSE]
+			);
+		let (operator, offset) = if after_expression {
+			('*', offset as u64 + 1)
+		} else {
+			('/', offset as u64)
+		};
+		return (
+			format!("syntax error, unexpected '{operator}'"),
+			Some(file.span.subspan(offset, offset)),
+			vec![],
+		);
+	}
 	let label = token
 		.as_ref()
 		.map(|token| match token.kind() {
@@ -540,6 +563,10 @@ fn parse_message(
 		", expecting end of file"
 	} else if prefix.ends_with('.') || prefix.ends_with('?') || indented_attr.is_some() {
 		", expecting identifier or 'or' or '${' or '\"'"
+	} else if wanted == [TOKEN_R_PAREN] {
+		", expecting ')'"
+	} else if wanted == [TOKEN_INTERPOL_END] {
+		", expecting '}'"
 	} else if wanted == [TOKEN_THEN] {
 		", expecting 'then'"
 	} else if wanted.contains(&TOKEN_ASSIGN) {

@@ -443,7 +443,8 @@ mod tests {
 	use super::*;
 
 	/// Random sequences of the fragments the tokenizer distinguishes: it must
-	/// produce rnix's tokens, or reject what rnix's parser reports.
+	/// produce rnix's tokens or reject a source with an error to report, and
+	/// so must the parser.
 	#[test]
 	fn matches_rnix_on_generated_sources() {
 		const FRAGMENTS: &[&str] = &[
@@ -466,6 +467,9 @@ mod tests {
 			let src: String = (0..1 + random(9))
 				.map(|_| FRAGMENTS[random(FRAGMENTS.len())])
 				.collect();
+			if crate::syntax::parse(&src).is_none() {
+				assert!(!crate::syntax::errors(&src).is_empty());
+			}
 			match tokenize(&src) {
 				// Debug builds compare the tokens in `tokenize` too; release
 				// test runs rely on this comparison.

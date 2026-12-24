@@ -52,19 +52,74 @@ pub struct Tree<'s> {
 	root: NodeId,
 }
 
-/// The syntax errors rnix reports for `src`, which [`parse`] rejected.
+/// The syntax errors of `src`, which [`parse`] rejected: those rnix reports,
+/// and before them one it lets pass, if that comes first.
 ///
 /// # Panics
 ///
-/// If rnix accepts `src`: the parsers then disagree, which is a bug, and an
-/// empty list would reach the user as an error without a message.
+/// If there is no error to report: the parsers then disagree, which is a bug,
+/// and an empty list would reach the user as an error without a message.
 pub fn errors(src: &str) -> Vec<rnix::ParseError> {
-	let errors = rnix::Root::parse(src).errors().to_vec();
+	use rnix::ParseError::*;
+	let parsed = rnix::Root::parse(src);
+	let mut errors = parsed.errors().to_vec();
+	if let Some((range, error)) = unclosed(&parsed.syntax()) {
+		let first = match errors.first() {
+			Some(
+				Unexpected(range)
+				| UnexpectedExtra(range)
+				| UnexpectedWanted(_, range, _)
+				| UnexpectedDoubleBind(range)
+				| DuplicatedArgs(range, _),
+			) => usize::from(range.start()),
+			_ => src.len(),
+		};
+		if usize::from(range.start()) <= first {
+			errors.insert(0, error);
+		}
+	}
 	assert!(
 		!errors.is_empty(),
 		"BUG: the compact parser rejected a source rnix accepts"
 	);
 	errors
+}
+
+/// The first parenthesis or dynamic attribute that something other than its
+/// closing token ends. rnix takes the next token for the closing one without
+/// looking at it, and accepts any number of expressions in `${}`.
+fn unclosed(root: &rnix::SyntaxNode) -> Option<(TextRange, rnix::ParseError)> {
+	use SyntaxKind::*;
+	let wanted = |kind, range, wanted: SyntaxKind| {
+		let error = rnix::ParseError::UnexpectedWanted(kind, range, [wanted].into());
+		(range, error)
+	};
+	root.descendants()
+		.filter_map(|node| match node.kind() {
+			NODE_PAREN => {
+				let last = node
+					.children_with_tokens()
+					.filter(|child| !matches!(child.kind(), TOKEN_WHITESPACE | TOKEN_COMMENT))
+					.last()?
+					.into_token()?;
+				(!matches!(last.kind(), TOKEN_L_PAREN | TOKEN_R_PAREN))
+					.then(|| wanted(last.kind(), last.text_range(), TOKEN_R_PAREN))
+			}
+			NODE_DYNAMIC => {
+				let mut expressions = node.children();
+				if expressions.next().is_none() {
+					let range = node
+						.children_with_tokens()
+						.find(|child| child.kind() == TOKEN_INTERPOL_END)?
+						.text_range();
+					return Some((range, rnix::ParseError::Unexpected(range)));
+				}
+				let extra = expressions.next()?.first_token()?;
+				Some(wanted(extra.kind(), extra.text_range(), TOKEN_INTERPOL_END))
+			}
+			_ => None,
+		})
+		.min_by_key(|(range, _)| range.start())
 }
 
 /// Parse `src`, or return `None` if it has syntax errors; [`errors`] then
@@ -166,6 +221,31 @@ impl<'s> Tree<'s> {
 
 #[cfg(test)]
 mod tests {
+	/// rnix reports no error, or only a later one, for these. The offsets are
+	/// where CppNix 2.35.2 puts its error, or the comment that never ends.
+	#[test]
+	fn unclosed_brackets_are_errors() {
+		for (src, offset) in [
+			("(a /*", 3),
+			("(a ^", 3),
+			("(a ^ b)", 3),
+			("((a ^", 4),
+			("(1 + 2 ]", 7),
+			("[ (a ]", 5),
+			("{ x = (a ; }", 9),
+			("x.${}", 4),
+			("{ ${\"a\"; \"b\"} = 1; }", 7),
+		] {
+			assert!(super::parse(src).is_none(), "{src}");
+			let range = match &super::errors(src)[0] {
+				rnix::ParseError::Unexpected(range)
+				| rnix::ParseError::UnexpectedWanted(_, range, _) => *range,
+				error => panic!("{src}: {error}"),
+			};
+			assert_eq!(usize::from(range.start()), offset, "{src}");
+		}
+	}
+
 	/// Parse every file named in `NOXI_SYNTAX_CORPUS`, one path per line,
 	/// and compare the trees with rnix's. Debug builds compare each parse.
 	#[test]

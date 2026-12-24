@@ -163,10 +163,8 @@ impl Parser<'_> {
 	fn parse_dynamic(&mut self) -> Result<()> {
 		self.start_node(NODE_DYNAMIC);
 		self.bump()?;
-		while self.peek().is_some_and(|t| t != TOKEN_INTERPOL_END) {
-			self.parse_expr()?;
-		}
-		self.bump()?;
+		self.parse_expr()?;
+		self.expect(TOKEN_INTERPOL_END)?;
 		self.finish_node()
 	}
 
@@ -313,7 +311,7 @@ impl Parser<'_> {
 				self.start_node(NODE_PAREN);
 				self.bump()?;
 				self.parse_expr()?;
-				self.bump()?;
+				self.expect(TOKEN_R_PAREN)?;
 				self.finish_node()?;
 			}
 			TOKEN_REC => {
