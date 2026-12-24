@@ -108,6 +108,7 @@ fn cached_file(
 	if let Some(mount) = &cached_mount
 		&& (store.fetch_config.borrow().offline || !cached.as_ref().unwrap().expired)
 	{
+		store.note_cached(url);
 		return Ok((
 			mount.clone(),
 			get_str_attr(&cached.as_ref().unwrap().value, "url")?,
@@ -126,6 +127,7 @@ fn cached_file(
 				if !super::observe::recovered(&warning) {
 					noxi_flakeref::warn(&warning);
 				}
+				store.note_cached(url);
 				return Ok((mount, get_str_attr(&cached.as_ref().unwrap().value, "url")?));
 			} else {
 				return Err(e);
@@ -329,6 +331,7 @@ pub(super) fn download_tarball(
 		let value = &cached.as_ref().unwrap().value;
 		let tree = super::tree_hash_entry(get_str_attr(value, "treeHash")?);
 		if let Some(mount) = super::stored_source(store, &cache, &tree, name)? {
+			store.note_cached(url);
 			return Ok((
 				mount,
 				noxi_flakeref::input::maybe_get_int_attr(value, "lastModified")?.unwrap_or(0),
@@ -350,6 +353,7 @@ pub(super) fn download_tarball(
 	if let Some(mount) = &mount
 		&& fresh
 	{
+		store.note_cached(url);
 		return Ok((
 			mount.clone(),
 			noxi_flakeref::input::maybe_get_int_attr(

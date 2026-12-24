@@ -640,6 +640,7 @@ pub(crate) fn get_accessor(
 			settings.tarball_ttl,
 			store.fetch_config.borrow().offline && parsed.scheme != "file",
 		)?;
+		store.note_cached(&url);
 		let mut local = input.clone();
 		local
 			.attrs

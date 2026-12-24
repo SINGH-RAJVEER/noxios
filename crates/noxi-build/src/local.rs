@@ -1555,6 +1555,56 @@ impl LocalBuilder<'_> {
 		outputs: &BTreeMap<String, KnownOutput>,
 		events: &mut dyn FnMut(BuildEvent<'_>),
 	) -> Result<BTreeMap<String, StorePath>> {
+		let result = self.build_unrecorded(drv_path, build_drv, outputs, events);
+		if noxi_store::trace::recording() {
+			self.record_build(drv_path, build_drv, result.as_ref().ok())?;
+		}
+		result
+	}
+
+	/// Record a build for `noxi offline check`, with what it used: a build
+	/// that is a check or a repair, or is impure, needs that each time.
+	fn record_build(
+		&self,
+		drv_path: &StorePath,
+		build_drv: &BuildDerivation,
+		built: Option<&BTreeMap<String, StorePath>>,
+	) -> Result<()> {
+		let drv = &build_drv.basic;
+		let mut inputs: BTreeSet<String> = drv.input_sources().iter().map(print).collect();
+		for (input, names) in drv.input_derivations() {
+			let known = self.derivation_stores().outputs(input)?;
+			for name in names {
+				if let Some(Some(path)) = known.get(&name.to_string()) {
+					inputs.insert(print(path));
+				}
+			}
+		}
+		let (_, _, options) = build_options(build_drv, &mut Vec::new())?;
+		noxi_store::trace::event(|| {
+			serde_json::json!({
+				"event": "build",
+				"drvPath": print(drv_path),
+				"mode": noxi_store::trace::mode_name(self.mode),
+				"impure": build_drv.is_impure(),
+				"recursive": options
+					.get_required_system_features(has_known_output_paths(build_drv))
+					.contains("recursive-nix"),
+				"inputs": inputs,
+				"outputs": built.map(|built| built.values().map(print).collect::<Vec<_>>()),
+				"succeeded": built.is_some(),
+			})
+		});
+		Ok(())
+	}
+
+	fn build_unrecorded(
+		&self,
+		drv_path: &StorePath,
+		build_drv: &BuildDerivation,
+		outputs: &BTreeMap<String, KnownOutput>,
+		events: &mut dyn FnMut(BuildEvent<'_>),
+	) -> Result<BTreeMap<String, StorePath>> {
 		let drv = &build_drv.basic;
 		let kind = BuildKind::of(build_drv);
 		let mut warnings = Vec::new();
@@ -1659,6 +1709,9 @@ impl LocalBuilder<'_> {
 					self.is_cancelled()
 				})? {
 					Reply::Accept(hook) => {
+						noxi_store::trace::event(
+							|| serde_json::json!({"event": "elsewhere", "drvPath": print(drv_path)}),
+						);
 						drop(waiting);
 						drop(turn);
 						drop(admission);

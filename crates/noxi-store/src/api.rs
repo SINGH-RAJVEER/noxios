@@ -272,6 +272,11 @@ pub trait Store {
 		))
 	}
 
+	/// Whether `collect_garbage` can be given the paths to consider.
+	fn collects_given_paths(&self) -> Result<bool> {
+		Ok(true)
+	}
+
 	/// Deduplicate store files through their owner.
 	fn optimise_store(&self, _log: &mut dyn FnMut(&str)) -> Result<()> {
 		Err(Error::Other(

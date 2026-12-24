@@ -94,6 +94,11 @@ pub mod op {
 	pub const ADD_BUILD_LOG: u64 = 45;
 }
 
+/// Sent by a noxi client as the first obsolete number of `CollectGarbage` to
+/// set [`GcOptions::follow_keep`]. Other clients send 0, and other daemons
+/// ignore it.
+pub const FOLLOW_KEEP: u64 = 0x6e6f_7869;
+
 /// The connection's output stream, shared by the replies written through
 /// [`Connection::to`] and the [`Tunnel`] that sends log messages as they
 /// happen, from whichever thread reports them.
@@ -1346,7 +1351,8 @@ impl<R: Read + Send, W: Write + Send + 'static> Connection<'_, R, W> {
 		}
 		options.ignore_liveness = self.from.read_bool()?;
 		options.max_freed = self.from.read_u64()?;
-		for _ in 0..3 {
+		options.follow_keep = self.from.read_u64()? == FOLLOW_KEEP;
+		for _ in 0..2 {
 			self.from.read_u64()?; // obsolete
 		}
 		options.keep_outputs = self.settings.gc_keep_outputs;

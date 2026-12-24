@@ -55,6 +55,10 @@ pub struct GcOptions {
 	pub keep_outputs: bool,
 	/// `keep-derivations`.
 	pub keep_derivations: bool,
+	/// With given paths, spare what the two settings above keep, as a
+	/// collection of the whole store does. CppNix ignores them there, and so
+	/// do the commands it has.
+	pub follow_keep: bool,
 }
 
 impl GcOptions {
@@ -67,6 +71,7 @@ impl GcOptions {
 			max_freed: u64::MAX,
 			keep_outputs: false,
 			keep_derivations: true,
+			follow_keep: false,
 		}
 	}
 }
@@ -446,7 +451,18 @@ impl LocalStore {
 				self.find_roots_in(&child, roots, log)?;
 			}
 		} else if metadata.file_type().is_symlink() {
-			let target = fs::read_link(path)?;
+			let target = match fs::read_link(path) {
+				Ok(target) => target,
+				// Another command removed it since.
+				Err(e) if e.kind() == io::ErrorKind::NotFound => {
+					log(&format!(
+						"cannot read potential root \"{}\"",
+						path.display()
+					));
+					return Ok(());
+				}
+				Err(e) => return Err(e.into()),
+			};
 			let target_str = target.to_string_lossy().into_owned();
 			if target_str.starts_with(store_dir_with_slash()) {
 				found(path, &target_str, roots)?;
@@ -542,7 +558,8 @@ impl LocalStore {
 			out.insert(path.clone());
 			pending.extend(info.references.iter().cloned());
 			if include_outputs && path.name().ends_with(".drv") {
-				for output in self.query_derivation_outputs(&path)?.into_values() {
+				let outputs = self.query_partial_derivation_output_map(&path)?;
+				for output in outputs.into_values().flatten() {
 					if self.is_valid_path(&output)? {
 						pending.push(output);
 					}
@@ -601,6 +618,33 @@ impl LocalStore {
 		Ok(sorted)
 	}
 
+	/// The paths that keep `path` with `keep-outputs` and `keep-derivations`:
+	/// the derivations it is an output of, and its own outputs.
+	fn kept_with(&self, path: &StorePath, options: &GcOptions) -> Result<Vec<StorePath>> {
+		let mut keepers = Vec::new();
+		if options.keep_derivations && path.name().ends_with(".drv") {
+			// A content-addressed output is known by its realisation.
+			let outputs = self.query_partial_derivation_output_map(path)?;
+			for output in outputs.into_values().flatten() {
+				if let Some(info) = self.query_path_info(&output)?
+					&& info.deriver.as_ref() == Some(path)
+				{
+					keepers.push(output);
+				}
+			}
+		}
+		if options.keep_outputs {
+			keepers.extend(self.query_valid_derivers(path)?);
+			// A whole collection learns this only when it meets the derivation
+			// first, as that of CppNix does. Given paths are to be safe from it
+			// in any order.
+			if options.follow_keep {
+				keepers.extend(self.query_realising_derivers(path)?);
+			}
+		}
+		Ok(keepers)
+	}
+
 	/// `collectGarbage`. Progress messages CppNix prints at the default
 	/// verbosity go to `log`.
 	pub fn collect_garbage(
@@ -617,6 +661,7 @@ impl LocalStore {
 			GcAction::DeleteDead | GcAction::DeleteSpecific
 		);
 		let whole_store = options.paths.is_none();
+		let follow_keep = whole_store || options.follow_keep;
 		let state_dir = self.config().state_dir.clone();
 		let real_store = self.config().real_store_dir.clone();
 		if should_delete {
@@ -671,6 +716,12 @@ impl LocalStore {
 			wakeup.notify_all();
 		};
 
+		// With given paths, the ones no root reaches by any way, as of the
+		// number of temporary roots there were then.
+		let (mut unkept, mut unkept_at) = (BTreeSet::new(), 0);
+		// The valid paths of each deriver, read when first needed.
+		let mut derived: Option<BTreeMap<StorePath, Vec<StorePath>>> = None;
+
 		struct LimitReached;
 		let delete_from_store = |base_name: &str,
 		                         results: &mut GcResults,
@@ -718,8 +769,8 @@ impl LocalStore {
 				let mut closure = BTreeSet::new();
 				self.gc_closure(
 					path,
-					whole_store && options.keep_outputs,
-					whole_store && options.keep_derivations,
+					follow_keep && options.keep_outputs,
+					follow_keep && options.keep_derivations,
 					&mut closure,
 				)?;
 				alive.extend(closure);
@@ -764,20 +815,7 @@ impl LocalStore {
 						}
 					}
 					if whole_store {
-						let mut extra = Vec::new();
-						if options.keep_derivations && path.name().ends_with(".drv") {
-							for output in self.query_derivation_outputs(&path)?.into_values() {
-								if let Some(info) = self.query_path_info(&output)?
-									&& info.deriver.as_ref() == Some(&path)
-								{
-									extra.push(output);
-								}
-							}
-						}
-						if options.keep_outputs {
-							extra.extend(self.query_valid_derivers(&path)?);
-						}
-						for p in extra {
+						for p in self.kept_with(&path, options)? {
 							if visited.insert(p.clone()) {
 								todo.push_back(p);
 							}
@@ -786,6 +824,54 @@ impl LocalStore {
 				}
 			}
 			set_pending(None);
+			// Given paths take only their referrers with them. What else keeps
+			// one is looked at here, but does not have to go along.
+			if !whole_store && options.follow_keep {
+				let added = shared
+					.0
+					.lock()
+					.unwrap_or_else(|e| e.into_inner())
+					.temp_roots
+					.len();
+				if added != unkept_at {
+					// A client may have added one that keeps such a path.
+					unkept.clear();
+					unkept_at = added;
+					derived = None;
+				}
+				let mut seen = visited.clone();
+				let mut pending: Vec<StorePath> = visited.iter().cloned().collect();
+				while let Some(path) = pending.pop() {
+					if unkept.contains(&path) || dead.contains(&path) {
+						continue;
+					}
+					if alive.contains(&path) || roots.contains(&path) || is_temp_root(&path) {
+						mark_alive(&path, alive)?;
+						alive.insert(start.clone());
+						return Ok(Ok(()));
+					}
+					if !self.is_valid_path(&path)? {
+						continue;
+					}
+					let mut keepers = self.kept_with(&path, options)?;
+					if options.keep_derivations && path.name().ends_with(".drv") {
+						// A whole collection that meets such a path first keeps
+						// its deriver, also one that does not know it.
+						let of = match derived.take() {
+							Some(known) => known,
+							None => self.query_derived()?,
+						};
+						keepers.extend(of.get(&path).into_iter().flatten().cloned());
+						derived = Some(of);
+					}
+					for keeper in self.query_gc_referrers(&path)?.into_iter().chain(keepers) {
+						if seen.insert(keeper.clone()) {
+							pending.push(keeper);
+						}
+					}
+				}
+				unkept.extend(seen);
+			}
 			for path in self.topo_sort_paths(&visited)? {
 				if !dead.insert(path.clone()) {
 					continue;

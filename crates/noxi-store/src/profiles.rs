@@ -82,6 +82,16 @@ fn make_name(profile: &Path, number: u64) -> PathBuf {
 	PathBuf::from(format!("{}-{number}-link", profile.display()))
 }
 
+/// Hold the locks of several profiles, taken in one order for every process.
+/// A process waits for itself if it takes one lock twice, so name each profile
+/// by one path.
+pub fn lock_profiles(profiles: &BTreeSet<PathBuf>) -> Result<PathLocks> {
+	let mut locks = PathLocks::lock(profiles.iter().cloned())
+		.map_err(|e| Error::io("locking the profiles", e))?;
+	locks.set_deletion(true);
+	Ok(locks)
+}
+
 /// `lockProfile`: hold `PROFILE.lock`, removed again on release.
 pub fn lock_profile(profile: &Path) -> Result<PathLocks> {
 	let mut lock = PathLocks::lock([profile.to_owned()])

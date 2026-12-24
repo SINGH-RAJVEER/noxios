@@ -166,6 +166,9 @@ pub(crate) fn get_accessor(store: &EvaluatorStore, input: &Input) -> Result<(Mou
 				.output()
 				.is_ok_and(|p| p.status.success() && p.stdout == b"1")
 		});
+	if have_revision {
+		store.note_cached(&actual_url);
+	}
 	if !have_revision {
 		if config.offline {
 			return Err(Error::new(format!(

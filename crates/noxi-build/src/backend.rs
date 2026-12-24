@@ -519,8 +519,14 @@ impl Store for LocalBackend {
 		contents: &[u8],
 		references: &BTreeSet<StorePath>,
 	) -> Result<StorePath> {
-		self.store
-			.add_text_to_store(name, contents, references, self.repair_additions.get())
+		let path = self.store.add_text_to_store(
+			name,
+			contents,
+			references,
+			self.repair_additions.get(),
+		)?;
+		noxi_store::trace::made(&path);
+		Ok(path)
 	}
 
 	fn add_multiple_to_store(
@@ -617,17 +623,21 @@ impl Store for LocalBackend {
 	/// Build output goes to standard error, as the legacy commands print it,
 	/// after a line naming each derivation as it starts.
 	fn build_paths(&self, paths: &[DerivedPath]) -> Result<()> {
-		noxi_store::trace::realising(self, paths)?;
+		let request = noxi_store::trace::realising(self, paths, BuildMode::Normal)?;
 		// CppNix's `Worker` reports its build and substitution counts
 		// through these activities while it runs.
 		let _worker = nix_compat::log::logger::WorkerGuard::new();
-		self.with_worker(|worker| worker.build_paths_in_worker(paths))
+		self.with_worker(|worker| worker.build_paths_in_worker(paths))?;
+		request.ended(self, true);
+		Ok(())
 	}
 
 	fn build_paths_with_mode(&self, paths: &[DerivedPath], mode: BuildMode) -> Result<()> {
-		noxi_store::trace::realising(self, paths)?;
+		let request = noxi_store::trace::realising(self, paths, mode)?;
 		let _worker = nix_compat::log::logger::WorkerGuard::new();
-		self.with_worker(|worker| worker.build_paths_in_mode(paths, mode))
+		self.with_worker(|worker| worker.build_paths_in_mode(paths, mode))?;
+		request.ended(self, true);
+		Ok(())
 	}
 
 	fn build_paths_with_results(
@@ -635,9 +645,13 @@ impl Store for LocalBackend {
 		paths: &[DerivedPath],
 		mode: BuildMode,
 	) -> Result<noxi_store::ImpureOutputs> {
-		noxi_store::trace::realising(self, paths)?;
+		let request = noxi_store::trace::realising(self, paths, mode)?;
 		let _worker = nix_compat::log::logger::WorkerGuard::new();
-		self.with_worker(|worker| worker.build_paths_reporting(paths, mode, FailureReport::Results))
+		let outputs = self.with_worker(|worker| {
+			worker.build_paths_reporting(paths, mode, FailureReport::Results)
+		})?;
+		request.ended(self, true);
+		Ok(outputs)
 	}
 
 	fn build_paths_keyed(
@@ -645,9 +659,11 @@ impl Store for LocalBackend {
 		paths: &[DerivedPath],
 		mode: BuildMode,
 	) -> Result<noxi_store::KeyedBuildResults> {
-		noxi_store::trace::realising(self, paths)?;
+		let request = noxi_store::trace::realising(self, paths, mode)?;
 		let _worker = nix_compat::log::logger::WorkerGuard::new();
-		match self.with_worker(|worker| worker.build_paths_collecting(paths, mode))? {
+		let result = self.with_worker(|worker| worker.build_paths_collecting(paths, mode))?;
+		request.ended(self, result.is_ok());
+		match result {
 			Ok(outputs) => Ok(noxi_store::KeyedBuildResults {
 				outputs,
 				failures: Vec::new(),

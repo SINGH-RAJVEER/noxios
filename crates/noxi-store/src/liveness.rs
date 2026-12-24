@@ -16,7 +16,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirEntryExt, MetadataExt};
 use std::path::{Component, Path, PathBuf};
 
-use nix_compat::store_path::StorePath;
+use nix_compat::store_path::{StorePath, store_dir};
 
 use crate::error::{Error, Result};
 use crate::gc::Roots;
@@ -32,6 +32,20 @@ pub enum Edge {
 	Deriver,
 	/// The second path is an output of the first (`keep-outputs`).
 	Output,
+	/// A deriver that does not know the first path as its output, as with
+	/// `ca-derivations` off. A whole collection follows this from the first
+	/// path but not back, so that the order in which it reads the store
+	/// directory decides.
+	PossibleDeriver,
+	/// An output known only by a realisation, where the order decides too.
+	PossibleOutput,
+}
+
+impl Edge {
+	/// Whether a whole collection keeps the second path in any order.
+	pub fn certain(self) -> bool {
+		!matches!(self, Self::PossibleDeriver | Self::PossibleOutput)
+	}
 }
 
 /// A set of paths of a [`Graph`].
@@ -96,12 +110,13 @@ pub struct Graph {
 
 /// What the database records of each valid path, in bulk.
 pub(crate) struct Records {
-	/// Path, deriver and NAR size.
-	pub paths: Vec<(StorePath, Option<StorePath>, u64)>,
+	/// Path, deriver with whether it knows the path as an output, and NAR size.
+	pub paths: Vec<(StorePath, Option<(StorePath, bool)>, u64)>,
 	/// Referrer and reference, as indices into `paths`.
 	pub references: Vec<(u32, u32)>,
-	/// Derivation index and output path.
-	pub outputs: Vec<(u32, StorePath)>,
+	/// Derivation index, output path, and whether the derivation itself names
+	/// it, not a realisation.
+	pub outputs: Vec<(u32, StorePath, bool)>,
 }
 
 impl Graph {
@@ -130,15 +145,27 @@ impl Graph {
 		}
 		if keep_derivations {
 			for (node, (_, deriver, _)) in records.paths.iter().enumerate() {
-				if let Some(&deriver) = deriver.as_ref().and_then(|path| graph.index.get(path)) {
-					graph.edges[node].push((deriver, Edge::Deriver));
+				if let Some((path, known)) = deriver
+					&& let Some(&deriver) = graph.index.get(path)
+				{
+					let edge = if *known {
+						Edge::Deriver
+					} else {
+						Edge::PossibleDeriver
+					};
+					graph.edges[node].push((deriver, edge));
 				}
 			}
 		}
 		if keep_outputs {
-			for (drv, output) in &records.outputs {
+			for (drv, output, named) in &records.outputs {
 				if let Some(&output) = graph.index.get(output) {
-					graph.edges[*drv as usize].push((output, Edge::Output));
+					let edge = if *named {
+						Edge::Output
+					} else {
+						Edge::PossibleOutput
+					};
+					graph.edges[*drv as usize].push((output, edge));
 				}
 			}
 		}
@@ -170,16 +197,28 @@ impl Graph {
 					.filter_map(|reference| Some((node as u32, *index.get(reference)?))),
 			);
 			if outputs && path.name().ends_with(".drv") {
-				records.outputs.extend(
-					store
-						.query_derivation_outputs(path)?
-						.into_values()
-						.map(|output| (node as u32, output)),
-				);
+				let known = store.query_partial_derivation_output_map(path)?;
+				for output in known.into_values().flatten() {
+					// A realisation makes no valid deriver.
+					let named = store
+						.query_path_info(&output)?
+						.is_some_and(|info| info.ca.is_none())
+						|| store.query_valid_derivers(&output)?.contains(path);
+					records.outputs.push((node as u32, output, named));
+				}
 			}
-			records
-				.paths
-				.push((path.clone(), info.deriver, info.nar_size));
+			// Only a content-addressed output can be unknown to its deriver.
+			let deriver = match info.deriver {
+				Some(deriver) if info.ca.is_some() && index.contains_key(&deriver) => {
+					let known = store
+						.query_partial_derivation_output_map(&deriver)?
+						.into_values()
+						.any(|output| output.as_ref() == Some(path));
+					Some((deriver, known))
+				}
+				deriver => deriver.map(|deriver| (deriver, true)),
+			};
+			records.paths.push((path.clone(), deriver, info.nar_size));
 		}
 		Ok(records)
 	}
@@ -200,8 +239,22 @@ impl Graph {
 		set.iter().map(|node| self.nar_sizes[node as usize]).sum()
 	}
 
-	/// The paths that stay alive with `roots`.
+	/// The paths that `roots` keep, also those that a whole collection keeps
+	/// only in some order.
 	pub fn alive<'a>(&self, roots: impl IntoIterator<Item = &'a StorePath>) -> PathSet {
+		self.reached(roots, |_| true)
+	}
+
+	/// The paths that `roots` keep whatever the order of the collection.
+	pub fn surely_alive<'a>(&self, roots: impl IntoIterator<Item = &'a StorePath>) -> PathSet {
+		self.reached(roots, Edge::certain)
+	}
+
+	fn reached<'a>(
+		&self,
+		roots: impl IntoIterator<Item = &'a StorePath>,
+		follow: impl Fn(Edge) -> bool,
+	) -> PathSet {
 		let mut alive = self.empty();
 		let mut pending: Vec<u32> = roots
 			.into_iter()
@@ -209,13 +262,19 @@ impl Graph {
 			.collect();
 		while let Some(node) = pending.pop() {
 			if alive.insert(node) {
-				pending.extend(self.edges[node as usize].iter().map(|(next, _)| *next));
+				pending.extend(
+					self.edges[node as usize]
+						.iter()
+						.filter(|(_, edge)| follow(*edge))
+						.map(|(next, _)| *next),
+				);
 			}
 		}
 		alive
 	}
 
-	/// The shortest ways to `target` from every path that keeps it alive.
+	/// The shortest ways to `target` from every path that keeps it alive. A way
+	/// has an edge that is not certain only if there is none without.
 	pub fn ways_to(&self, target: u32) -> Ways<'_> {
 		let mut keepers: Vec<Vec<(u32, Edge)>> = vec![Vec::new(); self.paths.len()];
 		for (node, edges) in self.edges.iter().enumerate() {
@@ -224,12 +283,19 @@ impl Graph {
 			}
 		}
 		let mut next = HashMap::new();
-		let mut pending = VecDeque::from([target]);
-		while let Some(node) = pending.pop_front() {
-			for (keeper, edge) in &keepers[node as usize] {
-				if *keeper != target && !next.contains_key(keeper) {
-					next.insert(*keeper, (node, *edge));
-					pending.push_back(*keeper);
+		let mut found = vec![target];
+		for certain in [true, false] {
+			let mut pending = VecDeque::from(found.clone());
+			while let Some(node) = pending.pop_front() {
+				for (keeper, edge) in &keepers[node as usize] {
+					if *keeper != target
+						&& (edge.certain() || !certain)
+						&& !next.contains_key(keeper)
+					{
+						next.insert(*keeper, (node, *edge));
+						found.push(*keeper);
+						pending.push_back(*keeper);
+					}
 				}
 			}
 		}
@@ -768,7 +834,9 @@ impl LocalStore {
 			let deriver: Option<String> = row.get(2)?;
 			paths.push((
 				parse(row.get(1)?)?,
-				deriver.map(parse).transpose()?,
+				deriver
+					.map(|deriver| parse(deriver).map(|path| (path, false)))
+					.transpose()?,
 				row.get::<_, Option<i64>>(3)?.unwrap_or(0).max(0) as u64,
 			));
 		}
@@ -780,12 +848,41 @@ impl LocalStore {
 				references.push((from, to));
 			}
 		}
-		let mut outputs = Vec::new();
+		// Derivation and output, with whether the derivation names it.
+		let mut known: HashMap<(StorePath, StorePath), bool> = HashMap::new();
 		let mut statement = db.prepare("select drv, path from DerivationOutputs")?;
 		let mut rows = statement.query([])?;
 		while let Some(row) = rows.next()? {
 			if let Some(&drv) = ids.get(&row.get(0)?) {
-				outputs.push((drv, parse(row.get(1)?)?));
+				known.insert((paths[drv as usize].0.clone(), parse(row.get(1)?)?), true);
+			}
+		}
+		if self.config().ca_derivations {
+			let mut statement =
+				// The first is the one that counts.
+				db.prepare("select drvPath, outputPath, min(id) from BuildTraceV3 group by drvPath, outputName")?;
+			let mut rows = statement.query([])?;
+			while let Some(row) = rows.next()? {
+				let drv: String = row.get(0)?;
+				let output = (
+					parse(format!("{}/{drv}", store_dir()))?,
+					parse(row.get(1)?)?,
+				);
+				known.entry(output).or_insert(false);
+			}
+		}
+		let nodes: HashMap<&StorePath, u32> = paths
+			.iter()
+			.enumerate()
+			.map(|(node, (path, _, _))| (path, node as u32))
+			.collect();
+		let outputs = known
+			.iter()
+			.filter_map(|((drv, output), named)| Some((*nodes.get(drv)?, output.clone(), *named)))
+			.collect();
+		for (path, deriver, _) in &mut paths {
+			if let Some((drv, sure)) = deriver {
+				*sure = known.contains_key(&(drv.clone(), path.clone()));
 			}
 		}
 		Ok(Records {

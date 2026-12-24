@@ -123,6 +123,16 @@ impl View {
 		})
 	}
 
+	/// The paths counted as kept by `roots` that a full collection may delete
+	/// all the same.
+	fn unsure<'a>(&self, roots: impl Iterator<Item = &'a Root> + Clone) -> usize {
+		let paths = || roots.clone().map(|root| &root.path);
+		self.graph
+			.alive(paths())
+			.minus(&self.graph.surely_alive(paths()))
+			.len()
+	}
+
 	/// What limits every answer about what keeps a path.
 	fn show_notes(&self, uninspected: Option<usize>) {
 		match uninspected {
@@ -240,8 +250,23 @@ fn root_json(root: &Root) -> Value {
 	value
 }
 
+fn show_unsure(count: usize) {
+	if count > 0 {
+		say!(
+			"note: {} counted as kept here may go in a full collection, by the order in which it reads the store directory",
+			plural(count, "store path", "store paths")
+		);
+	}
+}
+
 fn edge_words(edge: Edge) -> &'static str {
 	match edge {
+		Edge::PossibleDeriver => {
+			"has the deriver (keep-derivations, but a full collection may delete it, by the order in which it reads the store directory)"
+		}
+		Edge::PossibleOutput => {
+			"was built to (keep-outputs, but a full collection may delete it, by the order in which it reads the store directory)"
+		}
 		Edge::Reference => "refers to",
 		Edge::Deriver => "has the deriver (keep-derivations)",
 		Edge::Output => "has the output (keep-outputs)",
@@ -251,8 +276,8 @@ fn edge_words(edge: Edge) -> &'static str {
 fn edge_name(edge: Edge) -> &'static str {
 	match edge {
 		Edge::Reference => "reference",
-		Edge::Deriver => "deriver",
-		Edge::Output => "output",
+		Edge::Deriver | Edge::PossibleDeriver => "deriver",
+		Edge::Output | Edge::PossibleOutput => "output",
 	}
 }
 
@@ -282,17 +307,26 @@ pub(super) fn why_alive(args: Arguments) -> Result<ExitCode, Failure> {
 			.iter()
 			.filter_map(|root| Some((ways.from(&root.path)?, root)))
 			.collect();
-		keepers.sort_by_key(|(way, root)| (way.len(), *root));
+		let sure = |way: &[(Edge, &StorePath)]| way.iter().all(|(edge, _)| edge.certain());
+		keepers.sort_by_key(|(way, root)| (!sure(way), way.len(), *root));
+		let certain = keepers.iter().any(|(way, _)| sure(way));
 		if args.has("json") {
 			reports.push(json!({
 				"path": target.to_absolute_path(),
 				"alive": !keepers.is_empty(),
+				"dependsOnOrder": !keepers.is_empty() && !certain,
 				"roots": keepers.iter().map(|(way, root)| {
 					let mut value = root_json(root);
-					value["chain"] = way.iter().map(|(edge, path)| json!({
-						"edge": edge_name(*edge),
-						"path": path.to_absolute_path(),
-					})).collect();
+					value["chain"] = way.iter().map(|(edge, path)| {
+						let mut step = json!({
+							"edge": edge_name(*edge),
+							"path": path.to_absolute_path(),
+						});
+						if !edge.certain() {
+							step["dependsOnOrder"] = true.into();
+						}
+						step
+					}).collect();
 					value
 				}).collect::<Vec<_>>(),
 			}));
@@ -304,12 +338,13 @@ pub(super) fn why_alive(args: Arguments) -> Result<ExitCode, Failure> {
 		let name = target.to_absolute_path();
 		if keepers.is_empty() {
 			say!(
-				"{name} is not kept by any root found here; a full collection now would delete it"
+				"{name} is not kept by any root found here; a full collection that finds none either deletes it"
 			);
 			continue;
 		}
 		println!(
-			"{name} is kept by {}",
+			"{name} {} kept by {}",
+			if certain { "is" } else { "may be" },
 			plural(keepers.len(), "root", "roots")
 		);
 		let shown = if args.has("all") {
@@ -392,7 +427,7 @@ fn select(
 		let keepers = choose(&|root| ways.from(&root.path).is_some());
 		if keepers.is_empty() {
 			return Err(Failure::Error(format!(
-				"no root found here keeps '{target}'; a full collection now would delete it"
+				"no root found here keeps '{target}'; a full collection that finds none either deletes it"
 			)));
 		}
 		return Ok(keepers);
@@ -674,6 +709,7 @@ pub(super) fn reclaim(args: Arguments) -> Result<ExitCode, Failure> {
 	sharers.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
 	let rollbacks = rollbacks(&selected)?;
 	let uninspected = view.uninspected();
+	let unsure = view.unsure(others.iter().copied());
 	let stays = |path: &StorePath| {
 		view.graph
 			.node(path)
@@ -681,12 +717,19 @@ pub(super) fn reclaim(args: Arguments) -> Result<ExitCode, Failure> {
 	};
 
 	// What the figures promise comes only with a deletion that is not refused.
-	let refusal = refusal(
-		&view,
-		&selected,
-		args.has("include-current"),
-		args.has("include-system"),
-	);
+	let refusal = if view.store.collects_given_paths()? {
+		refusal(
+			&view,
+			&selected,
+			args.has("include-current"),
+			args.has("include-system"),
+		)
+	} else {
+		Some(
+			"the daemon does not take a list of paths to delete, as one that is too old does not; remove the links and collect all garbage instead"
+				.into(),
+		)
+	};
 	if let Some(refusal) = refusal.as_ref().filter(|_| args.has("delete")) {
 		return Err(Failure::Error(refusal.clone()));
 	}
@@ -719,6 +762,7 @@ pub(super) fn reclaim(args: Arguments) -> Result<ExitCode, Failure> {
 		})).collect::<Vec<_>>(),
 		"garbageNow": usage_json(garbage.len(), &garbage_usage),
 		"fullCollection": usage_json(collected.len(), &collected_usage),
+		"dependOnOrder": unsure,
 		"uninspectedProcesses": uninspected,
 		"keepSettings": view.keep_json(),
 	});
@@ -784,7 +828,7 @@ pub(super) fn reclaim(args: Arguments) -> Result<ExitCode, Failure> {
 			);
 		}
 		if shared.is_empty() {
-			println!("Nothing it keeps is shared with other roots.");
+			println!("No other root found here keeps any of what it keeps.");
 		} else {
 			println!(
 				"\n{} of {} (NAR size) stay, also kept by:",
@@ -844,7 +888,7 @@ pub(super) fn reclaim(args: Arguments) -> Result<ExitCode, Failure> {
 			);
 		}
 		println!(
-			"\nA full collection afterwards would delete {} and report {} freed; {} of them {} garbage already.",
+			"\nWith the roots found here, a full collection afterwards would delete {} and report {} freed; {} of them {} garbage already.",
 			plural(collected.len(), "store path", "store paths"),
 			size(collected_usage.reported),
 			garbage.len(),
@@ -857,10 +901,20 @@ pub(super) fn reclaim(args: Arguments) -> Result<ExitCode, Failure> {
 			say!("note: --delete alone does not do this: {refusal}");
 		}
 		view.show_notes(uninspected);
+		show_unsure(unsure);
 	}
 	if args.has("delete") {
 		let deleted = delete(&view, &selected, &doomed.paths)?;
+		let mut left = BTreeSet::new();
+		for node in doomed.paths.iter() {
+			let path = view.graph.path(node);
+			let name = path.to_absolute_path();
+			if !deleted.paths.contains(&name) && view.store.is_valid_path(path)? {
+				left.insert(name);
+			}
+		}
 		report["deleted"] = json!({
+			"left": left,
 			"paths": deleted.paths,
 			"collectorReportedBytes": deleted.bytes_freed,
 		});
@@ -870,13 +924,18 @@ pub(super) fn reclaim(args: Arguments) -> Result<ExitCode, Failure> {
 				plural(deleted.paths.len(), "store path", "store paths"),
 				size(deleted.bytes_freed)
 			);
-			let left = doomed.paths.len().saturating_sub(deleted.paths.len());
-			if left > 0 {
+			if !left.is_empty() {
 				println!(
-					"{} of the paths above {} not deleted",
-					left,
-					if left == 1 { "was" } else { "were" }
+					"The collector left {} of the store paths above, which something keeps that this did not count, such as a newer root{}:",
+					left.len(),
+					if view.local {
+						""
+					} else {
+						" or the settings of the daemon"
+					}
 				);
+				let shown = if args.has("all") { usize::MAX } else { SHORT };
+				print_list(left.into_iter(), shown);
 			}
 		}
 	}
@@ -1111,14 +1170,21 @@ fn delete(
 	selected: &[&Root],
 	doomed: &PathSet,
 ) -> Result<noxi_store::gc::GcResults, Failure> {
-	let mut locks = Vec::new();
+	// A profile may lose several generations, and be named by several paths.
+	let locked: BTreeSet<PathBuf> = selected
+		.iter()
+		.filter_map(|root| match &root.kind {
+			RootKind::Generation { profile, .. } => Some(resolved(profile)),
+			_ => None,
+		})
+		.collect();
+	let locks = profiles::lock_profiles(&locked)?;
 	for root in selected {
 		let link = root.link().expect("checked before");
 		if let RootKind::Generation {
 			profile, current, ..
 		} = &root.kind
 		{
-			locks.push(profiles::lock_profile(profile)?);
 			let is_current =
 				fs::read_link(profile).is_ok_and(|target| target.file_name() == link.file_name());
 			if is_current != *current {
@@ -1195,18 +1261,36 @@ fn delete(
 		);
 	}
 	drop(locks);
-	// The collector looks for roots again and keeps whatever is alive by then.
-	let mut options = GcOptions::new(GcAction::DeleteDead);
-	options.paths = Some(
-		doomed
-			.iter()
-			.map(|node| view.graph.path(node).clone())
-			.collect(),
-	);
+	collect(view, doomed).map_err(|error| {
+		Failure::Error(format!(
+			"the roots were removed, but deleting the store paths they kept failed, and some of those may be left, which `noxi store gc` deletes with all other garbage: {error}"
+		))
+	})
+}
+
+/// Delete `doomed`. The collector looks for roots again and keeps whatever is
+/// alive by then, with the keep settings it has.
+fn collect(view: &View, doomed: &PathSet) -> noxi_store::Result<noxi_store::gc::GcResults> {
 	let mut log = |message: &str| {
 		nix_compat::log::logger::log(nix_compat::log::VerbosityLevel::Talkative, message)
 	};
-	Ok(view.store.collect_garbage(&options, &mut log)?)
+	let mut paths: BTreeSet<StorePath> = doomed
+		.iter()
+		.map(|node| view.graph.path(node).clone())
+		.collect();
+	if !view.local {
+		// Only a daemon of noxi follows its keep settings when it is given
+		// paths. Every daemon does when it lists all that is dead.
+		let dead = view
+			.store
+			.collect_garbage(&GcOptions::new(GcAction::ReturnDead), &mut log)?;
+		paths.retain(|path| dead.paths.contains(&path.to_absolute_path()));
+	}
+	let mut options = GcOptions::new(GcAction::DeleteDead);
+	options.paths = Some(paths);
+	(options.keep_outputs, options.keep_derivations) = view.keep;
+	options.follow_keep = true;
+	view.store.collect_garbage(&options, &mut log)
 }
 
 /// What each root holds.
@@ -1281,6 +1365,7 @@ fn overview(args: &Arguments) -> Result<ExitCode, Failure> {
 	let garbage = measure.garbage(&view.graph, &view.alive, &view.protected())?;
 	let garbage_usage = measured(&view, &mut measure, garbage.iter().cloned())?;
 	let uninspected = view.uninspected();
+	let unsure = view.unsure(view.roots.iter());
 	if args.has("json") {
 		let value = json!({
 			"owners": rows.iter().map(|(owner, roots, paths, doomed, shared)| json!({
@@ -1296,6 +1381,7 @@ fn overview(args: &Arguments) -> Result<ExitCode, Failure> {
 				"exclusive": usage_json(*paths, &doomed.exclusive),
 				"deletes": usage_json(doomed.paths.len(), &doomed.usage),
 			})).collect::<Vec<_>>(),
+			"dependOnOrder": unsure,
 			"garbageNow": usage_json(garbage.len(), &garbage_usage),
 			"uninspectedProcesses": uninspected,
 			"keepSettings": view.keep_json(),
@@ -1334,5 +1420,6 @@ fn overview(args: &Arguments) -> Result<ExitCode, Failure> {
 		size(garbage_usage.freed)
 	);
 	view.show_notes(uninspected);
+	show_unsure(unsure);
 	Ok(ExitCode::SUCCESS)
 }

@@ -23,9 +23,9 @@ use noxi_store::{
 };
 
 use crate::connection::{
-	MINIMUM_PROTOCOL_VERSION, PROTOCOL_VERSION, STDERR_ERROR, STDERR_LAST, STDERR_NEXT,
-	STDERR_READ, STDERR_RESULT, STDERR_START_ACTIVITY, STDERR_STOP_ACTIVITY, STDERR_WRITE,
-	WORKER_MAGIC_1, WORKER_MAGIC_2, op, read_path_info,
+	FOLLOW_KEEP, MINIMUM_PROTOCOL_VERSION, PROTOCOL_VERSION, STDERR_ERROR, STDERR_LAST,
+	STDERR_NEXT, STDERR_READ, STDERR_RESULT, STDERR_START_ACTIVITY, STDERR_STOP_ACTIVITY,
+	STDERR_WRITE, WORKER_MAGIC_1, WORKER_MAGIC_2, op, read_path_info,
 };
 use crate::error::{Error, Result};
 use crate::peer::BuildResult;
@@ -792,6 +792,10 @@ impl Store for DaemonStore {
 		})
 	}
 
+	fn collects_given_paths(&self) -> noxi_store::Result<bool> {
+		self.with_conn(|conn| Ok(conn.features.contains("delete-dead-specific-referrers")))
+	}
+
 	fn collect_garbage(
 		&self,
 		options: &GcOptions,
@@ -825,7 +829,12 @@ impl Store for DaemonStore {
 				let empty = BTreeSet::new();
 				conn.to.store_paths(options.paths.as_ref().unwrap_or(&empty).iter());
 			}
-			conn.to.bool(options.ignore_liveness).u64(options.max_freed).u64(0).u64(0).u64(0);
+			conn.to.bool(options.ignore_liveness).u64(options.max_freed);
+			// Three obsolete numbers, which CppNix reads and ignores.
+			conn.to
+				.u64(if options.follow_keep { FOLLOW_KEEP } else { 0 })
+				.u64(0)
+				.u64(0);
 			conn.process_stderr()?;
 			let result = GcResults {
 				paths: conn.from.read_strings()?.into_iter().collect(),
@@ -844,7 +853,11 @@ impl Store for DaemonStore {
 		if self.path_infos.borrow().contains_key(path) {
 			return Ok(true);
 		}
-		self.path_op(op::IS_VALID_PATH, path, |conn| conn.from.read_bool())
+		let valid = self.path_op(op::IS_VALID_PATH, path, |conn| conn.from.read_bool())?;
+		if valid {
+			noxi_store::trace::looked(path);
+		}
+		Ok(valid)
 	}
 
 	fn query_path_info(&self, path: &StorePath) -> noxi_store::Result<Option<ValidPathInfo>> {
@@ -858,6 +871,7 @@ impl Store for DaemonStore {
 			read_path_info(&mut conn.from, path.clone()).map(Some)
 		})?;
 		if let Some(info) = &info {
+			noxi_store::trace::looked(path);
 			let mut infos = self.path_infos.borrow_mut();
 			// CppNix's default `path-info-cache-size` bounds the cache.
 			if infos.len() >= PATH_INFO_CACHE_SIZE {
@@ -919,7 +933,9 @@ impl Store for DaemonStore {
 		contents: &[u8],
 		references: &BTreeSet<StorePath>,
 	) -> noxi_store::Result<StorePath> {
-		self.add_to_store(&mut &contents[..], name, "text:sha256", references)
+		let path = self.add_to_store(&mut &contents[..], name, "text:sha256", references)?;
+		noxi_store::trace::made(&path);
+		Ok(path)
 	}
 
 	fn add_to_store_from_dump(
@@ -1106,7 +1122,7 @@ impl Store for DaemonStore {
 		paths: &[DerivedPath],
 		mode: BuildMode,
 	) -> noxi_store::Result<()> {
-		noxi_store::trace::realising(self, paths)?;
+		let request = noxi_store::trace::realising(self, paths, mode)?;
 		self.with_conn(|conn| {
 			let targets: Vec<String> = paths.iter().map(legacy_string).collect();
 			conn.to
@@ -1115,7 +1131,9 @@ impl Store for DaemonStore {
 				.u64(mode_number(mode));
 			conn.process_stderr()?;
 			conn.from.read_u64().map(drop)
-		})
+		})?;
+		request.ended(self, true);
+		Ok(())
 	}
 
 	/// The outputs of impure derivations are known only from the results of
@@ -1140,7 +1158,7 @@ impl Store for DaemonStore {
 				Err(error) => Err(error),
 			};
 		}
-		noxi_store::trace::realising(self, paths)?;
+		let request = noxi_store::trace::realising(self, paths, mode)?;
 		let targets: Vec<String> = paths.iter().map(legacy_string).collect();
 		let results = self.with_conn(|conn| {
 			if conn.version < version(1, 34) {
@@ -1194,7 +1212,10 @@ impl Store for DaemonStore {
 		}
 		match failures.pop() {
 			Some((_, message)) => Err(noxi_store::Error::Other(message)),
-			None => Ok(outputs),
+			None => {
+				request.ended(self, true);
+				Ok(outputs)
+			}
 		}
 	}
 
@@ -1205,7 +1226,7 @@ impl Store for DaemonStore {
 		paths: &[DerivedPath],
 		mode: BuildMode,
 	) -> noxi_store::Result<noxi_store::KeyedBuildResults> {
-		noxi_store::trace::realising(self, paths)?;
+		let request = noxi_store::trace::realising(self, paths, mode)?;
 		let targets: Vec<String> = paths.iter().map(legacy_string).collect();
 		let results = self.with_conn(|conn| {
 			if conn.version < version(1, 34) {
@@ -1246,6 +1267,7 @@ impl Store for DaemonStore {
 				Err(message) => keyed.failures.push((drv.clone(), message)),
 			}
 		}
+		request.ended(self, keyed.failures.is_empty());
 		Ok(keyed)
 	}
 
@@ -1268,8 +1290,14 @@ impl Store for DaemonStore {
 	}
 
 	fn ensure_path(&self, path: &StorePath) -> noxi_store::Result<()> {
-		noxi_store::trace::realising(self, &[DerivedPath::Opaque(path.clone())])?;
-		self.path_op(op::ENSURE_PATH, path, |conn| conn.from.read_u64().map(drop))
+		let request = noxi_store::trace::realising(
+			self,
+			&[DerivedPath::Opaque(path.clone())],
+			BuildMode::Normal,
+		)?;
+		self.path_op(op::ENSURE_PATH, path, |conn| conn.from.read_u64().map(drop))?;
+		request.ended(self, true);
+		Ok(())
 	}
 }
 

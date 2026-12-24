@@ -4,9 +4,12 @@ mod common;
 
 use std::collections::{BTreeSet, HashSet};
 use std::fs;
+use std::io::{Read, Write};
 use std::os::unix::fs::{MetadataExt, symlink};
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command, Output, Stdio};
+use std::time::{Duration, Instant};
 
 use common::{Fixture, fails, ok};
 use serde_json::Value;
@@ -45,6 +48,57 @@ impl Drop for Process {
 		let _ = self.0.kill();
 		let _ = self.0.wait();
 	}
+}
+
+/// What `command` prints, unless it runs for longer than a minute.
+#[track_caller]
+fn in_time(command: &mut Command) -> Output {
+	let mut child = command
+		.stdout(Stdio::piped())
+		.stderr(Stdio::piped())
+		.spawn()
+		.unwrap();
+	let start = Instant::now();
+	while child.try_wait().unwrap().is_none() {
+		if start.elapsed() > Duration::from_secs(60) {
+			let _ = child.kill();
+			let output = child.wait_with_output().unwrap();
+			panic!(
+				"still running after a minute:\n{}",
+				common::text(&output.stdout)
+			);
+		}
+		std::thread::sleep(Duration::from_millis(20));
+	}
+	child.wait_with_output().unwrap()
+}
+
+/// Run `daemon` on the fixture's store, and name the store it serves.
+fn serve(fixture: &Fixture, mut daemon: Command) -> (Process, String) {
+	let socket = fixture.path("socket");
+	let process = Process(
+		daemon
+			.env("NIX_DAEMON_SOCKET_PATH", &socket)
+			.stdout(Stdio::null())
+			.stderr(Stdio::null())
+			.spawn()
+			.unwrap(),
+	);
+	for _ in 0..200 {
+		if UnixStream::connect(&socket).is_ok() {
+			break;
+		}
+		std::thread::sleep(Duration::from_millis(50));
+	}
+	(process, remote(fixture, &socket))
+}
+
+fn remote(fixture: &Fixture, socket: &Path) -> String {
+	format!(
+		"unix://{}?root={}",
+		socket.display(),
+		fixture.path("root").display()
+	)
 }
 
 struct Store {
@@ -643,4 +697,437 @@ fn every_link_that_names_a_system_link_keeps_its_path() {
 	assert!(before > store.bytes());
 	assert!(!gcroots.join("second").is_symlink() && !gcroots.join("third").is_symlink());
 	assert!(system.is_symlink());
+}
+
+#[test]
+fn several_generations_go_at_once() {
+	let fixture = Fixture::new();
+	symlink(
+		&fixture.busybox,
+		fixture.path("root/nix/var/nix/gcroots/busybox"),
+	)
+	.unwrap();
+	let expression = |name: &str| fixture.derivation(name, "echo $name > $out", "");
+	let build = |profile: &str, name: &str| {
+		fixture.build(
+			&expression(name),
+			&["--no-link", "--profile", &format!("./{profile}")],
+		)
+	};
+	let mut paths = Vec::new();
+	for profile in ["p", "q"] {
+		for number in 1..=5 {
+			paths.push((
+				format!("{profile}-{number}-link"),
+				build(profile, &format!("{profile}{number}")),
+			));
+		}
+	}
+	let noxi = |args: &[&str]| {
+		let mut command = fixture.command(Path::new(env!("CARGO_BIN_EXE_noxi")));
+		command.args(args);
+		command
+	};
+	let gone = |link: &str| {
+		let path = &paths.iter().find(|(name, _)| name == link).unwrap().1;
+		assert!(!fixture.path("project").join(link).is_symlink(), "{link}");
+		assert!(!fixture.real(path).exists(), "{link}");
+	};
+	// Two commands on the same profiles, named in another order, and a build
+	// that adds a generation to one meanwhile.
+	let expression = expression("p6");
+	let commands = [
+		&[
+			"store", "reclaim", "--delete", "p-1-link", "q-1-link", "p-2-link",
+		][..],
+		&[
+			"store",
+			"reclaim",
+			"--delete",
+			"q-2-link",
+			"q-3-link",
+			"../project/p-3-link",
+		],
+		&[
+			"build",
+			"--impure",
+			"--no-link",
+			"--profile",
+			"./p",
+			"--expr",
+			&expression,
+		],
+	];
+	std::thread::scope(|scope| {
+		let running = commands.map(|args| {
+			let mut command = noxi(args);
+			scope.spawn(move || in_time(&mut command))
+		});
+		for command in running {
+			ok(command.join().unwrap());
+		}
+	});
+	for link in [
+		"p-1-link", "p-2-link", "p-3-link", "q-1-link", "q-2-link", "q-3-link",
+	] {
+		gone(link);
+	}
+	// The rest of a whole profile: two generations of one, one of the other.
+	ok(in_time(&mut noxi(&[
+		"store", "reclaim", "--delete", "p", "q",
+	])));
+	for link in ["p-4-link", "p-5-link", "q-4-link"] {
+		gone(link);
+	}
+	for link in ["p-6-link", "q-5-link"] {
+		assert!(fixture.path("project").join(link).is_symlink(), "{link}");
+	}
+	assert!(!fixture.path("project/p.lock").exists());
+}
+
+/// A store with one rooted output, `result`, and its derivation, which nothing
+/// but `extra` keeps.
+fn rooted_output(name: &str) -> (Fixture, String, String) {
+	let fixture = Fixture::new();
+	// Otherwise a collection takes the shell of the builders along, unless some
+	// process on this host happens to run it.
+	symlink(
+		&fixture.busybox,
+		fixture.path("root/nix/var/nix/gcroots/busybox"),
+	)
+	.unwrap();
+	let own = format!("own = \"{}\";", fixture.path("").display());
+	let output = fixture.build(
+		&fixture.derivation(name, "echo output > $out", &own),
+		&["--out-link", "./result"],
+	);
+	let info: Value = serde_json::from_str(&ok(fixture.noxi(&[
+		"path-info",
+		"--json",
+		"--json-format",
+		"1",
+		&output,
+	])))
+	.unwrap();
+	let deriver = info[&output]["deriver"].as_str().unwrap().to_owned();
+	(fixture, output, deriver)
+}
+
+#[test]
+fn deleting_through_a_daemon_follows_the_settings_of_the_daemon() {
+	for program in [
+		PathBuf::from(env!("CARGO_BIN_EXE_noxi")),
+		reference("nix-daemon"),
+	] {
+		let (fixture, output, deriver) = rooted_output("kept");
+		symlink(
+			&deriver,
+			fixture.path("root/nix/var/nix/gcroots/derivation"),
+		)
+		.unwrap();
+		let mut daemon = fixture.command(&program);
+		if program.ends_with("noxi") {
+			daemon.arg("daemon");
+		}
+		daemon.env(
+			"NIX_CONFIG",
+			"experimental-features = nix-command\nbuild-users-group =\nkeep-outputs = true",
+		);
+		let (_daemon, remote) = serve(&fixture, daemon);
+		// The client has another setting, and says that the daemon decides.
+		let mut command = fixture.command(Path::new(env!("CARGO_BIN_EXE_noxi")));
+		let shown = ok(command
+			.args(["store", "reclaim", "./result", "--delete", "--store"])
+			.arg(&remote)
+			.output()
+			.unwrap());
+		assert!(!fixture.path("project/result").is_symlink(), "{shown}");
+		assert!(fixture.real(&output).exists(), "{shown}");
+		assert!(
+			shown.contains("which something keeps that this did not count"),
+			"{shown}"
+		);
+		assert!(shown.contains(&output), "{shown}");
+		// What the collector itself says of it.
+		let dead = ok(fixture
+			.command(&reference("nix-store"))
+			.args(["--gc", "--print-dead", "--option", "keep-outputs", "true"])
+			.output()
+			.unwrap());
+		assert!(!dead.contains(&output), "{dead}");
+	}
+}
+
+#[test]
+fn a_root_that_comes_while_the_collector_starts_counts_with_what_it_keeps() {
+	for daemon in [false, true] {
+		let (fixture, output, deriver) = rooted_output("raced");
+		let fifo = fixture.path("fifo");
+		ok(Command::new("mkfifo").arg(&fifo).output().unwrap());
+		let noxi = || {
+			let mut command = fixture.command(Path::new(env!("CARGO_BIN_EXE_noxi")));
+			command.env("_NIX_TEST_GC_SYNC_1", &fifo);
+			command
+		};
+		let mut reclaim = noxi();
+		reclaim.args(["store", "reclaim", "./result", "--delete", "--json"]);
+		let _daemon = daemon.then(|| {
+			let mut command = noxi();
+			command.arg("daemon");
+			let (process, remote) = serve(&fixture, command);
+			reclaim.args(["--store", &remote]);
+			process
+		});
+		let deleted = std::thread::scope(|scope| {
+			let running = scope.spawn(|| in_time(&mut reclaim));
+			// The collector holds its lock and waits for a writer. A daemon is
+			// asked for what is dead first.
+			if daemon {
+				drop(fs::OpenOptions::new().write(true).open(&fifo).unwrap());
+				std::thread::sleep(Duration::from_millis(200));
+			}
+			let mut writer = fs::OpenOptions::new().write(true).open(&fifo).unwrap();
+			assert!(!fixture.path("project/result").is_symlink());
+			symlink(&output, fixture.path("root/nix/var/nix/gcroots/late")).unwrap();
+			writer.write_all(b"go").unwrap();
+			drop(writer);
+			ok(running.join().unwrap())
+		});
+		assert!(fixture.real(&output).exists(), "{deleted}");
+		// `keep-derivations` is on unless it is turned off.
+		assert!(fixture.real(&deriver).exists(), "{deleted}");
+		let deleted: Value = serde_json::from_str(&deleted).unwrap();
+		assert_eq!(
+			strings(&deleted["deleted"]["left"]),
+			BTreeSet::from([output, deriver])
+		);
+	}
+}
+
+#[test]
+fn a_daemon_that_cannot_delete_given_paths_loses_no_root() {
+	let (fixture, output, _) = rooted_output("old");
+	let mut daemon = fixture.command(Path::new(env!("CARGO_BIN_EXE_noxi")));
+	daemon.arg("daemon");
+	let (_daemon, _) = serve(&fixture, daemon);
+	// Between the two, the feature gets a name that neither knows.
+	let proxy = fixture.path("proxy");
+	let listener = UnixListener::bind(&proxy).unwrap();
+	let socket = fixture.path("socket");
+	std::thread::spawn(move || {
+		for client in listener.incoming() {
+			let client = client.unwrap();
+			let server = UnixStream::connect(&socket).unwrap();
+			for (mut from, mut to) in [
+				(client.try_clone().unwrap(), server.try_clone().unwrap()),
+				(server, client),
+			] {
+				std::thread::spawn(move || {
+					let feature = b"delete-dead-specific-referrers";
+					let mut buffer = [0; 1 << 16];
+					while let Ok(count @ 1..) = from.read(&mut buffer) {
+						let data = &mut buffer[..count];
+						if let Some(at) =
+							data.windows(feature.len()).position(|part| part == feature)
+						{
+							data[at] = b'x';
+						}
+						if to.write_all(data).is_err() {
+							break;
+						}
+					}
+					let _ = to.shutdown(std::net::Shutdown::Both);
+				});
+			}
+		}
+	});
+	let remote = remote(&fixture, &proxy);
+	let reclaim = |more: &[&str]| {
+		fixture
+			.command(Path::new(env!("CARGO_BIN_EXE_noxi")))
+			.args(["store", "reclaim", "./result", "--store", &remote])
+			.args(more)
+			.output()
+			.unwrap()
+	};
+	let preview: Value = serde_json::from_str(&ok(reclaim(&["--json"]))).unwrap();
+	let refused = "the daemon does not take a list of paths to delete";
+	assert!(
+		preview["deleteRefused"].as_str().unwrap().contains(refused),
+		"{preview}"
+	);
+	let error = fails(reclaim(&["--delete"]));
+	assert!(error.contains(refused), "{error}");
+	assert!(fixture.path("project/result").is_symlink());
+	assert!(fixture.real(&output).exists());
+}
+
+#[test]
+fn content_addressed_outputs_keep_what_they_keep_with_the_reference() {
+	let fixture = Fixture::new();
+	symlink(
+		&fixture.busybox,
+		fixture.path("root/nix/var/nix/gcroots/busybox"),
+	)
+	.unwrap();
+	let addressed =
+		"__contentAddressed = true; outputHashMode = \"recursive\"; outputHashAlgo = \"sha256\";";
+	let inner = fixture.derivation("inner", "echo inner > $out", addressed);
+	let outer = fixture.derivation(
+		"outer",
+		"cat $inner > $out",
+		&format!("inner = {inner}; {addressed}"),
+	);
+	let command = |program: &Path, features: &str, more: &str| {
+		let mut command = fixture.command(program);
+		command.env(
+			"NIX_CONFIG",
+			format!(
+				"experimental-features = nix-command {features}\nbuild-users-group =\nsubstituters =\n{more}"
+			),
+		);
+		command
+	};
+	let noxi = Path::new(env!("CARGO_BIN_EXE_noxi"));
+	ok(command(noxi, "ca-derivations", "")
+		.args([
+			"build",
+			"--impure",
+			"--out-link",
+			"./result",
+			"--expr",
+			&outer,
+		])
+		.output()
+		.unwrap());
+	let paths = |store: &Path| -> BTreeSet<String> {
+		fs::read_dir(store.join("nix/store"))
+			.unwrap()
+			.map(|entry| entry.unwrap().file_name().into_string().unwrap())
+			.filter(|name| !name.starts_with('.') && !name.ends_with(".lock"))
+			.map(|name| format!("/nix/store/{name}"))
+			.collect()
+	};
+	let info: Value = serde_json::from_str(&ok(command(noxi, "ca-derivations", "")
+		.args(["path-info", "--json", "--json-format", "1", "./result"])
+		.output()
+		.unwrap()))
+	.unwrap();
+	let (output, info) = info.as_object().unwrap().iter().next().unwrap();
+	let deriver = info["deriver"].as_str().unwrap();
+
+	// Two copies list their paths in the same order, on which some of it depends.
+	let root = fixture.path("root");
+	let link = fixture.path("project/result");
+	let mut kept = BTreeSet::new();
+	let mut number = 0;
+	for (rooted, features, keep_outputs, keep_derivations) in [
+		(output.as_str(), "ca-derivations", false, true),
+		(output.as_str(), "ca-derivations", false, false),
+		(output.as_str(), "", false, false),
+		(output.as_str(), "", false, true),
+		(deriver, "ca-derivations", true, true),
+		(deriver, "ca-derivations", true, false),
+		(deriver, "ca-derivations", false, true),
+		(deriver, "", true, true),
+	] {
+		fs::remove_file(&link).unwrap();
+		symlink(rooted, &link).unwrap();
+		let more = format!("keep-outputs = {keep_outputs}\nkeep-derivations = {keep_derivations}");
+		let case = format!("{rooted}, {features:?}, {more}");
+		let mut collect = |program: &Path, arguments: &[&str]| {
+			number += 1;
+			let copy = fixture.path(&format!("copy{number}"));
+			ok(Command::new("cp")
+				.arg("-a")
+				.args([&root, &copy])
+				.output()
+				.unwrap());
+			ok(command(program, features, &more)
+				.env("NIX_REMOTE", format!("local?root={}", copy.display()))
+				.args(arguments)
+				.output()
+				.unwrap());
+			paths(&copy)
+		};
+		let left = collect(&reference("nix-store"), &["--gc"]);
+		assert_eq!(collect(noxi, &["store", "gc"]), left, "{case}");
+		let preview: Value = serde_json::from_str(&ok(command(noxi, features, &more)
+			.args(["store", "reclaim", "./result", "--json"])
+			.output()
+			.unwrap()))
+		.unwrap();
+		let dead = (paths(&root).len() - left.len()) as u64;
+		let certain = preview["garbageNow"]["paths"].as_u64().unwrap();
+		if features.is_empty() && keep_derivations {
+			// The order decides, so the preview counts only what goes in any.
+			assert!(certain <= dead, "{case}: {left:?}");
+		} else {
+			assert_eq!(certain, dead, "{case}: {left:?}");
+		}
+		kept.insert(left.len());
+	}
+	assert!(kept.len() > 1, "the settings make no difference: {kept:?}");
+
+	// Nor does giving up the output delete what its derivation keeps.
+	fs::remove_file(&link).unwrap();
+	symlink(output, &link).unwrap();
+	symlink(deriver, fixture.path("root/nix/var/nix/gcroots/derivation")).unwrap();
+	let shown = ok(command(noxi, "ca-derivations", "keep-outputs = true")
+		.args(["store", "reclaim", "./result", "--delete"])
+		.output()
+		.unwrap());
+	assert!(!link.is_symlink(), "{shown}");
+	assert!(fixture.real(output).exists(), "{shown}");
+	let why = |features: &str, more: &str, path: &str| -> Value {
+		let shown = ok(command(noxi, features, more)
+			.args(["store", "why-alive", path, "--json"])
+			.output()
+			.unwrap());
+		serde_json::from_str::<Value>(&shown).unwrap()["paths"][0].clone()
+	};
+	let kept = why("ca-derivations", "keep-outputs = true", output);
+	assert_eq!(kept["alive"], true, "{kept}");
+	assert_eq!(kept["dependsOnOrder"], true, "{kept}");
+
+	// The other way round without the feature: a full collection that meets
+	// the output first keeps the derivation, and one that does not deletes it.
+	let derivation = fixture.path("root/nix/var/nix/gcroots/derivation");
+	fs::remove_file(&derivation).unwrap();
+	symlink(output, &derivation).unwrap();
+	// The collection before forgot the link.
+	let link_deriver = |name: &str| {
+		symlink(deriver, &link).unwrap();
+		let auto = fixture.path("root/nix/var/nix/gcroots/auto").join(name);
+		symlink(&link, auto).unwrap();
+	};
+	link_deriver("local");
+	let shown = ok(command(noxi, "", "keep-derivations = true")
+		.args(["store", "reclaim", "./result", "--delete"])
+		.output()
+		.unwrap());
+	assert!(!link.is_symlink(), "{shown}");
+	assert!(fixture.real(deriver).exists(), "{shown}");
+	assert!(shown.contains("by the order in which it reads"), "{shown}");
+	let kept = why("", "keep-derivations = true", deriver);
+	assert_eq!(kept["dependsOnOrder"], true, "{kept}");
+	let kept = why("ca-derivations", "keep-derivations = true", deriver);
+	assert_eq!(kept["dependsOnOrder"], false, "{kept}");
+	// The collector itself spares it too, for a client that does not know.
+	link_deriver("daemon");
+	let mut daemon = command(noxi, "", "keep-derivations = true");
+	daemon.arg("daemon");
+	let (_daemon, remote) = serve(&fixture, daemon);
+	let shown = ok(command(noxi, "", "keep-derivations = false")
+		.args([
+			"store", "reclaim", "./result", "--delete", "--store", &remote,
+		])
+		.output()
+		.unwrap());
+	assert!(!link.is_symlink(), "{shown}");
+	assert!(fixture.real(deriver).exists(), "{shown}");
+	assert!(
+		shown.contains("which something keeps that this did not count"),
+		"{shown}"
+	);
 }

@@ -33,8 +33,10 @@ run, shell and develop stop once the program they would start is found. No
 result links and lock files are written, and cached evaluations are not used.
 
 A garbage collection may remove what a command found in the store. The report
-names the store paths the command used, other than ones it made itself from
-local files, and which of them no root keeps. Programs it ran, such as git, and
+names the store paths the command was seen to use, other than ones it made
+itself from local files, and which of them no root keeps. If the command did
+something whose needs cannot be told, such as a build on another machine, the
+result is \"not proven\" and not \"ready\". Programs it ran, such as git, and
 configuration files are not looked at, and programs can still reach services of
 this host through sockets in the file system.
 
@@ -44,8 +46,9 @@ this host through sockets in the file system.
   --execute  also start the program, without a network
   --json     print JSON
 
-The exit status is 0 if the command worked, 1 if it did not, and 2 if no
-network namespace could be made, which proves nothing.";
+The exit status is 0 if the command worked, 1 if it did not, and 2 if nothing
+is proven: no network namespace could be made, or the command did something
+whose needs are not known.";
 
 /// The hidden command that runs a workflow and records its requests:
 /// `RECORD offline|online prepare|execute ARG...`.
@@ -152,6 +155,14 @@ struct Run {
 	used: BTreeSet<String>,
 	/// The builders this host ran.
 	builders: Vec<Value>,
+	/// The builds this process saw to their end, with what they used.
+	builds: Vec<Value>,
+	/// The derivations that another machine built.
+	elsewhere: BTreeSet<String>,
+	/// The store paths it asked about, which are there, and did not make.
+	looked: BTreeSet<String>,
+	/// What it had from the directory where the fetchers cache things.
+	cache: BTreeMap<String, BTreeSet<String>>,
 }
 
 impl Run {
@@ -167,7 +178,8 @@ impl Run {
 			&& self.events.last().is_some_and(|event| {
 				event["event"] == "realise"
 					&& event["refused"] != true
-					&& !strings(&event["build"]).is_empty()
+					&& event["succeeded"] != true
+					&& (event["mode"] != "normal" || !strings(&event["build"]).is_empty())
 			})
 	}
 
@@ -185,13 +197,23 @@ impl Run {
 		self.errors.is_empty() || ending.iter().any(|line| line.contains(&last_line(error)))
 	}
 
-	/// The derivations whose builders succeeded, or that a daemon, which does
-	/// not say, was to build.
+	/// The derivations that were built, or that a daemon, which does not say,
+	/// was to build.
 	fn built(&self) -> BTreeSet<String> {
-		self.builders
+		// The outputs may turn out wrong after the builder succeeded, and a
+		// build may end without one, as another process made the outputs.
+		let mut run: BTreeSet<&str> = self
+			.builders
 			.iter()
-			.filter(|builder| builder["succeeded"] == true)
-			.filter_map(|builder| builder["drvPath"].as_str().map(str::to_owned))
+			.filter_map(|builder| builder["drvPath"].as_str())
+			.collect();
+		run.extend(self.elsewhere.iter().map(String::as_str));
+		self.builds
+			.iter()
+			.filter(|build| build["succeeded"] == true)
+			.filter_map(|build| build["drvPath"].as_str())
+			.filter(|drv| run.contains(drv))
+			.map(str::to_owned)
 			.chain(
 				self.events("realise")
 					.filter(|event| event["refused"] != true && event["here"] != true)
@@ -289,11 +311,37 @@ fn run(command: &[String], offline: bool, execute: bool) -> Result<Run, Refused>
 		.map_err(|e| Failure::Error(format!("reading the record of the command: {e}")))?;
 	let mut events = Vec::new();
 	let mut used = BTreeSet::new();
-	let mut builders = Vec::new();
-	for event in recorded {
+	let (mut builders, mut builds) = (Vec::new(), Vec::new());
+	let (mut looked, mut elsewhere) = (BTreeSet::new(), BTreeSet::new());
+	let mut cache: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+	for mut event in recorded {
+		let text = |name: &str| event[name].as_str().map(str::to_owned);
+		// Only requests stay in `events`: the last of them is what a command
+		// that failed ended at.
 		match event["event"].as_str() {
-			Some("used") => used.extend(event["path"].as_str().map(str::to_owned)),
+			Some("used") => used.extend(text("path")),
+			Some("looked") => looked.extend(text("path")),
+			Some("made") => {
+				looked.remove(event["path"].as_str().unwrap_or_default());
+			}
+			Some("elsewhere") => elsewhere.extend(text("drvPath")),
+			Some("cache") => {
+				if let (Some(directory), Some(name)) = (text("directory"), text("name")) {
+					cache.entry(directory).or_default().insert(name);
+				}
+			}
 			Some("builder") => builders.push(event),
+			Some("build") => builds.push(event),
+			// How a request ended goes with the request.
+			Some("realised") => {
+				if let Some(request) = events.iter_mut().rev().find(|request: &&mut Value| {
+					request["event"] == "realise" && request["id"] == event["id"]
+				}) {
+					for name in ["succeeded", "outputs"] {
+						request[name] = event[name].take();
+					}
+				}
+			}
 			_ => events.push(event),
 		}
 	}
@@ -306,6 +354,10 @@ fn run(command: &[String], offline: bool, execute: bool) -> Result<Run, Refused>
 		events,
 		used,
 		builders,
+		builds,
+		elsewhere,
+		looked,
+		cache,
 	};
 	if offline {
 		// Do not take the namespace on trust.
@@ -344,6 +396,11 @@ fn prepare(args: &Arguments) -> Result<Vec<String>, Failure> {
 	if has(&["--store"]) {
 		return Err(Failure::Usage("give --store before the '--'".into()));
 	}
+	if has(&["--eval-store"]) {
+		return Err(Failure::Usage(
+			"a command with '--eval-store' cannot be checked: what it needs in that store is not looked at or made a root".into(),
+		));
+	}
 	let mut command = given[..words].to_vec();
 	let mut add = |items: &[&str]| command.extend(items.iter().map(|item| (*item).to_owned()));
 	add(&["--option", "eval-cache", "false"]);
@@ -374,9 +431,11 @@ fn store_path(text: &str) -> Option<StorePath> {
 	StorePath::from_absolute_path(text.as_bytes()).ok()
 }
 
-/// The outputs a recorded request is for, as far as they are known.
+/// The outputs that `request`, one of the recorded `event`, is for. The path
+/// is nothing if it is not known.
 fn requested_outputs(
 	store: &dyn Store,
+	event: &Value,
 	request: &Value,
 ) -> Result<Vec<(String, Option<StorePath>)>, Failure> {
 	if let Some(path) = request["path"].as_str() {
@@ -386,8 +445,29 @@ fn requested_outputs(
 		return Ok(Vec::new());
 	};
 	let wanted = strings(&request["outputs"]);
+	// The process that made them knows best, as it may have had the
+	// derivation from another store.
+	if let Some(outputs) = event["outputs"].as_object() {
+		let of = format!("{}^", drv.to_absolute_path());
+		return Ok(outputs
+			.iter()
+			.filter(|(name, _)| name.starts_with(&of))
+			.map(|(name, path)| (name.clone(), path.as_str().and_then(store_path)))
+			.collect());
+	}
+	if !store.is_valid_path(&drv)? {
+		let wanted = if wanted.is_empty() {
+			vec!["*".to_owned()]
+		} else {
+			wanted
+		};
+		return Ok(wanted
+			.into_iter()
+			.map(|name| (format!("{}^{name}", drv.to_absolute_path()), None))
+			.collect());
+	}
 	Ok(store
-		.query_partial_derivation_output_map(&drv)?
+		.deep_query_partial_derivation_output_map(&drv)?
 		.into_iter()
 		.filter(|(name, _)| wanted.is_empty() || wanted.contains(name))
 		.map(|(name, path)| (format!("{}^{name}", drv.to_absolute_path()), path))
@@ -449,7 +529,7 @@ fn missing(store: &dyn Store, run: &Run) -> Result<Vec<Missing>, Failure> {
 		if event["event"] != "realise" {
 			continue;
 		}
-		let needed = index + 1 == run.events.len() && !run.succeeded;
+		let needed = index + 1 == run.events.len() && !run.succeeded && event["succeeded"] != true;
 		// What was to be downloaded and is not there. Without a refusal the
 		// rest was built here, and a failure of that is not for want of it.
 		let mut lacks = event["refused"] == true || !strings(&event["unknown"]).is_empty();
@@ -464,8 +544,11 @@ fn missing(store: &dyn Store, run: &Run) -> Result<Vec<Missing>, Failure> {
 		if !lacks {
 			continue;
 		}
-		for request in event["paths"].as_array().into_iter().flatten() {
-			for (name, path) in requested_outputs(store, request)? {
+		for request in ["paths", "inputs"]
+			.iter()
+			.flat_map(|of| event[*of].as_array().into_iter().flatten())
+		{
+			for (name, path) in requested_outputs(store, event, request)? {
 				let valid = match &path {
 					Some(path) => store.is_valid_path(path)?,
 					None => false,
@@ -631,29 +714,55 @@ fn same_input(a: &str, b: &str) -> bool {
 	base(a) == base(b)
 }
 
-/// The store paths a command used and would not make again itself: what it
-/// had realised, the sources it read that are not files of the user, and what
-/// it read in the store. The second set is what it read in the store
-/// directory of this host although the store of the check does not have it.
+/// The store paths a command used and would not make again itself.
+#[derive(Default)]
+struct Needs {
+	paths: BTreeSet<StorePath>,
+	/// What it read in the store directory of this host although the store of
+	/// the check does not have it.
+	outside: BTreeSet<StorePath>,
+	/// What it did that does not show which store paths it needs.
+	unknown: BTreeSet<String>,
+}
+
+/// What `run` used: what it had realised, what its builds that are repeated
+/// each time need, the sources it read that are not files of the user, and
+/// what it read or only looked at in the store.
 fn needed(
 	store: &dyn Store,
 	real_store: &Path,
 	command: &[String],
 	run: &Run,
-) -> Result<(BTreeSet<StorePath>, BTreeSet<StorePath>), Failure> {
+) -> Result<Needs, Failure> {
 	let used: BTreeSet<StorePath> = run
 		.used
 		.iter()
 		.filter_map(|path| store_path(path))
 		.collect();
 	let mut needed = used.clone();
+	let mut unknown = BTreeSet::new();
+	// What it went on without is not needed.
+	let mut without = BTreeSet::new();
 	for event in run.events("realise") {
 		for request in event["paths"].as_array().into_iter().flatten() {
-			needed.extend(
-				requested_outputs(store, request)?
-					.into_iter()
-					.filter_map(|(_, path)| path),
-			);
+			for (name, path) in requested_outputs(store, event, request)? {
+				match path {
+					Some(path) if event["succeeded"] == true => {
+						needed.insert(path);
+					}
+					Some(path) => {
+						if !needed.contains(&path) {
+							without.insert(path.clone());
+						}
+						needed.insert(path);
+					}
+					None if event["succeeded"] == true => {
+						unknown
+							.insert(format!("it realised {name}, whose store path is not known"));
+					}
+					None => {}
+				}
+			}
 			// A derivation given by its path is not made again.
 			if let Some(drv) = request["drvPath"].as_str()
 				&& command.iter().any(|arg| arg.contains(drv))
@@ -681,19 +790,94 @@ fn needed(
 			needed.insert(path);
 		}
 	}
-	let mut valid = BTreeSet::new();
-	let mut outside = BTreeSet::new();
-	for path in needed {
-		if store.is_valid_path(&path)? {
-			valid.insert(path);
-		} else if used.contains(&path)
-			&& real_store != Path::new(store_dir())
-			&& Path::new(&path.to_absolute_path()).exists()
+	// A normal build is not repeated once its outputs are there. A check, a
+	// repair and the build of an impure derivation are, with their inputs.
+	let mut accounted = BTreeSet::new();
+	let mut each_time = BTreeSet::new();
+	for build in &run.builds {
+		let drv = build["drvPath"].as_str().unwrap_or_default();
+		let paths = |name: &str| {
+			strings(&build[name])
+				.into_iter()
+				.filter_map(|path| store_path(&path))
+				.collect::<Vec<_>>()
+		};
+		accounted.extend(store_path(drv));
+		accounted.extend(paths("outputs"));
+		accounted.extend(paths("inputs"));
+		if run.elsewhere.contains(drv) {
+			unknown.insert(format!(
+				"it had {drv} built on another machine, which has a network of its own"
+			));
+		}
+		if build["mode"] == "normal" && build["impure"] != true {
+			continue;
+		}
+		if build["impure"] == true {
+			each_time.extend(paths("outputs"));
+		}
+		if build["recursive"] == true {
+			unknown.insert(format!(
+				"it builds {drv} each time, whose builder calls Nix, and what it asks for is not recorded"
+			));
+		}
+		needed.extend(paths("inputs"));
+	}
+	for path in &each_time {
+		needed.remove(path);
+	}
+	for event in run.events("realise") {
+		for path in ["build", "substitute"]
+			.iter()
+			.flat_map(|name| strings(&event[*name]))
+			.filter_map(|path| store_path(&path))
 		{
-			outside.insert(path);
+			if path.name().ends_with(".drv") && store.is_valid_path(&path)? {
+				accounted.extend(
+					store
+						.deep_query_partial_derivation_output_map(&path)?
+						.into_values()
+						.flatten(),
+				);
+			}
+			accounted.insert(path);
 		}
 	}
-	Ok((valid, outside))
+	let mut found = Needs {
+		unknown,
+		..Needs::default()
+	};
+	for path in needed {
+		if store.is_valid_path(&path)? {
+			found.paths.insert(path);
+		} else if real_store != Path::new(store_dir())
+			&& Path::new(&path.to_absolute_path()).exists()
+			&& !without.contains(&path)
+		{
+			found.outside.insert(path);
+		} else if !without.contains(&path) {
+			found.unknown.insert(format!(
+				"it used {}, which the store of the check does not have",
+				path.to_absolute_path()
+			));
+		}
+	}
+	// Whatever else it asked the store about may matter as well. References
+	// of the rest are kept with that.
+	accounted.extend(found.paths.iter().cloned());
+	let mut known = BTreeSet::new();
+	for path in accounted {
+		if store.is_valid_path(&path)? {
+			known.insert(path);
+		}
+	}
+	let known = store.compute_closure(&known)?;
+	for path in run.looked.iter().filter_map(|path| store_path(path)) {
+		if !known.contains(&path) && store.is_valid_path(&path)? {
+			found.paths.insert(path);
+		}
+	}
+	Ok(found)
 }
 
 /// Where the roots of a command are.
@@ -765,7 +949,7 @@ fn unrooted(
 		Failure::Error(message) | Failure::Usage(message) => message,
 		_ => "the roots of the store cannot be listed".into(),
 	})?;
-	let alive = view.graph.alive(
+	let alive = view.graph.surely_alive(
 		view.roots
 			.iter()
 			.filter(|root| {
@@ -806,15 +990,39 @@ struct Report {
 	needed: BTreeSet<StorePath>,
 	/// What it read in the host's store, which is not the one of the check.
 	outside: BTreeSet<StorePath>,
+	/// Why neither that it works nor that it does not is proven.
+	unproven: Vec<String>,
 	unrooted: Result<BTreeSet<StorePath>, String>,
 	keep_note: Option<String>,
-	/// Sources read from the evaluator's cache.
+	/// What was read from the fetchers' cache.
 	cached: BTreeSet<String>,
+	/// Where that is.
+	cache: BTreeSet<String>,
 }
 
 impl Report {
 	fn needed_missing(&self) -> bool {
 		self.missing.iter().any(|entry| entry.needed)
+	}
+
+	fn result(&self) -> &'static str {
+		if !self.unproven.is_empty() {
+			"unproven"
+		} else if self.run.succeeded {
+			"ready"
+		} else {
+			"not-ready"
+		}
+	}
+
+	/// Find out which of the needed paths no root keeps.
+	fn look_at_roots(&mut self, args: &Arguments) {
+		if !self.needed.is_empty() {
+			self.unrooted = unrooted(args, &self.needed).map(|(unrooted, note)| {
+				self.keep_note = note;
+				unrooted
+			});
+		}
 	}
 }
 
@@ -827,23 +1035,31 @@ fn examine(args: &Arguments, command: &[String]) -> Result<Report, Refused> {
 		missing: Vec::new(),
 		needed: BTreeSet::new(),
 		outside: BTreeSet::new(),
+		unproven: Vec::new(),
 		unrooted: Ok(BTreeSet::new()),
 		keep_note: None,
 		cached: run.cached(&real_store),
+		cache: run.cache.keys().cloned().collect(),
 		run,
 	};
+	report
+		.cached
+		.extend(report.run.cache.values().flatten().cloned());
 	if report.run.succeeded {
 		report.missing = missing(store, &report.run)?;
 		// What an output it did without is built from matters to nobody.
 		report.missing.retain(|entry| entry.kind != "source");
-		(report.needed, report.outside) = needed(store, &real_store, command, &report.run)?;
-		if !report.needed.is_empty() {
-			report.unrooted = unrooted(args, &report.needed).map(|(unrooted, note)| {
-				report.keep_note = note;
-				unrooted
-			});
-		}
+		let needs = needed(store, &real_store, command, &report.run)?;
+		report.needed = needs.paths;
+		report.outside = needs.outside;
+		report.unproven = needs.unknown.into_iter().collect();
+		report.look_at_roots(args);
 	} else {
+		report.unproven = report
+			.run
+			.events("realise")
+			.filter_map(|event| event["unprovable"].as_str().map(str::to_owned))
+			.collect();
 		report.missing = missing(store, &report.run)?;
 		if report
 			.missing
@@ -884,7 +1100,7 @@ pub(super) fn check(args: Arguments) -> Result<ExitCode, Failure> {
 	let mut staged = None;
 	let mut before = Vec::new();
 	let lasting = |report: &Report| {
-		report.run.succeeded
+		report.result() == "ready"
 			&& report.missing.is_empty()
 			&& report.unrooted.as_ref().is_ok_and(BTreeSet::is_empty)
 	};
@@ -908,7 +1124,7 @@ pub(super) fn check(args: Arguments) -> Result<ExitCode, Failure> {
 		}
 		let opened = command_store::open(&args.parsed)?;
 		let store = opened.store.as_ref();
-		let (paths, _) = needed(store, &locations(&opened).0, &command, &online)?;
+		let mut paths = needed(store, &locations(&opened).0, &command, &online)?.paths;
 		let directory = roots_directory(&args)?;
 		root(store, &directory, &shown, &paths)?;
 		let built = online.built();
@@ -930,6 +1146,20 @@ pub(super) fn check(args: Arguments) -> Result<ExitCode, Failure> {
 			Err(Refused::Namespace(error)) => return unproven(error, &before, Some(made)),
 			Err(Refused::Failure(failure)) => return Err(failure),
 		};
+		// With everything there it may have taken another way.
+		if report.run.succeeded
+			&& report
+				.unrooted
+				.as_ref()
+				.is_ok_and(|paths| !paths.is_empty())
+		{
+			paths.extend(report.needed.iter().cloned());
+			let opened = command_store::open(&args.parsed)?;
+			root(opened.store.as_ref(), &made.directory, &shown, &paths)?;
+			made.roots = paths.len();
+			drop(opened);
+			report.look_at_roots(&args);
+		}
 	}
 	if args.has("json") {
 		print_json(
@@ -939,10 +1169,10 @@ pub(super) fn check(args: Arguments) -> Result<ExitCode, Failure> {
 	} else {
 		show(&args, &shown, &report, staged.as_ref());
 	}
-	Ok(if report.run.succeeded {
-		ExitCode::SUCCESS
-	} else {
-		ExitCode::FAILURE
+	Ok(match report.result() {
+		"ready" => ExitCode::SUCCESS,
+		"unproven" => ExitCode::from(UNPROVEN),
+		_ => ExitCode::FAILURE,
 	})
 }
 
@@ -1083,7 +1313,7 @@ fn verdict(args: &Arguments, report: &Report, staged: bool) -> String {
 			"it ended while it built locally, in a builder that may use the network, and whether it needed one is not known"
 		}
 	} else if run.failed_building() {
-		"it ended while it built locally, and whether that needed a network is not known"
+		"it ended at a request to build something here, no builder of which is known to have failed, and whether that needed a network is not known"
 	} else if program {
 		"the program it started failed, and whether that needed a network is not known"
 	} else if !report.missing.is_empty() {
@@ -1109,6 +1339,13 @@ fn show(args: &Arguments, shown: &str, report: &Report, staged: Option<&Staged>)
 	}
 	if report.run.succeeded {
 		show_ready(args, shown, report, staged.is_some());
+		return;
+	}
+	if !report.unproven.is_empty() {
+		say!("not proven: `{shown}` was not run to its end without a network, because");
+		for reason in &report.unproven {
+			say!("  {reason}");
+		}
 		return;
 	}
 	say!(
@@ -1170,7 +1407,21 @@ fn show(args: &Arguments, shown: &str, report: &Report, staged: Option<&Staged>)
 }
 
 fn show_ready(args: &Arguments, shown: &str, report: &Report, staged: bool) {
-	say!("ready: `{shown}` worked without a network");
+	if report.unproven.is_empty() {
+		say!("ready: `{shown}` worked without a network");
+	} else {
+		say!(
+			"not proven: `{shown}` worked without a network now, and whether it would again is not known, because"
+		);
+		list(
+			report
+				.unproven
+				.iter()
+				.map(|reason| (reason.clone(), None))
+				.collect::<Vec<_>>()
+				.into_iter(),
+		);
+	}
 	say!("  it ran in a network namespace with only a loopback interface");
 	if args.has("stage") && !staged {
 		say!("  --stage had nothing to do and made no root");
@@ -1202,28 +1453,48 @@ fn show_ready(args: &Arguments, shown: &str, report: &Report, staged: bool) {
 	}
 	if !report.cached.is_empty() {
 		say!(
-			"  it read {} from the evaluator's cache of fetched files, which a garbage collection leaves alone and no root keeps",
-			plural(report.cached.len(), "source", "sources")
+			"  it had {} from the fetchers' cache{}, which no root keeps; without that it may need the network:",
+			plural(report.cached.len(), "thing", "things"),
+			report
+				.cache
+				.iter()
+				.map(|directory| format!(" in {directory}"))
+				.collect::<String>()
+		);
+		list(
+			report
+				.cached
+				.iter()
+				.map(|name| (name.clone(), None))
+				.collect::<Vec<_>>()
+				.into_iter(),
 		);
 	}
 	match &report.unrooted {
 		Ok(_) if report.needed.is_empty() => {
-			say!("  it used no store path but the ones it makes from its own expressions and files")
+			say!(
+				"  it was not seen to use a store path but ones it makes from its own expressions and files"
+			)
 		}
 		Err(reason) => {
 			say!(
-				"  it used {}; whether a garbage collection would remove them is not known: {reason}",
+				"  it was seen to use {}; whether a garbage collection would remove them is not known: {reason}",
 				plural(report.needed.len(), "store path", "store paths")
 			)
 		}
 		Ok(unrooted) if unrooted.is_empty() => say!(
-			"  a garbage collection keeps the {} it used",
+			"  roots keep the {} it was seen to use from a garbage collection",
 			plural(report.needed.len(), "store path", "store paths")
 		),
 		Ok(unrooted) => {
 			say!(
-				"  a garbage collection would remove {} it used (--stage roots them):",
-				plural(unrooted.len(), "store path", "store paths")
+				"  a garbage collection would remove {} it was seen to use{}:",
+				plural(unrooted.len(), "store path", "store paths"),
+				if args.has("stage") {
+					""
+				} else {
+					" (--stage roots them)"
+				}
 			);
 			list_paths(unrooted);
 		}
@@ -1249,7 +1520,7 @@ fn to_json(
 ) -> Value {
 	let mut value = json!({
 		"command": args.parsed.operands,
-		"result": if report.run.succeeded { "ready" } else { "not-ready" },
+		"result": report.result(),
 		"network": "namespace with only a loopback interface",
 		"program": program(&report.run).map(|program| json!({
 			"path": program,
@@ -1278,6 +1549,7 @@ fn to_json(
 				.collect::<Vec<_>>()
 		);
 		value["fromFetcherCache"] = json!(report.cached);
+		value["fetcherCache"] = json!(report.cache);
 		if let Err(reason) = &report.unrooted {
 			value["rootsUnknown"] = json!(reason);
 		}
@@ -1297,13 +1569,18 @@ fn to_json(
 				}))
 				.collect::<Vec<_>>()
 		);
-		value["reason"] = json!(verdict(args, report, staged.is_some()));
+		if report.unproven.is_empty() {
+			value["reason"] = json!(verdict(args, report, staged.is_some()));
+		}
 		value["worksWithNetwork"] = if staged.is_some() && !program_failed(args, &report.run) {
 			json!(true)
 		} else {
 			Value::Null
 		};
 		value["error"] = json!(report.run.errors);
+	}
+	if !report.unproven.is_empty() {
+		value["reason"] = json!(report.unproven.join("; "));
 	}
 	if args.has("stage") {
 		value["staged"] = staged.map_or(Value::Null, |staged| staged.json(before));

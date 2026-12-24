@@ -99,7 +99,7 @@ pub enum Download {
 	TooLong,
 	/// It was given up, for a reason that says nothing about what is there.
 	GivenUp(String),
-	/// The address does not have it now.
+	/// The address did not give it: the server did not answer, or with an error.
 	Failed(String),
 }
 

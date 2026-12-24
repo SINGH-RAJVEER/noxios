@@ -584,6 +584,20 @@ fn what_cannot_be_proven_is_not_called_ready() {
 	let output = fixture.noxi(&["offline", "check", "--", "store", "gc"]);
 	assert_eq!(output.status.code(), Some(1));
 	assert!(text(&output.stderr).contains("give one of these commands"));
+	// The derivations would be in a store that nobody looks at.
+	let store = fixture.store();
+	let output = fixture.noxi(&[
+		"offline",
+		"check",
+		"--",
+		"build",
+		"--eval-store",
+		&store,
+		"--expr",
+		"1",
+	]);
+	assert_eq!(output.status.code(), Some(1));
+	assert!(text(&output.stderr).contains("'--eval-store' cannot be checked"));
 	// A system that lets nobody make network namespaces.
 	let output = fixture
 		.command(Path::new("unshare"))
@@ -668,4 +682,483 @@ fn a_failure_no_request_explains_is_not_put_on_the_network() {
 		"{shown}"
 	);
 	ok(fixture.noxi(&build));
+}
+
+/// Run `command` for real in a network namespace of its own.
+fn without_network(fixture: &Fixture, command: &[&str]) -> std::process::Output {
+	fixture
+		.command(Path::new("unshare"))
+		.args(["--map-current-user", "--net"])
+		.arg(env!("CARGO_BIN_EXE_noxi"))
+		.args(command)
+		.output()
+		.unwrap()
+}
+
+/// Give up the roots that `--stage` made.
+fn unstage(fixture: &Fixture) {
+	let _ = fs::remove_dir_all(fixture.path("home/.local/state/nix/offline"));
+	collect(fixture);
+}
+
+const ADDRESSED: &str =
+	"__contentAddressed = true; outputHashMode = \"recursive\"; outputHashAlgo = \"sha256\";";
+
+/// A fixture with a source on a server, and the expression that fetches it.
+fn with_source() -> (Fixture, String) {
+	let fixture = Fixture::new();
+	// Otherwise a collection takes the shell of the builders along, unless some
+	// process on this host happens to run it.
+	std::os::unix::fs::symlink(
+		&fixture.busybox,
+		fixture.path("root/nix/var/nix/gcroots/busybox"),
+	)
+	.unwrap();
+	let url = fixture.serve();
+	fs::write(fixture.path("source"), "source\n").unwrap();
+	let hash = ok(fixture.noxi(&["hash", "file", &fixture.path("source").to_string_lossy()]));
+	let source = format!(
+		"(derivation {{ name = \"source\"; system = \"builtin\"; builder = \"builtin:fetchurl\"; url = \"{url}/source\"; outputHashMode = \"flat\"; outputHash = \"{hash}\"; }})"
+	);
+	(fixture, source)
+}
+
+/// The names of the store paths a report says the command needs.
+fn needs(report: &Value) -> Vec<String> {
+	report["needs"]
+		.as_object()
+		.unwrap_or_else(|| panic!("{report}"))
+		.keys()
+		.map(|path| path["/nix/store/".len() + 33..].to_owned())
+		.collect()
+}
+
+#[test]
+fn what_is_called_ready_works_after_a_collection() {
+	let (fixture, source) = with_source();
+	let features = "ca-derivations dynamic-derivations impure-derivations recursive-nix";
+	let system = "--extra-experimental-features";
+	let plain = |name: &str, more: &str| {
+		fixture.derivation(name, "cat $src > $out", &format!("src = {source}; {more}"))
+	};
+	let addressed = plain("addressed", ADDRESSED);
+	let on_addressed = |name: &str, more: &str| {
+		fixture.derivation(
+			name,
+			"cat $src > $out",
+			&format!("src = {addressed}; {more}"),
+		)
+	};
+	let produced = format!(
+		"(let inner = {}; producer = {}; in {})",
+		plain("inner", ""),
+		fixture.derivation(
+			"inner.drv",
+			"cp $drv $out",
+			"drv = builtins.unsafeDiscardOutputDependency inner.drvPath; __contentAddressed = true; outputHashMode = \"text\"; outputHashAlgo = \"sha256\";",
+		),
+		fixture.derivation(
+			"dynamic",
+			"cat $src > $out",
+			"src = builtins.outputOf producer.outPath \"out\";",
+		)
+	);
+	let impure = "__impure = true; outputHashMode = \"recursive\"; outputHashAlgo = \"sha256\";";
+	let impure_twice = fixture.derivation(
+		"impure-twice",
+		"cat $src > $out",
+		&format!("src = {}; {impure}", plain("impure", impure)),
+	);
+	let imported = format!(
+		"(let read = builtins.readFile {}; in {})",
+		plain("imported", ""),
+		fixture.derivation("importing", "echo \"$text\" > $out", "text = read;"),
+	);
+	for (name, expression, flags, needed) in [
+		("plain", plain("plain", ""), &[][..], "plain"),
+		("rebuilt", plain("rebuilt", ""), &["--rebuild"], "source"),
+		("repaired", plain("repaired", ""), &["--repair"], "repaired"),
+		("addressed", addressed.clone(), &[], "addressed"),
+		("chain", on_addressed("chain", ADDRESSED), &[], "chain"),
+		("deferred", on_addressed("deferred", ""), &[], "deferred"),
+		("dynamic", produced, &[], "dynamic"),
+		("impure", impure_twice, &[], "source"),
+		("import", imported, &[], "imported"),
+	] {
+		let mut command = vec!["build", system, features, "--impure", "--no-link"];
+		if flags.contains(&"--rebuild") {
+			// There has to be something to compare with.
+			let mut first = command.clone();
+			first.extend(["--expr", &expression]);
+			ok(fixture.noxi(&first));
+		}
+		command.extend(flags);
+		command.extend(["--expr", &expression]);
+		let (code, report) = check(&fixture, &["--stage"], &command);
+		assert_eq!(code, Some(0), "{name}: {report}");
+		assert_eq!(report["result"], "ready", "{name}: {report}");
+		assert!(
+			needs(&report).iter().any(|path| path == needed),
+			"{name}: {report}"
+		);
+		assert!(
+			report["needs"]
+				.as_object()
+				.unwrap()
+				.values()
+				.all(|path| path["rooted"] == true),
+			"{name}: {report}"
+		);
+		collect(&fixture);
+		let output = without_network(&fixture, &command);
+		assert!(
+			output.status.success(),
+			"{name}: {report}\n{}",
+			text(&output.stderr)
+		);
+		// The roots were what kept it.
+		unstage(&fixture);
+		assert!(
+			!without_network(&fixture, &command).status.success(),
+			"{name}"
+		);
+	}
+}
+
+#[test]
+fn what_only_some_collections_keep_is_not_called_rooted() {
+	let (fixture, source) = with_source();
+	let features = "ca-derivations";
+	let inner = fixture.derivation(
+		"inner",
+		"cat $src > $out",
+		&format!("src = {source}; {ADDRESSED}"),
+	);
+	let outer = fixture.derivation(
+		"outer",
+		"cat $src > $out",
+		&format!("src = {inner}; {ADDRESSED}"),
+	);
+	let command = [
+		"build",
+		"--extra-experimental-features",
+		features,
+		"--impure",
+		"--no-link",
+		"--expr",
+		&outer,
+	];
+	ok(fixture.noxi(&command));
+	// Everything has a root but the outputs, which `keep-outputs` keeps if the
+	// collection reads their derivations first.
+	for entry in fs::read_dir(fixture.path("root/nix/store")).unwrap() {
+		let name = entry.unwrap().file_name().into_string().unwrap();
+		if name.ends_with(".drv") {
+			std::os::unix::fs::symlink(
+				format!("/nix/store/{name}"),
+				fixture.path(&format!("root/nix/var/nix/gcroots/{name}")),
+			)
+			.unwrap();
+		}
+	}
+	let flags = [
+		"--extra-experimental-features",
+		features,
+		"--option",
+		"keep-outputs",
+		"true",
+	];
+	let (code, report) = check(&fixture, &flags, &command);
+	assert_eq!(code, Some(0), "{report}");
+	let rooted = |report: &Value| {
+		let (_, need) = report["needs"]
+			.as_object()
+			.unwrap()
+			.iter()
+			.find(|(path, _)| path.ends_with("-outer"))
+			.unwrap_or_else(|| panic!("{report}"));
+		need["rooted"].clone()
+	};
+	assert_eq!(rooted(&report), false, "{report}");
+	let mut staging = vec!["--stage"];
+	staging.extend(flags);
+	let (code, report) = check(&fixture, &staging, &command);
+	assert_eq!(code, Some(0), "{report}");
+	let (_, report) = check(&fixture, &flags, &command);
+	assert_eq!(rooted(&report), true, "{report}");
+}
+
+#[test]
+fn a_rebuild_names_the_source_it_cannot_have() {
+	let (fixture, source) = with_source();
+	let package = fixture.derivation("package", "cat $src > $out", &format!("src = {source};"));
+	let output = fixture.build(&package, &[]);
+	let rebuild = [
+		"build",
+		"--rebuild",
+		"--impure",
+		"--no-link",
+		"--expr",
+		&package,
+	];
+	// It works as long as nobody collects the source.
+	let (code, report) = check(&fixture, &[], &rebuild);
+	assert_eq!(code, Some(0), "{report}");
+	assert!(
+		needs(&report).iter().any(|path| path == "source"),
+		"{report}"
+	);
+	let keep = fixture.path("root/nix/var/nix/gcroots/package");
+	std::os::unix::fs::symlink(&output, &keep).unwrap();
+	collect(&fixture);
+	let (code, report) = check(&fixture, &[], &rebuild);
+	assert_eq!(code, Some(1), "{report}");
+	assert_eq!(missing(&report, "source").len(), 1, "{report}");
+	let outputs = report["missing"].as_array().unwrap();
+	assert!(
+		outputs.iter().any(|entry| entry["kind"] == "output"
+			&& entry["needed"] == true
+			&& entry["name"].as_str().unwrap().ends_with("-source")),
+		"{report}"
+	);
+}
+
+#[test]
+fn an_evaluation_error_after_a_build_is_not_put_on_the_builder() {
+	let fixture = Fixture::new();
+	let imported = fixture.derivation("imported", "echo 1 > $out", "");
+	let expression = format!("builtins.seq (import {imported}) (throw \"an error of its own\")");
+	let eval = ["eval", "--impure", "--expr", &expression];
+	// Built by the check itself, and there already.
+	for _ in 0..2 {
+		let (code, report) = check(&fixture, &[], &eval);
+		assert_eq!(code, Some(1), "{report}");
+		assert_eq!(report["failedBuilding"], false, "{report}");
+		assert_eq!(report["failedBuilders"], json!([]), "{report}");
+		let reason = report["reason"].as_str().unwrap();
+		assert!(
+			reason.contains("none of its recorded requests failed"),
+			"{reason}"
+		);
+		assert!(
+			report["error"]
+				.as_str()
+				.unwrap()
+				.contains("an error of its own")
+		);
+	}
+	// A failure of the build still is one.
+	let failing = fixture.derivation("failing", "exit 3", "");
+	let (_, report) = check(
+		&fixture,
+		&[],
+		&["eval", "--impure", "--expr", &format!("import {failing}")],
+	);
+	assert_eq!(report["failedBuilding"], true, "{report}");
+	assert_eq!(
+		report["failedBuilders"].as_array().unwrap().len(),
+		1,
+		"{report}"
+	);
+	// So is an output with a wrong hash, though its builder succeeded.
+	let wrong = fixture.derivation(
+		"wrong",
+		"echo other > $out",
+		"outputHashMode = \"flat\"; outputHash = \"sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAE=\";",
+	);
+	let (code, report) = check(&fixture, &[], &["build", "--impure", "--expr", &wrong]);
+	assert_eq!(code, Some(1), "{report}");
+}
+
+#[test]
+fn what_cannot_be_recorded_is_not_called_ready() {
+	let (fixture, source) = with_source();
+	let package = |name: &str, more: &str| {
+		fixture.derivation(name, "cat $src > $out", &format!("src = {source}; {more}"))
+	};
+	let unproven = |flags: &[&str], command: &[&str], why: &str| {
+		let (code, report) = check(&fixture, flags, command);
+		assert_eq!(code, Some(2), "{report}");
+		assert_eq!(report["result"], "unproven", "{report}");
+		assert!(report["reason"].as_str().unwrap().contains(why), "{report}");
+		let mut line = vec!["offline", "check"];
+		line.extend(flags);
+		line.push("--");
+		line.extend(command);
+		let output = fixture.noxi(&line);
+		assert_eq!(output.status.code(), Some(2));
+		let shown = text(&output.stdout);
+		assert!(
+			shown.contains("not proven: ") && !shown.contains("\nready: ") && shown.contains(why),
+			"{shown}"
+		);
+	};
+
+	// A builder that calls Nix, each time.
+	let recursive = package(
+		"recursive",
+		"requiredSystemFeatures = [ \"recursive-nix\" ];",
+	);
+	let build = |flags: &[&'static str], expression: &str| -> Vec<String> {
+		let mut command = vec![
+			"build",
+			"--extra-experimental-features",
+			"recursive-nix",
+			"--option",
+			"extra-system-features",
+			"recursive-nix",
+			"--impure",
+			"--no-link",
+		];
+		command.extend(flags);
+		command.extend(["--expr", expression]);
+		command.into_iter().map(str::to_owned).collect()
+	};
+	fn words(command: &[String]) -> Vec<&str> {
+		command.iter().map(String::as_str).collect()
+	}
+	ok(fixture.noxi(&words(&build(&[], &recursive))));
+	let rebuild = build(&["--rebuild"], &recursive);
+	unproven(&["--stage"], &words(&rebuild), "whose builder calls Nix");
+	unstage(&fixture);
+
+	// Another machine, which has its own network. Once the output is there
+	// and has a root, nothing is built any more.
+	let machine = fixture.path("machine").to_string_lossy().into_owned();
+	let remote = package("remote", "");
+	fixture.build(&source, &[]);
+	let build = [
+		"build",
+		"--impure",
+		"--no-link",
+		"--max-jobs",
+		"0",
+		"--builders",
+		&machine,
+		"--expr",
+		&remote,
+	];
+	let (code, report) = check(&fixture, &[], &build);
+	assert_eq!(
+		(code, &report["result"]),
+		(Some(2), &json!("unproven")),
+		"{report}"
+	);
+	assert!(
+		report["reason"]
+			.as_str()
+			.unwrap()
+			.contains("on another machine"),
+		"{report}"
+	);
+	let (code, report) = check(&fixture, &["--stage"], &build);
+	assert_eq!(code, Some(0), "{report}");
+	collect(&fixture);
+	ok(without_network(&fixture, &build));
+	unstage(&fixture);
+
+	// A daemon that is to build again what is there.
+	let socket = fixture.path("socket");
+	let _daemon = Daemon(
+		fixture
+			.command(Path::new(env!("CARGO_BIN_EXE_noxi")))
+			.env("NIX_DAEMON_SOCKET_PATH", &socket)
+			.arg("daemon")
+			.stderr(Stdio::null())
+			.spawn()
+			.unwrap(),
+	);
+	for _ in 0..200 {
+		if socket.exists() {
+			break;
+		}
+		std::thread::sleep(std::time::Duration::from_millis(50));
+	}
+	let store = format!(
+		"unix://{}?root={}",
+		socket.display(),
+		fixture.path("root").display()
+	);
+	let again = package("again", "");
+	fixture.build(&again, &[]);
+	let rebuild = [
+		"build",
+		"--rebuild",
+		"--impure",
+		"--no-link",
+		"--expr",
+		&again,
+	];
+	unproven(&["--store", &store], &rebuild, "a network of its own");
+	unproven(
+		&["--store", &store, "--stage"],
+		&rebuild,
+		"a network of its own",
+	);
+}
+
+#[test]
+fn what_the_fetchers_remember_is_named() {
+	let fixture = Fixture::new();
+	let url = fixture.serve();
+	pack(&fixture, "tree", "text", "contents\n");
+	let address = format!("{url}/tree.tar.gz");
+	// Without a hash, only the cache knows which store path that was.
+	let expression = format!("builtins.readFile (builtins.fetchTarball \"{address}\" + \"/text\")");
+	let eval = ["eval", "--impure", "--raw", "--expr", &expression];
+	let (code, report) = check(&fixture, &["--stage"], &eval);
+	assert_eq!(code, Some(0), "{report}");
+	assert_eq!(report["fromFetcherCache"], json!([address]), "{report}");
+	let cache = fixture.path("home/.cache/nix");
+	assert_eq!(report["fetcherCache"], json!([cache]), "{report}");
+	let shown = text(
+		&fixture
+			.noxi(&[&["offline", "check", "--"][..], &eval].concat())
+			.stdout,
+	);
+	assert!(
+		shown.contains(cache.to_str().unwrap()) && shown.contains(&address),
+		"{shown}"
+	);
+	collect(&fixture);
+	assert_eq!(ok(without_network(&fixture, &eval)), "contents");
+	fs::remove_dir_all(&cache).unwrap();
+	assert_eq!(check(&fixture, &[], &eval).0, Some(1));
+}
+
+#[test]
+fn what_a_cache_in_a_file_provided_is_kept_without_it() {
+	let (fixture, source) = with_source();
+	let package = fixture.derivation("package", "cat $src > $out", &format!("src = {source};"));
+	let cache = fixture.path("binary-cache");
+	let url = format!("file://{}", cache.display());
+	for expression in [&source, &package] {
+		let output = fixture.build(expression, &[]);
+		ok(fixture.noxi(&["copy", "--no-check-sigs", "--to", &url, &output]));
+	}
+	let build = |flags: &[&'static str]| -> Vec<String> {
+		let mut command = vec!["build", "--impure", "--no-link", "--substituters", &url];
+		command.extend(["--option", "require-sigs", "false"]);
+		command.extend(flags);
+		command.extend(["--expr", &package]);
+		command.into_iter().map(str::to_owned).collect()
+	};
+	for (flags, needed) in [(&[][..], "package"), (&["--rebuild"], "source")] {
+		collect(&fixture);
+		if !flags.is_empty() {
+			ok(fixture.noxi(&build(&[]).iter().map(String::as_str).collect::<Vec<_>>()));
+		}
+		let command = build(flags);
+		let command: Vec<&str> = command.iter().map(String::as_str).collect();
+		let (code, report) = check(&fixture, &["--stage"], &command);
+		assert_eq!(code, Some(0), "{report}");
+		assert!(needs(&report).iter().any(|path| path == needed), "{report}");
+		// The cache is not a store path, and may be gone tomorrow.
+		collect(&fixture);
+		let aside = fixture.path("aside");
+		fs::rename(&cache, &aside).unwrap();
+		ok(without_network(&fixture, &command));
+		fs::rename(&aside, &cache).unwrap();
+		unstage(&fixture);
+	}
 }

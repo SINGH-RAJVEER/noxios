@@ -379,6 +379,7 @@ impl LocalStore {
 
 	pub fn is_valid_path(&self, path: &StorePath) -> Result<bool> {
 		if self.is_valid_path_local(path)? {
+			crate::trace::looked(path);
 			return Ok(true);
 		}
 		let Some(overlay) = &self.overlay else {
@@ -402,6 +403,9 @@ impl LocalStore {
 
 	pub fn query_path_info(&self, path: &StorePath) -> Result<Option<ValidPathInfo>> {
 		let info = query_path_info(&self.db(), path)?;
+		if info.is_some() {
+			crate::trace::looked(path);
+		}
 		match (&self.overlay, info) {
 			(Some(overlay), None) => overlay.lower.query_path_info(path),
 			(_, info) => Ok(info),
@@ -467,6 +471,39 @@ impl LocalStore {
 			.query_map([print(path)], |row| row.get::<_, String>(1))?
 			.collect::<Result<Vec<_>, _>>()?;
 		paths.iter().map(|p| parse_store_path(p)).collect()
+	}
+
+	/// The valid paths by the deriver they are registered with.
+	pub(crate) fn query_derived(&self) -> Result<BTreeMap<StorePath, Vec<StorePath>>> {
+		let db = self.db();
+		let mut stmt =
+			db.prepare_cached("select deriver, path from ValidPaths where deriver is not null")?;
+		let mut rows = stmt.query([])?;
+		let mut derived: BTreeMap<_, Vec<_>> = BTreeMap::new();
+		while let Some(row) = rows.next()? {
+			let (deriver, path): (String, String) = (row.get(0)?, row.get(1)?);
+			derived
+				.entry(parse_store_path(&deriver)?)
+				.or_default()
+				.push(parse_store_path(&path)?);
+		}
+		Ok(derived)
+	}
+
+	/// The derivations whose realisations name `path`. They need not be valid.
+	pub(crate) fn query_realising_derivers(&self, path: &StorePath) -> Result<Vec<StorePath>> {
+		if !self.config.ca_derivations {
+			return Ok(Vec::new());
+		}
+		let db = self.db();
+		let mut stmt =
+			db.prepare_cached("select distinct drvPath from BuildTraceV3 where outputPath = ?")?;
+		let drvs = stmt
+			.query_map([print(path)], |row| row.get::<_, String>(0))?
+			.collect::<Result<Vec<_>, _>>()?;
+		drvs.iter()
+			.map(|drv| parse_store_path(&format!("{}/{drv}", store_dir())))
+			.collect()
 	}
 
 	/// The outputs a valid derivation was registered with.

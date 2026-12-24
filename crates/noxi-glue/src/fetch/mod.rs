@@ -182,6 +182,18 @@ impl EvaluatorStore {
 		noxi_flakeref::cache::Cache::open(&self.fetch_cache_dir())
 	}
 
+	/// Record, for `noxi offline check`, that something about `name` was had
+	/// from the cache directory.
+	pub(crate) fn note_cached(&self, name: &str) {
+		noxi_store::trace::event(|| {
+			serde_json::json!({
+				"event": "cache",
+				"name": name,
+				"directory": self.fetch_cache_dir(),
+			})
+		});
+	}
+
 	/// Record `entry` with the NAR hash of the tree at `root` once it is hashed.
 	pub(crate) fn record_nar_hash(&self, root: &Path, entry: NarHashEntry) {
 		self.fetch_state
