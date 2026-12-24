@@ -128,7 +128,7 @@ pub async fn execute_with(
 	let new = !quick_install && !opts.no_rebuild && stage(engine, &mut reporter)?;
 	if let Err(error) = write(engine, &plan, &mut reporter) {
 		if new && let Some(draft) = &engine.config.draft {
-			draft::discard(draft)?;
+			discard(draft)?;
 		}
 		return Err(error);
 	}
@@ -162,15 +162,23 @@ pub async fn execute_with(
 /// was just made, false when one was left by a failed rebuild or when the
 /// configuration has to be edited in place.
 fn stage(engine: &mut Engine, reporter: &mut dyn Reporter) -> Result<bool> {
-	let (config, note) = draft::ensure(engine.config.clone())?;
-	let new = note.as_deref() == Some(draft::STAGED_NOTE);
-	if let Some(note) = note {
+	let (config, notes) = draft::ensure(engine.config.clone())?;
+	let new = notes.first().is_some_and(|note| note == draft::STAGED_NOTE);
+	for note in notes {
 		reporter.info(note);
 	}
 	if config.draft.is_some() {
 		*engine = Engine::with_config(config)?;
 	}
 	Ok(new)
+}
+
+/// Drops the copy, and says where versions of files are that were put aside.
+pub fn discard(draft: &noxios_settings_config::Draft) -> Result<()> {
+	for line in draft::discard(draft)? {
+		eprintln!("{line}");
+	}
+	Ok(())
 }
 
 /// Writes what `plan` changes.
@@ -204,7 +212,7 @@ async fn preview(
 	let mut seen = Seen::default();
 	let outcome = watch(config, scope, activation, &mut seen, || Ok(())).await;
 	if !keep {
-		draft::discard(draft)?;
+		discard(draft)?;
 	}
 	Ok(match outcome? {
 		Outcome::Succeeded => {
@@ -290,6 +298,11 @@ async fn watch(
 					}
 					Some(BuildEvent::Saved) => result = saved(),
 					Some(BuildEvent::Conflict(files)) => seen.conflict = files,
+					Some(BuildEvent::Kept(lines)) => {
+						for line in lines {
+							eprintln!("{line}");
+						}
+					}
 					Some(BuildEvent::Finished(Ok(()))) => break Outcome::Succeeded,
 					Some(BuildEvent::Finished(Err(error))) => break Outcome::Failed(error),
 					Some(BuildEvent::Cancelled) => break Outcome::Cancelled,
@@ -421,8 +434,8 @@ pub(crate) async fn run_activation(
 	if let Some(saved) = PersistedState::load() {
 		saved.ensure_context(&engine.config)?;
 	}
-	let (config, note) = draft::ensure(engine.config.clone())?;
-	if let Some(note) = note {
+	let (config, notes) = draft::ensure(engine.config.clone())?;
+	for note in notes {
 		eprintln!("  {note}");
 	}
 	let attempt = telemetry.begin_activation(scope, activation);

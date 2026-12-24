@@ -71,7 +71,7 @@ pub async fn run(args: &ResumeArgs, global: &GlobalArgs) -> Result<ExitCode> {
 		// Packages left out of an edited copy go with the copy.
 		if let Some(draft) = &saved.draft {
 			if noxios_settings_core::draft::exists(draft) {
-				noxios_settings_core::draft::discard(draft)?;
+				crate::apply::discard(draft)?;
 			}
 			eprintln!("Dropped the edited copy; the configuration is as it was.");
 		} else if saved.bisect.is_some() || !saved.held_back.is_empty() {
@@ -346,6 +346,11 @@ async fn recover(
 				eprintln!("What this changes:");
 				for line in lines {
 					eprintln!("  {line}");
+				}
+			}
+			noxios_settings_engine::build::BuildEvent::Kept(lines) => {
+				for line in lines {
+					eprintln!("{line}");
 				}
 			}
 			_ => {}

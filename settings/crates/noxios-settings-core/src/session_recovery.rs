@@ -51,7 +51,8 @@ impl BatchRecord {
 			&& self.files.keys().all(|path| {
 				path.symlink_metadata()
 					.is_ok_and(|metadata| metadata.is_file())
-					&& self.written.get(path) == Some(&std::fs::read(path).ok())
+					&& std::fs::read(path)
+						.is_ok_and(|now| self.written.get(path) == Some(&Some(now)))
 			})
 	}
 }
@@ -257,11 +258,7 @@ impl Session {
 			error
 		})?;
 		// Whatever happens from here on, the user has to find them.
-		if self.settled.as_ref() != Some(&draft.id) {
-			self.put_aside.clear();
-			self.settled = Some(draft.id.clone());
-		}
-		self.put_aside.extend(settled.kept);
+		self.note_kept(&draft.id, settled.kept);
 		// The copy may have the configuration's version now.
 		self.engine
 			.reload()

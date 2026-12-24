@@ -25,6 +25,9 @@ pub enum BuildEvent {
 	/// The rebuild stops because the staged copy and the configuration both
 	/// changed these files. [`Finished`](Self::Finished) follows.
 	Conflict(Vec<String>),
+	/// Versions of files were put aside, a line for each that says where it
+	/// is now.
+	Kept(Vec<String>),
 	Finished(Result<(), String>),
 	Cancelled,
 }

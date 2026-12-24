@@ -41,7 +41,9 @@ pub const NOT_AS_BUILT: &str =
 /// Where edits go.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Staging {
-	Draft(Draft),
+	/// To this copy. The lines say where versions of files are that an
+	/// earlier command put aside and was killed before it could say so.
+	Draft(Draft, Vec<String>),
 	/// The configuration cannot be edited in a copy, for this reason.
 	Direct(String),
 }
@@ -201,9 +203,13 @@ pub fn stage(config: &Config) -> Result<Staging> {
 	};
 	let source = field("source").context("noxi named no staged copy")?;
 	match uncovered(config, &draft, &source) {
-		None => Ok(Staging::Draft(draft)),
-		Some(reason) => {
-			discard(&draft)?;
+		None => Ok(Staging::Draft(draft, kept(&report["outcome"]))),
+		Some(mut reason) => {
+			let mut lines = kept(&report["outcome"]);
+			lines.extend(discard(&draft)?);
+			for line in lines {
+				reason.push_str(&format!(" {line}."));
+			}
 			Ok(Staging::Direct(reason))
 		}
 	}
@@ -233,10 +239,11 @@ fn uncovered(config: &Config, draft: &Draft, source: &Path) -> Option<String> {
 	})
 }
 
-/// Gives up the copy and what was edited in it.
-pub fn discard(draft: &Draft) -> Result<()> {
+/// Gives up the copy and what was edited in it. Returns a line for each
+/// version of a file that was put aside before.
+pub fn discard(draft: &Draft) -> Result<Vec<String>> {
 	forget_journal(draft);
-	candidate(&["discard", &draft.id]).map(drop)
+	candidate(&["discard", &draft.id]).map(|report| kept(&report["outcome"]))
 }
 
 /// Which version of a file stays when both the copy and the configuration
@@ -315,10 +322,10 @@ pub fn exists(draft: &Draft) -> bool {
 
 /// The configuration with a staged copy: the one a failed rebuild left, or
 /// a new one. A VM build saves nothing, so it needs none. Also returns what
-/// to tell the user.
-pub fn ensure(mut config: Config) -> Result<(Config, Option<String>)> {
+/// to tell the user, beginning with [`STAGED_NOTE`] for a new one.
+pub fn ensure(mut config: Config) -> Result<(Config, Vec<String>)> {
 	if config.draft.is_some() || rebuild::builds_vm() {
-		return Ok((config, None));
+		return Ok((config, Vec::new()));
 	}
 	if let Some(draft) = PersistedState::load()
 		.filter(|saved| saved.context.as_ref() == Some(&config.identity()))
@@ -328,15 +335,16 @@ pub fn ensure(mut config: Config) -> Result<(Config, Option<String>)> {
 		config.draft = Some(draft);
 		return Ok((
 			config,
-			Some("Continuing with the edited copy that did not build last time.".into()),
+			vec!["Continuing with the edited copy that did not build last time.".into()],
 		));
 	}
 	Ok(match stage(&config)? {
-		Staging::Draft(draft) => {
+		Staging::Draft(draft, kept) => {
 			config.draft = Some(draft);
-			(config, Some(STAGED_NOTE.into()))
+			let notes = std::iter::once(STAGED_NOTE.into()).chain(kept);
+			(config, notes.collect())
 		}
-		Staging::Direct(reason) => (config, Some(reason)),
+		Staging::Direct(reason) => (config, vec![reason]),
 	})
 }
 
@@ -471,16 +479,24 @@ impl Runner<'_> {
 	) -> Ended {
 		let mut args = candidate_args(args);
 		args.push("--json".into());
-		self.run(
-			RebuildCommand {
-				program: engine_program("noxi"),
-				args,
-				envs,
-				via_nixos_fallback: false,
-			},
-			stoppable,
-		)
-		.await
+		let command = RebuildCommand {
+			program: engine_program("noxi"),
+			args,
+			envs,
+			via_nixos_fallback: false,
+		};
+		let ended = self.run(command, stoppable).await;
+		// The error of one that failed names them.
+		if let Ended::Done(report) = &ended {
+			self.kept(kept(&report["outcome"])).await;
+		}
+		ended
+	}
+
+	async fn kept(&self, lines: Vec<String>) {
+		if !lines.is_empty() {
+			let _ = self.tx.send(BuildEvent::Kept(lines)).await;
+		}
 	}
 }
 
@@ -649,6 +665,8 @@ async fn perform(
 		}
 	}
 
+	let updated = std::fs::read(&lock).ok();
+
 	let mut steps = Vec::new();
 	let mut added = Vec::new();
 	for command in commands {
@@ -680,13 +698,19 @@ async fn perform(
 						rebuild::report_broken_after_update(config, &command, runner.tx).await;
 					}
 					// The update is what failed; other edits may still build.
-					match &before {
-						Some(before) => noxios_settings_config::files::write(&lock, before)?,
-						None => {
-							let _ = std::fs::remove_file(&lock);
+					if std::fs::read(&lock).ok() == updated {
+						match &before {
+							Some(before) => noxios_settings_config::files::write(&lock, before)?,
+							None => {
+								let _ = std::fs::remove_file(&lock);
+							}
 						}
+						runner.line(rebuild::UPDATE_RESTORED_NOTE).await;
+					} else {
+						// Someone edited it, and that is not ours to undo.
+						let kept = "flake.lock in the copy changed since the update, so it was left as it is.";
+						runner.line(kept).await;
 					}
-					runner.line(rebuild::UPDATE_RESTORED_NOTE).await;
 				}
 				let Ended::Failed(report, error) = ended else {
 					return Ok(false);
@@ -794,12 +818,12 @@ async fn perform(
 	for path in &added {
 		crate::engine::git_track(path, &mut crate::SilentReporter);
 	}
-	if let Err(error) = candidate(&["discard", &draft.id]) {
-		runner
-			.line(format!(
-				"Warning: the staged copy was not removed: {error:#}"
-			))
-			.await;
+	match candidate(&["discard", &draft.id]) {
+		Ok(report) => runner.kept(kept(&report["outcome"])).await,
+		Err(error) => {
+			let warning = format!("Warning: the staged copy was not removed: {error:#}");
+			runner.line(warning).await;
+		}
 	}
 	result.map_err(anyhow::Error::msg)
 }

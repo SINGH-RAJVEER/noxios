@@ -130,9 +130,10 @@ pub struct Session {
 	/// The files that stop the running rebuild, because the staged copy and
 	/// the configuration both changed them.
 	conflict: Vec<String>,
-	/// Where the versions of files are that were given up while the edited
-	/// copy was settled, a line for each. They stay after the rebuild that
-	/// follows, until another copy is settled.
+	/// Where the versions of files are that were put aside, such as those that
+	/// were given up while the edited copy was settled, a line for each. They
+	/// stay after the rebuild that follows, until versions of another copy are
+	/// put aside.
 	pub put_aside: Vec<String>,
 	/// The edited copy that `put_aside` is about.
 	settled: Option<String>,
@@ -297,13 +298,31 @@ impl Session {
 		}
 		let failed = |error| format!("Could not copy the configuration to edit it: {error:#}");
 		match draft::stage(&self.engine.config).map_err(failed)? {
-			Staging::Draft(draft) => {
+			Staging::Draft(draft, kept) => {
+				self.note_kept(&draft.id, kept);
 				self.use_draft(Some(draft)).map_err(failed)?;
 				self.log.push(draft::STAGED_NOTE.into());
 			}
 			Staging::Direct(reason) => self.log.push(reason),
 		}
 		Ok(())
+	}
+
+	/// Remembers where versions of files are, a line for each, that were put
+	/// aside for the edited copy `id`. Those of another copy are forgotten.
+	pub(crate) fn note_kept(&mut self, id: &str, lines: Vec<String>) {
+		if lines.is_empty() {
+			return;
+		}
+		if self.settled.as_deref() != Some(id) {
+			self.put_aside.clear();
+			self.settled = Some(id.to_owned());
+		}
+		for line in lines {
+			if !self.put_aside.contains(&line) {
+				self.put_aside.push(line);
+			}
+		}
 	}
 
 	/// Reads the configuration again, from `draft` if there is one.
@@ -343,10 +362,11 @@ impl Session {
 	/// was never changed, so nothing else has to be undone.
 	pub(crate) fn drop_draft(&mut self) -> anyhow::Result<()> {
 		if let Some(draft) = self.engine.config.draft.take() {
-			if let Err(error) = draft::discard(&draft) {
-				self.push_log(format!(
+			match draft::discard(&draft) {
+				Ok(kept) => self.note_kept(&draft.id, kept),
+				Err(error) => self.push_log(format!(
 					"Warning: the staged copy was not removed: {error:#}"
-				));
+				)),
 			}
 			self.use_draft(None)?;
 			// Left out only in the copy.
@@ -1041,6 +1061,20 @@ impl Session {
 			}
 			BuildEvent::Conflict(files) => {
 				self.conflict = files;
+				None
+			}
+			BuildEvent::Kept(lines) => {
+				// The copy is left once it is saved, and its last command
+				// follows that.
+				let id = self
+					.engine
+					.config
+					.draft
+					.as_ref()
+					.map(|draft| draft.id.clone())
+					.or_else(|| self.settled.clone())
+					.unwrap_or_default();
+				self.note_kept(&id, lines);
 				None
 			}
 			BuildEvent::Finished(result) => {
@@ -1762,6 +1796,19 @@ mod tests {
 		std::fs::write(&path, b"# external edit").expect("edit manifest");
 		assert!(session.apply_remedy(remedy.clone()).is_err());
 		assert_eq!(std::fs::read(&path).unwrap(), b"# external edit");
+		// Nor is one that cannot be read known to be what the batch wrote.
+		let allow = |mode| {
+			use std::os::unix::fs::PermissionsExt;
+			std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+		};
+		let batch = session.batch.as_mut().unwrap();
+		let recorded = batch.written.insert(path.clone(), None).unwrap();
+		allow(0o000);
+		assert!(session.apply_remedy(remedy.clone()).is_err());
+		allow(0o600);
+		assert_eq!(std::fs::read(&path).unwrap(), b"# external edit");
+		let batch = session.batch.as_mut().unwrap();
+		batch.written.insert(path.clone(), recorded);
 		std::fs::write(&path, written).expect("restore failed batch");
 		assert!(session.apply_remedy(remedy).is_ok());
 		assert_eq!(std::fs::read(&path).unwrap(), original);

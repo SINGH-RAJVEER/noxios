@@ -526,6 +526,45 @@ fn an_update_that_breaks_the_system_leaves_the_lock_file() {
 }
 
 #[test]
+fn a_lock_file_that_was_edited_since_the_update_is_left() {
+	let mut machine = Machine::new();
+	machine.write("dep/flake.nix", "{ outputs = _: { broken = false; }; }\n");
+	machine.write(
+		"etc/nixos/flake.nix",
+		&format!(
+			"{{ inputs.dep.url = \"path:{}\"; outputs = {{ self, dep }}: {{ nixosConfigurations.host.config.system.build.toplevel = if dep.broken then throw \"dep is broken\" else import ./system.nix ./configuration.nix; }}; }}\n",
+			machine.path("dep").display()
+		),
+	);
+	machine.settings(&["-t", "nixos", "apply", "--yes"]).code(0);
+	machine.write("dep/flake.nix", "{ outputs = _: { broken = true; }; }\n");
+	// Someone saves the copy's lock file right after the update.
+	let copies = machine.path("state/noxi/candidates");
+	machine.program(
+		"noxi",
+		&format!(
+			"case \"$3\" in build) for lock in '{}'/*/source/flake.lock; do echo >> \"$lock\"; done ;; esac\nexec '{}' \"$@\"",
+			copies.display(),
+			machine.engine.join("noxi").display()
+		),
+	);
+	std::os::unix::fs::symlink(machine.engine.join("nix"), machine.path("bin/nix")).unwrap();
+	machine.engine = machine.path("bin");
+	machine
+		.settings(&["update", "--yes"])
+		.code(3)
+		.says("flake.lock in the copy changed since the update");
+	let locks: Vec<String> = fs::read_dir(&copies)
+		.unwrap()
+		.filter_map(|entry| {
+			fs::read_to_string(entry.unwrap().path().join("source/flake.lock")).ok()
+		})
+		.collect();
+	assert_eq!(locks.len(), 1);
+	assert!(locks[0].ends_with("\n\n"), "{locks:?}");
+}
+
+#[test]
 fn an_edit_right_before_the_activation_is_not_activated() {
 	let machine = Machine::flake();
 	machine.sudo(&format!(
@@ -544,6 +583,38 @@ fn an_edit_right_before_the_activation_is_not_activated() {
 	assert_eq!(machine.read("activation.log"), "");
 	machine.settings(&["-t", "nixos", "apply", "--yes"]).code(0);
 	assert_eq!(machine.read("activation.log"), "switch\n");
+}
+
+/// What a `noxi system candidate` command leaves that is killed after it put
+/// a version of `old.nix` aside: the list of what was not named yet.
+fn killed_before_it_named(root: &Path) {
+	let kept = root.join("state/noxi/candidates/kept/earlier");
+	let file = kept.join("1/old.nix");
+	fs::create_dir_all(kept.join("1")).unwrap();
+	fs::write(&file, "old").unwrap();
+	let list = serde_json::json!({
+		"root": fs::canonicalize(root.join("etc/nixos")).unwrap(),
+		"places": [{ "path": "old.nix", "file": file, "spare": [] }],
+	});
+	fs::write(kept.join("untold-x.json"), list.to_string()).unwrap();
+}
+
+#[test]
+fn what_a_killed_command_put_aside_is_named_by_the_next_one() {
+	let machine = Machine::flake();
+	let run = |args: &[&str], code: i32| {
+		killed_before_it_named(machine.dir.path());
+		let named = "old.nix is kept in ";
+		let run = machine.settings(args).code(code).says(named);
+		assert_eq!(run.text.matches(named).count(), 1, "{}", run.text);
+	};
+	// Copying the configuration, refreshing the copy, and dropping it.
+	run(&["-t", "nixos", "remove", "hello", "--yes"], 3);
+	run(&["-t", "nixos", "apply", "--yes"], 3);
+	run(&["resume", "--discard"], 0);
+	let left = fs::read_dir(machine.path("state/noxi/candidates/kept/earlier")).unwrap();
+	let left: Vec<_> = left.map(|entry| entry.unwrap().file_name()).collect();
+	assert_eq!(left, ["1"]);
 }
 
 /// Runs a test again in a process of its own, with the machine's
@@ -649,11 +720,23 @@ fn a_session_keeps_failed_edits_in_the_copy_until_they_are_undone() {
 		.unwrap()
 		.block_on(async {
 			let (mut session, mut events) = Session::new(Engine::load().unwrap());
+			killed_before_it_named(&root);
 			assert!(matches!(
 				session.enqueue(remove("hello")),
 				Enqueued::Started(_)
 			));
+			let named = |session: &Session, count| {
+				let lines = &session.put_aside;
+				assert_eq!(lines.len(), count, "{lines:?}");
+				assert!(
+					lines
+						.iter()
+						.all(|line| line.starts_with("old.nix is kept in "))
+				);
+			};
+			named(&session, 1);
 			let ended = finish(&mut session, &mut events).await;
+			named(&session, 1);
 			assert!(matches!(ended, BuildEnded::Failed { .. }), "{ended:?}");
 			assert_eq!(read(), CONFIGURATION);
 			assert_eq!(session.progress.failed_step(), Some(StepKind::Build));
