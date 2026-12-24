@@ -382,8 +382,8 @@ These items close the partial and missing rows of [the comparison](NIX-PAIN-POIN
 - [ ] P17 Reclaiming space: `noxi store why-alive` and `noxi store reclaim`. (merged, fixing review findings)
 - [ ] P19 Fixed-output hashes: `noxi fod check` finds reused and wrong hashes. (merged, fixing review findings)
 - [ ] P21 Reproducibility: `noxi build-diff` explains why two builds differ. (merged, fixing review findings)
-- [ ] P22 Overloaded machines: hold back local builds under memory pressure. (merged, in review)
-- [ ] P23 Remote builders: drain them, and choose them by availability and measured cost. (merged, in review)
+- [ ] P22 Overloaded machines: hold back local builds under memory pressure. (merged, fixing review findings)
+- [ ] P23 Remote builders: drain them, and choose them by availability and measured cost. (merged, fixing review findings)
 - [x] P27 Missing or stale packages: show their status and alternatives. (upkeep of Nixpkgs is outside noxi)
 - [x] P30 Custom flake outputs: `noxi outputs show` and `check` with the schemas of a flake.
 - [ ] P31 Sandbox failures: `noxi build-replay` opens the sandbox of a failed build. (merged, fixing review findings)
