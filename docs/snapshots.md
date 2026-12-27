@@ -110,7 +110,7 @@ The rebuilder records its operations through `noxi_system::snapshot`:
 
 Errors are the typed `snapshot::Error`; `Error::phase` and `Error::hint` give the stopping phase and a next step for rendering. Rendering stays in the command layer.
 
-Because `begin` writes a record before any work starts, a rebuild that stops part way leaves a record whose outcome is `not-applied` with the message `operation started; no outcome was recorded`.
+Because `begin` writes a record before any work starts, a rebuild that stops part way leaves a record whose outcome is `not-applied` with the message `operation started; no outcome was recorded`, and whose `finished_at` is null. That does not mean that nothing was applied: noxi can have been killed after the system changed. `noxi snapshot list` and `show` therefore print `unfinished` for it, and `noxi system recover` shows how the system is.
 
 ## Verification
 

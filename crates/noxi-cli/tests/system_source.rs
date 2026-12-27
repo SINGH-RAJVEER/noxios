@@ -5,10 +5,11 @@ mod machine;
 
 use std::fs;
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 use machine::{Machine, Run};
-use serde_json::json;
+use serde_json::{Value, json};
 
 struct Fixture {
 	machine: Machine,
@@ -85,16 +86,24 @@ impl Fixture {
 		self.run(&[&args[..], more].concat()).success();
 	}
 
+	fn command(&self, args: &[&str]) -> Command {
+		let mut command = self.machine.command();
+		command
+			.env(
+				"NOXI_ACTIVATION_PROGRAM",
+				self.machine.path("switch-to-configuration"),
+			)
+			.args(args);
+		// Not every test has a service manager.
+		let systemctl = self.machine.path("systemctl");
+		if systemctl.exists() {
+			command.env("NOXI_SYSTEMCTL", systemctl);
+		}
+		command
+	}
+
 	fn run(&self, args: &[&str]) -> Run {
-		self.machine.finish(
-			self.machine
-				.command()
-				.env(
-					"NOXI_ACTIVATION_PROGRAM",
-					self.machine.path("switch-to-configuration"),
-				)
-				.args(args),
-		)
+		self.machine.finish(&mut self.command(args))
 	}
 
 	fn generation(&self) -> String {
@@ -282,6 +291,14 @@ fn a_rollback_to_a_snapshot_can_restore_its_source() {
 		.success();
 	assert_eq!(f.generation(), "system-1-link");
 	assert_eq!(f.read("package.nix"), "\"two-1.0\"\n");
+	// What runs is what runs on this machine, not on the host of the test.
+	let running = fs::read_link(f.machine.path("current-system")).unwrap();
+	assert!(
+		run.out
+			.contains(&format!("running:    {}", running.display())),
+		"{}",
+		run.out
+	);
 	assert!(
 		format!("{}{}", run.out, run.err).contains("the versions that were there are in "),
 		"{}{}",
@@ -322,4 +339,98 @@ fn a_source_that_is_not_known_stops_a_restoration_and_not_a_rollback() {
 
 	f.run(&["system", "rollback", "--to", "1"]).success();
 	assert_eq!(f.generation(), "system-1-link");
+}
+
+#[test]
+fn a_configuration_that_was_replaced_is_not_forgotten_when_noxi_is_killed() {
+	let f = Fixture::new();
+	f.machine.service_manager(&[]);
+	f.write("package.nix", "\"two-1.0\"\n");
+	f.switch(&[]);
+	f.write("package.nix", "\"three-1.0\"\n");
+	f.switch(&[]);
+	// It waits for the profile, which comes after the configuration.
+	let lock = fs::File::create(f.machine.path("profiles/system.lock")).unwrap();
+	lock.lock().unwrap();
+	let mut noxi = f
+		.command(&["system", "rollback", "--restore-source"])
+		.stdout(Stdio::null())
+		.stderr(Stdio::null())
+		.spawn()
+		.unwrap();
+	let record = || {
+		let text = fs::read(f.machine.path("snapshots/activation.json")).unwrap();
+		serde_json::from_slice::<Value>(&text).unwrap()
+	};
+	let deadline = Instant::now() + Duration::from_secs(60);
+	while !record()["source"]
+		.as_str()
+		.is_some_and(|text| text.contains("was restored from snapshot 0001"))
+	{
+		assert!(Instant::now() < deadline, "{}", record());
+		std::thread::sleep(Duration::from_millis(20));
+	}
+	noxi.kill().unwrap();
+	noxi.wait().unwrap();
+	drop(lock);
+	assert_eq!(f.read("package.nix"), "\"two-1.0\"\n");
+	assert_eq!(f.generation(), "system-2-link");
+
+	let run = f.run(&["system", "recover"]).failure();
+	assert!(run.out.contains("interrupted"), "{}", run.out);
+	assert!(
+		run.out.contains("was restored from snapshot 0001 (modified package.nix), and the versions that were there are in "),
+		"{}",
+		run.out
+	);
+	let run = f.run(&["system", "recover", "--retry"]).success();
+	assert!(run.err.contains("was restored from"), "{}", run.err);
+	assert_eq!(f.generation(), "system-1-link");
+	f.run(&["system", "recover"]).success();
+}
+
+#[test]
+fn a_rollback_that_moved_the_profile_and_stopped_is_not_complete() {
+	let f = Fixture::new();
+	f.write(
+		"flake.lock",
+		"{ \"nodes\": { \"root\": {} }, \"root\": \"root\", \"version\": 7 }\n",
+	);
+	f.commit("lock");
+	f.switch(&[]);
+	f.write("package.nix", "\"two-1.0\"\n");
+	f.switch(&[]);
+	// The system has to be where the generation says it is.
+	let link = f.machine.path("profiles/system-1-link");
+	let logical = fs::read_link(&link).unwrap().into_os_string();
+	let logical = logical.to_str().unwrap();
+	let physical = f.machine.physical(logical);
+	fs::remove_file(&link).unwrap();
+	std::os::unix::fs::symlink(&physical, &link).unwrap();
+	let text = f.machine.read("snapshots/0001.json");
+	f.machine.write(
+		"snapshots/0001.json",
+		&text.replace(logical, physical.to_str().unwrap()),
+	);
+	let configuration = f.machine.path("etc/nixos");
+	let mode = |mode| {
+		let mode = std::os::unix::fs::PermissionsExt::from_mode(mode);
+		fs::set_permissions(&configuration, mode).unwrap();
+	};
+	mode(0o555);
+	let profile = f.machine.path("profiles/system");
+	let run = f.run(&[
+		"snapshot",
+		"rollback",
+		"0001",
+		"--restore-lock",
+		"--profile",
+		profile.to_str().unwrap(),
+	]);
+	mode(0o755);
+	let run = run.failure();
+	assert!(run.err.contains("the lock was not restored"), "{}", run.err);
+	assert_eq!(f.generation(), "system-1-link");
+	let run = f.run(&["system", "recover", "--json"]).failure();
+	assert_eq!(run.json()["status"], "failed");
 }

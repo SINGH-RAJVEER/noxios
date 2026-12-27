@@ -194,7 +194,7 @@ The JSON report repeats these facts in `outcome`: `code`, `step`, `units`, `requ
 | `A0008` | `activate` | Units failed to stop, start, restart or reload |
 | `A0009` | `activate` | The new init needs a reboot; no unit changed |
 | `A0010` | `prepare activation` | The [boot partition](system-recovery.md#boot-partition-space) has no room for the new generation, or a chosen fallback would leave the boot menu |
-| `A0011` | | `noxi system recover`: the last activation is not complete |
+| `A0011` | `prepare activation` | `noxi system recover`: the last activation is not complete. The other commands: another activation is still going on |
 | `A0012` | `prepare activation` | The target declares that it cannot read the [data of a service](system-recovery.md#data-of-services) |
 | `A0013` | `prepare activation` | The declared backup of a service's data could not be made or restored |
 | `R0006` | `prepare activation` | The source of a generation cannot be restored |

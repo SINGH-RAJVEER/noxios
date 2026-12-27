@@ -242,47 +242,11 @@ impl Machine {
 		program
 	}
 
-	/// A stand-in for `systemctl` that keeps the state of each unit in
-	/// `units/NAME`: its state and the number of its invocation. All of
-	/// `units` are active. A unit with a file `units/NAME.broken` fails when
-	/// it is started, and one with `units/NAME.stuck` does not stop. What
-	/// changes a unit is appended to `systemctl.log`.
+	/// The stand-in for `systemctl` in `systemctl.sh`, which describes the
+	/// files in `units` that change what a unit does. All of `units` are
+	/// active.
 	pub fn service_manager(&self, units: &[&str]) -> PathBuf {
-		const PROGRAM: &str = r#"#!/bin/sh
-cd '@units@' || exit 1
-[ "$1" = --no-ask-password ] && shift
-verb=$1
-shift
-if [ "$verb" = show ]; then
-	for unit in *.service; do
-		read -r state invocation < "$unit"
-		result=success
-		[ "$state" = failed ] && result=exit-code
-		printf 'Id=%s\nFollowing=\nLoadState=loaded\nActiveState=%s\nResult=%s\nType=simple\nInvocationID=%s\nWantedBy=multi-user.target\nFragmentPath=/etc/systemd/system/%s\n\n' \
-			"$unit" "$state" "$result" "$invocation" "$unit"
-	done
-	exit 0
-fi
-echo "$verb $*" >> ../systemctl.log
-code=0
-for unit; do
-	state=inactive invocation=
-	[ -e "$unit" ] && read -r state invocation < "$unit"
-	case $verb in
-	start | restart)
-		[ "$verb $state" = "start active" ] && continue
-		invocation=$(($(cat counter) + 1))
-		echo "$invocation" > counter
-		state=active
-		[ -e "$unit.broken" ] && state=failed code=1
-		;;
-	stop) [ -e "$unit.stuck" ] || state=inactive ;;
-	reset-failed) [ "$state" = failed ] && state=inactive ;;
-	esac
-	echo "$state $invocation" > "$unit"
-done
-exit "$code"
-"#;
+		const PROGRAM: &str = include_str!("systemctl.sh");
 		fs::create_dir_all(self.path("units")).unwrap();
 		self.write("units/counter", "100\n");
 		for (at, unit) in units.iter().enumerate() {

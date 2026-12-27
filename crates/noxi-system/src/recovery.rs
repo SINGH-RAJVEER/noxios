@@ -14,8 +14,19 @@
 //! the new system's it finds nothing to do, although a unit it did not get
 //! to is still in its old state. A retry therefore also starts, restarts or
 //! stops the units that are still wrong afterwards.
+//!
+//! Two rules hold for every way through this module:
+//!
+//! - Only one activation goes on at a time, from the backup before it to the
+//!   last look at the units ([`alone`]). A second one is refused before it
+//!   touches anything, also when only the program of the first still runs.
+//! - "Complete", and exit status 0, mean that the wanted system is the active
+//!   one and selected in the profile, that its units were looked at now and
+//!   are right, and that no work on data is open ([`judge`]). What is not
+//!   known is not complete, and neither is what looks as it did when the
+//!   program failed.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::fs;
 use std::io::{self, Write};
@@ -24,12 +35,14 @@ use std::process::{Command, ExitCode};
 use std::time::{Duration, Instant, SystemTime};
 
 use noxi_events::{Diagnostic, Tone, codes};
+use noxi_store::lock::{LockType, lock_file};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::activation;
 use crate::boot_space;
 use crate::data::{self, Leftover, Restoration};
+use crate::pause;
 use crate::progress::{Console, Format};
 use crate::rebuild::{self, RebuildOptions, RollbackRequest};
 use crate::snapshot::{Action, CURRENT_SYSTEM, Observed, Outcome, Phase, SnapshotStore, Status};
@@ -39,8 +52,14 @@ pub const USAGE: &str = "usage: noxi system recover [--retry | --previous] [--dr
 
 const RECORD: &str = "activation.json";
 const VERSION: u32 = 1;
+const LOCK: &str = "activation.lock";
 /// How long units may take to settle after the activation program is done.
 const SETTLE: Duration = Duration::from_secs(5);
+/// How long a unit that systemd had to start again has to run before it
+/// counts as running.
+const STEADY: Duration = Duration::from_millis(1500);
+/// How long another noxi may still be about to finish.
+const PATIENCE: Duration = Duration::from_secs(1);
 
 // Units.
 
@@ -66,6 +85,18 @@ pub struct Unit {
 	pub triggered: bool,
 	/// Another unit, such as a target, wants it to run.
 	pub wanted: bool,
+	/// How often systemd started it again by itself, since it was started.
+	pub restarts: u64,
+	/// How its main process ended, as a number that is 0 for a success.
+	/// `reset-failed` clears the result, and not this.
+	pub status: u64,
+	pub masked: bool,
+	/// Every name it has, its own among them.
+	#[serde(skip)]
+	pub names: Vec<String>,
+	/// The units that are stopped along with it.
+	#[serde(skip)]
+	pub dependents: Vec<String>,
 }
 
 impl Unit {
@@ -73,26 +104,45 @@ impl Unit {
 		!matches!(self.state.as_str(), "" | "inactive" | "failed")
 	}
 
-	fn is_failed(&self) -> bool {
-		self.state == "failed" || self.sub == "auto-restart" && self.result != "success"
+	/// It failed, or it did and has not been started again yet: such a unit
+	/// is `activating`, and does not run.
+	pub(crate) fn is_failed(&self) -> bool {
+		self.state == "failed"
+			|| self.is_waiting() && (self.result != "success" || self.status != 0)
+	}
+
+	/// It ended, and systemd starts it again after `RestartSec=`.
+	fn is_waiting(&self) -> bool {
+		self.sub.starts_with("auto-restart")
 	}
 
 	fn is_changing(&self) -> bool {
 		matches!(
 			self.state.as_str(),
 			"activating" | "deactivating" | "reloading" | "refreshing"
-		) && self.sub != "auto-restart"
+		) && !self.is_waiting()
 	}
 }
 
-type Units = BTreeMap<String, Unit>;
+pub(crate) type Units = BTreeMap<String, Unit>;
 
-const PROPERTIES: &str = "Id,LoadState,ActiveState,SubState,Result,Type,FragmentPath,Following,InvocationID,ConditionResult,ConditionTimestampMonotonic,TriggeredBy,WantedBy,RequiredBy,UpheldBy";
+/// What systemd lists the units under that it stops along with one.
+const DEPENDENTS: [&str; 5] = [
+	"RequiredBy",
+	"RequisiteOf",
+	"BoundBy",
+	"ConsistsOf",
+	"PropagatesStopTo",
+];
+
+const PROPERTIES: &str = "Id,Names,LoadState,ActiveState,SubState,Result,Type,FragmentPath,Following,InvocationID,NRestarts,ExecMainStatus,ConditionResult,ConditionTimestampMonotonic,TriggeredBy,WantedBy,RequiredBy,UpheldBy,RequisiteOf,BoundBy,ConsistsOf,PropagatesStopTo";
 
 /// Ask `program` for every loaded unit, and for `names`, which need not be.
+/// The answer has each unit by its own name, which need not be the one it was
+/// asked for; [`crate::pause::resolve`] finds that out.
 pub(crate) fn show(program: &OsString, names: &[&String]) -> Result<Units, String> {
 	let output = Command::new(program)
-		.args(["show", "--no-pager", "-p", PROPERTIES, "*"])
+		.args(["show", "--no-pager", "-p", PROPERTIES, "--", "*"])
 		.args(names)
 		.env("LC_ALL", "C")
 		.output()
@@ -122,6 +172,8 @@ fn parse_show(text: &str) -> Units {
 		if id.is_empty() || !get("Following").is_empty() {
 			continue;
 		}
+		let words =
+			|key: &str| -> Vec<String> { get(key).split_whitespace().map(str::to_owned).collect() };
 		found.insert(
 			id,
 			Unit {
@@ -132,6 +184,11 @@ fn parse_show(text: &str) -> Units {
 				fragment: get("FragmentPath"),
 				invocation: get("InvocationID"),
 				loaded: get("LoadState") != "not-found",
+				masked: get("LoadState") == "masked",
+				restarts: get("NRestarts").parse().unwrap_or(0),
+				status: get("ExecMainStatus").parse().unwrap_or(0),
+				names: words("Names"),
+				dependents: DEPENDENTS.iter().flat_map(|key| words(key)).collect(),
 				skipped: get("ConditionResult") == "no"
 					&& !matches!(get("ConditionTimestampMonotonic").as_str(), "" | "0"),
 				triggered: !get("TriggeredBy").is_empty(),
@@ -238,7 +295,7 @@ impl Services {
 	}
 }
 
-fn describe(unit: &Unit) -> String {
+pub(crate) fn describe(unit: &Unit) -> String {
 	match (unit.sub.as_str(), unit.result.as_str()) {
 		("", _) => unit.state.clone(),
 		(sub, "" | "success") if sub == unit.state => unit.state.clone(),
@@ -256,6 +313,10 @@ struct Baseline {
 	/// The system whose units these are.
 	#[serde(default)]
 	from: Option<PathBuf>,
+	/// The units that are still those of an earlier system, because an
+	/// activation since then did not get to them.
+	#[serde(default)]
+	older: BTreeMap<String, PathBuf>,
 	#[serde(default)]
 	before: Units,
 	/// What happens to each unit, in the words of [`units::Action`].
@@ -264,15 +325,21 @@ struct Baseline {
 }
 
 impl Baseline {
-	/// Compare the units with what was to become of them. `complete` is
-	/// whether the activation program got through all of its steps.
-	fn assess(&self, now: &Units, complete: bool) -> Services {
+	/// Compare the units with what was to become of them.
+	fn assess(&self, now: &Units, ended: &Ended<'_>, looping: &BTreeSet<String>) -> Services {
+		let complete = ended.complete;
+		// A unit the program named has failed now, whatever it did before.
+		let named = |unit: &String| ended.named.contains(unit);
 		let mut services = Services::default();
-		let mut problem = |unit: &str, fault: Fault, is: &Unit| {
+		let mut problem = |unit: &String, fault: Fault, is: &Unit| {
+			let mut state = describe(is);
+			if looping.contains(unit) {
+				state.push_str(", started again and again");
+			}
 			services.problems.push(Problem {
-				unit: unit.to_owned(),
+				unit: unit.clone(),
 				fault,
-				state: describe(is),
+				state,
 			});
 		};
 		let nothing = Unit::default();
@@ -284,8 +351,8 @@ impl Baseline {
 			let ran =
 				!same && !is.invocation.is_empty() || complete && is.kind == "oneshot" && !same;
 			let excused = is.skipped || is.triggered || ran && is.result == "success";
-			if is.is_failed() {
-				if !was.is_failed() {
+			if is.is_failed() || looping.contains(name) {
+				if !was.is_failed() || named(name) {
 					problem(name, Fault::Failed, is);
 				}
 				continue;
@@ -315,7 +382,10 @@ impl Baseline {
 			}
 		}
 		for (name, is) in now {
-			if self.before.get(name).is_some_and(Unit::is_failed) && is.is_failed() {
+			if self.before.get(name).is_some_and(Unit::is_failed)
+				&& (is.is_failed() || looping.contains(name))
+				&& !named(name)
+			{
 				services.failed_before.push(name.clone());
 			}
 			if let Some(action) = self.expected.get(name) {
@@ -346,8 +416,10 @@ impl Baseline {
 			.collect()
 	}
 
-	/// Read the units until those that matter have settled.
-	fn read(&self, current_system: &Path, complete: bool, wait: bool) -> Services {
+	/// Read the units until those that matter have settled. A unit that
+	/// systemd started again by itself is watched a little longer: one that
+	/// fails over and over runs most of the times it is looked at.
+	fn read(&self, current_system: &Path, ended: &Ended<'_>, wait: bool) -> Services {
 		if let Some(reason) = &self.unknown {
 			return Services::unknown(reason.clone());
 		}
@@ -355,20 +427,77 @@ impl Baseline {
 			Ok(program) => program,
 			Err(reason) => return Services::unknown(reason),
 		};
-		let names: Vec<&String> = self.expected.keys().collect();
+		let names: Vec<&String> = self.expected.keys().chain(ended.named).collect();
 		let deadline = Instant::now() + SETTLE;
+		let mut watched: BTreeMap<String, (u64, Instant)> = BTreeMap::new();
+		let mut looping = BTreeSet::new();
 		loop {
 			let now = match show(&program, &names) {
 				Ok(now) => now,
 				Err(reason) => return Services::unknown(reason),
 			};
-			let services = self.assess(&now, complete);
-			if services.changing.is_empty() || !wait || Instant::now() >= deadline {
+			for (name, is) in &now {
+				let before = self.before.get(name);
+				if is.restarts == 0
+					|| before.is_some_and(|was| {
+						was.invocation == is.invocation && was.restarts == is.restarts
+					}) {
+					continue;
+				}
+				let (restarts, since) = watched
+					.entry(name.clone())
+					.or_insert_with(|| (is.restarts, Instant::now()));
+				if is.restarts > *restarts {
+					looping.insert(name.clone());
+					(*restarts, *since) = (is.restarts, Instant::now());
+				}
+			}
+			let steady = watched
+				.iter()
+				.all(|(name, (_, since))| looping.contains(name) || since.elapsed() >= STEADY);
+			let services = self.assess(&now, ended, &looping);
+			// Its failure was forgotten, and it can be about to run.
+			let returning = now
+				.values()
+				.any(|is| is.is_failed() && is.is_waiting() && is.result == "success");
+			let settled = (services.changing.is_empty() || !wait) && !returning;
+			if settled && steady || Instant::now() >= deadline {
 				return services;
 			}
 			std::thread::sleep(Duration::from_millis(250));
 		}
 	}
+
+	/// The units after the machine was started again. What was to happen to
+	/// each of them is over then; one that fails now and did not before is
+	/// still wrong.
+	fn after_boot(&self, current_system: &Path) -> Services {
+		let fresh = Baseline {
+			before: self
+				.before
+				.iter()
+				.filter(|(_, unit)| unit.is_failed())
+				.map(|(name, unit)| (name.clone(), unit.clone()))
+				.collect(),
+			..Default::default()
+		};
+		fresh.read(
+			current_system,
+			&Ended {
+				complete: true,
+				named: &[],
+			},
+			false,
+		)
+	}
+}
+
+/// How the activation program ended.
+struct Ended<'a> {
+	/// It got through all of its steps.
+	complete: bool,
+	/// The units it said had failed.
+	named: &'a [String],
 }
 
 // The record.
@@ -462,6 +591,13 @@ struct Record {
 	/// The code of a failure.
 	#[serde(default)]
 	code: Option<String>,
+	/// The units the program said had failed.
+	#[serde(default)]
+	failed_units: Vec<String>,
+	/// What is being done to the configuration, for a rollback that puts it
+	/// back too.
+	#[serde(default)]
+	source: Option<String>,
 	units: Baseline,
 	#[serde(default)]
 	services: Option<Services>,
@@ -501,6 +637,98 @@ impl Record {
 	}
 }
 
+// One activation at a time.
+
+/// Held for as long as an activation goes on.
+pub(crate) struct Alone(#[allow(dead_code)] Option<fs::File>);
+
+/// Make sure that no other activation goes on, and keep others from starting
+/// while the result is held. It is given up with the file, also when noxi is
+/// killed. The program noxi started goes on then, which the record tells.
+pub(crate) fn alone(journal: Option<&SnapshotStore>) -> Result<Alone, String> {
+	let default;
+	let store = match journal {
+		Some(journal) => journal,
+		None => match SnapshotStore::default_location() {
+			Ok(store) => {
+				default = store;
+				&default
+			}
+			Err(_) => return Ok(Alone(None)),
+		},
+	};
+	let path = store.dir().join(LOCK);
+	let opened = fs::create_dir_all(store.dir()).and_then(|()| {
+		fs::OpenOptions::new()
+			.read(true)
+			.write(true)
+			.create(true)
+			.truncate(false)
+			.open(&path)
+	});
+	let mut file = match opened {
+		Ok(file) => file,
+		// Without a journal nothing is to be written.
+		Err(_) if journal.is_none() => return Ok(Alone(None)),
+		Err(e) => return Err(format!("cannot open {}: {e}", path.display())),
+	};
+	let deadline = Instant::now() + PATIENCE;
+	while !lock_file(&file, LockType::Write, false)
+		.map_err(|e| format!("cannot lock {}: {e}", path.display()))?
+	{
+		if Instant::now() >= deadline {
+			return Err(format!(
+				"another activation is going on{}",
+				holder(&path).map_or_else(String::new, |pid| format!(", in process {pid}"))
+			));
+		}
+		std::thread::sleep(Duration::from_millis(50));
+	}
+	if let Ok(Some(record)) = load(store)
+		&& let Some(pid) = record.runs()
+	{
+		return Err(format!(
+			"the activation of {} at {} is still running, as process {pid}",
+			record.to.display(),
+			record.started_at
+		));
+	}
+	// Only for the message above.
+	let _ = file
+		.set_len(0)
+		.and_then(|()| write!(file, "{}", std::process::id()));
+	Ok(Alone(Some(file)))
+}
+
+/// The process that holds the lock, by its own account.
+fn holder(path: &Path) -> Option<u32> {
+	fs::read_to_string(path).ok()?.trim().parse().ok()
+}
+
+/// Whether an activation goes on that need not be the recorded one: another
+/// noxi can be at the backup before it.
+fn going_on(journal: &SnapshotStore) -> Option<u32> {
+	let path = journal.dir().join(LOCK);
+	let file = fs::File::open(&path).ok()?;
+	match lock_file(&file, LockType::Read, false) {
+		Ok(false) => Some(holder(&path).unwrap_or(0)),
+		_ => None,
+	}
+}
+
+impl Record {
+	/// The process of the activation, while it has not ended.
+	fn runs(&self) -> Option<u32> {
+		(self.state == State::Started)
+			.then(|| {
+				(self.process.is_running() && self.process.pid != std::process::id())
+					.then_some(self.process.pid)
+					.or_else(|| runs(&self.program))
+			})
+			.flatten()
+	}
+}
+
 // Watching an activation.
 
 /// What is about to be activated.
@@ -520,15 +748,19 @@ pub(crate) struct Watch<'a> {
 	record: Record,
 	/// The record this one replaced.
 	replaced: Option<Record>,
+	/// What the profile had before.
+	selected: Option<PathBuf>,
 }
 
 impl<'a> Watch<'a> {
-	/// Record what is about to happen, before anything changes. The second
-	/// value is what there is to say about an earlier activation.
-	pub fn begin(
+	/// Look at everything before anything changes: also before services are
+	/// stopped for a backup, or what that stops would count as not running.
+	/// The second value is what there is to say about an earlier activation.
+	/// Nothing is written until [`Watch::begin`].
+	pub fn prepare(
 		journal: Option<&'a SnapshotStore>,
 		planned: &Planned<'_>,
-	) -> Result<(Self, Option<String>), String> {
+	) -> (Self, Option<String>) {
 		let from = fs::read_link(planned.current_system).ok();
 		// An unreadable record of an earlier activation stops nothing.
 		let earlier = journal.and_then(|journal| load(journal).ok().flatten());
@@ -568,6 +800,8 @@ impl<'a> Watch<'a> {
 			process: Process::current(),
 			state: State::Started,
 			code: None,
+			failed_units: Vec::new(),
+			source: None,
 			units,
 			services: None,
 		};
@@ -577,21 +811,70 @@ impl<'a> Watch<'a> {
 			record.generation_before = open.generation_before;
 			record.boot_before.clone_from(&open.boot_before);
 		}
-		if let Some(journal) = journal {
-			save(journal, &record)?;
-		}
-		Ok((
+		let selected = rebuild::profile_target(planned.profile);
+		(
 			Watch {
 				journal,
 				record,
 				replaced: earlier,
+				selected,
 			},
 			notice,
-		))
+		)
 	}
 
-	/// Nothing was changed after all.
-	pub fn cancel(self) {
+	/// Record what is about to happen.
+	pub fn begin(&mut self) -> Result<(), String> {
+		self.record.started_at = crate::snapshot::rfc3339(SystemTime::now());
+		self.save()
+	}
+
+	fn save(&self) -> Result<(), String> {
+		self.journal
+			.map_or(Ok(()), |journal| save(journal, &self.record))
+	}
+
+	/// noxi itself stopped units and started them again. They run what they
+	/// ran before, as another invocation: without this, one that the
+	/// activation forgets would look as if it had been restarted.
+	pub fn restarted(&mut self) {
+		let baseline = &mut self.record.units;
+		if baseline.unknown.is_some() {
+			return;
+		}
+		let Ok(program) = units::service_manager(&self.record.current_system) else {
+			return;
+		};
+		let Ok(now) = show(&program, &[]) else {
+			return;
+		};
+		for (name, was) in &mut baseline.before {
+			if let Some(is) = now.get(name)
+				&& was.is_active()
+				&& is.is_active()
+			{
+				was.invocation.clone_from(&is.invocation);
+				was.restarts = is.restarts;
+			}
+		}
+	}
+
+	/// Write down what happens to the configuration.
+	pub fn source(&mut self, text: String) -> Result<(), String> {
+		self.record.source = Some(text);
+		self.save()
+	}
+
+	/// Nothing was changed after all. Once the profile has moved that is not
+	/// so, whatever stopped the activation, and the record says that it
+	/// failed.
+	pub fn cancel(mut self) {
+		if rebuild::profile_target(&self.record.profile) != self.selected {
+			self.record.state = State::Failed;
+			self.record.code = Some(codes::ACTIVATION_FAILED.to_owned());
+			let _ = self.save();
+			return;
+		}
 		let Some(journal) = self.journal else {
 			return;
 		};
@@ -602,23 +885,32 @@ impl<'a> Watch<'a> {
 	}
 
 	/// Compare the units with what was to happen, and record it. `code` is
-	/// that of a failure.
-	pub fn finish(mut self, code: Option<&str>) -> Result<Services, String> {
-		let complete = code.is_none();
+	/// that of a failure, and `failed` has the units the program said had
+	/// failed.
+	pub fn finish(mut self, code: Option<&str>, failed: &[String]) -> Result<Services, String> {
+		let failed: Vec<String> = failed
+			.iter()
+			.filter(|name| pause::is_name(name))
+			.cloned()
+			.collect();
+		let ended = Ended {
+			complete: code.is_none(),
+			named: &failed,
+		};
 		let services =
 			self.record
 				.units
-				.read(&self.record.current_system, complete, self.changes_units());
-		self.record.state = if complete {
+				.read(&self.record.current_system, &ended, self.changes_units());
+		self.record.state = if code.is_none() {
 			State::Succeeded
 		} else {
 			State::Failed
 		};
 		self.record.code = code.map(str::to_owned);
+		self.record.failed_units = failed;
+		self.record.source = None;
 		self.record.services = Some(services.clone());
-		if let Some(journal) = self.journal {
-			save(journal, &self.record)?;
-		}
+		self.save()?;
 		Ok(services)
 	}
 
@@ -627,14 +919,15 @@ impl<'a> Watch<'a> {
 	}
 }
 
+/// How the units are, and what is to happen to each. An earlier activation
+/// that was left `open` did not get to all of them: a unit that has not been
+/// started since is still that of the system before it, or of an even
+/// earlier one, whatever system runs now.
 fn baseline(planned: &Planned<'_>, from: Option<&Path>, open: Option<&Baseline>) -> Baseline {
 	let unknown = |reason: String| Baseline {
 		unknown: Some(reason),
 		..Default::default()
 	};
-	if planned.action == Action::Boot {
-		return unknown("installing the boot loader changes no unit".to_owned());
-	}
 	let program = match units::service_manager(planned.current_system) {
 		Ok(program) => program,
 		Err(reason) => return unknown(reason),
@@ -643,13 +936,13 @@ fn baseline(planned: &Planned<'_>, from: Option<&Path>, open: Option<&Baseline>)
 		Ok(before) => before,
 		Err(reason) => return unknown(reason),
 	};
-	let mut from = from.map(Path::to_owned);
-	let mut due = Vec::new();
-	if let Some(open) = open.filter(|open| open.unknown.is_none()) {
-		// What the earlier activation did not get to is still due.
-		due = open.stopped(&before);
-		before.extend(open.before.clone());
-		from = open.from.clone().or(from);
+	if planned.action == Action::Boot {
+		// After the reboot these tell what had failed already.
+		before.retain(|_, unit| unit.is_failed());
+		return Baseline {
+			before,
+			..unknown("installing the boot loader changes no unit".to_owned())
+		};
 	}
 	let Some(from) = from else {
 		return unknown("there is no running system to compare with".to_owned());
@@ -669,26 +962,70 @@ fn baseline(planned: &Planned<'_>, from: Option<&Path>, open: Option<&Baseline>)
 			})
 			.collect(),
 	);
-	let comparison = match units::compare(&from, planned.to, &active, planned.tree) {
-		Ok(comparison) => comparison,
-		Err(e) => return unknown(format!("the units of the two systems cannot be read: {e}")),
+	let compare = |from: &Path| -> Result<BTreeMap<String, String>, String> {
+		units::compare(from, planned.to, &active, planned.tree)
+			.map(|comparison| {
+				comparison
+					.effects
+					.iter()
+					.map(|effect| (effect.unit.clone(), effect.action.as_str().to_owned()))
+					.collect()
+			})
+			.map_err(|e| format!("the units of the two systems cannot be read: {e}"))
 	};
-	before.retain(|_, unit| unit.is_failed() || unit.fragment.starts_with(FRAGMENTS));
-	let mut expected: BTreeMap<String, String> = comparison
-		.effects
-		.iter()
-		.map(|effect| (effect.unit.clone(), effect.action.as_str().to_owned()))
-		.collect();
-	for unit in due {
-		// It is the same in both systems, so nothing else starts it.
-		let action = expected.entry(unit).or_default();
-		if matches!(action.as_str(), "" | "keep" | "reload") {
-			"start".clone_into(action);
+	let mut expected = match compare(from) {
+		Ok(expected) => expected,
+		Err(reason) => return unknown(reason),
+	};
+	let mut older: BTreeMap<String, PathBuf> = BTreeMap::new();
+	if let Some(open) = open.filter(|open| open.unknown.is_none()) {
+		for (name, was) in &open.before {
+			let same = !was.invocation.is_empty()
+				&& before
+					.get(name)
+					.is_some_and(|is| is.invocation == was.invocation);
+			let of = open.older.get(name).or(open.from.as_ref());
+			if let Some(of) = of.filter(|of| same && *of != from) {
+				older.insert(name.clone(), of.clone());
+			}
+		}
+		for system in older.values().collect::<BTreeSet<_>>() {
+			let theirs = match compare(system) {
+				Ok(theirs) => theirs,
+				Err(reason) => return unknown(reason),
+			};
+			for (name, _) in older.iter().filter(|(_, of)| *of == system) {
+				match theirs.get(name) {
+					Some(action) => expected.insert(name.clone(), action.clone()),
+					None => expected.remove(name),
+				};
+			}
+		}
+		for unit in open.stopped(&before) {
+			// What that activation stopped and did not start is still due.
+			// It can be the same in both systems, so nothing else starts it.
+			let action = expected.entry(unit).or_default();
+			if matches!(action.as_str(), "" | "keep" | "reload") {
+				"start".clone_into(action);
+			}
+		}
+		for (name, was) in &open.before {
+			// A unit is only down because of that activation when it is down
+			// now. Otherwise what it was before is over: one that had failed
+			// and was repaired must not be excused when it fails again.
+			if was.state == "active"
+				&& before.get(name).is_some_and(|is| {
+					is.is_failed() || !is.is_active() && is.invocation == was.invocation
+				}) {
+				before.insert(name.clone(), was.clone());
+			}
 		}
 	}
+	before.retain(|_, unit| unit.is_failed() || unit.fragment.starts_with(FRAGMENTS));
 	Baseline {
 		unknown: None,
-		from: Some(from),
+		from: Some(from.to_owned()),
+		older,
 		before,
 		expected,
 	}
@@ -730,6 +1067,10 @@ enum Condition {
 	Failed,
 	/// It succeeded, and units are not as they should be.
 	Incomplete,
+	/// It succeeded, and nothing is known about the units.
+	Unchecked,
+	/// It succeeded, and another system is active or selected by now.
+	Elsewhere,
 	/// It succeeded, and work on the data of services was interrupted.
 	Data,
 	/// It succeeded, and whether the data is whole is not known.
@@ -744,6 +1085,8 @@ impl Condition {
 			Condition::Interrupted => "interrupted",
 			Condition::Failed => "failed",
 			Condition::Incomplete => "incomplete",
+			Condition::Unchecked => "units-unknown",
+			Condition::Elsewhere => "superseded",
 			Condition::Data => "data-interrupted",
 			Condition::DataUnknown => "data-unknown",
 			Condition::Complete => "complete",
@@ -756,6 +1099,10 @@ impl Condition {
 			Condition::Interrupted => "interrupted before it was done".to_owned(),
 			Condition::Failed => "failed".to_owned(),
 			Condition::Incomplete => "done, but some units are not as they should be".to_owned(),
+			Condition::Unchecked => "done, but its units could not be checked".to_owned(),
+			Condition::Elsewhere => {
+				"over, and another system is active or selected in the profile now".to_owned()
+			}
 			Condition::Data => {
 				"done, but work on the data of its services was interrupted".to_owned()
 			}
@@ -770,51 +1117,66 @@ impl Condition {
 
 /// Look at the record and at the machine as it is now.
 fn examine(record: &mut Record) -> Condition {
-	let running = record
-		.process
-		.is_running()
-		.then_some(record.process.pid)
-		.or_else(|| runs(&record.program))
-		.filter(|_| record.state == State::Started);
-	if let Some(pid) = running {
+	if let Some(pid) = record.runs() {
 		return Condition::Running(pid);
 	}
-	let runs_new = fs::read_link(&record.current_system).ok().as_ref() == Some(&record.to);
-	if !record.same_boot() {
-		// Whatever was left of it ended with the reboot.
-		let wanted = record.action == Action::Test || runs_new;
-		record.services = None;
-		record.units = Baseline {
-			unknown: Some("the machine was started again since".to_owned()),
-			..Default::default()
-		};
-		return if record.state == State::Succeeded || wanted {
-			Condition::Complete
-		} else if record.state == State::Started {
-			Condition::Interrupted
-		} else {
-			Condition::Failed
-		};
-	}
-	let services = record.units.read(
-		&record.current_system,
-		record.state == State::Succeeded,
-		false,
-	);
-	let clean = services.problems.is_empty() && services.unknown.is_none();
-	let differ = !services.problems.is_empty();
-	record.services = Some(services);
+	let same_boot = record.same_boot();
+	record.services = Some(if same_boot {
+		record.units.read(
+			&record.current_system,
+			&Ended {
+				complete: record.state == State::Succeeded,
+				named: &record.failed_units,
+			},
+			false,
+		)
+	} else {
+		record.units.after_boot(&record.current_system)
+	});
+	judge(record, same_boot)
+}
+
+/// How an activation is, from what was just seen of its units. This is the
+/// only place that says "complete".
+fn judge(record: &Record, same_boot: bool) -> Condition {
+	let runs = fs::read_link(&record.current_system).ok().as_ref() == Some(&record.to);
+	let selected = rebuild::profile_target(&record.profile).as_ref() == Some(&record.to);
+	let there = match record.action {
+		Action::Test => runs,
+		// It changes what the next boot starts, and no unit.
+		Action::Boot => selected,
+		_ => runs && selected,
+	};
+	let nothing = Services::unknown("nothing was read");
+	let services = record.services.as_ref().unwrap_or(&nothing);
+	let wrong = !services.problems.is_empty();
+	let unknown = services.unknown.is_some() && record.action != Action::Boot;
 	match record.state {
-		State::Started => Condition::Interrupted,
-		// The units it failed for were put right since.
-		State::Failed
-			if clean && runs_new && record.code.as_deref() == Some(codes::SERVICE_ACTIVATION) =>
-		{
-			Condition::Complete
-		}
-		State::Failed => Condition::Failed,
-		State::Succeeded if differ => Condition::Incomplete,
+		State::Succeeded if wrong => Condition::Incomplete,
+		State::Succeeded if !there => Condition::Elsewhere,
+		State::Succeeded if unknown => Condition::Unchecked,
 		State::Succeeded => Condition::Complete,
+		State::Started if same_boot => Condition::Interrupted,
+		state => {
+			let repaired = if same_boot {
+				// Only units were wrong, and they are not any more. When the
+				// program did not say which, any unit that is down can be
+				// one of them, also one that had failed before.
+				record.code.as_deref() == Some(codes::SERVICE_ACTIVATION)
+					&& !(record.failed_units.is_empty() && !services.failed_before.is_empty())
+			} else {
+				// Whatever was left of it ended with the reboot. That the
+				// system runs shows that its boot entry was installed.
+				runs
+			};
+			if there && repaired && !wrong && !unknown {
+				Condition::Complete
+			} else if state == State::Started {
+				Condition::Interrupted
+			} else {
+				Condition::Failed
+			}
+		}
 	}
 }
 
@@ -870,7 +1232,7 @@ fn put_right(
 			format!("{verb} {}", list.join(", ")),
 		);
 		let result = Command::new(&program)
-			.args(["--no-ask-password", verb])
+			.args(["--no-ask-password", verb, "--"])
 			.args(&list)
 			.env("LC_ALL", "C")
 			.output();
@@ -920,8 +1282,8 @@ impl Recovery {
 	}
 
 	/// Look at the data again, after something was done about it.
-	fn look_at_data(&mut self) {
-		(self.data, self.data_error) = match Leftover::find() {
+	fn look_at_data(&mut self, tree: &Tree) {
+		(self.data, self.data_error) = match Leftover::find(&self.record.current_system, tree) {
 			Ok(leftover) => (leftover, None),
 			Err(message) => (None, Some(message)),
 		};
@@ -948,6 +1310,7 @@ impl Recovery {
 			"boot": rebuild::profile_target(&record.profile),
 			"code": record.code,
 			"services": record.services.as_ref().map(Services::json),
+			"source": record.source,
 			"data": self.data.as_ref().map(Leftover::json),
 			"data_error": self.data_error,
 			"dry_run": self.dry_run,
@@ -995,6 +1358,9 @@ impl Recovery {
 			for line in services.lines() {
 				writeln!(out, "  {line}")?;
 			}
+		}
+		if let Some(source) = &record.source {
+			writeln!(out, "configuration: {source}")?;
 		}
 		if let Some(data) = &self.data {
 			writeln!(out, "data: {}", data.describe())?;
@@ -1093,13 +1459,21 @@ pub fn main(
 		Some(Err(e)) => return fail(console, &e.to_string()),
 		None => return fail(console, "there is no snapshot journal"),
 	};
+	// Reading takes no lock: it must not keep an activation from starting.
+	let changes = args.choice != Choice::Report && !args.dry_run;
+	let held = changes.then(|| alone(Some(&journal)));
 	let record = match load(&journal) {
 		Ok(Some(record)) => record,
-		Ok(None) => return without_record(&args, console, out),
+		Ok(None) => {
+			if let Some(Err(message)) = held {
+				return fail(console, &format!("{message}; nothing was changed"));
+			}
+			return without_record(&args, console, out);
+		}
 		Err(message) => return fail(console, &message),
 	};
 	let started = Instant::now();
-	let recovery = recover(&args, &journal, record, console);
+	let recovery = recover(&args, &journal, record, held.and_then(Result::err), console);
 	let succeeded = recovery.succeeded();
 	if let Some((message, code, help)) = &recovery.error {
 		let mut diagnostic = Diagnostic::error(Some(code), message.clone());
@@ -1161,7 +1535,7 @@ fn fail(console: &mut Console<'_>, message: &str) -> ExitCode {
 /// restoration of data can have been interrupted all the same.
 fn without_record(args: &Arguments, console: &mut Console<'_>, out: &mut dyn Write) -> ExitCode {
 	let options = &args.options;
-	let leftover = match Leftover::find() {
+	let leftover = match Leftover::find(&options.current_system, &options.builder.tree()) {
 		Ok(leftover) => leftover,
 		Err(message) => return fail(console, &message),
 	};
@@ -1222,6 +1596,13 @@ fn advice(recovery: &Recovery) -> Vec<String> {
 		}
 		return advice;
 	}
+	if recovery.condition == Condition::Unchecked {
+		return record
+			.services
+			.iter()
+			.filter_map(|services| services.unknown.clone())
+			.collect();
+	}
 	if record.code.as_deref() == Some(codes::REBOOT_REQUIRED) {
 		return vec!["reboot to run the new system".to_owned()];
 	}
@@ -1236,10 +1617,19 @@ fn recover(
 	args: &Arguments,
 	journal: &SnapshotStore,
 	mut record: Record,
+	busy: Option<String>,
 	console: &mut Console<'_>,
 ) -> Recovery {
 	let options = &args.options;
-	let condition = examine(&mut record);
+	let tree = options.builder.tree();
+	let mut condition = examine(&mut record);
+	// Another noxi can be at work that has not recorded anything yet.
+	if (args.choice == Choice::Report || args.dry_run)
+		&& !matches!(condition, Condition::Running(_))
+		&& let Some(pid) = going_on(journal)
+	{
+		condition = Condition::Running(pid);
+	}
 	let mut recovery = Recovery {
 		record,
 		condition,
@@ -1251,8 +1641,8 @@ fn recover(
 		dry_run: args.dry_run,
 	};
 	// What a running one does to the data is part of it.
-	if !matches!(condition, Condition::Running(_)) {
-		recovery.look_at_data();
+	if !matches!(condition, Condition::Running(_)) && busy.is_none() {
+		recovery.look_at_data(&tree);
 	}
 	let condition = recovery.condition;
 	if recovery.record.profile != options.profile {
@@ -1268,14 +1658,20 @@ fn recover(
 	if args.choice == Choice::Report {
 		return recovery;
 	}
-	if let Some(message) = recovery.data_error.clone() {
-		return recovery.stop(message, None);
-	}
 	if let Condition::Running(pid) = condition {
 		return recovery.stop(
 			format!("the activation is still running, as process {pid}; nothing was changed"),
 			Some("wait until it is done"),
 		);
+	}
+	if let Some(message) = busy {
+		return recovery.stop(
+			format!("{message}; nothing was changed"),
+			Some("wait until it is done"),
+		);
+	}
+	if let Some(message) = recovery.data_error.clone() {
+		return recovery.stop(message, None);
 	}
 	if args.choice == Choice::Retry && condition == Condition::Complete {
 		return recovery;
@@ -1315,8 +1711,9 @@ fn recover(
 			&& let Some(leftover) = recovery.data.take()
 		{
 			let done = leftover.complete(on, current_system);
-			recovery.condition = Condition::Complete;
-			recovery.look_at_data();
+			// Units were stopped and started for it.
+			recovery.condition = examine(&mut recovery.record);
+			recovery.look_at_data(&tree);
 			if let Err(message) = done {
 				return recovery.stop(message, None);
 			}
@@ -1339,7 +1736,25 @@ fn recover(
 	let plan = match args.choice {
 		Choice::Previous => match (&record.from, record.generation_before) {
 			// The profile goes back, too.
-			(_, Some(generation)) if moved => Plan::Rollback(generation),
+			(_, Some(generation)) if moved => {
+				let link = rebuild::generation_link(&record.profile, generation);
+				let closure = fs::read_link(&link).ok();
+				// Before anything is touched: also data and units.
+				if closure.is_none() || closure != record.boot_before {
+					return recovery.stop(
+						format!(
+							"generation {generation}, which was selected before the activation, {}; nothing was changed",
+							if closure.is_none() {
+								"does not exist any more"
+							} else {
+								"is another system now"
+							}
+						),
+						Some("`noxi system recover --retry` completes the activation, and `noxi system rollback --to GENERATION` returns to another one"),
+					);
+				}
+				Plan::Rollback(generation)
+			}
 			(Some(from), _) => Plan::Activate {
 				to: from.clone(),
 				action: if target.as_ref() == Some(from) {
@@ -1405,11 +1820,12 @@ fn recover(
 		match leftover.settle(on, current_system) {
 			Ok(replaced) => restoration = replaced,
 			Err(message) => {
-				recovery.look_at_data();
+				recovery.look_at_data(&tree);
 				return recovery.stop(message, None);
 			}
 		}
 	}
+	let mut decided = None;
 	if let Plan::Activate { to, .. } = &plan
 		&& going_back
 		&& !on
@@ -1420,7 +1836,6 @@ fn recover(
 				"whether that system can read the data is checked once it is put back",
 			);
 		} else {
-			let tree = options.builder.tree();
 			let question = data::Question {
 				target: to,
 				current_system,
@@ -1450,12 +1865,17 @@ fn recover(
 				match prepared.apply(current_system, to) {
 					Ok(replaced) => restoration = replaced,
 					Err(message) => {
-						recovery.look_at_data();
+						recovery.look_at_data(&tree);
 						return recovery.stop(message, None);
 					}
 				}
 			}
+			decided = Some(prepared);
 		}
+	}
+	if let Some(source) = &record.source {
+		// The record of the next activation does not have it any more.
+		console.notice(false, &format!("the configuration: {source}"));
 	}
 	match &plan {
 		Plan::Rollback(generation) => {
@@ -1479,13 +1899,21 @@ fn recover(
 				restore_source: false,
 				data: args.data,
 			};
-			let report = rebuild::perform_rollback(&request, console);
+			// This process has the lock.
+			let report = rebuild::perform_rollback(&request, true, console);
 			report.show(console);
 			recovery.snapshot = report.snapshot_id().map(str::to_owned);
-			if report.status() == Status::NotApplied {
+			// Units are put right for the system that was reached. When the
+			// rollback stopped earlier, that is still the later one.
+			let selected = rebuild::profile_target(&options.profile);
+			let runs = fs::read_link(current_system).ok();
+			if report.status() != Status::Success
+				&& (selected != record.boot_before || runs != record.boot_before)
+			{
+				recovery.look_at_data(&tree);
 				return recovery.stop(
-					"the rollback was not carried out; nothing was changed",
-					None,
+					"the rollback was not carried out; the message above says what was changed",
+					Some("`noxi system recover --retry` completes the activation, and `noxi system rollback --to GENERATION` returns to another one"),
 				);
 			}
 		}
@@ -1530,17 +1958,28 @@ fn recover(
 				install_bootloader: record.install_bootloader,
 			};
 			let activated = run.activate(console);
+			let runs = fs::read_link(current_system).ok().as_ref() == Some(to);
 			if let Some(mut restoration) = restoration.take() {
-				let runs = matches!(activated, Ok((_, true)))
-					|| fs::read_link(current_system).ok().as_ref() == Some(to);
 				for (warning, note) in restoration.conclude(runs, current_system) {
 					console.notice(warning, &note);
 				}
 			}
+			if runs {
+				let written = match &decided {
+					Some(prepared) => prepared.settle(to),
+					None => data::activated(to, &tree),
+				};
+				if let Err(e) = written {
+					console.notice(
+						true,
+						&format!("the versions of the data could not be written down: {e}"),
+					);
+				}
+			}
 			match activated {
-				Ok((snapshot, _)) => recovery.snapshot = Some(snapshot),
+				Ok(snapshot) => recovery.snapshot = Some(snapshot),
 				Err(message) => {
-					recovery.look_at_data();
+					recovery.look_at_data(&tree);
 					return recovery.stop(message, None);
 				}
 			}
@@ -1557,27 +1996,26 @@ fn recover(
 	let commands = put_right(&record, reload, false, console);
 	if !commands.is_empty() {
 		recovery.commands.extend(commands);
-		let complete = record.state == State::Succeeded
-			|| record.code.as_deref() == Some(codes::SERVICE_ACTIVATION);
-		record.services = Some(record.units.read(&record.current_system, complete, true));
 	}
-	let clean = record
-		.services
-		.as_ref()
-		.is_none_or(|services| services.problems.is_empty());
-	if clean && record.code.as_deref() == Some(codes::SERVICE_ACTIVATION) {
-		// Only units were wrong, and they are not any more.
+	// What counts is how it is now, after the data was concluded, too.
+	record.services = Some(record.units.read(
+		&record.current_system,
+		&Ended {
+			complete: record.state == State::Succeeded
+				|| record.code.as_deref() == Some(codes::SERVICE_ACTIVATION),
+			named: &record.failed_units,
+		},
+		record.action != Action::Boot,
+	));
+	recovery.condition = judge(&record, true);
+	if recovery.condition == Condition::Complete {
 		record.state = State::Succeeded;
 		record.code = None;
+		record.failed_units.clear();
 	}
-	recovery.condition = match (record.state, clean) {
-		(State::Succeeded, true) => Condition::Complete,
-		(State::Succeeded, false) => Condition::Incomplete,
-		_ => Condition::Failed,
-	};
-	recovery.look_at_data();
 	let saved = save(journal, &record);
 	recovery.record = record;
+	recovery.look_at_data(&tree);
 	match saved {
 		Ok(()) => recovery,
 		Err(message) => recovery.stop(message, None),
@@ -1614,8 +2052,8 @@ struct Run<'a> {
 
 impl Run<'_> {
 	/// Activate a system as a switch does, and return the id of the
-	/// snapshot that records it, and whether the program succeeded.
-	fn activate(&self, console: &mut Console<'_>) -> Result<(String, bool), String> {
+	/// snapshot that records it.
+	fn activate(&self, console: &mut Console<'_>) -> Result<String, String> {
 		let options = self.options;
 		let pending = self
 			.journal
@@ -1629,7 +2067,7 @@ impl Run<'_> {
 				&options.current_system,
 			)
 			.map_err(|e| e.to_string())?;
-		let (watch, _) = Watch::begin(
+		let (mut watch, _) = Watch::prepare(
 			Some(self.journal),
 			&Planned {
 				profile: &options.profile,
@@ -1640,7 +2078,8 @@ impl Run<'_> {
 				install_bootloader: self.install_bootloader,
 				tree: &options.builder.tree(),
 			},
-		)?;
+		);
+		watch.begin()?;
 		let registered = match self.register {
 			None => Ok(()),
 			Some(Register::Add) => rebuild::set_profile(options, self.to),
@@ -1664,7 +2103,7 @@ impl Run<'_> {
 		let activation =
 			activation::run(self.program, self.action, self.install_bootloader, console);
 		let code = (!activation.succeeded()).then(|| activation.code());
-		watch.finish(code)?;
+		watch.finish(code, &activation.observed.failed_units)?;
 		let outcome = match code {
 			None => Outcome::success(Some("completed by noxi system recover".to_owned())),
 			Some(_) => Outcome::failed(
@@ -1686,7 +2125,7 @@ impl Run<'_> {
 				},
 				outcome,
 			)
-			.map(|record| (record.id, code.is_none()))
+			.map(|record| record.id)
 			.map_err(|e| e.to_string())
 	}
 }
@@ -1725,8 +2164,12 @@ mod tests {
 				.collect(),
 			..Default::default()
 		};
+		let ended = Ended {
+			complete,
+			named: &[],
+		};
 		baseline
-			.assess(&units(now), complete)
+			.assess(&units(now), &ended, &BTreeSet::new())
 			.problems
 			.into_iter()
 			.map(|problem| (problem.unit, problem.fault))

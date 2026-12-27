@@ -524,6 +524,17 @@ pub(crate) struct Restored {
 	pub check: String,
 }
 
+impl Found {
+	/// What to say when noxi ends while it restores this.
+	pub fn interrupted(&self) -> String {
+		format!(
+			"{} was being restored from snapshot {id}, and perhaps not all of it is; `noxi system source restore --snapshot {id}` does it again, and the versions it replaced are among the kept files of the candidates",
+			self.root().display(),
+			id = self.snapshot.id,
+		)
+	}
+}
+
 /// Put the files of `found` back. With `exact`, files it did not have are
 /// put aside too.
 pub(crate) fn restore(
@@ -599,10 +610,35 @@ impl Restored {
 		})
 	}
 
-	pub fn lines(&self) -> Vec<String> {
+	/// The same as [`Restored::lines`], for the middle of a sentence.
+	pub fn sentence(&self) -> String {
+		let changes: Vec<String> = self
+			.changes
+			.iter()
+			.map(|change| format!("{} {}", change.kind, change.path))
+			.collect();
 		let root = self.root.display();
-		// Every version is below a directory, by its name, but for one that
-		// was left next to its file.
+		let mut text = if changes.is_empty() {
+			format!(
+				"{root} already had the files snapshot {} recorded",
+				self.snapshot
+			)
+		} else {
+			format!(
+				"{root} was restored from snapshot {} ({})",
+				self.snapshot,
+				changes.join(", ")
+			)
+		};
+		if let Some(kept) = self.kept_in() {
+			text.push_str(&format!(", and {kept}"));
+		}
+		text
+	}
+
+	/// Where the versions that were replaced are. Every one is below a
+	/// directory, by its name, but for one that was left next to its file.
+	fn kept_in(&self) -> Option<String> {
 		let mut kept: Vec<String> = self
 			.kept
 			.iter()
@@ -615,8 +651,13 @@ impl Restored {
 			.collect();
 		kept.sort();
 		kept.dedup();
-		let kept = (!kept.is_empty())
-			.then(|| format!("the versions that were there are in {}", kept.join(" and ")));
+		(!kept.is_empty())
+			.then(|| format!("the versions that were there are in {}", kept.join(" and ")))
+	}
+
+	pub fn lines(&self) -> Vec<String> {
+		let root = self.root.display();
+		let kept = self.kept_in();
 		if self.changes.is_empty() {
 			let same = format!(
 				"{root} already has the files snapshot {} recorded",

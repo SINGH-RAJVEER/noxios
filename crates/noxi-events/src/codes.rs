@@ -150,7 +150,7 @@ pub const CODES: &[Code] = &[
 	Code {
 		id: ACTIVATION_INCOMPLETE,
 		summary: "the last activation is not complete",
-		explanation: "The activation was interrupted, failed, or left units that are not as the system wants them: failed, still running their old version, still running although they are gone, or not running. Running the activation program again does not notice those, because /etc is the new system's already.\n\n`noxi system recover` shows the state. With --retry it runs the program again and then puts the remaining units right. With --previous it returns to the system before the activation.",
+		explanation: "The activation was interrupted, failed, or left units that are not as the system wants them: failed, still running their old version, still running although they are gone, or not running. Running the activation program again does not notice those, because /etc is the new system's already.\n\n`noxi system recover` shows the state. With --retry it runs the program again and then puts the remaining units right. With --previous it returns to the system before the activation.\n\nA command that would activate a system stops with this code, too, while another activation is still going on.",
 	},
 	Code {
 		id: DATA_INCOMPATIBLE,

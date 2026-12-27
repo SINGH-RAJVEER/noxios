@@ -1263,6 +1263,11 @@ fn rollback_hint(
 	journal: Option<&SnapshotStore>,
 	default_profile: bool,
 ) -> Option<String> {
+	if report.outcome.status == Status::NotApplied {
+		// Another activation changed what is different now, and can still be
+		// at it: nothing here is to be run beside it.
+		return None;
+	}
 	let (before, after) = (report.before.as_ref()?, report.after.as_ref()?);
 	let profile_flag = if default_profile {
 		String::new()
@@ -2065,14 +2070,18 @@ fn run_phases(
 			),
 		);
 	}
+	// Before the backup, which stops services: they are those of whatever
+	// goes on.
+	let _alone = match mutates(action).then(|| recovery::alone(journal)) {
+		Some(Ok(alone)) => Some(alone),
+		Some(Err(message)) => return occupied(report, &message, "nothing was activated"),
+		None => None,
+	};
 	if let Some(outcome) = check_boot_space(options, report, console) {
 		return outcome;
 	}
-	if let Some(outcome) = back_up_data(options, report, &closure, console) {
-		return outcome;
-	}
 	let tree = options.builder.tree();
-	let watch = if mutates(action) {
+	let mut watch = mutates(action).then(|| {
 		let planned = Planned {
 			profile: &options.profile,
 			current_system: &options.current_system,
@@ -2082,23 +2091,26 @@ fn run_phases(
 			install_bootloader: options.install_bootloader,
 			tree: &tree,
 		};
-		match Watch::begin(journal, &planned) {
-			Ok((watch, notice)) => {
-				if let Some(notice) = notice {
-					console.notice(true, &notice);
-				}
-				Some(watch)
-			}
-			Err(message) => {
-				return Outcome::not_applied(
-					Some(Phase::PrepareActivation),
-					format!("cannot record the activation: {message}; nothing was activated"),
-				);
-			}
+		let (watch, notice) = Watch::prepare(journal, &planned);
+		if let Some(notice) = notice {
+			console.notice(true, &notice);
 		}
-	} else {
-		None
-	};
+		watch
+	});
+	if let Some(outcome) = back_up_data(options, report, &closure, console) {
+		return outcome;
+	}
+	if let Some(watch) = &mut watch {
+		if report.backup.is_some() {
+			watch.restarted();
+		}
+		if let Err(message) = watch.begin() {
+			return Outcome::not_applied(
+				Some(Phase::PrepareActivation),
+				format!("cannot record the activation: {message}; nothing was activated"),
+			);
+		}
+	}
 	let before = report.before.clone().unwrap_or_default();
 	let current = before
 		.generation
@@ -2146,9 +2158,17 @@ fn run_phases(
 	let activation = activation::run(&program, action, options.install_bootloader, console);
 	if let Some(watch) = watch {
 		let code = (!activation.succeeded()).then(|| activation.code());
-		match watch.finish(code) {
+		match watch.finish(code, &activation.observed.failed_units) {
 			Ok(services) => check_services(services, report, &options.current_system, console),
 			Err(e) => console.notice(true, &format!("the activation could not be recorded: {e}")),
+		}
+		if read_link(&options.current_system).as_deref() == Some(closure.as_path())
+			&& let Err(e) = data::activated(&closure, &tree)
+		{
+			console.notice(
+				true,
+				&format!("the versions of the data could not be written down: {e}"),
+			);
 		}
 	}
 	if !activation.succeeded() {
@@ -2211,6 +2231,16 @@ fn run_phases(
 		_ => {}
 	}
 	Outcome::success(None)
+}
+
+/// Another activation goes on.
+fn occupied(report: &mut Report, message: &str, unchanged: &str) -> Outcome {
+	report.hint = Some("wait until it is done; `noxi system recover` shows how it is".to_owned());
+	report.code = Some(codes::ACTIVATION_INCOMPLETE);
+	Outcome::not_applied(
+		Some(Phase::PrepareActivation),
+		format!("{message}; {unchanged}"),
+	)
 }
 
 /// Report what installing the system does to the boot partition, and refuse
@@ -2388,12 +2418,17 @@ pub(crate) fn set_profile(options: &RebuildOptions, closure: &Path) -> Result<()
 /// Run `noxi system rollback`.
 pub fn rollback(request: RollbackRequest, out: &mut dyn Write, err: &mut dyn Write) -> ExitCode {
 	let console = &mut request.display.console(err);
-	let report = perform_rollback(&request, console);
+	let report = perform_rollback(&request, false, console);
 	conclude(&report, out, console, request.json)
 }
 
-/// Roll back and report it, without printing the report.
-pub(crate) fn perform_rollback(request: &RollbackRequest, console: &mut Console<'_>) -> Report {
+/// Roll back and report it, without printing the report. `alone` when the
+/// caller made sure already that no other activation goes on.
+pub(crate) fn perform_rollback(
+	request: &RollbackRequest,
+	alone: bool,
+	console: &mut Console<'_>,
+) -> Report {
 	let action = Action::Rollback;
 	let profile = request.profile.clone();
 	let default_profile = profile == Path::new(DEFAULT_PROFILE);
@@ -2547,6 +2582,7 @@ pub(crate) fn perform_rollback(request: &RollbackRequest, console: &mut Console<
 			closure: &closure,
 			link: &link,
 			recorded: recorded.as_ref(),
+			alone,
 		},
 		journal.as_ref(),
 		journal_error.as_deref(),
@@ -2598,6 +2634,8 @@ struct Target<'a> {
 	closure: &'a Path,
 	link: &'a Path,
 	recorded: Option<&'a snapshot::Snapshot>,
+	/// The caller holds the lock on activations.
+	alone: bool,
 }
 
 fn rollback_phases(
@@ -2613,6 +2651,7 @@ fn rollback_phases(
 		closure,
 		link,
 		recorded,
+		alone,
 	} = target;
 	if let Some(message) = journal_error {
 		report.hint = Some(
@@ -2641,6 +2680,11 @@ fn rollback_phases(
 			),
 		);
 	}
+	let _alone = match (!alone).then(|| recovery::alone(journal)) {
+		Some(Ok(alone)) => Some(alone),
+		Some(Err(message)) => return occupied(report, &message, "nothing was changed"),
+		None => None,
+	};
 	let tree = CompatBuilder.tree();
 	let planned = Planned {
 		profile: &request.profile,
@@ -2704,7 +2748,10 @@ fn rollback_phases(
 		format!("running {} switch", program.display()),
 	);
 	let activation = activation::run(&program, Action::Rollback, false, console);
-	let after = going.finish((!activation.succeeded()).then(|| activation.code()));
+	let after = going.finish(
+		(!activation.succeeded()).then(|| activation.code()),
+		&activation.observed.failed_units,
+	);
 	for (warning, note) in &after.notes {
 		console.notice(*warning, note);
 	}

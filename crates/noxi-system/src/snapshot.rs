@@ -39,15 +39,15 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use noxi_events::codes;
 use noxi_store::lock::PathLocks;
 use noxi_store::profiles;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
+use crate::activation;
 use crate::data::Policy;
-use crate::recovery::Planned;
+use crate::recovery::{self, Planned};
 use crate::rollback::{self, Asked, Going, Stop};
 use crate::units::Tree;
 
@@ -1110,6 +1110,11 @@ impl SnapshotStore {
 			});
 		}
 
+		// Also when nothing is to be activated: the profile moves.
+		let _alone = recovery::alone(Some(self)).map_err(|message| Error::Stopped {
+			message: format!("{message}; nothing was changed"),
+			help: Some("wait until it is done; `noxi system recover` shows how it is".to_owned()),
+		})?;
 		let current_lock = match &lock_path {
 			Some(path) => read_optional(path)?.map(|bytes| (path.clone(), bytes)),
 			None => None,
@@ -1215,20 +1220,12 @@ impl SnapshotStore {
 		}
 		if options.activate {
 			report.activated = true;
-			let status = Command::new(&report.activation_program)
-				.arg("switch")
-				.status();
-			let failed = !status.as_ref().is_ok_and(std::process::ExitStatus::success);
-			let code = match status
-				.as_ref()
-				.ok()
-				.and_then(std::process::ExitStatus::code)
-			{
-				Some(4) => codes::SERVICE_ACTIVATION,
-				Some(100) => codes::REBOOT_REQUIRED,
-				_ => codes::ACTIVATION_FAILED,
-			};
-			let after = going.finish(failed.then_some(code));
+			let activation = activation::run_quietly(&report.activation_program);
+			let after = going.finish(
+				(!activation.succeeded()).then(|| activation.code()),
+				&activation.observed.failed_units,
+			);
+			let status = activation.status;
 			report
 				.notes
 				.extend(after.notes.into_iter().map(|(_, note)| note));
@@ -1570,6 +1567,12 @@ fn parse(args: Vec<String>) -> Result<Invocation, String> {
 	let mut json = false;
 	let mut positional = Vec::new();
 	let mut options = RollbackOptions::default();
+	// As the other commands do.
+	if let Some(path) =
+		std::env::var_os(crate::rebuild::CURRENT_SYSTEM_ENV).filter(|path| !path.is_empty())
+	{
+		options.current_system = PathBuf::from(path);
+	}
 	let rollback = subcommand == "rollback";
 	while let Some(arg) = args.next() {
 		match arg.as_str() {
@@ -1710,6 +1713,16 @@ fn short_revision(source: &Source) -> String {
 	short
 }
 
+/// The status in words. A record without an end says "not-applied" of an
+/// operation that can have changed everything before it was killed.
+fn status_text(snapshot: &Snapshot) -> &'static str {
+	if snapshot.finished_at.is_none() {
+		"unfinished"
+	} else {
+		snapshot.outcome.status.as_str()
+	}
+}
+
 fn render_list(out: &mut dyn Write, snapshots: &[Snapshot]) -> io::Result<()> {
 	if snapshots.is_empty() {
 		return writeln!(out, "no snapshots recorded");
@@ -1722,7 +1735,7 @@ fn render_list(out: &mut dyn Write, snapshots: &[Snapshot]) -> io::Result<()> {
 				s.created_at.clone(),
 				s.action.to_string(),
 				or_dash(s.generation.after),
-				s.outcome.status.to_string(),
+				status_text(s).to_owned(),
 				short_revision(&s.source),
 				or_dash(
 					s.closure
@@ -1763,6 +1776,12 @@ fn render_list(out: &mut dyn Write, snapshots: &[Snapshot]) -> io::Result<()> {
 	for row in &rows {
 		let cells: Vec<&str> = row.iter().map(String::as_str).collect();
 		writeln!(out, "{}", line(&cells))?;
+	}
+	if snapshots.iter().any(|s| s.finished_at.is_none()) {
+		writeln!(
+			out,
+			"\nunfinished: noxi is still at it, or ended before it could say what it did; `noxi system recover` shows how the last activation is"
+		)?;
 	}
 	Ok(())
 }
@@ -1841,7 +1860,7 @@ fn render_show(out: &mut dyn Write, store: &SnapshotStore, s: &Snapshot) -> io::
 		path_or_dash(&s.boot_before),
 		path_or_dash(&s.boot_after)
 	)?;
-	writeln!(out, "  outcome:        {}", s.outcome.status)?;
+	writeln!(out, "  outcome:        {}", status_text(s))?;
 	writeln!(out, "  phase:          {}", or_dash(s.outcome.phase))?;
 	writeln!(
 		out,

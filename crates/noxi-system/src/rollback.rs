@@ -144,30 +144,48 @@ impl Ready {
 		Ok(lines)
 	}
 
-	/// Restore the source and the data, and record the activation. When it
+	/// Record the activation, and restore the source and the data. When it
 	/// fails, nothing but the source is different, and the message says so.
+	/// The record comes first: what is changed from here on is known to
+	/// `noxi system recover`, wherever this is interrupted.
 	pub fn begin<'a>(
 		self,
 		journal: Option<&'a SnapshotStore>,
 		planned: &Planned<'_>,
 	) -> Result<Going<'a>, Stop> {
-		let restored = match &self.source {
-			Ok(found) if self.restore_source => {
-				Some(source::restore(found, false, false).map_err(stop)?)
-			}
-			_ => None,
+		let unrecorded = |message: String| Stop {
+			code: codes::PREPARE_ACTIVATION,
+			message: format!("cannot record the activation: {message}"),
+			help: None,
 		};
+		let (mut watch, notice) = Watch::prepare(journal, planned);
+		watch.begin().map_err(unrecorded)?;
+		let mut restored = None;
+		if let (true, Ok(found)) = (self.restore_source, &self.source) {
+			let text = found.interrupted();
+			if let Err(message) = watch.source(text) {
+				watch.cancel();
+				return Err(unrecorded(message));
+			}
+			match source::restore(found, false, false) {
+				Ok(done) => {
+					// Not to be able to write this down only leaves the text
+					// above, which asks for a second look.
+					let _ = watch.source(done.sentence());
+					restored = Some(done);
+				}
+				Err(error) => {
+					watch.cancel();
+					return Err(stop(error));
+				}
+			}
+		}
 		let after = |message: String| match &restored {
 			Some(restored) if !restored.changes.is_empty() => {
-				format!("{message}; {}", restored.lines().join("; "))
+				format!("{message}; {}", restored.sentence())
 			}
 			_ => message,
 		};
-		let (watch, notice) = Watch::begin(journal, planned).map_err(|message| Stop {
-			code: codes::PREPARE_ACTIVATION,
-			message: after(message),
-			help: None,
-		})?;
 		let data = match self.data.apply(planned.current_system, planned.to) {
 			Ok(data) => data,
 			Err(message) => {
@@ -249,24 +267,31 @@ impl Going<'_> {
 		}
 	}
 
-	/// The activation program is done; `code` is that of its failure.
-	pub fn finish(mut self, code: Option<&str>) -> Aftermath {
+	/// The activation program is done; `code` is that of its failure, and
+	/// `failed` has the units it said had failed.
+	pub fn finish(mut self, code: Option<&str>, failed: &[String]) -> Aftermath {
 		let mut notes = Vec::new();
 		let mut data = self.check.check.json();
+		let runs = code.is_none()
+			|| std::fs::read_link(&self.current_system).ok().as_ref() == Some(&self.to);
 		if let Some(restoration) = &mut self.data {
-			let runs = code.is_none()
-				|| std::fs::read_link(&self.current_system).ok().as_ref() == Some(&self.to);
 			notes.extend(restoration.conclude(runs, &self.current_system));
 			if runs {
 				data["restored"] = restoration.json();
 			}
+		}
+		if runs && let Err(e) = self.check.settle(&self.to) {
+			notes.push((
+				true,
+				format!("the versions of the data could not be written down: {e}"),
+			));
 		}
 		if let Some(restored) = &self.restored {
 			notes.extend(restored.lines().into_iter().map(|line| (false, line)));
 			// They are printed next.
 			crate::candidate::told(&restored.kept);
 		}
-		let services = self.watch.finish(code).unwrap_or_else(|e| {
+		let services = self.watch.finish(code, failed).unwrap_or_else(|e| {
 			notes.push((true, format!("the activation could not be recorded: {e}")));
 			Services::default()
 		});

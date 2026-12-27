@@ -27,8 +27,12 @@ fn run() -> ExitCode {
 		Some("__noxi_exec_in_store") => {
 			return noxi_commands::nix::execution::helper(native.collect());
 		}
-		Some("system") => return noxi_system::rebuild::main(native.collect()),
-		Some("snapshot") => return noxi_system::snapshot::main(native.collect()),
+		Some("system") => {
+			return noxi_system::interruptible(|| noxi_system::rebuild::main(native.collect()));
+		}
+		Some("snapshot") => {
+			return noxi_system::interruptible(|| noxi_system::snapshot::main(native.collect()));
+		}
 		Some("install") => {
 			return noxi_system::install::main(
 				native.collect(),

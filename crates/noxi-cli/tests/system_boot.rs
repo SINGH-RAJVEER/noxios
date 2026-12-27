@@ -409,6 +409,17 @@ fn what_cannot_be_told_is_said_and_does_not_stop_a_switch() {
 	let report = run.json();
 	assert_eq!(report["boot_space"]["status"], "unknown");
 	assert_eq!(report["boot_space"]["partitions"], json!([]));
+	for generation in report["boot_space"]["generations"].as_array().unwrap() {
+		assert_eq!(generation["in_menu"], Value::Null, "{generation}");
+	}
+	let run_text = machine
+		.run(&["system", "boot-space", "--store-path", &other])
+		.success();
+	assert!(
+		!run_text.out.contains("not in the menu"),
+		"{}",
+		run_text.out
+	);
 	assert!(
 		run.err
 			.contains("cannot tell whether the boot partition has room"),
@@ -427,6 +438,89 @@ fn what_cannot_be_told_is_said_and_does_not_stop_a_switch() {
 		"{}",
 		run.out
 	);
+}
+
+fn with_specialisation(installer: &str, name: &str) -> String {
+	format!(
+		"{installer} {{ {KERNEL}; initrd = file \"initrd-{name}\" 1000; specialisation = file \"initrd-{name}-s\" 100; }}"
+	)
+}
+
+#[test]
+fn a_specialisation_has_an_entry_of_its_own_in_the_menu() {
+	if !userns_available() {
+		return;
+	}
+	let machine = machine();
+	let systems: Vec<String> = ["a", "b"]
+		.iter()
+		.map(|name| build(&machine, &with_specialisation("systemdBoot 0", name)))
+		.collect();
+	generations(&machine, &[&systems[0]]);
+	let used = |report: &Value| {
+		let partition = &report["partitions"][0];
+		let of = |key: &str| partition[key].as_i64().unwrap();
+		(of("free") - of("free_after") - of("added_size")) / 4096
+	};
+	let boot_space = [
+		"system",
+		"boot-space",
+		"--store-path",
+		&systems[1],
+		"--json",
+	];
+	let report = on_partition(&machine, 8192, None, &boot_space)
+		.success()
+		.json();
+	assert_eq!(used(&report), 5, "two for each system, and loader.conf");
+	// Those that are there are not space to be had.
+	for (at, init) in ["/init", "/init", "/gone"].iter().enumerate() {
+		machine.write(
+			&format!("boot/loader/entries/nixos-{at}.conf"),
+			&format!("title NixOS\noptions init={init} quiet\n"),
+		);
+	}
+	let report = on_partition(&machine, 8192, None, &boot_space)
+		.success()
+		.json();
+	assert_eq!(used(&report), 2, "two more, one less, and loader.conf");
+}
+
+#[test]
+fn a_generation_whose_specialisation_runs_is_not_suggested_for_removal() {
+	if !userns_available() {
+		return;
+	}
+	let machine = machine();
+	let systems: Vec<String> = ["a", "b", "c", "d"]
+		.iter()
+		.map(|name| build(&machine, &with_specialisation("systemdBoot 0", name)))
+		.collect();
+	let old: Vec<&str> = systems[..3].iter().map(String::as_str).collect();
+	generations(&machine, &old);
+	install(&machine, &old, efi);
+	for (link, system) in [("current-system", old[0]), ("booted-system", old[1])] {
+		fs::remove_file(machine.path(link)).unwrap();
+		symlink(format!("{system}/specialisation/other"), machine.path(link)).unwrap();
+	}
+	let report = on_partition(
+		&machine,
+		4096,
+		None,
+		&[
+			"system",
+			"boot-space",
+			"--store-path",
+			&systems[3],
+			"--json",
+		],
+	)
+	.failure()
+	.json();
+	assert_eq!(report["generations"][0]["kept_because"], json!(["running"]));
+	assert_eq!(report["generations"][1]["kept_because"], json!(["booted"]));
+	assert_eq!(report["remedy"]["delete"], json!([]));
+	assert_eq!(report["remedy"]["sufficient"], false);
 }
 
 /// The estimate, compared with what the builder of Nixpkgs really does to a
@@ -486,7 +580,11 @@ fn the_estimate_is_what_the_builder_of_nixpkgs_does() {
 		.map(|name| {
 			let installer =
 				"systemdBootBuilder (text \"systemd-boot\" (builtins.readFile ./builder.py))";
-			build(&machine, &with_initrd(installer, name))
+			let system = match *name {
+				"a" | "b" => with_initrd(installer, name),
+				_ => with_specialisation(installer, name),
+			};
+			build(&machine, &system)
 		})
 		.collect();
 	generations(&machine, &[&systems[0], &systems[1]]);
@@ -528,7 +626,7 @@ fn the_estimate_is_what_the_builder_of_nixpkgs_does() {
 			.as_array()
 			.unwrap()
 			.len(),
-		5
+		6
 	);
 	agrees(&report);
 	fs::remove_file(machine.path("profiles/system-1-link")).unwrap();

@@ -16,6 +16,12 @@
 //! What cannot be read is reported as unknown. Another installer is not
 //! guessed at.
 //!
+//! "It fits" is only said when the installer succeeds. The sizes of files
+//! are not all that a file system needs, so a margin is kept for its own
+//! use, and what is short of that does not fit. No suggestion names a
+//! generation that runs, was booted or is current, also when that is one of
+//! its specialisations.
+//!
 //! The rules follow `systemd-boot-builder.py` and `install-grub.pl` of the
 //! nixpkgs revision named in `docs/system-commands.md`.
 
@@ -393,6 +399,20 @@ pub fn fallbacks(journal: &SnapshotStore) -> Result<Vec<Fallback>, String> {
 	}
 }
 
+/// Whether GRUB's installer makes a menu for `profile`. It passes over the
+/// ones in `system-profiles` whose name has anything but `\w`.
+fn grub_reads(profile: &Path) -> bool {
+	let named = profile
+		.parent()
+		.and_then(Path::file_name)
+		.is_some_and(|dir| dir == "system-profiles");
+	let name = profile.file_name().unwrap_or_default().as_bytes();
+	!named
+		|| name
+			.iter()
+			.all(|byte| byte.is_ascii_alphanumeric() || *byte == b'_')
+}
+
 /// The profiles a boot loader installer looks at, given one of them.
 fn installer_profiles(profile: &Path) -> Vec<PathBuf> {
 	let dir = profile.parent().unwrap_or(Path::new("/"));
@@ -432,8 +452,46 @@ struct Wanted {
 	rewritten: bool,
 }
 
-/// What one system needs, or why that is not known.
-type Needs = Result<Vec<Wanted>, String>;
+/// What one system and its specialisations need.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct Needs {
+	files: Vec<Wanted>,
+	/// One entry of the menu for each.
+	entries: Vec<Entry>,
+}
+
+/// An entry of the boot menu.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Entry {
+	/// The `init` it starts, by which the one that is there is known. Its
+	/// file is named after a hash of its content.
+	init: String,
+	/// No less than what the installer writes.
+	size: u64,
+}
+
+/// The files of the menu entries in `dir`, by the `init` they start.
+fn entries_in(dir: &Path) -> BTreeMap<String, Vec<u64>> {
+	let mut found: BTreeMap<String, Vec<u64>> = BTreeMap::new();
+	for (name, size) in files_in(dir).unwrap_or_default() {
+		if !name.starts_with("nixos-") || !name.ends_with(".conf") {
+			continue;
+		}
+		let text = fs::read(dir.join(&name)).unwrap_or_default();
+		let text = String::from_utf8_lossy(&text);
+		let init = text
+			.lines()
+			.find_map(|line| line.strip_prefix("options "))
+			.and_then(|options| {
+				options
+					.split_whitespace()
+					.find_map(|word| word.strip_prefix("init="))
+			})
+			.unwrap_or_default();
+		found.entry(init.to_owned()).or_default().push(size);
+	}
+	found
+}
 
 /// The name `boot_path` gives a store file.
 fn systemd_name(file: &Path, dir: &str) -> Option<String> {
@@ -448,23 +506,26 @@ fn systemd_name(file: &Path, dir: &str) -> Option<String> {
 }
 
 /// The files of a system and its specialisations, from its `boot.json`.
-fn systemd_needs(closure: &Path, dir: &str, tree: &Tree) -> Needs {
+fn systemd_needs(closure: &Path, dir: &str, tree: &Tree) -> Result<Needs, String> {
 	let path = closure.join("boot.json");
 	let text = match tree.read(&path) {
 		Ok(text) => text,
 		// The builder leaves such a generation out.
-		Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+		Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Needs::default()),
 		Err(e) => return Err(format!("{} cannot be read: {e}", path.display())),
 	};
 	let spec: Value =
 		serde_json::from_str(&text).map_err(|e| format!("{} is not valid: {e}", path.display()))?;
 	let mut wanted = Vec::new();
+	let mut entries = Vec::new();
 	let specialisations = spec["org.nixos.specialisation.v1"]
 		.as_object()
 		.into_iter()
-		.flat_map(|map| map.values());
-	for spec in std::iter::once(&spec).chain(specialisations) {
+		.flatten()
+		.map(|(name, spec)| (name.as_str(), spec));
+	for (specialisation, spec) in std::iter::once(("", &spec)).chain(specialisations) {
 		let main = &spec["org.nixos.bootspec.v1"];
+		let first = wanted.len();
 		let store_file = |value: &Value| -> Result<Option<(String, u64)>, String> {
 			let Some(file) = value.as_str() else {
 				return Ok(None);
@@ -498,12 +559,35 @@ fn systemd_needs(closure: &Path, dir: &str, tree: &Tree) -> Needs {
 			});
 		}
 		wanted.extend(store_file(&spec["org.nixos.systemd-boot"]["devicetree"])?.map(plain));
+		let length = |value: &Value| value.as_str().map_or(0, str::len);
+		let parameters = main["kernelParams"].as_array();
+		// The words around these are 176 bytes long.
+		let size = 256
+			+ specialisation.len()
+			+ length(&main["label"])
+			+ length(&main["init"])
+			+ parameters
+				.into_iter()
+				.flatten()
+				.map(|parameter| length(parameter) + 1)
+				.sum::<usize>()
+			+ wanted[first..]
+				.iter()
+				.map(|file| file.name.len())
+				.sum::<usize>();
+		entries.push(Entry {
+			init: main["init"].as_str().unwrap_or_default().to_owned(),
+			size: size as u64,
+		});
 	}
-	Ok(wanted)
+	Ok(Needs {
+		files: wanted,
+		entries,
+	})
 }
 
 /// The files of a system and its specialisations, from its links.
-fn grub_needs(closure: &Path, tree: &Tree) -> Needs {
+fn grub_needs(closure: &Path, tree: &Tree) -> Result<Needs, String> {
 	let mut systems = vec![closure.to_owned()];
 	let specialisations = closure.join("specialisation");
 	systems.extend(
@@ -513,9 +597,28 @@ fn grub_needs(closure: &Path, tree: &Tree) -> Needs {
 			.map(|name| specialisations.join(name)),
 	);
 	let mut wanted = Vec::new();
+	let mut entries = Vec::new();
 	for system in systems {
 		if !tree.exists(&system.join("kernel")) || !tree.exists(&system.join("initrd")) {
 			continue;
+		}
+		entries.push(Entry {
+			init: system.join("init").to_string_lossy().into_owned(),
+			size: 1024
+				+ tree
+					.read(&system.join("kernel-params"))
+					.map_or(0, |text| text.len() as u64),
+		});
+		if has_grub_secrets(&system, tree)
+			&& let Ok(system) = tree.resolve(&system)
+			&& let Some(name) = tree.logical(&system).file_name()
+		{
+			// How large it is, is known when it was made before.
+			wanted.push(Wanted {
+				name: format!("kernels/{}-secrets", name.to_string_lossy()),
+				size: 0,
+				rewritten: true,
+			});
 		}
 		for link in ["kernel", "initrd", "xen.gz"] {
 			let link = system.join(link);
@@ -542,7 +645,10 @@ fn grub_needs(closure: &Path, tree: &Tree) -> Needs {
 			});
 		}
 	}
-	Ok(wanted)
+	Ok(Needs {
+		files: wanted,
+		entries,
+	})
 }
 
 /// Whether the initrd of a system gets secrets that are only known when the
@@ -560,12 +666,30 @@ struct Space {
 	free: u64,
 	total: u64,
 	block: u64,
+	/// Directories and the like take space of it, too.
+	overhead: bool,
+}
+
+impl Space {
+	/// The space to keep for what the file system itself needs. On FAT the
+	/// installers used 3 to 17 blocks more than their files, 17 the first
+	/// time, when they make the directories. Each new name takes space in a
+	/// directory, and does so twice, because files are written under another
+	/// name first.
+	fn margin(&self, steps: &[Step], changes: &Changes) -> u64 {
+		if !self.overhead || !steps.iter().any(|step| matches!(step, Step::Write { .. })) {
+			return 0;
+		}
+		let blocks = if changes.names == 0 { 3 } else { 17 };
+		(blocks + changes.names.div_ceil(self.block)) * self.block
+	}
 }
 
 /// The space of the file system `path` is on, for the root user, whom the
 /// installers run as.
 fn space(path: &Path) -> io::Result<Space> {
 	const EXT: i64 = 0xEF53;
+	const TMPFS: i64 = 0x0102_1994;
 	let raw = std::ffi::CString::new(path.as_os_str().as_bytes())?;
 	let mut stat = std::mem::MaybeUninit::<libc::statfs>::uninit();
 	// SAFETY: `raw` is NUL-terminated and `stat` is a valid out parameter,
@@ -591,6 +715,8 @@ fn space(path: &Path) -> io::Result<Space> {
 		free: free * block,
 		total: stat.f_blocks * block,
 		block,
+		#[allow(clippy::unnecessary_cast)]
+		overhead: stat.f_type as i64 != TMPFS,
 	})
 }
 
@@ -701,11 +827,17 @@ pub struct Partition {
 	/// it does not suffice.
 	pub lowest: i128,
 	pub after: i128,
+	/// What has to stay free at the fullest moment, for the file system.
+	pub margin: u64,
 }
 
 impl Partition {
+	pub fn is_short(&self) -> bool {
+		self.lowest < i128::from(self.margin)
+	}
+
 	pub fn short_by(&self) -> u64 {
-		u64::try_from(-self.lowest).unwrap_or(0)
+		u64::try_from(i128::from(self.margin) - self.lowest).unwrap_or(0)
 	}
 
 	fn json(&self) -> Value {
@@ -720,6 +852,7 @@ impl Partition {
 			"stale_size": self.stale,
 			"lowest_free": i64::try_from(self.lowest).unwrap_or(i64::MIN),
 			"free_after": i64::try_from(self.after).unwrap_or(i64::MIN),
+			"margin": self.margin,
 			"short_by": self.short_by(),
 		})
 	}
@@ -791,6 +924,30 @@ pub struct Machine<'a> {
 	pub fallbacks: Result<Vec<Fallback>, String>,
 }
 
+/// Whether `closure` or one of its specialisations is `system`, and whether
+/// that is certain. A generation that cannot be looked into may be the one
+/// that runs.
+fn contains(closure: &Path, system: Option<&PathBuf>, tree: &Tree) -> Result<bool, ()> {
+	let Some(system) = system else {
+		return Ok(false);
+	};
+	if closure == system {
+		return Ok(true);
+	}
+	let dir = closure.join("specialisation");
+	let names = match tree.names(&dir) {
+		Ok(names) => names,
+		Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+		Err(_) => return Err(()),
+	};
+	Ok(names.iter().any(|name| {
+		let link = dir.join(name);
+		tree.resolve(&link)
+			.is_ok_and(|found| tree.logical(&found) == *system)
+			|| fs::read_link(tree.physical(&link)).is_ok_and(|found| found == *system)
+	}))
+}
+
 fn number_of(profile: &Path, closure: &Path) -> (u64, bool) {
 	rebuild::proposed_generation(profile, closure)
 }
@@ -844,11 +1001,13 @@ fn generations(machine: &Machine<'_>, closure: &Path) -> Vec<Generation> {
 		}
 		of_profile.sort_by_key(|generation| generation.number);
 		for generation in &mut of_profile {
-			if running.as_ref() == Some(&generation.closure) {
-				generation.kept.push("running");
-			}
-			if booted.as_ref() == Some(&generation.closure) {
-				generation.kept.push("booted");
+			for (system, is) in [(&running, "running"), (&booted, "booted")] {
+				match contains(&generation.closure, system.as_ref(), machine.tree) {
+					Ok(true) => generation.kept.push(is),
+					Ok(false) => {}
+					Err(()) if generation.kept.contains(&"unreadable") => {}
+					Err(()) => generation.kept.push("unreadable"),
+				}
 			}
 			if fallbacks.iter().any(|fallback| {
 				fallback.profile == generation.profile
@@ -868,7 +1027,7 @@ struct Estimate<'a> {
 	loader: &'a Loader,
 	/// Which of the GRUB configurations.
 	index: usize,
-	needs: &'a BTreeMap<PathBuf, Vec<Wanted>>,
+	needs: &'a BTreeMap<PathBuf, Needs>,
 	closure: &'a Path,
 	tree: &'a Tree,
 	space: Space,
@@ -882,6 +1041,9 @@ struct Estimate<'a> {
 fn listed(loader: &Loader, index: usize, generations: &[Generation]) -> BTreeSet<usize> {
 	let mut by_profile: BTreeMap<&Path, Vec<usize>> = BTreeMap::new();
 	for (at, generation) in generations.iter().enumerate() {
+		if matches!(loader, Loader::Grub(_)) && !grub_reads(&generation.profile) {
+			continue;
+		}
 		by_profile.entry(&generation.profile).or_default().push(at);
 	}
 	by_profile
@@ -908,25 +1070,32 @@ impl Estimate<'_> {
 		}
 	}
 
+	/// What each system in the menu needs, in the order it is written.
+	fn menu(&self, generations: &[Generation]) -> Vec<&Needs> {
+		let listed = listed(self.loader, self.index, generations);
+		// GRUB's menu starts with the system that is installed.
+		let first = matches!(self.loader, Loader::Grub(_)).then_some(self.closure);
+		first
+			.into_iter()
+			.chain(listed.iter().map(|at| generations[*at].closure.as_path()))
+			.filter_map(|closure| self.needs.get(closure))
+			.collect()
+	}
+
 	/// The files that are needed for `generations`, in the order they are
 	/// copied, each once.
 	fn wanted(&self, generations: &[Generation]) -> Vec<Wanted> {
 		let mut seen = BTreeSet::new();
 		let mut wanted = Vec::new();
-		if matches!(self.loader, Loader::Grub(_)) && !self.copies {
-			return wanted;
-		}
-		let listed = listed(self.loader, self.index, generations);
-		// GRUB's menu starts with the system that is installed.
-		let first = matches!(self.loader, Loader::Grub(_)).then_some(self.closure);
-		let closures = first
+		for file in self
+			.menu(generations)
 			.into_iter()
-			.chain(listed.iter().map(|at| generations[*at].closure.as_path()));
-		for closure in closures {
-			for file in self.needs.get(closure).into_iter().flatten() {
-				if seen.insert(file.name.clone()) {
-					wanted.push(file.clone());
-				}
+			.flat_map(|needs| &needs.files)
+		{
+			// Secrets are written to the boot directory in any case.
+			let copied = self.copies || matches!(self.loader, Loader::SystemdBoot(_));
+			if (copied || file.rewritten) && seen.insert(file.name.clone()) {
+				wanted.push(file.clone());
 			}
 		}
 		wanted
@@ -955,8 +1124,10 @@ impl Estimate<'_> {
 					size: old.max(file.size),
 					replaces: old,
 				}),
+				// Secrets of a size that is not known.
+				None if file.size == 0 => {}
 				None => {
-					changes.added.push((file.name.clone(), file.size));
+					changes.add(file.name.clone(), file.size);
 					copies.push(Step::Write {
 						size: file.size,
 						replaces: 0,
@@ -976,27 +1147,28 @@ impl Estimate<'_> {
 					steps.push(Step::Free(unused));
 				}
 				changes.removed = unused;
-				// One small file for each entry.
-				let entries = files_in(&loader.boot.join("loader/entries"))
-					.unwrap_or_default()
-					.keys()
-					.filter(|name| name.starts_with("nixos-") && name.ends_with(".conf"))
-					.count();
-				let menu = listed(self.loader, self.index, generations).len();
-				for _ in menu..entries {
-					steps.push(Step::Free(1));
+				// A generation has one entry, and one more for each of its
+				// specialisations.
+				let mut there = entries_in(&loader.boot.join("loader/entries"));
+				let mut missing = Vec::new();
+				for entry in self
+					.menu(generations)
+					.into_iter()
+					.flat_map(|needs| &needs.entries)
+				{
+					if there.get_mut(&entry.init).and_then(Vec::pop).is_none() {
+						missing.push(entry.size);
+					}
 				}
+				steps.extend(there.into_values().flatten().map(Step::Free));
 				steps.extend(copies);
-				for _ in entries..menu {
-					steps.push(Step::Write {
-						size: 1,
-						replaces: 0,
-					});
+				for size in missing {
+					changes.name("nixos-.conf".len() + 64);
+					steps.push(Step::Write { size, replaces: 0 });
 				}
-				steps.push(Step::Write {
-					size: 1,
-					replaces: u64::from(loader.esp.join("loader/loader.conf").exists()),
-				});
+				if loader.esp == loader.boot {
+					steps.push(loader_conf(loader));
+				}
 				let recorded = loader.boot.join(&loader.files).join(".extra-files");
 				for (file, _) in files_below(&recorded) {
 					let size = file
@@ -1044,15 +1216,21 @@ impl Estimate<'_> {
 				}
 				let menu = config.boot.join("grub/grub.cfg");
 				let old = menu.metadata().map_or(0, |metadata| metadata.len());
-				let entries = listed(self.loader, self.index, generations).len() as u64;
+				let entries: u64 = self
+					.menu(generations)
+					.into_iter()
+					.flat_map(|needs| &needs.entries)
+					.map(|entry| entry.size)
+					.sum();
 				steps.push(Step::Write {
-					size: old.max(4096 + 1024 * entries),
+					size: old.max(4096 + entries),
 					replaces: old,
 				});
 				if !clean {
 					steps.push(Step::Free(unused));
 				}
 				for (package, target) in &config.packages {
+					self.grub_data(package, &config.boot, &mut steps, &mut changes);
 					// The modules replace the ones that are there.
 					if config.boot.join("grub").join(target).exists() {
 						continue;
@@ -1070,13 +1248,37 @@ impl Estimate<'_> {
 						})
 						.map(|(_, size)| size.div_ceil(self.space.block) * self.space.block)
 						.sum();
-					changes.added.push((format!("grub/{target}"), size));
+					changes.add(format!("grub/{target}"), size);
 					steps.push(Step::Write { size, replaces: 0 });
 				}
 			}
 			Loader::Unknown { .. } => {}
 		}
 		(steps, changes)
+	}
+
+	/// The font and the translations `grub-install` copies the first time.
+	fn grub_data(&self, package: &Path, boot: &Path, steps: &mut Vec<Step>, changes: &mut Changes) {
+		for (from, name, wanted) in [
+			("share/grub", "grub/fonts", "unicode.pf2"),
+			("share/locale", "grub/locale", "grub.mo"),
+		] {
+			if boot.join(name).exists() || changes.added.iter().any(|(added, _)| added == name) {
+				continue;
+			}
+			let Ok(dir) = self.tree.resolve(&package.join(from)) else {
+				continue;
+			};
+			let size: u64 = files_below(&dir)
+				.iter()
+				.filter(|(file, _)| file.file_name().is_some_and(|name| name == wanted))
+				.map(|(_, size)| size.div_ceil(self.space.block) * self.space.block)
+				.sum();
+			if size > 0 {
+				changes.add(name.to_owned(), size);
+				steps.push(Step::Write { size, replaces: 0 });
+			}
+		}
 	}
 
 	fn copy(
@@ -1102,7 +1304,7 @@ impl Estimate<'_> {
 		steps.push(Step::Free(old.unwrap_or(0)));
 		steps.push(Step::Write { size, replaces: 0 });
 		if old.is_none() {
-			changes.added.push((name.to_owned(), size));
+			changes.add(name.to_owned(), size);
 		}
 	}
 
@@ -1119,6 +1321,29 @@ struct Changes {
 	removed: u64,
 	stale: u64,
 	unreadable: Vec<PathBuf>,
+	/// The bytes the names of new files take in their directories.
+	names: u64,
+}
+
+impl Changes {
+	fn add(&mut self, name: String, size: u64) {
+		self.name(name.rsplit('/').next().map_or(0, str::len));
+		self.added.push((name, size));
+	}
+
+	/// FAT has 32 bytes for each 13 characters, and one more such record.
+	fn name(&mut self, length: usize) {
+		self.names += 2 * 32 * (length as u64 / 13 + 2);
+	}
+}
+
+/// Its settings, which are always written again.
+fn loader_conf(loader: &SystemdBoot) -> Step {
+	let there = loader.esp.join("loader/loader.conf").exists();
+	Step::Write {
+		size: 1,
+		replaces: u64::from(there),
+	}
 }
 
 /// The version a systemd-boot binary states.
@@ -1173,7 +1398,7 @@ fn boot_loader_steps(
 				replaces: old.as_ref().map_or(0, |old| old.len() as u64),
 			});
 			if old.is_none() {
-				changes.added.push((target, new.len() as u64));
+				changes.add(target, new.len() as u64);
 			}
 		}
 	}
@@ -1208,7 +1433,28 @@ pub fn assess(machine: &Machine<'_>, closure: &Path) -> Assessment {
 		Loader::Grub(configs) => configs.len(),
 	};
 
-	let mut needs: BTreeMap<PathBuf, Vec<Wanted>> = BTreeMap::new();
+	if let Loader::Grub(configs) = &loader {
+		assessment.generations.retain(|generation| {
+			generation.profile == machine.profile || grub_reads(&generation.profile)
+		});
+		if !grub_reads(machine.profile) {
+			assessment.warnings.push(format!(
+				"GRUB's installer passes over profile {}, because of the characters in its name: only the system that is installed is in the menu",
+				machine.profile.display()
+			));
+		}
+		if configs
+			.iter()
+			.flat_map(|config| &config.packages)
+			.any(|(_, target)| target.ends_with("-efi"))
+		{
+			assessment
+				.unknown
+				.push("the EFI program of GRUB, when it is on a partition of its own".to_owned());
+		}
+	}
+
+	let mut needs: BTreeMap<PathBuf, Needs> = BTreeMap::new();
 	for generation in &assessment.generations {
 		if needs.contains_key(&generation.closure) {
 			continue;
@@ -1220,18 +1466,14 @@ pub fn assess(machine: &Machine<'_>, closure: &Path) -> Assessment {
 			_ => grub_needs(&generation.closure, machine.tree),
 		};
 		match of {
-			Ok(files) => {
-				let secrets = match &loader {
-					Loader::SystemdBoot(_) => files.iter().any(|file| file.rewritten),
-					_ => has_grub_secrets(&generation.closure, machine.tree),
-				};
-				if secrets {
+			Ok(of) => {
+				if of.files.iter().any(|file| file.rewritten) {
 					assessment.unknown.push(format!(
 						"the size of the initrd secrets of generation {}",
 						generation.number
 					));
 				}
-				needs.insert(generation.closure.clone(), files);
+				needs.insert(generation.closure.clone(), of);
 			}
 			Err(e) if generation.closure == closure => {
 				assessment.reason = Some((e, true));
@@ -1242,7 +1484,7 @@ pub fn assess(machine: &Machine<'_>, closure: &Path) -> Assessment {
 					"the boot files of generation {}: {e}",
 					generation.number
 				));
-				needs.insert(generation.closure.clone(), Vec::new());
+				needs.insert(generation.closure.clone(), Needs::default());
 			}
 		}
 	}
@@ -1309,6 +1551,7 @@ pub fn assess(machine: &Machine<'_>, closure: &Path) -> Assessment {
 			path,
 			total: estimate.space.total,
 			free: estimate.space.free,
+			margin: estimate.space.margin(&steps, &changes),
 			added: changes.added,
 			removed: changes.removed,
 			stale: changes.stale,
@@ -1323,12 +1566,14 @@ pub fn assess(machine: &Machine<'_>, closure: &Path) -> Assessment {
 			Ok(space) => {
 				let (mut steps, mut changes) = (Vec::new(), Changes::default());
 				boot_loader_steps(loader, machine.tree, &mut steps, &mut changes);
+				steps.push(loader_conf(loader));
 				let (lowest, after) = follow(space, &steps);
 				assessment.partitions.push(Partition {
 					path: loader.esp.clone(),
 					mounted: is_mounted(&loader.esp),
 					total: space.total,
 					free: space.free,
+					margin: space.margin(&steps, &changes),
 					added: changes.added,
 					removed: 0,
 					stale: 0,
@@ -1350,7 +1595,7 @@ pub fn assess(machine: &Machine<'_>, closure: &Path) -> Assessment {
 	let mut users: BTreeMap<&str, BTreeSet<usize>> = BTreeMap::new();
 	for at in &menu {
 		let closure = &assessment.generations[*at].closure;
-		for file in needs.get(closure).into_iter().flatten() {
+		for file in needs.get(closure).into_iter().flat_map(|of| &of.files) {
 			users.entry(&file.name).or_default().insert(*at);
 		}
 	}
@@ -1358,7 +1603,7 @@ pub fn assess(machine: &Machine<'_>, closure: &Path) -> Assessment {
 	for at in &menu {
 		let mut seen = BTreeSet::new();
 		let closure = &assessment.generations[*at].closure;
-		for file in needs.get(closure).into_iter().flatten() {
+		for file in needs.get(closure).into_iter().flat_map(|of| &of.files) {
 			if users
 				.get(file.name.as_str())
 				.is_some_and(|by| by.len() == 1)
@@ -1375,7 +1620,8 @@ pub fn assess(machine: &Machine<'_>, closure: &Path) -> Assessment {
 	}
 
 	for generation in &assessment.generations {
-		if generation.listed || generation.kept.is_empty() {
+		let passed_over = matches!(loader, Loader::Grub(_)) && !grub_reads(&generation.profile);
+		if generation.listed || generation.kept.is_empty() || passed_over {
 			continue;
 		}
 		let text = format!(
@@ -1403,8 +1649,9 @@ pub fn assess(machine: &Machine<'_>, closure: &Path) -> Assessment {
 
 	let short = |generations: &[Generation], clean: bool| {
 		estimates.iter().any(|estimate| {
-			let (steps, _) = estimate.steps(generations, clean);
-			follow(estimate.space, &steps).0 < 0
+			let (steps, changes) = estimate.steps(generations, clean);
+			let margin = estimate.space.margin(&steps, &changes);
+			follow(estimate.space, &steps).0 < i128::from(margin)
 		})
 	};
 	if assessment.is_short() {
@@ -1414,7 +1661,7 @@ pub fn assess(machine: &Machine<'_>, closure: &Path) -> Assessment {
 		let next: u64 = needs
 			.get(closure)
 			.into_iter()
-			.flatten()
+			.flat_map(|of| &of.files)
 			.map(|file| file.size)
 			.sum();
 		for partition in assessment.partitions.iter().take(count) {
@@ -1492,7 +1739,7 @@ fn signed(bytes: i128) -> String {
 
 impl Assessment {
 	pub fn is_short(&self) -> bool {
-		self.partitions.iter().any(|partition| partition.lowest < 0)
+		self.partitions.iter().any(Partition::is_short)
 	}
 
 	/// Whether installing the system has to be refused.
@@ -1534,7 +1781,7 @@ impl Assessment {
 		let mut message: Vec<String> = self
 			.partitions
 			.iter()
-			.filter(|partition| partition.lowest < 0)
+			.filter(|partition| partition.is_short())
 			.map(|partition| {
 				let mut text = format!(
 					"{} is {} short of the space for the new generation: {} are free and {} are copied there",
@@ -1547,6 +1794,12 @@ impl Assessment {
 					text.push_str(&format!(
 						", before {} of files that are not needed any more are removed",
 						format_bytes(partition.stale)
+					));
+				}
+				if partition.margin > 0 {
+					text.push_str(&format!(
+						", and {} are kept for the file system itself",
+						format_bytes(partition.margin)
 					));
 				}
 				text
@@ -1592,7 +1845,8 @@ impl Assessment {
 				"generation": generation.number,
 				"closure": generation.closure.to_string_lossy(),
 				"new": generation.new,
-				"in_menu": generation.listed,
+				// Without an estimate nobody asked what the menu gets.
+				"in_menu": self.reason.is_none().then_some(generation.listed),
 				"kept_because": generation.kept,
 				"own_size": generation.only,
 			})).collect::<Vec<_>>(),
@@ -1624,10 +1878,18 @@ impl Assessment {
 				format_bytes(partition.free),
 				format_bytes(partition.total),
 				signed(partition.after),
-				if partition.lowest < 0 {
+				if partition.is_short() {
 					format!(
-						"; it is {} short while files are copied",
-						format_bytes(partition.short_by())
+						"; it is {} short while files are copied{}",
+						format_bytes(partition.short_by()),
+						if partition.margin > 0 {
+							format!(
+								", with {} for the file system itself",
+								format_bytes(partition.margin)
+							)
+						} else {
+							String::new()
+						}
 					)
 				} else {
 					String::new()
@@ -1664,11 +1926,13 @@ impl Assessment {
 				if generation.profile != self.profile {
 					text.push_str(&format!(" of {}", generation.profile.display()));
 				}
-				text.push_str(&if generation.listed {
-					format!(": {} of its own", format_bytes(generation.only))
-				} else {
-					": not in the menu".to_owned()
-				});
+				if self.reason.is_none() {
+					text.push_str(&if generation.listed {
+						format!(": {} of its own", format_bytes(generation.only))
+					} else {
+						": not in the menu".to_owned()
+					});
+				}
 				if generation.new {
 					text.push_str(", new");
 				}
@@ -2002,11 +2266,61 @@ mod tests {
 	}
 
 	#[test]
+	fn a_file_system_needs_space_for_itself() {
+		let mut space = Space {
+			free: 0,
+			total: 0,
+			block: 512,
+			overhead: true,
+		};
+		let write = [Step::Write {
+			size: 1,
+			replaces: 0,
+		}];
+		let mut changes = Changes::default();
+		assert_eq!(space.margin(&[], &changes), 0, "nothing is written");
+		assert_eq!(space.margin(&write, &changes), 3 * 512);
+		// The first installation took 17 blocks more than its files.
+		changes.add("EFI/nixos/abc-linux-6.1-bzImage.efi".to_owned(), 1);
+		assert_eq!(space.margin(&write, &changes), 18 * 512);
+		space.overhead = false;
+		assert_eq!(space.margin(&write, &changes), 0);
+
+		let partition = |lowest, margin| Partition {
+			path: PathBuf::new(),
+			mounted: true,
+			total: 0,
+			free: 0,
+			added: Vec::new(),
+			removed: 0,
+			stale: 0,
+			lowest,
+			after: lowest,
+			margin,
+		};
+		assert!(partition(511, 512).is_short());
+		assert_eq!(partition(500, 512).short_by(), 12);
+		assert!(!partition(512, 512).is_short());
+	}
+
+	#[test]
+	fn grub_reads_the_profiles_its_installer_does() {
+		for (path, read) in [
+			("/nix/var/nix/profiles/system", true),
+			("/nix/var/nix/profiles/system-profiles/test_1", true),
+			("/nix/var/nix/profiles/system-profiles/with-dash", false),
+		] {
+			assert_eq!(grub_reads(Path::new(path)), read, "{path}");
+		}
+	}
+
+	#[test]
 	fn a_file_that_is_replaced_needs_its_space_twice_for_a_moment() {
 		let space = Space {
 			free: 10,
 			total: 100,
 			block: 1,
+			overhead: false,
 		};
 		let write = |size, replaces| Step::Write { size, replaces };
 		assert_eq!(follow(space, &[write(8, 8)]), (2, 10));

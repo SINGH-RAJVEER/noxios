@@ -144,21 +144,21 @@ fn units_an_activation_forgot_are_named_and_put_right() {
 	f.run(&["system", "recover"]).success();
 }
 
-/// Start a switch and kill it when the program has stopped `b.service`.
-/// The program itself goes on until the file `gate` is gone.
-fn killed() -> Fixture {
+/// Start a switch whose program has stopped `b.service` and goes on until
+/// the file `gate` is gone.
+fn begun() -> (Fixture, std::process::Child, std::path::PathBuf) {
 	let f = Fixture::new(&["a", "b"], &["a", "b"]);
 	let gate = f.machine.path("gate");
 	fs::write(&gate, "").unwrap();
-	// Run again, it finds nothing to do, as the real one.
+	// Run again, also beside itself, it finds nothing to do.
 	f.activation(
 		&f.new,
 		&format!(
-			"if [ -e '{gate}' ]; then systemctl stop b.service; while [ -e '{gate}' ]; do sleep 0.05; done; exit 1; fi",
+			"if mkdir '{gate}.first' 2> /dev/null; then systemctl stop b.service; while [ -e '{gate}' ]; do sleep 0.05; done; exit 1; fi",
 			gate = gate.display()
 		),
 	);
-	let mut noxi = f
+	let noxi = f
 		.command(&["system", "switch", "--store-path", &f.new])
 		.stdout(std::process::Stdio::null())
 		.stderr(std::process::Stdio::null())
@@ -169,10 +169,15 @@ fn killed() -> Fixture {
 		assert!(Instant::now() < deadline, "the activation did not begin");
 		std::thread::sleep(Duration::from_millis(20));
 	}
+	(f, noxi, gate)
+}
+
+/// The switch of [`begun`], killed. Its program outlived it and is done.
+fn killed() -> Fixture {
+	let (f, mut noxi, gate) = begun();
+	let deadline = Instant::now() + Duration::from_secs(60);
 	noxi.kill().unwrap();
 	noxi.wait().unwrap();
-
-	// The program outlives noxi, and nothing may run beside it.
 	let run = f.run(&["system", "recover", "--retry", "--json"]).failure();
 	assert_eq!(run.json()["status"], "running");
 	assert!(run.err.contains("still running, as process"), "{}", run.err);
@@ -282,4 +287,176 @@ fn a_profile_that_moved_on_is_not_touched() {
 	);
 	assert_eq!(f.jobs(), [] as [&str; 0]);
 	assert_eq!(f.machine.read("activation.log"), "switch\n");
+}
+
+#[test]
+fn a_second_activation_does_not_run_beside_the_first() {
+	let (f, mut noxi, gate) = begun();
+	f.jobs();
+	let run = f.run(&["system", "recover", "--json"]).failure();
+	assert_eq!(run.json()["status"], "running");
+	for args in [
+		&["system", "switch", "--store-path", &f.new][..],
+		&["system", "test", "--store-path", &f.new],
+		&["system", "rollback", "--to", "1"],
+		&["system", "recover", "--retry"],
+	] {
+		let run = f.run(args).failure();
+		assert!(run.err.contains("error[A0011]"), "{}", run.err);
+		assert!(!run.err.contains("was interrupted"), "{}", run.err);
+	}
+	assert_eq!(f.jobs(), [] as [&str; 0]);
+	assert_eq!(f.machine.read("activation.log"), "switch\n");
+	assert_eq!(f.machine.unit_state("b.service"), "inactive");
+	fs::remove_file(&gate).unwrap();
+	noxi.wait().unwrap();
+	// The record is still that of the first.
+	let run = f.run(&["system", "recover", "--json"]).failure();
+	assert_eq!(run.json()["status"], "failed");
+	f.run(&["system", "recover", "--retry"]).success();
+}
+
+#[test]
+fn a_rollback_that_cannot_happen_touches_nothing() {
+	let f = killed();
+	f.activation(&f.old, "");
+	fs::remove_file(f.machine.path("profiles/system-1-link")).unwrap();
+	for more in [&["--dry-run"][..], &[]] {
+		let args = [&["system", "recover", "--previous"][..], more].concat();
+		let run = f.run(&args).failure();
+		assert!(run.err.contains("does not exist any more"), "{}", run.err);
+		assert!(run.err.contains("--retry"), "{}", run.err);
+		assert!(!run.out.contains("complete"), "{}", run.out);
+	}
+	assert_eq!(f.jobs(), [] as [&str; 0]);
+	assert_eq!(f.running(), f.new);
+	// Another system under the same number is not the one before either.
+	let other = f.machine.build(&services(3, &["a", "b"]));
+	std::os::unix::fs::symlink(&other, f.machine.path("profiles/system-1-link")).unwrap();
+	let run = f.run(&["system", "recover", "--previous"]).failure();
+	assert!(run.err.contains("is another system now"), "{}", run.err);
+	assert_eq!(f.jobs(), [] as [&str; 0]);
+}
+
+#[test]
+fn nothing_runs_beside_a_program_that_outlived_noxi() {
+	let (f, mut noxi, gate) = begun();
+	noxi.kill().unwrap();
+	noxi.wait().unwrap();
+	for args in [
+		&["system", "switch", "--store-path", &f.new][..],
+		&["system", "rollback", "--to", "1"],
+	] {
+		let run = f.run(args).failure();
+		assert!(run.err.contains("error[A0011]"), "{}", run.err);
+	}
+	assert_eq!(f.machine.read("activation.log"), "switch\n");
+	fs::remove_file(&gate).unwrap();
+}
+
+#[test]
+fn a_killed_activation_is_unfinished_in_the_list() {
+	let f = killed();
+	let list = f.run(&["snapshot", "list"]).success();
+	let first = list.out.lines().nth(1).unwrap();
+	assert!(first.contains("unfinished"), "{}", list.out);
+}
+
+#[test]
+fn a_unit_that_was_repaired_and_fails_again_is_not_excused() {
+	let f = Fixture::new(&["a", "b"], &["a", "b"]);
+	// It had failed before the first switch, which is left open.
+	f.machine.write("units/a.service", "failed 7\n");
+	f.machine.write("units/a.service.broken", "");
+	let fails = "systemctl restart b.service\nsystemctl restart a.service || exit 4";
+	f.activation(&f.new, fails);
+	f.run(&["system", "switch", "--store-path", &f.new])
+		.failure();
+	// Somebody repairs it, and the next switch breaks it again.
+	f.machine.write("units/a.service", "active 500\n");
+	let third = f.machine.build(&services(3, &["a", "b"]));
+	f.activation(&third, fails);
+	let run = f
+		.run(&["system", "switch", "--store-path", &third, "--json"])
+		.failure();
+	let report = run.json();
+	assert_eq!(report["outcome"]["code"], "A0008");
+	assert_eq!(faults(&report["services"]), [("a.service", "failed")]);
+	assert_eq!(report["services"]["failed_before"], json!([]));
+	let run = f.run(&["system", "recover", "--json"]).failure();
+	assert_eq!(run.json()["status"], "failed");
+}
+
+#[test]
+fn a_failure_is_not_turned_into_a_success_by_looking_at_it() {
+	// It had failed before, and the activation was to start it.
+	let f = Fixture::new(&["a", "b"], &["a", "b"]);
+	f.machine.write("units/a.service", "failed 7\n");
+	f.machine.write("units/a.service.broken", "");
+	f.activation(
+		&f.new,
+		"systemctl restart b.service\nsystemctl restart a.service && exit 0\necho 'warning: the following units failed: a.service' >&2\nexit 4",
+	);
+	f.run(&["system", "switch", "--store-path", &f.new])
+		.failure();
+	for _ in 0..2 {
+		let run = f.run(&["system", "recover", "--json"]).failure();
+		assert_eq!(run.json()["status"], "failed");
+		assert_eq!(faults(&run.json()["services"]), [("a.service", "failed")]);
+	}
+	fs::remove_file(f.machine.path("units/a.service.broken")).unwrap();
+	f.run(&["system", "recover", "--retry"]).success();
+}
+
+#[test]
+fn a_unit_that_is_started_over_and_over_does_not_count_as_running() {
+	let f = Fixture::new(&["a"], &["a"]);
+	f.machine.write("units/a.service.loops", "");
+	// systemd says that it started.
+	f.activation(&f.new, "systemctl restart a.service");
+	let run = f
+		.run(&["system", "switch", "--store-path", &f.new, "--json"])
+		.success();
+	assert_eq!(faults(&run.json()["services"]), [("a.service", "failed")]);
+	let run = f.run(&["system", "recover", "--json"]).failure();
+	assert_eq!(run.json()["status"], "incomplete");
+}
+
+#[test]
+fn a_unit_that_waits_to_be_started_again_does_not_run() {
+	let f = Fixture::new(&["a"], &["a"]);
+	f.activation(&f.new, "systemctl restart a.service");
+	f.run(&["system", "switch", "--store-path", &f.new])
+		.success();
+	// It failed and `systemctl reset-failed` made its result a success.
+	f.machine.write("units/a.service", "waiting 900\n");
+	f.machine.write("units/a.service.broken", "");
+	let run = f.run(&["system", "recover", "--json"]).failure();
+	assert_eq!(faults(&run.json()["services"]), [("a.service", "failed")]);
+	// It is waited for, and runs when `complete` is said.
+	fs::remove_file(f.machine.path("units/a.service.broken")).unwrap();
+	fs::remove_file(f.machine.path("units/a.service.looks")).unwrap();
+	f.run(&["system", "recover", "--retry"]).success();
+	assert_eq!(f.machine.unit_state("a.service"), "active");
+}
+
+#[test]
+fn complete_is_only_said_of_what_was_looked_at() {
+	let f = Fixture::new(&["a"], &["a"]);
+	f.activation(&f.new, "systemctl restart a.service");
+	f.run(&["system", "switch", "--store-path", &f.new])
+		.success();
+	let recover = ["system", "recover", "--json"];
+	assert_eq!(f.run(&recover).success().json()["status"], "complete");
+	// systemd does not answer.
+	let run = f.machine.finish(
+		f.command(&recover)
+			.env("NOXI_SYSTEMCTL", f.machine.path("no-such-program")),
+	);
+	assert_eq!(run.failure().json()["status"], "units-unknown");
+	// Something else runs by now.
+	let link = f.machine.path("current-system");
+	fs::remove_file(&link).unwrap();
+	std::os::unix::fs::symlink(&f.old, &link).unwrap();
+	assert_eq!(f.run(&recover).failure().json()["status"], "superseded");
 }

@@ -172,6 +172,15 @@ impl Follower {
 	}
 }
 
+/// Run `program switch` with its output going where that of noxi goes.
+/// Which units failed is then not known; the status tells that some did.
+pub(crate) fn run_quietly(program: &Path) -> Activation {
+	Activation {
+		status: Command::new(program).arg("switch").status(),
+		observed: Observed::default(),
+	}
+}
+
 /// Run `program ACTION`, sending its output to `console` line by line as it
 /// arrives.
 pub fn run(

@@ -559,7 +559,7 @@ impl Comparison {
 }
 
 /// The unit name of a template's instance: `NAME@.TYPE`.
-fn template(unit: &str) -> Option<String> {
+pub(crate) fn template(unit: &str) -> Option<String> {
 	let (name, rest) = unit.rsplit_once('@')?;
 	let (_, kind) = rest.split_once('.')?;
 	Some(format!("{name}@.{kind}"))

@@ -21,6 +21,7 @@ pub mod init;
 pub mod install;
 pub mod option;
 pub mod origin;
+mod pause;
 pub mod preview;
 pub mod progress;
 pub mod rebuild;
@@ -33,6 +34,8 @@ pub mod version;
 
 use std::io::Write;
 use std::process::ExitCode;
+
+pub use pause::interruptible;
 
 use noxi_events::{Diagnostic, Styling};
 
