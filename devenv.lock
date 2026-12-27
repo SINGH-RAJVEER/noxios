@@ -1,65 +1,65 @@
 {
-	"nodes": {
-		"devenv": {
-			"locked": {
-				"dir": "src/modules",
-				"lastModified": 1790346439,
-				"narHash": "sha256-nfyzhOEEuLw5icIfcQjNX45Zm1ZYO3iHtsX5POX83hk=",
-				"owner": "cachix",
-				"repo": "devenv",
-				"rev": "f8f09b5807f7b3e2d6a7042c93fddc707138e65a",
-				"type": "github"
-			},
-			"original": {
-				"dir": "src/modules",
-				"owner": "cachix",
-				"repo": "devenv",
-				"type": "github"
-			}
-		},
-		"nixpkgs": {
-			"inputs": {
-				"nixpkgs-src": "nixpkgs-src"
-			},
-			"locked": {
-				"lastModified": 1789506231,
-				"narHash": "sha256-vNkJbtmqyBfFhn/HnzQo4ROuoyYWuy/allqTfJb4kMY=",
-				"owner": "cachix",
-				"repo": "devenv-nixpkgs",
-				"rev": "c2f38fe7f9e04d9aadd354d380f2bd40531d9737",
-				"type": "github"
-			},
-			"original": {
-				"owner": "cachix",
-				"ref": "rolling",
-				"repo": "devenv-nixpkgs",
-				"type": "github"
-			}
-		},
-		"nixpkgs-src": {
-			"flake": false,
-			"locked": {
-				"lastModified": 1789370336,
-				"narHash": "sha256-6RSEDHIWQtesQKWSu5qRai8L2h4KgCgMEfJHstW99G4=",
-				"owner": "NixOS",
-				"repo": "nixpkgs",
-				"rev": "c7def046b9a883d46974757852106483d741586f",
-				"type": "github"
-			},
-			"original": {
-				"owner": "NixOS",
-				"ref": "nixpkgs-unstable",
-				"repo": "nixpkgs",
-				"type": "github"
-			}
-		},
-		"root": {
-			"inputs": {
-				"devenv": "devenv",
-				"nixpkgs": "nixpkgs"
-			}
-		}
-	},
-	"root": "root",
-	"version": 7
+  "nodes": {
+    "devenv": {
+      "locked": {
+        "dir": "src/modules",
+        "lastModified": 1798372610,
+        "narHash": "sha256-tVzqBFMwcaajBhvnnlTFsAi1YauhiBVYD8SnCdj4wic=",
+        "owner": "cachix",
+        "repo": "devenv",
+        "rev": "2a3d43801b286fb2d40f69a147c9c52b84c5e1bf",
+        "type": "github"
+      },
+      "original": {
+        "dir": "src/modules",
+        "owner": "cachix",
+        "repo": "devenv",
+        "type": "github"
+      }
+    },
+    "nixpkgs": {
+      "inputs": {
+        "nixpkgs-src": "nixpkgs-src"
+      },
+      "locked": {
+        "lastModified": 1797287355,
+        "narHash": "sha256-wI7wo3NFqzx7qUjZeynMza+sk4A2P2pS/nBc8z+xpnY=",
+        "owner": "cachix",
+        "repo": "devenv-nixpkgs",
+        "rev": "b85fb0e0ef73cf33bd9411b5cb0329e107265c8d",
+        "type": "github"
+      },
+      "original": {
+        "owner": "cachix",
+        "ref": "rolling",
+        "repo": "devenv-nixpkgs",
+        "type": "github"
+      }
+    },
+    "nixpkgs-src": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1797024251,
+        "narHash": "sha256-9VCZAHS3oQT7vzDKhjNkBHUmtvBx/83xRaDsR0+qYyc=",
+        "owner": "NixOS",
+        "repo": "nixpkgs",
+        "rev": "5845f98838c97f955775009bea141c8e442b692c",
+        "type": "github"
+      },
+      "original": {
+        "owner": "NixOS",
+        "ref": "nixpkgs-unstable",
+        "repo": "nixpkgs",
+        "type": "github"
+      }
+    },
+    "root": {
+      "inputs": {
+        "devenv": "devenv",
+        "nixpkgs": "nixpkgs"
+      }
+    }
+  },
+  "root": "root",
+  "version": 7
 }
