@@ -500,6 +500,8 @@ pub struct Occupant {
 	pub memory: Option<u64>,
 	/// Seconds since 1970 at which it got the slot.
 	pub started: u64,
+	/// The number of the slot.
+	pub slot: u32,
 }
 
 fn modified(lock: &File) -> Option<u64> {
@@ -548,6 +550,7 @@ pub fn occupant(state_dir: &Path, slot: &str, lock: &File) -> Occupant {
 			.map(str::to_owned),
 		memory: record.get("memoryBytes").and_then(Value::as_u64),
 		started: record.get("started").and_then(Value::as_u64).unwrap_or(0),
+		slot: 0,
 	}
 }
 
@@ -610,13 +613,17 @@ pub fn count(state_dir: &Path, uris: &[String]) -> Result<Vec<Running>, String> 
 				if slot.is_empty() || !slot.bytes().all(|b| b.is_ascii_digit()) {
 					continue;
 				}
+				let number = slot.parse().unwrap_or(u32::MAX);
 				let Some(lock) =
 					open_lock_file(&directory.join(name), false).map_err(|e| e.to_string())?
 				else {
 					continue;
 				};
 				if !lock_file(&lock, LockType::Write, false).map_err(|e| e.to_string())? {
-					running.push(occupant(state_dir, name, &lock));
+					running.push(Occupant {
+						slot: number,
+						..occupant(state_dir, name, &lock)
+					});
 				}
 			}
 			Ok(running)

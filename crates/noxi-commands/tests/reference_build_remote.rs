@@ -137,7 +137,12 @@ NIX_REMOTE="local?root=$ROOT/machine-$host"
 NIX_CONFIG="$(cat "$ROOT/machine.conf" 2> /dev/null)"
 export NIX_REMOTE NIX_CONFIG
 # As sshd does, the words are joined and given to the user's shell.
-exec sh -c "$*"
+[ -e "$ROOT/ssh.apart" ] || exec sh -c "$*"
+# The command goes on without this process, but its connection is closed.
+exec 3<&0
+sh -c "$*" <&3 3<&- &
+exec <&- >&- 3<&-
+wait
 "#;
 
 fn script(path: &Path, text: &str) {
@@ -775,6 +780,35 @@ fn interrupted_remote_builds_stop() {
 	same(&steps);
 }
 
+/// A command that is killed cannot stop anything itself. Its hook ends all the
+/// same, with the build on the machine, and the machine's slot is free.
+#[test]
+fn killed_commands_leave_nothing_running() {
+	// `left` lists the processes of this test, also those in a sandbox.
+	const FUNCTIONS: &str = "touch ssh.apart; until_seen() { i=0; until grep -qs -- \"$1\" $2 || [ $i -gt 600 ]; do sleep 0.1; i=$((i+1)); done; }; left() { { grep -lsz \"^ROOT=$ROOT\\$\" /proc/[0-9]*/environ; grep -ls \" $ROOT/\" /proc/[0-9]*/mountinfo; } | cut -d/ -f3 | sort -u | while read p; do read c 2> /dev/null < /proc/$p/comm && case $c in bash|grep|cut|sort) ;; *) echo $p $c;; esac; done 2> /dev/null; }; none_left() { i=0; while l=$(left); [ -n \"$l\" ] && [ $i -lt 100 ]; do sleep 0.1; i=$((i+1)); done; echo \"left:\" $(echo \"$l\" | cut -s -d' ' -f2); echo \"$l\" | while read p c; do [ -z \"$p\" ] || kill -9 $p; done 2> /dev/null; };";
+	let killed = |host: &str, seen: &str, file: &str| {
+		let slot = format!("{}-0", host.replace('/', "_"));
+		format!(
+			"{FUNCTIONS} nix-build x.nix -A silent --no-out-link --store $ROOT/m0 -j0 --builders {host} > out 2>&1 & p=$!; until_seen '{seen}' {file}; kill -KILL $p; wait $p 2> /dev/null; echo $?; none_left; flock -n 'm0/nix/var/nix/current-load/{slot}' echo the slot is free; rm -f out ssh.log"
+		)
+	};
+	let steps = [
+		killed("ssh://host", "before", "out"),
+		killed("ssh-ng://host2", "before", "out"),
+	];
+	let steps: Vec<&str> = steps.iter().map(String::as_str).collect();
+	same(&steps);
+	// While it connects. The reference leaves `ssh` until that gives up.
+	let connecting = format!(
+		"touch ssh.hang-host; {}",
+		killed("ssh-ng://host", "host", "ssh.log")
+	);
+	if let Some((_, outputs, _scratch)) = pool_session(&[&connecting]) {
+		let expected = "137\nleft:\nthe slot is free\n";
+		assert_eq!(split(&outputs[0]), ("Some(0)", expected));
+	}
+}
+
 /// noxi's builder pool, which the reference does not have: run `steps`
 /// with noxi alone, with `noxi` among its commands. `None` without busybox.
 fn pool_session(steps: &[&str]) -> Option<(PathBuf, Vec<String>, noxi_test_support::TempDir)> {
@@ -1241,6 +1275,62 @@ fn held_builds_keep_their_place_next_to_a_busy_machine() {
 	};
 	assert_eq!(told("noxi: holding back"), 1, "{out}");
 	assert_eq!(told("noxi: starting"), 1, "{out}");
+}
+
+/// A build that could start here, but is offered to a machine first, does not
+/// run yet: it holds no build of another command back, however long the
+/// machine takes to answer.
+#[test]
+fn builds_offered_to_a_machine_do_not_count_as_running() {
+	let Some((_root, outputs, _scratch)) = pool_session(&[
+		"printf 'MemTotal: 16777216 kB\nMemAvailable: 1536000 kB\n' > meminfo; mkdir -p m0/nix/var/nix/current-load; touch ssh.hang-host",
+		// `timed` waits in the queue for the only local slot, because the
+		// machine is busy. Then the machine is free, and after that the slot.
+		&format!(
+			"{GATE} export NOXI_ADAPTIVE_JOBS=meminfo=$ROOT/meminfo,psi=$ROOT/none,load=off,cgroup=none; exec 9> m0/nix/var/nix/current-load/ssh-ng:__host-0; flock 9; nix-build x.nix -A gates.0 -A timedA --no-out-link --store $ROOT/m0 -j1 --option build-poll-interval 60 --builders \"ssh-ng://host - - 1 1\" > log 2>&1 9>&- & p=$!; until_seen 'waiting for a machine' log; until_seen 'building.*-gated.drv' log; exec 9>&-; touch gate/open; until_seen host ssh.log; sleep 1; noxi build-load --json --store $ROOT/m0; nix-build x.nix -A one --no-out-link --store $ROOT/m0 -j2 --builders '' 2>&1; echo \"ended with $?, built in the meantime: $(grep -c 'building.*-timed.drv' log)\"; kill -INT $p; wait $p"
+		),
+	]) else {
+		return;
+	};
+	let out = &outputs[1];
+	assert!(out.contains("\"runningBuilds\": []"), "{out}");
+	assert!(!out.contains("holding back"), "{out}");
+	assert!(
+		out.contains("ended with 0, built in the meantime: 0"),
+		"{out}"
+	);
+}
+
+/// While a machine keeps room for a build, others get what that one does not
+/// miss: all of the rest before it could start, but not the last free slot.
+/// Room is not kept for a command that was stopped.
+#[test]
+fn a_machine_keeps_a_slot_for_a_build_that_waits() {
+	const NOXI: &str = "D=m0/nix/var/nix/noxi; L=m0/nix/var/nix/current-load; M=\"$ROOT/a - - 3 1\"; build() { i=$1; shift; nix-build x.nix \"$@\" --no-out-link --store $ROOT/m0 -j0 --option build-poll-interval $i --builders \"$M\"; };";
+	let steps = [
+		format!(
+			"{NOXI} noxi builders memory --pass-for 0 $ROOT/a 2G --store $ROOT/m0 --option builders \"$M\"; echo \"{{\\\"derivations\\\": {{$(for n in gated leaf-a leaf-b; do printf '\"%s\": {{\"peakBytes\": [41943040]}}, ' $n; done) \\\"job-c-bulky\\\": {{\\\"peakBytes\\\": [1992294400]}}}}}}\" > $D/build-history.json"
+		),
+		// A build nobody recorded, which counts as 1 GiB, has the second slot,
+		// so `bulky` cannot start. It is not offered again for a minute.
+		format!(
+			"{NOXI} {GATE} build 1 -A gates.0 > gated0.log 2>&1 & until_seen ' on ' gated0.log; slot=$(ls $L | grep -- '_a-0$'); exec 9> $L/${{slot%0}}1; flock 9; build 60 -A bulkies.0 > bulky.log 2>&1 9>&- & w=$!; until_seen 'now keeps room for' bulky.log; build 1 -A leafA > leaf-a.log 2>&1 9>&- & until_seen 'waiting for\\|leaf-a$' leaf-a.log; echo \"passed: $(grep -c ' on ' leaf-a.log)\"; exec 9>&-; build 1 -A gates.1 > gated1.log 2>&1 & until_seen ' on ' gated1.log; build 1 -A leafB > leaf-b.log 2>&1 & l=$!; until_seen 'waiting for\\|leaf-b$' leaf-b.log; sleep 2; echo \"took the last slot: $(grep -c ' on ' leaf-b.log)\"; kill -9 $w; wait $l; echo \"ended with $? $(grep -c ' on ' leaf-b.log)\"; echo \"still running: $(cat gated*.log | grep -c 'gated$')\"; touch gate/open; wait"
+		),
+		// `one` does not fit next to `bulky`.
+		format!(
+			"{NOXI} {GATE} build 1 -A gates.2 -A slow > gated.log 2>&1 & until_seen 'slow.* on ' gated.log; build 1 -A bulkies.1 > bulky.log 2>&1 & w=$!; until_seen 'now keeps room for' bulky.log; kill -STOP $w; build 1 -A one > one.log 2>&1 & o=$!; i=0; until grep -q ' on ' one.log || [ $i -ge 450 ]; do sleep 0.1; i=$((i+1)); done; [ $i -lt 450 ] && echo soon || echo late; kill -CONT $w; touch gate/open; wait $w; echo \"ended with $?\"; wait $o; wait"
+		),
+	];
+	let steps: Vec<&str> = steps.iter().map(String::as_str).collect();
+	let Some((_root, outputs, _scratch)) = pool_session(&steps) else {
+		return;
+	};
+	let all = outputs.join("\n");
+	assert!(
+		outputs[1].contains("passed: 1\ntook the last slot: 0\nended with 0 1\nstill running: 0"),
+		"{all}"
+	);
+	assert!(outputs[2].contains("soon\nended with 0"), "{all}");
 }
 
 /// A machine whose memory limit leaves no room for a build keeps room for it

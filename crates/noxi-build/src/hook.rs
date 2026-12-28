@@ -13,7 +13,7 @@ use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use nix_compat::log::logger::{self, ANSI_MAGENTA, ANSI_NORMAL, ANSI_RED, Activity, LogField};
@@ -436,6 +436,8 @@ pub struct HookInstance {
 	/// request before the hook can have exited.
 	stdin_read: Option<OwnedFd>,
 	activities: BTreeMap<u64, Activity>,
+	/// Keeps the thread that is the hook's parent.
+	_parent: mpsc::Sender<()>,
 }
 
 fn pipe() -> io::Result<(OwnedFd, OwnedFd)> {
@@ -497,14 +499,8 @@ impl HookInstance {
 		let (from, from_write) = pipe()?;
 		let (to_read, to) = pipe()?;
 		let (builder_out, builder_write) = pipe()?;
-		let pid = spawn(
-			&program,
-			&argv,
-			to_read.as_raw_fd(),
-			from_write.as_raw_fd(),
-			builder_write.as_raw_fd(),
-			builder_out.as_raw_fd(),
-		)?;
+		let fds = [&to_read, &from_write, &builder_write, &builder_out].map(AsRawFd::as_raw_fd);
+		let (pid, parent) = spawn_from_own_thread(program, argv, fds)?;
 		crate::interrupt::register(pid);
 		// The hook has its own copies of the far ends.
 		drop((from_write, builder_write));
@@ -527,6 +523,7 @@ impl HookInstance {
 			builder_out: builder_out.into(),
 			stdin_read: Some(to_read),
 			activities: BTreeMap::new(),
+			_parent: parent,
 		})
 	}
 
@@ -832,10 +829,37 @@ fn ready(fd: RawFd) -> io::Result<bool> {
 	}
 }
 
+/// [`spawn`] on a thread that lasts until the returned sender is dropped. The
+/// kernel kills the hook when the thread that started it ends, and the goal
+/// that starts a hook may end long before it, while other goals use it.
+fn spawn_from_own_thread(
+	program: PathBuf,
+	argv: Vec<OsString>,
+	fds: [RawFd; 4],
+) -> Result<(libc::pid_t, mpsc::Sender<()>)> {
+	let (started, pid) = mpsc::channel();
+	let (parent, dropped) = mpsc::channel::<()>();
+	std::thread::Builder::new()
+		.name("hook-parent".into())
+		.spawn(move || {
+			let [stdin, stderr, builder_write, builder_read] = fds;
+			let pid = spawn(&program, &argv, stdin, stderr, builder_write, builder_read);
+			let runs = pid.is_ok();
+			if started.send(pid).is_ok() && runs {
+				let _ = dropped.recv();
+			}
+		})?;
+	match pid.recv() {
+		Ok(pid) => Ok((pid?, parent)),
+		Err(_) => Err(io::Error::other("cannot start the build hook").into()),
+	}
+}
+
 /// Start the hook in its own session and process group, with its requests
 /// on standard input, its replies on standard output and error, the
 /// builder's output pipe as descriptor 4 and that pipe's read end as
-/// descriptor 5.
+/// descriptor 5. It is killed when this thread ends, as CppNix's
+/// `startProcess` has it with `dieWithParent`.
 fn spawn(
 	program: &Path,
 	argv: &[OsString],
@@ -887,6 +911,7 @@ fn spawn(
 	// SAFETY: the child of a possibly threaded process makes only
 	// async-signal-safe calls on memory prepared before the fork.
 	unsafe {
+		let parent = libc::getpid();
 		let pid = libc::fork();
 		if pid == -1 {
 			return Err(io::Error::last_os_error().into());
@@ -903,6 +928,14 @@ fn spawn(
 			libc::write(2, error.as_ptr().cast(), error.len());
 			libc::_exit(1);
 		};
+		let signal = libc::SIGKILL as libc::c_ulong;
+		if libc::prctl(libc::PR_SET_PDEATHSIG, signal) == -1 {
+			fail();
+		}
+		// This process ended before that.
+		if libc::getppid() != parent {
+			libc::_exit(1);
+		}
 		// Move the pipes out of the way of the descriptors to fill.
 		let source = [stdin, stderr, stderr, builder_write, builder_read]
 			.map(|fd| libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 10));

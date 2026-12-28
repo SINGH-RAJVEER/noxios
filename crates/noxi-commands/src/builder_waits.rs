@@ -5,11 +5,19 @@
 //!
 //! A hook answers a request that has to wait and is asked again some seconds
 //! later, so the wait itself has no process that sleeps. Each hook that noted
-//! a wait keeps a file in `noxi/builder-waiters` locked, and a wait counts
-//! only while its hook lives: one that was interrupted or killed is gone at
-//! once. The hook that is asked accepts a build at some time and ends with
-//! it, while the waits it noted go on with the worker's next hook, so it
+//! a wait keeps a file in `noxi/builder-waiters` locked, and a wait is
+//! remembered only while its hook lives: one that was interrupted or killed is
+//! gone at once. The hook that is asked accepts a build at some time and ends
+//! with it, while the waits it noted go on with the worker's next hook, so it
 //! leaves them for the time until that one is asked.
+//!
+//! A hook lives as long as its command, not as long as the command wants the
+//! build: another one may have made the outputs, or the command is stopped. So
+//! a wait holds others back only if it was offered a moment ago. One that was
+//! not keeps its place for a while, in case its command is only slow.
+//!
+//! Commands that want the same derivation share its wait, which goes on until
+//! the last of them is gone.
 //!
 //! Everything here happens while `current-load/main-lock` is held, which is
 //! the only lock the files need.
@@ -22,6 +30,53 @@ use std::path::{Path, PathBuf};
 use noxi_build::state_file::{self, noxi_dir};
 use noxi_store::lock::{LockType, lock_file, open_lock_file};
 use serde_json::{Map, Value, json};
+
+/// One command's part in a wait: its hook noted it.
+#[derive(Clone, Debug, PartialEq)]
+struct Offer {
+	/// The file of the hook. `None` in a file of an older version.
+	owner: Option<String>,
+	/// The process number of the command, whose next hook takes over.
+	command: Option<u32>,
+	/// When the build was last offered, for how many seconds without another
+	/// offer it holds others back, and for how many it is remembered.
+	last: u64,
+	fresh: u64,
+	gap: u64,
+}
+
+impl Offer {
+	fn from_json(value: &Value, gap: u64) -> Option<Self> {
+		let number = |key: &str| value.get(key).and_then(Value::as_u64);
+		let gap = number("gap").unwrap_or(gap);
+		Some(Self {
+			owner: value
+				.get("owner")
+				.and_then(Value::as_str)
+				.map(str::to_owned),
+			command: number("command").and_then(|pid| pid.try_into().ok()),
+			last: number("last")?,
+			fresh: number("fresh").unwrap_or(gap),
+			gap,
+		})
+	}
+
+	fn to_json(&self) -> Value {
+		json!({
+			"owner": self.owner,
+			"command": self.command,
+			"last": self.last,
+			"fresh": self.fresh,
+			"gap": self.gap,
+		})
+	}
+
+	/// Whether the last offer is at most `seconds` ago. The clock may have
+	/// been set back since.
+	fn within(&self, now: u64, seconds: u64) -> bool {
+		self.last <= now && now - self.last <= seconds
+	}
+}
 
 /// One waiting build.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -41,12 +96,11 @@ pub struct Wait {
 	/// memory it is counted with.
 	pub seconds: Option<f64>,
 	pub memory: u64,
-	/// When it was last offered, and for how many seconds without another
-	/// offer it still counts.
-	last: u64,
-	gap: u64,
-	/// The file of the hook that noted it.
-	owner: Option<String>,
+	/// How many slots of the machine it could use. `None` in a file of an
+	/// older version.
+	pub slots: Option<u32>,
+	/// The commands that want it, the one that noted it last at the end.
+	offers: Vec<Offer>,
 }
 
 impl Wait {
@@ -61,9 +115,14 @@ impl Wait {
 			announced: value.get("announced").and_then(Value::as_bool) == Some(true),
 			seconds: value.get("seconds").and_then(Value::as_f64),
 			memory: number("memoryBytes").unwrap_or(0),
-			last: number("last")?,
-			gap: number("gap").unwrap_or(gap),
-			owner: text("owner"),
+			slots: number("slots").and_then(|slots| slots.try_into().ok()),
+			offers: match value.get("offers").and_then(Value::as_array) {
+				Some(offers) => offers
+					.iter()
+					.filter_map(|offer| Offer::from_json(offer, gap))
+					.collect(),
+				None => vec![Offer::from_json(value, gap)?],
+			},
 		})
 	}
 
@@ -74,10 +133,15 @@ impl Wait {
 			"announced": self.announced,
 			"seconds": self.seconds,
 			"memoryBytes": self.memory,
-			"last": self.last,
-			"gap": self.gap,
-			"owner": self.owner,
+			"slots": self.slots,
+			"offers": self.offers.iter().map(Offer::to_json).collect::<Vec<_>>(),
 		});
+		// Older versions know one command only.
+		if let Some(latest) = self.offers.last() {
+			value["last"] = latest.last.into();
+			value["gap"] = latest.gap.into();
+			value["owner"] = latest.owner.clone().into();
+		}
 		// Older versions take a missing `since` for a wait that begins.
 		for (key, since) in [("since", self.since), ("roomSince", self.room_since)] {
 			if let Some(since) = since {
@@ -178,16 +242,16 @@ pub struct Waits {
 	path: PathBuf,
 	state_dir: PathBuf,
 	now: u64,
-	gap: u64,
+	interval: u64,
 	builds: BTreeMap<String, Wait>,
 	/// As they are in the file.
 	stored: BTreeMap<String, Wait>,
 }
 
 impl Waits {
-	/// Read the waits. `gap` is how long one that is noted here counts
-	/// without being offered again.
-	pub fn load(state_dir: &Path, now: u64, gap: u64) -> Self {
+	/// Read the waits. One that is noted here is offered again every
+	/// `interval` seconds.
+	pub fn load(state_dir: &Path, now: u64, interval: u64) -> Self {
 		let path = noxi_dir(state_dir).join("builder-waits.json");
 		// A damaged file holds no wait: they are noted again.
 		let stored: BTreeMap<String, Wait> = state_file::read(&path)
@@ -197,27 +261,36 @@ impl Waits {
 			.and_then(Value::as_object)
 			.into_iter()
 			.flatten()
-			.filter_map(|(drv, wait)| Some((drv.clone(), Wait::from_json(wait, gap)?)))
+			.filter_map(|(drv, wait)| {
+				Some((drv.clone(), Wait::from_json(wait, remembered(interval))?))
+			})
 			.collect();
 		let living = living(state_dir, now);
 		let mut builds = stored.clone();
 		builds.retain(|_, wait| {
-			// The clock may have been set back since.
-			wait.last <= now
-				&& now - wait.last <= wait.gap
-				&& wait
-					.owner
-					.as_ref()
-					.is_none_or(|owner| living.contains(owner))
+			wait.offers.retain(|offer| {
+				let owner = offer.owner.as_ref();
+				offer.within(now, offer.gap) && owner.is_none_or(|owner| living.contains(owner))
+			});
+			!wait.offers.is_empty()
 		});
 		Self {
 			path,
 			state_dir: state_dir.to_owned(),
 			now,
-			gap,
+			interval,
 			builds,
 			stored,
 		}
+	}
+
+	/// The builds that wait for the machine `uri`, for a command that offered
+	/// them a moment ago.
+	fn wanted<'a>(&'a self, uri: &str) -> impl Iterator<Item = (&'a String, &'a Wait)> {
+		self.builds.iter().filter(move |(_, wait)| {
+			let fresh = |offer: &Offer| offer.within(self.now, offer.fresh);
+			wait.machine.as_deref() == Some(uri) && wait.offers.iter().any(fresh)
+		})
 	}
 
 	/// Take the wait of `drv` out: it is asked for now.
@@ -238,9 +311,18 @@ impl Waits {
 			let last = self.builds.values().map(|wait| wait.order).max();
 			wait.order = last.unwrap_or(0).saturating_add(1);
 		}
-		wait.owner = Some(owner.name.clone());
-		wait.last = self.now;
-		wait.gap = self.gap;
+		// Earlier hooks of this command have ended with their builds.
+		let command = Some(std::os::unix::process::parent_id());
+		let name = Some(owner.name.clone());
+		wait.offers
+			.retain(|offer| offer.command != command && offer.owner != name);
+		wait.offers.push(Offer {
+			owner: name,
+			command,
+			last: self.now,
+			fresh: self.interval.saturating_mul(2).saturating_add(5),
+			gap: remembered(self.interval),
+		});
 		self.builds.insert(drv.to_owned(), wait);
 		self.save()
 	}
@@ -266,23 +348,21 @@ impl Waits {
 	}
 
 	fn longest(&self, uri: &str, pass_for: u64) -> Option<(u64, u64, &str)> {
-		self.builds
-			.iter()
-			.filter(|(_, wait)| wait.machine.as_deref() == Some(uri))
+		self.wanted(uri)
 			.filter_map(|(drv, wait)| Some((wait.room_since?, wait.order, drv.as_str())))
 			.filter(|(since, ..)| self.now.saturating_sub(*since) >= pass_for)
 			.min()
 	}
 
-	/// The memory of the build `uri` keeps room for, if that has waited longer
-	/// than `mine`, which was taken out.
-	pub fn kept_for_another(&self, uri: &str, mine: Option<&Wait>, pass_for: u64) -> Option<u64> {
+	/// The build `uri` keeps room for, if that has waited longer than `mine`,
+	/// which was taken out.
+	pub fn kept_for_another(&self, uri: &str, mine: Option<&Wait>, pass_for: u64) -> Option<&Wait> {
 		let mine = mine
 			.filter(|mine| mine.machine.as_deref() == Some(uri))
 			.and_then(|mine| Some((mine.room_since?, mine.order)));
 		self.longest(uri, pass_for)
 			.filter(|(since, order, _)| mine.is_none_or(|mine| (*since, *order) < mine))
-			.map(|(.., drv)| self.builds[drv].memory)
+			.map(|(.., drv)| &self.builds[drv])
 	}
 
 	/// The seconds and the memory of the builds that wait for `uri` and are
@@ -291,9 +371,7 @@ impl Waits {
 	pub fn before(&self, uri: &str, mine: Option<&Wait>, pass_for: u64) -> Vec<(f64, u64)> {
 		let kept_for = self.kept_for(uri, pass_for);
 		let mut builds: Vec<(bool, u64, &Wait)> = self
-			.builds
-			.iter()
-			.filter(|(_, wait)| wait.machine.as_deref() == Some(uri))
+			.wanted(uri)
 			.map(|(drv, wait)| (kept_for != Some(drv), wait.order, wait))
 			.filter(|(later, order, _)| !later || mine.is_none_or(|mine| *order < mine.order))
 			.collect();
@@ -303,6 +381,34 @@ impl Waits {
 			.map(|(.., wait)| (wait.seconds.unwrap_or(f64::INFINITY), wait.memory))
 			.collect()
 	}
+}
+
+/// For how many seconds a build is remembered that should be offered again
+/// after `interval`: its command may be busy with other builds.
+pub fn remembered(interval: u64) -> u64 {
+	interval.saturating_mul(4).saturating_add(60)
+}
+
+/// Whether a build that needs `need` may take the slot `slot` of a machine
+/// that keeps room for `kept`, without letting that one wait longer. `running`
+/// are the slots and the memory of the builds there. Those that leave no room
+/// for `kept` have to end before it starts, so what they hold is not missed;
+/// next to the others it must still find its memory and a slot it can use.
+pub fn may_pass(
+	limit: u64,
+	running: &[(u32, u64)],
+	kept: &Wait,
+	slots: u32,
+	(slot, need): (u32, u64),
+) -> bool {
+	let slots = kept.slots.unwrap_or(slots);
+	let staying = running
+		.iter()
+		.filter(|(_, memory)| memory.saturating_add(kept.memory) <= limit);
+	let (used, taken) = staying.fold((need, 0), |(used, taken), (at, memory)| {
+		(used.saturating_add(*memory), taken + u32::from(*at < slots))
+	});
+	used.saturating_add(kept.memory) <= limit && (slot >= slots || taken + 2 <= slots)
 }
 
 /// When a build that needs `need` can start on a machine with `slots`, whose
@@ -368,7 +474,7 @@ mod tests {
 	#[test]
 	fn waits_last_as_long_as_their_hook() {
 		let dir = tempfile::tempdir().unwrap();
-		let load = |now| Waits::load(dir.path(), now, 60);
+		let load = |now| Waits::load(dir.path(), now, 5);
 		let mut owner = None;
 		assert!(load(1000).note("x", wait(Some(1000), None), &mut owner));
 		assert!(load(1005).note("y", wait(None, Some(1005)), &mut owner));
@@ -382,14 +488,12 @@ mod tests {
 		let mut waits = load(1010);
 		let y = waits.take("y").unwrap();
 		assert_eq!(waits.before(A, Some(&y), 60).len(), 1);
-		// Not offered for too long.
-		assert_eq!(load(1068).before(A, None, 60).len(), 1);
 		// A hook that ends with its build leaves its waits for a while.
 		let until = crate::builder_pool::now() + 20;
 		let shift = |now: u64| {
 			let mut waits = load(1010);
 			for wait in waits.builds.values_mut() {
-				wait.last = now;
+				wait.offers[0].last = now;
 			}
 			assert!(waits.save());
 		};
@@ -406,18 +510,94 @@ mod tests {
 	}
 
 	#[test]
+	fn waits_that_are_not_offered_keep_nothing() {
+		let dir = tempfile::tempdir().unwrap();
+		// Offered every 5 s, so after 15 s nobody seems to want it.
+		let load = |now| Waits::load(dir.path(), now, 5);
+		let kept = |now| load(now).kept_for(A, 60).map(str::to_owned);
+		let mut owner = None;
+		assert!(load(1070).note("x", wait(None, Some(1000)), &mut owner));
+		assert_eq!(kept(1085).as_deref(), Some("x"));
+		assert_eq!(kept(1086), None);
+		assert_eq!(load(1086).before(A, None, 60), []);
+		// It has its place again once it is offered, unless that takes long.
+		let mut waits = load(1090);
+		let x = waits.take("x").unwrap();
+		assert_eq!(x.room_since, Some(1000));
+		assert!(waits.note("x", x, &mut owner));
+		assert_eq!(kept(1090).as_deref(), Some("x"));
+		assert_eq!(load(1171).take("x"), None);
+	}
+
+	#[test]
+	fn commands_that_want_the_same_build_share_its_wait() {
+		let dir = tempfile::tempdir().unwrap();
+		let load = |now| Waits::load(dir.path(), now, 5);
+		let mut hooks = [None, None];
+		assert!(load(1000).note("x", wait(None, Some(1000)), &mut hooks[0]));
+		// Both hooks are of this process here, so the first gets a command.
+		let mut waits = load(1007);
+		let mut x = waits.take("x").unwrap();
+		x.offers[0].command = Some(1);
+		assert!(waits.note("x", x, &mut hooks[1]));
+		// The one that noted it last is killed: the other has its time still.
+		drop(hooks[1].take());
+		let x = load(1008).take("x").unwrap();
+		assert_eq!((x.room_since, x.offers.len()), (Some(1000), 1));
+		// The next hook of the second command takes the place of its earlier one.
+		let mut waits = load(1009);
+		let x = waits.take("x").unwrap();
+		assert!(waits.note("x", x, &mut hooks[1]));
+		hooks[1].take().unwrap().hand_over(20);
+		let mut waits = load(1010);
+		let x = waits.take("x").unwrap();
+		assert!(waits.note("x", x, &mut hooks[1]));
+		assert_eq!(load(1010).take("x").unwrap().offers.len(), 2);
+		drop(hooks);
+		assert_eq!(load(1011).take("x"), None);
+	}
+
+	#[test]
+	fn builds_pass_one_they_do_not_delay() {
+		let kept = |memory, slots| Wait {
+			memory,
+			slots: Some(slots),
+			..Wait::default()
+		};
+		let big = kept(1900, 3);
+		let may =
+			|running: &[(u32, u64)], slot, need| may_pass(2048, running, &big, 3, (slot, need));
+		// It could start now, so two slots have to be free, and the memory.
+		assert!(may(&[], 0, 40));
+		assert!(may(&[(0, 40)], 1, 40));
+		assert!(!may(&[(0, 40), (1, 40)], 2, 40));
+		assert!(!may(&[], 0, 300));
+		// The build of 600 has to end first, and its slot is free then.
+		assert!(may(&[(0, 600)], 1, 40));
+		assert!(may(&[(0, 600), (1, 40)], 2, 40));
+		assert!(!may(&[(0, 600), (1, 40), (2, 80)], 3, 40));
+		assert!(!may(&[(0, 600)], 1, 300));
+		// Too large for the machine: it needs all of it.
+		assert!(!may_pass(2048, &[(0, 600)], &kept(4000, 3), 3, (1, 1)));
+		// It can only use the first slot, on another line for the machine.
+		let first = kept(100, 1);
+		assert!(!may_pass(2048, &[], &first, 4, (0, 40)));
+		assert!(may_pass(2048, &[], &first, 4, (1, 40)));
+	}
+
+	#[test]
 	fn files_of_older_versions_are_read() {
 		let dir = tempfile::tempdir().unwrap();
 		fs::create_dir_all(noxi_dir(dir.path())).unwrap();
 		let path = noxi_dir(dir.path()).join("builder-waits.json");
 		fs::write(&path, r#"{"x": {"since": 900, "last": 990}}"#).unwrap();
 		assert_eq!(
-			Waits::load(dir.path(), 1000, 60).take("x").unwrap().since,
+			Waits::load(dir.path(), 1000, 0).take("x").unwrap().since,
 			Some(900)
 		);
-		assert_eq!(Waits::load(dir.path(), 1100, 60).take("x"), None);
+		assert_eq!(Waits::load(dir.path(), 1100, 0).take("x"), None);
 		fs::write(&path, "{").unwrap();
-		assert_eq!(Waits::load(dir.path(), 1000, 60).take("x"), None);
+		assert_eq!(Waits::load(dir.path(), 1000, 0).take("x"), None);
 	}
 
 	#[test]
@@ -436,12 +616,12 @@ mod tests {
 		assert_eq!(kept(1060, A).as_deref(), Some("early"));
 		assert_eq!(kept(1080, A).as_deref(), Some("early"));
 		let mut waits = Waits::load(dir.path(), 1080, 600);
-		assert_eq!(waits.kept_for_another(A, None, 60), Some(100));
+		assert!(waits.kept_for_another(A, None, 60).is_some());
 		let late = waits.take("late");
-		assert_eq!(waits.kept_for_another(A, late.as_ref(), 60), Some(100));
+		assert!(waits.kept_for_another(A, late.as_ref(), 60).is_some());
 		let early = waits.take("early");
 		assert!(waits.note("late", late.unwrap(), &mut owner));
-		assert_eq!(waits.kept_for_another(A, early.as_ref(), 60), None);
+		assert!(waits.kept_for_another(A, early.as_ref(), 60).is_none());
 		assert!(waits.note("early", early.unwrap(), &mut owner));
 		assert_eq!(kept(1080, "ssh://b"), None);
 		// A killed waiter does not keep it.

@@ -155,6 +155,7 @@ pub fn main(mut settings: Settings, args: Vec<String>) -> Result<ExitCode, Failu
 		// those a machine runs, which may be a local store too.
 		std::env::remove_var(noxi_build::adaptive::VARIABLE);
 	}
+	noxi_daemon::ssh::end_with_this_thread();
 	let args = match args.split_first() {
 		Some((first, rest)) if first == "__build-remote" => rest,
 		_ => &args[..],
@@ -270,8 +271,7 @@ pub fn main(mut settings: Settings, args: Vec<String>) -> Result<ExitCode, Failu
 			);
 			// The builds that wait are offered to another hook by now.
 			if let Some(waiter) = hook.waiter.take() {
-				let interval = hook.settings.get_int("build-poll-interval", 5).max(1) as u64;
-				waiter.hand_over(interval.saturating_mul(2).saturating_add(15));
+				waiter.hand_over(builder_waits::remembered(hook.poll_interval()));
 			}
 			return result;
 		}
@@ -442,6 +442,26 @@ impl Hook {
 		}
 	}
 
+	/// After how many seconds the worker offers a build again.
+	fn poll_interval(&self) -> u64 {
+		self.settings.get_int("build-poll-interval", 5).max(1) as u64
+	}
+
+	/// How many slots of the machine `uri` the lines give that can build the
+	/// derivation of `request`. Each line has the slots from 0 on.
+	fn slots(&self, plan: &Plan, request: &Request, uri: &str) -> Option<u32> {
+		(0..self.machines.len())
+			.filter(|index| {
+				let (machine, enabled) = &self.machines[*index];
+				*enabled
+					&& self.uri(*index) == uri
+					&& builds(machine, request)
+					&& !plan.skipped.contains_key(index)
+			})
+			.map(|index| self.machines[index].0.max_jobs)
+			.max()
+	}
+
 	fn uri(&self, index: usize) -> String {
 		self.machines[index].0.store_uri.render(true)
 	}
@@ -574,12 +594,13 @@ impl Hook {
 		plan: &Plan,
 		waits: &mut Waits,
 		mine: Option<Wait>,
-		drv: &str,
+		request: &Request,
 		index: usize,
 		(room, faster): (bool, bool),
 	) -> bool {
 		let now = builder_pool::now();
 		let uri = self.uri(index);
+		let drv = &request.drv_path.to_absolute_path();
 		let mut wait = mine.unwrap_or_default();
 		// Also while no other machine is free, so that the bound holds.
 		wait.since = wait.since.or(faster.then_some(now)).map(|at| at.min(now));
@@ -588,12 +609,13 @@ impl Hook {
 		wait.machine = Some(uri.clone());
 		wait.seconds = plan.costs.as_ref().map(|(estimates, _)| estimates[index]);
 		wait.memory = need(plan.measured);
+		wait.slots = self.slots(plan, request, &uri);
 		if !waits.note(drv, wait.clone(), &mut self.waiter) {
 			return false;
 		}
 		if !wait.announced
 			&& let Some(since) = wait.room_since
-			&& waits.kept_for(&uri, plan.pass_for[index]) == Some(drv)
+			&& waits.kept_for(&uri, plan.pass_for[index]) == Some(drv.as_str())
 		{
 			print(
 				VerbosityLevel::Info,
@@ -628,9 +650,6 @@ impl Hook {
 		let can_build_locally = request.willing && could_build_locally;
 		let _ = std::fs::create_dir(&self.current_load);
 		let drv = request.drv_path.to_absolute_path();
-		// How long a build that waits counts without being offered again.
-		let interval = self.settings.get_int("build-poll-interval", 5).max(1) as u64;
-		let gap = interval.saturating_mul(4).saturating_add(60);
 		// Since when this build waits, kept if a machine cannot be reached.
 		let mut mine: Option<Wait> = None;
 		loop {
@@ -643,7 +662,8 @@ impl Hook {
 			let mut waits = None;
 			if let Some(plan) = plan.as_ref().filter(|plan| plan.looks_at_builds()) {
 				occupants = self.occupants(plan, request)?;
-				let mut read = Waits::load(&self.state_dir, builder_pool::now(), gap);
+				let mut read =
+					Waits::load(&self.state_dir, builder_pool::now(), self.poll_interval());
 				mine = read.take(&drv).or(mine);
 				waits = Some(read);
 			}
@@ -665,7 +685,24 @@ impl Hook {
 					continue;
 				}
 				right_type = true;
+				let there = occupants.get(&uri).map_or(&[][..], Vec::as_slice);
+				// A build that has waited for room there long enough, and the
+				// limit. Others may take a slot that it does not miss.
+				let kept = plan.as_ref().zip(waits.as_ref()).and_then(|(plan, waits)| {
+					let pass_for = plan.pass_for[index];
+					let kept = waits.kept_for_another(&uri, mine.as_ref(), pass_for)?;
+					let running: Vec<_> = there.iter().map(|o| (o.slot, need(o.memory))).collect();
+					let need = need(plan.measured);
+					Some((kept, plan.limits[index]?, running, need))
+				});
+				let may_take = |slot: u32| {
+					kept.as_ref().is_none_or(|(kept, limit, running, need)| {
+						let slots = machine.max_jobs;
+						builder_waits::may_pass(*limit, running, kept, slots, (slot, *need))
+					})
+				};
 				let mut free = None;
+				let mut refused = None;
 				let mut load = 0u64;
 				for slot in 0..machine.max_jobs {
 					let name = builder_pool::slot_name(&uri, slot);
@@ -673,28 +710,21 @@ impl Hook {
 					if !lock_file(&lock, LockType::Write, false)? {
 						load += 1;
 					} else if free.is_none() {
-						free = Some((slot, lock));
+						if may_take(slot) {
+							free = Some((slot, lock));
+						} else {
+							refused = Some(Busy::Kept);
+						}
 					}
 				}
-				// Memory the pool sets aside for builds there, and for one that
-				// has waited for it long enough.
-				let refused = plan.as_ref().zip(waits.as_ref()).and_then(|(plan, waits)| {
-					let there = occupants.get(&uri).map_or(&[][..], Vec::as_slice);
-					if !plan.has_room(index, there) {
-						Some(Busy::Memory)
-					} else if let Some(limit) = plan.limits[index]
-						&& let Some(kept) =
-							waits.kept_for_another(&uri, mine.as_ref(), plan.pass_for[index])
-						// This one may pass if the other one fits next to it,
-						// which then waits for a slot at most.
-						&& plan.used_with_this(there).saturating_add(kept) > limit
-					{
-						Some(Busy::Kept)
-					} else {
-						None
-					}
-				});
-				let Some(free) = free.filter(|_| refused.is_none()) else {
+				if plan
+					.as_ref()
+					.is_some_and(|plan| !plan.has_room(index, there))
+				{
+					free = None;
+					refused = Some(Busy::Memory);
+				}
+				let Some(free) = free else {
 					busy.push((index, refused.unwrap_or(Busy::Slots)));
 					continue;
 				};
@@ -732,7 +762,7 @@ impl Hook {
 						let before = mine.take();
 						match self.waits_for_room(plan, &occupants, before.as_ref(), &busy) {
 							Some(index) => {
-								self.wait_for(plan, waits, before, &drv, index, (true, false));
+								self.wait_for(plan, waits, before, request, index, (true, false));
 							}
 							// It still waits for a machine that is faster than
 							// one that was free, which another build took.
@@ -793,7 +823,7 @@ impl Hook {
 						});
 					// Without a record of when the wait began there would be
 					// no bound.
-					if self.wait_for(plan, waits, mine.clone(), &drv, there, (room, true)) {
+					if self.wait_for(plan, waits, mine.clone(), request, there, (room, true)) {
 						if begins {
 							let here = plan.costs.as_ref().map_or(0.0, |(costs, _)| costs[index]);
 							print(

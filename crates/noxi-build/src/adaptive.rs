@@ -14,7 +14,8 @@
 //!
 //! [`Gate`] decides at the point where a build would take a local slot: its
 //! outputs are known to be missing, its inputs are there and no machine took
-//! it. Builds held back hold no lock and no slot.
+//! it. Builds held back hold no lock and no slot, and only a build whose
+//! builder starts now or runs is registered for other processes.
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -874,7 +875,7 @@ struct Live {
 	/// builder's session used at the last sample.
 	build: Mutex<Build>,
 	/// The file of that description.
-	file: Option<Arc<fs::File>>,
+	file: Mutex<Option<Arc<fs::File>>>,
 	/// The largest sample; 0 if there was none.
 	sampled_peak: AtomicU64,
 	/// The largest resident set of one process, from `wait4`.
@@ -893,7 +894,7 @@ impl Live {
 	fn new(build: Build, file: Option<Arc<fs::File>>) -> Self {
 		Self {
 			build: Mutex::new(build),
-			file,
+			file: Mutex::new(file),
 			sampled_peak: AtomicU64::new(0),
 			process_peak: AtomicU64::new(0),
 			image: AtomicU64::new(u64::MAX),
@@ -912,7 +913,7 @@ impl Live {
 		}
 		build.session = session;
 		build.used = used;
-		if let Some(file) = &self.file {
+		if let Some(file) = &*locked(&self.file) {
 			running::describe(file, &build);
 		}
 	}
@@ -1116,14 +1117,20 @@ struct Waiter {
 	/// It keeps its place, but could not start now, because it waits for
 	/// something else: it is neither admitted nor holds others up.
 	away: bool,
-	admitted: Option<Admission>,
+	/// It could start now, and is offered to a machine first. Later builds
+	/// of this gate leave its room to it, but no other process sees it:
+	/// nothing runs yet, and the machine may take long to answer.
+	ready: bool,
 }
 
-/// A build of this gate that may run.
+/// A build of this gate that has a permission.
 struct Own {
 	live: Arc<Live>,
 	/// Its registration for other processes.
 	entry: Option<Entry>,
+	/// No builder runs for it: it waits for a build user, or its builder has
+	/// ended. It still has its slot.
+	idle: bool,
 }
 
 struct State {
@@ -1219,7 +1226,7 @@ impl Gate {
 				cores,
 				held: None,
 				away: false,
-				admitted: None,
+				ready: false,
 			},
 		);
 		Ticket {
@@ -1228,21 +1235,9 @@ impl Gate {
 		}
 	}
 
-	/// Look which of the waiting builds may start. The first goes first; one
-	/// that does not fit may be passed by later ones that do, for a while.
-	/// `Admission`s are made here and nowhere else, with the lock on the
-	/// state and on the store's registry held.
-	fn look(self: &Arc<Self>, state: &mut State) {
-		state.looked = Some(Instant::now());
-		if state.running.len() >= self.limit
-			|| state
-				.waiting
-				.values()
-				.all(|w| w.away || w.admitted.is_some())
-		{
-			return;
-		}
-		state.history.refresh(&self.state_dir);
+	/// The lock on the registry of the store's running builds, or a warning
+	/// that they are not counted.
+	fn registry(&self, state: &mut State) -> Option<Registry> {
 		let wait = if state.registry_stuck {
 			STUCK_REGISTRY_WAIT
 		} else {
@@ -1250,13 +1245,30 @@ impl Gate {
 		};
 		let registry = Registry::lock(&self.state_dir, true, wait);
 		state.registry_stuck = registry.is_err();
-		let registry = match registry {
-			Ok(registry) => registry,
-			Err(error) => {
-				state.warn_others(&error);
-				None
+		registry.unwrap_or_else(|error| {
+			state.warn_others(&error);
+			None
+		})
+	}
+
+	/// Look which of the waiting builds could start. The first goes first; one
+	/// that does not fit may be passed by later ones that do, for a while.
+	/// Only the build `confirmed`, whose thread starts it at once, gets its
+	/// `Admission`, here and nowhere else, with the lock on the state and on
+	/// the store's registry held. The others are ready.
+	fn look(self: &Arc<Self>, state: &mut State, confirmed: Option<u64>) -> Option<Admission> {
+		state.looked = Some(Instant::now());
+		let mut were_ready = BTreeSet::new();
+		for (number, waiter) in &mut state.waiting {
+			if std::mem::take(&mut waiter.ready) {
+				were_ready.insert(*number);
 			}
-		};
+		}
+		if state.running.len() >= self.limit || state.waiting.values().all(|w| w.away) {
+			return None;
+		}
+		state.history.refresh(&self.state_dir);
+		let registry = self.registry(state);
 		let own: BTreeSet<PathBuf> = state
 			.running
 			.values()
@@ -1281,6 +1293,7 @@ impl Gate {
 			state
 				.running
 				.values()
+				.filter(|own| !own.idle)
 				.map(|own| locked(&own.live.build).clone()),
 		);
 		let readings = state.readings();
@@ -1288,22 +1301,24 @@ impl Gate {
 		let waiting: Vec<u64> = state
 			.waiting
 			.iter()
-			.filter(|(_, waiter)| !waiter.away && waiter.admitted.is_none())
+			.filter(|(_, waiter)| !waiter.away)
 			.map(|(number, _)| *number)
 			.collect();
+		let mut runs_none = state.running.values().all(|own| own.idle);
 		let mut first = true;
+		let mut ready = 0;
+		let mut admission = None;
 		for number in waiting {
-			if state.running.len() >= self.limit {
+			if state.running.len() + ready >= self.limit {
 				break;
 			}
 			let waiter = &state.waiting[&number];
 			let policy = &state.monitor.policy;
 			let estimate = state.history.expect(&waiter.name, policy.unmeasured);
 			let held_for = waiter.held.as_ref().map(|held| held.since.elapsed());
-			let alone = state.running.is_empty();
 			let free = static_only
 				|| builds.is_empty()
-				|| alone && (nested || held_for.is_some_and(|held| held >= policy.others_wait));
+				|| runs_none && (nested || held_for.is_some_and(|held| held >= policy.others_wait));
 			let committed = builds
 				.iter()
 				.fold(0, |sum: u64, build| sum.saturating_add(build.outstanding()));
@@ -1359,36 +1374,40 @@ impl Gate {
 				cores,
 				session: 0,
 			};
-			let entry = match registry.as_ref().map(|registry| registry.add(&build)) {
-				Some(Ok(entry)) => Some(entry),
-				Some(Err(error)) => {
-					state.warn_others(&error);
-					None
-				}
-				None => None,
-			};
 			builds.push(build.clone());
+			runs_none = false;
+			if confirmed != Some(number) {
+				let waiter = state.waiting.get_mut(&number).expect("not removed");
+				waiter.ready = true;
+				ready += 1;
+				if !were_ready.contains(&number) {
+					self.changed.notify_all();
+				}
+				continue;
+			}
+			let entry = state.register(registry.as_ref(), &build);
 			let live = Arc::new(Live::new(build, entry.as_ref().map(Entry::file)));
 			state.running.insert(
 				number,
 				Own {
 					live: live.clone(),
 					entry,
+					idle: false,
 				},
 			);
-			let waiter = state.waiting.get_mut(&number).expect("not removed");
-			waiter.admitted = Some(Admission {
+			let waiter = state.waiting.remove(&number).expect("not removed");
+			admission = Some(Admission {
 				gate: self.clone(),
 				number,
-				path: waiter.path.clone(),
-				name: waiter.name.clone(),
+				path: waiter.path,
+				name: waiter.name,
 				cores,
 				wanted_cores: waiter.cores,
 				live,
-				held: waiter.held.clone(),
+				held: waiter.held,
 			});
-			self.changed.notify_all();
 		}
+		admission
 	}
 }
 
@@ -1413,6 +1432,17 @@ impl State {
 		}
 		self.readings = Some((Instant::now(), readings.clone()));
 		readings
+	}
+
+	/// Tell other processes that `build` runs.
+	fn register(&mut self, registry: Option<&Registry>, build: &Build) -> Option<Entry> {
+		match registry?.add(build) {
+			Ok(entry) => Some(entry),
+			Err(error) => {
+				self.warn_others(&error);
+				None
+			}
+		}
 	}
 
 	fn warn(&mut self, key: String, problem: &str) {
@@ -1441,23 +1471,21 @@ impl Ticket {
 	pub(crate) fn poll(&self) -> Option<Admission> {
 		let mut state = locked(&self.gate.state);
 		self.queue(&mut state);
-		if state.waiting.get(&self.number)?.admitted.is_none() {
-			self.gate.look(&mut state);
-		}
-		self.take(&mut state)
+		self.gate.look(&mut state, Some(self.number))
 	}
 
 	/// Wait for something else than the policy, but keep the place in the
 	/// queue and the time the build was held back.
 	pub(crate) fn step_aside(&self) {
 		let mut state = locked(&self.gate.state);
-		let admission = state.waiting.get_mut(&self.number).and_then(|waiter| {
-			waiter.away = true;
-			waiter.admitted.take()
-		});
-		// Dropping it locks the state.
-		drop(state);
-		drop(admission);
+		let Some(waiter) = state.waiting.get_mut(&self.number) else {
+			return;
+		};
+		waiter.away = true;
+		if std::mem::take(&mut waiter.ready) {
+			state.looked = None;
+			self.gate.changed.notify_all();
+		}
 	}
 
 	/// Whether the build waits for something else.
@@ -1475,20 +1503,9 @@ impl Ticket {
 		}
 	}
 
-	/// Take the permission, if there is one, and leave the queue, so that
-	/// the build is not looked at again as one that waits.
-	fn take(&self, state: &mut State) -> Option<Admission> {
-		state.waiting.get(&self.number)?.admitted.as_ref()?;
-		state.waiting.remove(&self.number)?.admitted
-	}
-
-	/// Wait until the build may start, for at most `patience`. The ticket is
-	/// used up if this returns the permission.
-	pub(crate) fn wait(
-		&self,
-		patience: Duration,
-		cancelled: &dyn Fn() -> bool,
-	) -> BuildResult<Option<Admission>> {
+	/// Wait until the build could start, for at most `patience`. It keeps its
+	/// place; [`Ticket::poll`] decides once no machine took it.
+	pub(crate) fn wait(&self, patience: Duration, cancelled: &dyn Fn() -> bool) -> BuildResult<()> {
 		let started = Instant::now();
 		self.queue(&mut locked(&self.gate.state));
 		loop {
@@ -1500,13 +1517,11 @@ impl Ticket {
 				.looked
 				.is_none_or(|looked| looked.elapsed() >= INTERVAL)
 			{
-				self.gate.look(&mut state);
+				self.gate.look(&mut state, None);
 			}
-			if let Some(admission) = self.take(&mut state) {
-				return Ok(Some(admission));
-			}
-			if started.elapsed() >= patience {
-				return Ok(None);
+			let ready = state.waiting.get(&self.number).is_none_or(|w| w.ready);
+			if ready || started.elapsed() >= patience {
+				return Ok(());
 			}
 			drop(
 				self.gate
@@ -1520,14 +1535,17 @@ impl Ticket {
 
 impl Drop for Ticket {
 	fn drop(&mut self) {
-		let waiter = locked(&self.gate.state).waiting.remove(&self.number);
-		// An admission that was not taken locks the state when it is dropped.
-		drop(waiter);
+		let mut state = locked(&self.gate.state);
+		let waiter = state.waiting.remove(&self.number);
+		if waiter.is_some_and(|waiter| waiter.ready) {
+			state.looked = None;
+			self.gate.changed.notify_all();
+		}
 	}
 }
 
 /// The permission to run one local build, which counts as running until
-/// this is dropped.
+/// this is dropped or [`Admission::idle`] says that no builder runs.
 pub(crate) struct Admission {
 	gate: Arc<Gate>,
 	number: u64,
@@ -1557,7 +1575,7 @@ impl Admission {
 				cores: self.wanted_cores,
 				held: self.held.clone(),
 				away: true,
-				admitted: None,
+				ready: false,
 			},
 		);
 		Ticket {
@@ -1593,6 +1611,33 @@ impl Admission {
 		CURRENT.with(|current| *current.borrow_mut() = Some(self.live.clone()));
 		let _measuring = Measuring(&self.live, Instant::now());
 		run()
+	}
+
+	/// No builder runs for the build now, so it holds no other one back. It
+	/// keeps the slot it has among those of this gate.
+	pub(crate) fn idle(&self) {
+		let mut state = locked(&self.gate.state);
+		if let Some(own) = state.running.get_mut(&self.number) {
+			own.idle = true;
+			own.entry = None;
+		}
+		state.looked = None;
+		drop(state);
+		self.gate.changed.notify_all();
+	}
+
+	/// A builder starts after all, once what the build waited for is there. It
+	/// does not queue again: it holds that, and its slot.
+	pub(crate) fn resume(&self) {
+		let mut state = locked(&self.gate.state);
+		let registry = self.gate.registry(&mut state);
+		let build = locked(&self.live.build).clone();
+		let entry = state.register(registry.as_ref(), &build);
+		*locked(&self.live.file) = entry.as_ref().map(Entry::file);
+		if let Some(own) = state.running.get_mut(&self.number) {
+			own.idle = false;
+			own.entry = entry;
+		}
 	}
 
 	/// Record what the build, which succeeded, took.
@@ -1732,6 +1777,82 @@ mod tests {
 		assert!(reason.contains("'a' needed 512 MiB before"), "{reason}");
 		// Figures of a damaged file do not overflow.
 		assert!(hold(Estimate::Measured(u64::MAX), u64::MAX).is_some());
+	}
+
+	#[test]
+	fn only_builds_that_run_are_registered() {
+		let dir = tempfile::tempdir().unwrap();
+		let gate = |available_mib: u64, limit| {
+			let meminfo = dir.path().join("meminfo");
+			let available = available_mib * 1024;
+			let text = format!("MemTotal: 16777216 kB\nMemAvailable: {available} kB\n");
+			fs::write(&meminfo, text).unwrap();
+			let words = format!(
+				"meminfo={},psi={}/none,load=off,cgroup=none,reserve=1G",
+				meminfo.display(),
+				dir.path().display()
+			);
+			Arc::new(Gate {
+				state: Mutex::new(State {
+					monitor: Monitor::new(parse(&words).unwrap().unwrap()),
+					readings: None,
+					history: History::default(),
+					registry_stuck: false,
+					warned: BTreeSet::new(),
+					next: 0,
+					waiting: BTreeMap::new(),
+					running: BTreeMap::new(),
+					looked: None,
+				}),
+				changed: Condvar::new(),
+				state_dir: dir.path().to_owned(),
+				limit,
+				nested: false,
+			})
+		};
+		let registered = || {
+			let registry = Registry::lock(dir.path(), true, REGISTRY_WAIT).unwrap();
+			let builds = registry.unwrap().others(&BTreeSet::new()).unwrap();
+			builds.into_iter().map(|b| b.name).collect::<Vec<_>>()
+		};
+		let path = |name: &str| {
+			let path = format!("{}-{name}.drv", "0".repeat(32));
+			StorePath::from_bytes(path.as_bytes()).unwrap()
+		};
+		// Room for one of them next to another only with much memory.
+		for (memory, limit) in [(1500, 2), (8192, 1)] {
+			let gate = gate(memory, limit);
+			let (a, b) = (gate.enter(&path("a"), 4), gate.enter(&path("b"), 4));
+			let ready = |ticket: &Ticket| locked(&gate.state).waiting[&ticket.number].ready;
+			// `a` could start, and is offered to a machine: `b` waits for it,
+			// but nobody else does, also while `b` looks for its turn.
+			a.wait(Duration::ZERO, &|| false).unwrap();
+			assert!(ready(&a));
+			b.wait(Duration::ZERO, &|| false).unwrap();
+			assert!(b.poll().is_none());
+			assert!(ready(&a) && !ready(&b));
+			assert!(registered().is_empty());
+			// The machine postponed it, so `b` may go first.
+			a.step_aside();
+			let second = b.poll().expect("nothing runs");
+			assert_eq!(registered(), ["b"]);
+			assert!(a.poll().is_none());
+			// It gives its permission back and has its place again.
+			let b = second.give_back();
+			assert!(registered().is_empty());
+			let second = {
+				a.step_aside();
+				b.poll().expect("nothing runs")
+			};
+			// A build without a builder holds only its slot.
+			second.idle();
+			assert!(registered().is_empty());
+			assert_eq!(a.poll().is_some(), limit > 1);
+			second.resume();
+			assert_eq!(registered(), ["b"]);
+			drop(second);
+			assert!(registered().is_empty());
+		}
 	}
 
 	#[test]

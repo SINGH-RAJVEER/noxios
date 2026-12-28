@@ -177,6 +177,42 @@ pub fn shell_split(s: &str) -> std::result::Result<Vec<String>, String> {
 	Ok(words)
 }
 
+thread_local! {
+	static LASTS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Have the kernel kill the `ssh` processes this thread starts when it ends,
+/// however that happens. CppNix leaves them: one that runs a command ends with
+/// its connection, but one that still connects, or serves as the master for
+/// others, goes on. Only for a thread that lasts as long as its process, such
+/// as a build hook's: elsewhere a connection may be used by other threads
+/// after the one that made it.
+pub fn end_with_this_thread() {
+	LASTS.set(true);
+}
+
+fn may_end_with_this_thread(command: &mut Command) {
+	use std::os::unix::process::CommandExt;
+	if !LASTS.get() {
+		return;
+	}
+	let parent = std::process::id();
+	// SAFETY: the closure makes only async-signal-safe calls.
+	unsafe {
+		command.pre_exec(move || {
+			let signal = libc::SIGKILL as libc::c_ulong;
+			if libc::prctl(libc::PR_SET_PDEATHSIG, signal) == -1 {
+				return Err(io::Error::last_os_error());
+			}
+			// It ended before that.
+			if libc::getppid().cast_unsigned() != parent {
+				libc::_exit(1);
+			}
+			Ok(())
+		});
+	}
+}
+
 /// A running `ssh`, or the remote program itself for `localhost`. It ends
 /// when its connection does.
 #[derive(Debug)]
@@ -327,8 +363,9 @@ impl SshMaster {
 			args.push("-v".into());
 		}
 		self.common_options(&mut args)?;
-		let mut child = self
-			.ssh()
+		let mut ssh = self.ssh();
+		may_end_with_this_thread(&mut ssh);
+		let mut child = ssh
 			.args(args)
 			.stdout(Stdio::piped())
 			.spawn()
@@ -377,6 +414,7 @@ impl SshMaster {
 			args.extend(command.iter().cloned());
 			self.ssh()
 		};
+		may_end_with_this_thread(&mut process);
 		let (local, remote) = UnixStream::pair()?;
 		process
 			.args(args)
