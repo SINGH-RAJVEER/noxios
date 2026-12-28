@@ -62,6 +62,14 @@ in
 		pkgs.zstd
 		pkgs.cargo-deny
 
+		# Tools used by the upstream functional scripts in the VM.
+		pkgs.file
+		pkgs.openssl
+		pkgs.graphviz
+		pkgs.unzip
+		pkgs.lsof
+		pkgs.expect
+
 		# Native noxios Settings desktop compilation.
 		pkgs.fontconfig
 		pkgs.freetype

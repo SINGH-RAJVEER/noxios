@@ -1,11 +1,8 @@
 # Driven by tests/vm/test.nix against the machine that tests/vm/machine.nix
 # describes.
 #
-# noxi evaluates pure expressions and owns no store, and the host-side tests
-# already compare it with the reference in an isolated environment. What only
-# a real machine adds is checked here: the packaged binary, the reference Nix
-# the machine actually runs, the guest's own platform, an unprivileged user
-# under a real daemon, and a store that noxi has to leave alone.
+# Compare the packaged command with the guest's pinned Nix as an unprivileged
+# user, then check whether evaluation as root changes the store.
 
 import shlex
 
@@ -46,9 +43,10 @@ with subtest("the packaged noxi is on PATH"):
 	assert version.startswith("noxi ") and "(preview)" in version, version
 
 with subtest("evaluation agrees with the reference on this machine"):
-	# The guest's platform, not the one the test was built on.
+	# Modern eval needs --impure to expose the guest platform. The file
+	# fixture below also reads currentSystem.
 	arch = machine.succeed("uname -m").strip()
-	assert compare_expr("builtins.currentSystem") == (0, f'"{arch}-linux"\n')
+	assert compare("--expr builtins.currentSystem", "--impure --expr builtins.currentSystem") == (0, f'"{arch}-linux"\n')
 	compare_expr("builtins.langVersion")
 	compare_expr('builtins.toJSON { a = [ 1 "x" ]; }')
 
@@ -59,20 +57,25 @@ with subtest("an evaluation error fails in both"):
 with subtest("a file is evaluated from the store and from a home directory"):
 	store_path = machine.succeed(f"realpath {STORE_CASE}").strip()
 	assert store_path.startswith("/nix/store/"), store_path
-	status, _ = compare(store_path, "--file " + store_path)
+	status, _ = compare(store_path, "--impure --file " + store_path)
 	assert status == 0, status
 	machine.succeed(as_tester(f"cp {STORE_CASE} ~/case.nix"))
-	status, _ = compare("~/case.nix", "--file ~/case.nix")
+	status, _ = compare("~/case.nix", "--impure --file ~/case.nix")
 	assert status == 0, status
 
-with subtest("noxi needs no daemon and leaves the store untouched"):
+with subtest("noxi needs no daemon and leaves the store contents unchanged"):
 	machine.succeed("systemctl stop nix-daemon.socket nix-daemon.service")
-	store_state = "ls /nix/store | sha256sum && find /nix/var/nix/db -type f -exec sha256sum {} + | sort"
+	# SQLite readers update the shared-memory WAL index. Compare the database
+	# and its write-ahead log, excluding only that transient index.
+	store_state = (
+		"ls /nix/store | sha256sum && "
+		"find /nix/var/nix/db -type f ! -name db.sqlite-shm -exec sha256sum {} + | sort"
+	)
 	before = machine.succeed(store_state)
 	assert "/nix/var/nix/db/db.sqlite" in before, before
 	# As root, which could write to the store directly, rather than as a user
 	# who could not have changed it anyway.
-	machine.succeed(f"noxi eval --file {STORE_CASE}")
+	machine.succeed(f"noxi eval --impure --file {STORE_CASE}")
 	machine.succeed("noxi eval --expr " + shlex.quote('builtins.toJSON { a = 1; }'))
 	after = machine.succeed(store_state)
 	assert after == before, f"before:\n{before}\nafter:\n{after}"
