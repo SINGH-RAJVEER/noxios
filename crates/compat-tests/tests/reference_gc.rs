@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 use nix_compat::store_path::StorePath;
-use noxi_store::gc::{GcAction, GcOptions};
+use noxi_store::gc::{GcAction, GcOptions, GcResults};
 use noxi_store::{LocalStore, LocalStoreConfig};
 
 fn from_env_or_target(var: &str, target: &str, probe: &str) -> PathBuf {
@@ -334,6 +334,87 @@ fn live_and_dead_paths_match_the_reference() {
 	}
 }
 
+/// Entries that are no store paths, and derivations whose file is gone.
+#[test]
+fn a_damaged_store_is_collected_as_by_the_reference() {
+	let (env, graph) = Env::new();
+	let store = env.root("src/nix/store");
+	let writable = Command::new("chmod").arg("u+w").arg(&store).status();
+	assert!(writable.unwrap().success());
+	for name in ["junk", "tmp-12-3", "short.drv"] {
+		fs::write(store.join(name), "x").unwrap();
+	}
+	fs::create_dir(store.join("tmp-12-4")).unwrap();
+	std::os::unix::fs::symlink("junk", store.join("tmp-12-5")).unwrap();
+	std::os::unix::fs::symlink(
+		graph.c.to_absolute_path(),
+		env.root("src/nix/var/nix/gcroots/derivation"),
+	)
+	.unwrap();
+	let entries = |name: &str| -> BTreeSet<String> {
+		fs::read_dir(env.root(name).join("nix/store"))
+			.unwrap()
+			.map(|entry| entry.unwrap().file_name().into_string().unwrap())
+			.collect()
+	};
+	let mut number = 0;
+	for missing in [None, Some(&graph.c), Some(&graph.a), Some(&graph.unbuilt)] {
+		if let Some(path) = missing {
+			fs::remove_file(store.join(path.to_string())).unwrap();
+		}
+		for (flag, action) in [
+			(Some("--print-live"), GcAction::ReturnLive),
+			(Some("--print-dead"), GcAction::ReturnDead),
+			(None, GcAction::DeleteDead),
+		] {
+			for keep_outputs in [false, true] {
+				number += 1;
+				let (theirs, ours) = (format!("reference{number}"), format!("noxi{number}"));
+				env.copy(&theirs);
+				env.copy(&ours);
+				let argument = env.store_arg(&theirs);
+				let mut args = vec!["--store", &argument, "--gc"];
+				args.extend(flag);
+				let keep = keep_outputs.to_string();
+				args.extend(["--option", "keep-outputs", &keep]);
+				let output = env.reference("nix-store", &args);
+				let stderr = String::from_utf8_lossy(&output.stderr);
+				let mut options = GcOptions::new(action);
+				options.keep_outputs = keep_outputs;
+				let mut results = GcResults::default();
+				let mut log = Vec::new();
+				let result =
+					env.open(&ours)
+						.collect_garbage_into(&options, &mut results, &mut |line| {
+							log.push(line.to_owned())
+						});
+				let case = format!("{missing:?} {flag:?} {keep_outputs}: {result:?}\n{stderr}");
+				assert_eq!(result.is_ok(), output.status.success(), "{case}");
+				assert_eq!(entries(&ours), entries(&theirs), "{case}");
+				if flag.is_some() {
+					let printed: BTreeSet<String> = String::from_utf8_lossy(&output.stdout)
+						.lines()
+						.map(str::to_owned)
+						.collect();
+					assert_eq!(results.paths, printed, "{case}");
+				} else {
+					let deleted = deleted_lines(&log.join("\n"));
+					assert_eq!(deleted, deleted_lines(&stderr), "{case}");
+				}
+				for name in [theirs, ours] {
+					let root = env.root(&name);
+					let writable = Command::new("chmod")
+						.args(["-R", "u+w"])
+						.arg(&root)
+						.status();
+					assert!(writable.unwrap().success());
+					fs::remove_dir_all(root).unwrap();
+				}
+			}
+		}
+	}
+}
+
 #[test]
 fn collection_deletes_what_the_reference_deletes() {
 	let (env, _) = Env::new();
@@ -630,7 +711,12 @@ fn collect_during_build(env: &Env, held: &str, jobs: u64, collector: &str) {
 	}
 	if held == "top" {
 		// The input was built before the held build started.
-		alive.extend(store.query_derivation_outputs(&dep_drv).unwrap().into_values());
+		alive.extend(
+			store
+				.query_derivation_outputs(&dep_drv)
+				.unwrap()
+				.into_values(),
+		);
 	}
 	match collector {
 		"noxi" => {

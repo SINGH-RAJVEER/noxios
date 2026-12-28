@@ -491,29 +491,27 @@ fn token(bytes: &[u8], at: usize, test: impl Fn(u8) -> bool) -> Range<usize> {
 	widen(bytes, at, at, test)
 }
 
-/// Whether `name` is one that Nix gives the directory of a build:
-/// `nix-PID-N` or `nix-build-NAME.drv-N`.
-fn names_a_build(name: &str) -> bool {
-	let Some((name, last)) = name
-		.strip_prefix("nix-")
-		.and_then(|name| name.rsplit_once('-'))
-	else {
-		return false;
-	};
-	number(last).is_some()
-		&& (number(name).is_some() || name.starts_with("build-") && name.ends_with(".drv"))
+/// What Nix named the directory of a build for, if `name` is such a name: the
+/// process in `nix-PID-N` (nothing), or the derivation in
+/// `nix-build-NAME.drv-N`.
+fn names_a_build(name: &str) -> Option<Option<&str>> {
+	let (name, last) = name.strip_prefix("nix-")?.rsplit_once('-')?;
+	number(last)?;
+	if number(name).is_some() {
+		return Some(None);
+	}
+	name.strip_prefix("build-")?.strip_suffix(".drv").map(Some)
 }
 
 /// Whether two names look like ones that were made up for a build. Any program
 /// may give a file such a name on purpose, so that is never certain, but for
 /// the names with `.drv` that only Nix has.
 fn temporary_names(a: &str, b: &str) -> Option<Certainty> {
-	if names_a_build(a) && names_a_build(b) {
-		return Some(if a.contains(".drv-") && b.contains(".drv-") {
-			Certainty::Certain
-		} else {
-			Certainty::Likely
-		});
+	match (names_a_build(a), names_a_build(b)) {
+		// Only the number is made up. Another derivation is another input.
+		(Some(Some(a)), Some(Some(b))) => return (a == b).then_some(Certainty::Certain),
+		(Some(_), Some(_)) => return Some(Certainty::Likely),
+		_ => {}
 	}
 	if a.len() != b.len() {
 		return None;
@@ -1591,10 +1589,13 @@ impl Comparison<'_> {
 				});
 			}
 			if !same {
+				let made_for =
+					[&path_a[name_a.clone()], &path_b[name_b.clone()]].map(names_a_build);
+				let another = matches!(made_for, [Some(Some(a)), Some(Some(b))] if a != b);
 				let end = |path: &str, below: Range<usize>, name: Range<usize>| {
 					if named.is_some() {
 						name.end
-					} else if names_a_build(&path[name.clone()]) {
+					} else if names_a_build(&path[name.clone()]).is_some() && !another {
 						// With the slash after it, if there is one.
 						(name.end + 1).min(path.len())
 					} else {
@@ -2255,6 +2256,15 @@ mod tests {
 			one("/tmp/nix-build-a.drv-0/x.c", "/tmp/nix-build-a.drv-1/x.c"),
 			[(BuildPath, Certain)]
 		);
+		// The directory is another one, and so is the derivation.
+		assert_eq!(
+			one("/tmp/nix-build-a.drv-0/x", "/var/tmp/nix-build-b.drv-0/x"),
+			[(BuildPath, Certain), (Unexplained, Certain)]
+		);
+		assert_eq!(
+			one("/tmp/nix-build-a.drv-0/x", "/var/tmp/nix-build-a.drv-0/x"),
+			[(BuildPath, Certain)]
+		);
 		// The directory is the same, and the file in it is another one.
 		for (a, b) in [
 			("in /build/src/a.o now", "in /build/src/b.o now"),
@@ -2265,6 +2275,9 @@ mod tests {
 			("in /build/tmp.version1/x", "in /build/tmp.version2/x"),
 			("in /build/tmp.versionA1/x", "in /build/tmp.releaseB2/x"),
 			("in /build/part01/x", "in /build/part02/x"),
+			// Another derivation, whatever the number says.
+			("/tmp/nix-build-a.drv-0/x", "/tmp/nix-build-b.drv-1/x"),
+			("/tmp/nix-build-a-1.drv-0/x", "/tmp/nix-build-a-2.drv-0/x"),
 		] {
 			assert_eq!(one(a, b), [(Unexplained, Certain)], "{a}");
 		}

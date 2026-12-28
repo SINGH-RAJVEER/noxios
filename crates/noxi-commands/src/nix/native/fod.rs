@@ -187,12 +187,17 @@ enum Verified {
 	Mismatch {
 		specified: String,
 		got: String,
+		/// The address the build had it from, and how that is known, or why it
+		/// is not.
+		from: Result<(String, Evidence), String>,
+		addresses: Vec<Address>,
 		mode: String,
 		/// Whether it was found out why the hashes differ, as the specified one
 		/// is that of the source in another fetch mode, or a placeholder.
 		established: bool,
-		/// Whether the hash that the build got may stand in for the other one.
-		replace: bool,
+		/// Why the hash that the build got must not stand in for the other one,
+		/// if there is a reason.
+		doubt: Option<String>,
 		locations: Vec<Location>,
 		searched: Option<PathBuf>,
 	},
@@ -209,6 +214,8 @@ enum Evidence {
 	OnlyAddress,
 	/// It was downloaded once more, by this command, and compared.
 	Download,
+	/// The fetcher says so.
+	Log,
 }
 
 impl Evidence {
@@ -216,6 +223,7 @@ impl Evidence {
 		match self {
 			Self::OnlyAddress => "only-address",
 			Self::Download => "download",
+			Self::Log => "build-log",
 		}
 	}
 }
@@ -515,6 +523,9 @@ fn verify(
 		drv: drv.clone(),
 		outputs: Default::default(),
 	}];
+	// Only a store in this process is sure to have used these settings.
+	let direct =
+		derivation.basic.command() == "builtin:fetchurl" && unsubstituted.local_store().is_some();
 	// Files get the time of the last clock tick, which may be a little earlier.
 	let start = SystemTime::now() - Duration::from_millis(10);
 	let Err(error) = unsubstituted.build_paths_with_mode(&target, mode) else {
@@ -537,9 +548,6 @@ fn verify(
 				addresses: Vec::new(),
 			});
 		}
-		// Only a store in this process is sure to have used these settings.
-		let direct = derivation.basic.command() == "builtin:fetchurl"
-			&& unsubstituted.local_store().is_some();
 		return Ok(came_from(args, drv, attributes, direct, start));
 	};
 	let message = error.to_string();
@@ -555,23 +563,34 @@ fn verify(
 	};
 	let parse = |text: &str| hash::parse_any(text, None, true).map_err(|e| e.to_string());
 	let (old, new) = (parse(&specified)?, parse(&got)?);
+	let from = match attributes.get("url").filter(|_| direct) {
+		Some(url) => Ok((url.clone(), Evidence::OnlyAddress)),
+		None => announced(args, drv, start)
+			.map_err(|error| format!("the log of the build cannot be read ({error})"))
+			.and_then(|mut urls| {
+				urls.pop()
+					.ok_or_else(|| "its fetcher does not say it in the log".to_owned())
+			})
+			.map(|url| (url, Evidence::Log)),
+	};
 	let Mode {
-		mut says,
+		says,
 		established,
-		mut replace,
-	} = hash_mode(args, &old, &new, attributes);
-	if let Some(address) = used_another(args, drv, attributes, start) {
-		says += &format!(
-			". The fetcher says it used {address}, which the derivation does not name, so the hash it got is no reason to change the one in the expression"
-		);
-		replace = false;
-	}
+		doubt,
+		addresses,
+	} = hash_mode(
+		args,
+		&old,
+		&new,
+		attributes,
+		from.as_ref().ok().map(|(url, _)| url.as_str()),
+	);
 	let searched = source_directory(args);
 	let mut locations = match &searched {
 		Some(directory) => locate(directory, attributes, &old, &new),
 		None => Vec::new(),
 	};
-	if !replace {
+	if doubt.is_some() {
 		for location in &mut locations {
 			location.new = None;
 		}
@@ -579,9 +598,11 @@ fn verify(
 	Ok(Verified::Mismatch {
 		specified,
 		got,
+		from,
+		addresses,
 		mode: says,
 		established,
-		replace,
+		doubt,
 		locations,
 		searched,
 	})
@@ -610,15 +631,9 @@ fn is_recursive(attributes: &Attributes) -> bool {
 	)
 }
 
-/// Whether `url` is one of the addresses `mirror`, a `mirror://SITE/FILE`,
-/// stands for by the list of mirrors its fetcher is given, or nothing if there
-/// is no such list.
-fn is_mirror_of(
-	args: &Arguments,
-	attributes: &Attributes,
-	mirror: &str,
-	url: &str,
-) -> Option<bool> {
+/// The addresses that `mirror`, a `mirror://SITE/FILE`, stands for by the list
+/// of mirrors its fetcher is given, or nothing if there is no such list.
+fn mirrors(args: &Arguments, attributes: &Attributes, mirror: &str) -> Option<Vec<String>> {
 	let (site, file) = mirror.strip_prefix("mirror://")?.split_once('/')?;
 	// The fetcher sees the variable only if its derivation asks for it.
 	let name = format!("NIX_MIRRORS_{site}");
@@ -640,10 +655,27 @@ fn is_mirror_of(
 		Some(rest.split_once(')')?.0.to_owned())
 	};
 	let sites = given.filter(|sites| !sites.is_empty()).or_else(listed)?;
-	Some(sites.split_whitespace().any(|address| {
-		url.strip_prefix(address.trim_matches(['\'', '"']))
-			.is_some_and(|rest| rest == file)
-	}))
+	Some(
+		sites
+			.split_whitespace()
+			.map(|address| format!("{}{file}", address.trim_matches(['\'', '"'])))
+			.collect(),
+	)
+}
+
+/// Whether `url` is one of the addresses `mirror` stands for, if that is
+/// known.
+fn is_mirror_of(
+	args: &Arguments,
+	attributes: &Attributes,
+	mirror: &str,
+	url: &str,
+) -> Option<bool> {
+	Some(
+		mirrors(args, attributes, mirror)?
+			.iter()
+			.any(|address| address == url),
+	)
 }
 
 /// The hash a flat output must have.
@@ -842,30 +874,30 @@ fn came_from(
 	)
 }
 
-/// The address the fetcher of `drv` announced last in the build that began at
-/// `start`, if it surely is none that the derivation names.
-fn used_another(
-	args: &Arguments,
-	drv: &StorePath,
-	attributes: &Attributes,
-	start: SystemTime,
-) -> Option<String> {
-	let used = announced(args, drv, start).ok()?.pop()?;
-	let named = named(attributes);
-	(!named.is_empty()
-		&& named.iter().all(|name| {
-			*name != used
-				&& (!name.starts_with("mirror://")
-					|| is_mirror_of(args, attributes, name, &used) == Some(false))
-		}))
-	.then_some(used)
-}
-
 /// The addresses the fetcher of `drv` announced before `last`.
 fn log_before(args: &Arguments, drv: &StorePath, start: SystemTime, last: &str) -> Vec<String> {
 	let mut urls = announced(args, drv, start).unwrap_or_default();
 	urls.truncate(urls.iter().position(|url| url == last).unwrap_or(0));
 	urls
+}
+
+/// The address that a fetcher of nixpkgs announces in `line` of its log.
+fn announcement(line: &str) -> Option<&str> {
+	// `fetchurl`, and what is made of it, such as `fetchzip`; `fetchipfs`.
+	["trying ", "Downloading "]
+		.iter()
+		.find_map(|prefix| line.strip_prefix(prefix))
+		.or_else(|| {
+			// `exporting URL (rev REV) into DIRECTORY` of `fetchgit` and
+			// `fetchsvn`, `fetchhg`, `fetchfossil`, and `fetchbzr`, which
+			// quotes the address.
+			let rest = ["exporting ", "getting ", "Cloning Fossil "]
+				.iter()
+				.find_map(|prefix| line.strip_prefix(prefix))?;
+			let (url, _) = rest.split_once(' ')?;
+			Some(url.trim_matches(['`', '\'']))
+		})
+		.filter(|url| url.contains("://") && !url.contains(' '))
 }
 
 /// The addresses the fetcher of `drv` says it tried, in their order, by the
@@ -884,13 +916,7 @@ fn announced(args: &Arguments, drv: &StorePath, start: SystemTime) -> Result<Vec
 		let line = line.map_err(|error| error.to_string())?;
 		let line = String::from_utf8_lossy(&line);
 		let line = line.trim_end();
-		let found = line.strip_prefix("trying ").or_else(|| {
-			// `nix-prefetch-git`: `exporting URL (rev REV) into DIRECTORY`.
-			line.strip_prefix("exporting ")?
-				.split_once(" (rev ")
-				.map(|(url, _)| url)
-		});
-		if let Some(url) = found.filter(|url| url.contains("://") && !url.contains(' ')) {
+		if let Some(url) = announcement(line) {
 			addresses.push(url.to_owned());
 		}
 	}
@@ -952,129 +978,293 @@ struct Mode {
 	says: String,
 	/// Whether that explains why it is wrong.
 	established: bool,
-	/// Whether the hash that the build got may stand in for it.
-	replace: bool,
+	/// Why the hash that the build got must not stand in for it, if there is a
+	/// reason in what this command saw.
+	doubt: Option<String>,
+	/// What the addresses that the derivation names have now.
+	addresses: Vec<Address>,
 }
 
-/// Say what `old`, which is not the hash `got` of the output, is the hash of.
-fn hash_mode(args: &Arguments, old: &Hash, got: &Hash, attributes: &Attributes) -> Mode {
+/// How many mirrors behind one `mirror://` address are asked, besides the one
+/// the fetcher used, until one has the file.
+const OTHER_MIRRORS: usize = 3;
+
+/// What one of the addresses a derivation names has now.
+struct Source {
+	url: String,
+	found: Result<Probed, Address>,
+}
+
+/// Ask each address in `named` for its file, and for a `mirror://` one the
+/// mirror that was `used` and another one to compare with.
+fn sources(
+	args: &Arguments,
+	algo: HashAlgo,
+	attributes: &Attributes,
+	named: &[&str],
+	used: Option<&str>,
+) -> Vec<Source> {
+	// `fetchurl` of nixpkgs makes the file executable then.
+	let executable = attributes
+		.get("executable")
+		.is_some_and(|value| matches!(value.trim(), "1" | "true"));
+	let ask = |url: &str| Source {
+		url: url.to_owned(),
+		found: probe(args, algo, url, executable)
+			.map_err(|(state, detail)| Address::new(url, state, detail)),
+	};
+	let not = |url: &str, reason: &str| Source {
+		url: url.to_owned(),
+		found: Err(Address::new(url, State::NotCompared, reason)),
+	};
+	let mut sources = Vec::new();
+	for name in named {
+		if is_plain(name) {
+			sources.push(ask(name));
+		} else if name.starts_with("mirror://") {
+			let Some(mirrors) = mirrors(args, attributes, name) else {
+				sources.push(not(name, "which addresses it stands for is not known"));
+				continue;
+			};
+			let (used, others): (Vec<&String>, Vec<&String>) = mirrors
+				.iter()
+				.filter(|url| is_plain(url))
+				.partition(|url| Some(url.as_str()) == used);
+			sources.extend(used.first().map(|url| ask(url)));
+			let mut others = others.into_iter().take(OTHER_MIRRORS).peekable();
+			if others.peek().is_some() {
+				sources.push(
+					others
+						.map(|url| ask(url))
+						.find(|source| source.found.is_ok())
+						.unwrap_or_else(|| not(name, "no other mirror gave the file")),
+				);
+			}
+		} else {
+			sources.push(not(name, "it is not an address this command can download"));
+		}
+	}
+	sources
+}
+
+/// Say what `old`, which is not the hash `got` of the output, is the hash of,
+/// and whether anything speaks against putting `got` in its place. `used` is
+/// the address the content came from, if that is known.
+fn hash_mode(
+	args: &Arguments,
+	old: &Hash,
+	got: &Hash,
+	attributes: &Attributes,
+	used: Option<&str>,
+) -> Mode {
 	let recursive = is_recursive(attributes);
+	let set = |name: &str| {
+		attributes
+			.get(name)
+			.is_some_and(|value| !matches!(value.trim(), "" | "false" | "null"))
+	};
 	let declared = if recursive {
 		"the derivation hashes its output as a file tree (recursive)"
 	} else {
 		"the derivation hashes its output as one file (flat)"
 	};
-	let open = |says: String| Mode {
-		says,
-		established: false,
-		replace: true,
+	let placeholder = old.digest.iter().all(|byte| *byte == 0);
+	let named = named(attributes);
+	// The address of a repository, whose page is nothing to compare with.
+	let repository =
+		!set("urls") && (attributes.contains_key("rev") || attributes.contains_key("fetcher"));
+	let sources = if repository {
+		Vec::new()
+	} else {
+		sources(args, old.algo, attributes, &named, used)
 	};
-	if old.digest.iter().all(|byte| *byte == 0) {
-		return Mode {
-			says: format!(
-				"{declared}; the specified hash is the placeholder for an unknown one, which an empty string also stands for"
-			),
-			established: true,
-			replace: true,
-		};
-	}
-	let urls: Vec<&str> = named(attributes)
-		.into_iter()
-		.filter(|url| is_plain(url))
+	let probed: Vec<(&str, &Probed)> = sources
+		.iter()
+		.filter_map(|source| Some((source.url.as_str(), source.found.as_ref().ok()?)))
 		.collect();
-	if urls.is_empty() {
-		return open(format!(
-			"{declared}; what the specified hash is of cannot be established without a plain URL to download"
-		));
-	}
-	let mut findings = Vec::new();
-	let mut compared = false;
-	for url in &urls {
-		let probed = match probe(args, old.algo, url) {
-			Ok(probed) => probed,
-			Err(reason) => {
-				findings.push(format!("not known for {url}: {reason}"));
-				continue;
-			}
-		};
-		let is = |hash: &Hash, of: &Option<Hash>| of.as_ref() == Some(hash);
-		// The specified hash is right for what the address has, in the mode of
-		// the derivation, and the output has another. A bad mirror looks like
-		// this, which the hash is there to protect from.
-		let right = if !recursive && is(old, &probed.flat) {
-			Some("a file with the specified hash")
-		} else if recursive && is(old, &probed.tree) {
+	let is = |hash: &Hash, of: &Option<Hash>| of.as_ref() == Some(hash);
+	// What an address has that has the hash `hash` in the mode of the
+	// derivation.
+	let right = |probed: &Probed, hash: &Hash| {
+		if !recursive {
+			is(hash, &probed.flat).then_some("a file with the specified hash")
+		} else if is(hash, &probed.tree) {
 			Some("a file whose tree has the specified hash")
-		} else if recursive && is(old, &probed.unpacked) {
+		} else if is(hash, &probed.unpacked) || is(hash, &probed.whole) {
 			Some("an archive whose unpacked contents have the specified hash")
 		} else {
 			None
-		};
-		if let Some(what) = right {
-			return Mode {
-				says: format!(
-					"{declared}, and {url} has {what} now: the fetcher changed what it downloaded, or had something else, from there or from elsewhere, and which of these is not known. Use the hash it got only if the fetcher is meant to change the download"
-				),
-				established: false,
-				replace: false,
-			};
 		}
-		let other = if is(old, &probed.flat) {
-			Some(
-				"the specified hash is of the file as downloaded (flat): it belongs in fetchurl or builtins.fetchurl, or is what nix-prefetch-url prints without --unpack",
-			)
+	};
+	let gives = |probed: &Probed| right(probed, got).is_some();
+	// Two archives may differ and have the same contents.
+	let same = |a: &Probed, b: &Probed| {
+		a.flat == b.flat
+			|| recursive
+				&& (a.whole.is_some() && a.whole == b.whole
+					|| set("stripRoot") && a.unpacked.is_some() && a.unpacked == b.unpacked)
+	};
+
+	let mut established = placeholder;
+	let says = if placeholder {
+		format!(
+			"{declared}; the specified hash is the placeholder for an unknown one, which an empty string also stands for"
+		)
+	} else if repository {
+		format!(
+			"{declared}; what the specified hash is of cannot be established, as the source is a repository and not a file. This command cannot compare what it has either, so whether it still has at this revision what you want is for you to check"
+		)
+	} else if let Some((what, url, gives)) = probed.iter().find_map(|(url, probed)| {
+		if right(probed, old).is_some() {
+			return None;
+		}
+		let what = if is(old, &probed.flat) {
+			"the specified hash is of the file as downloaded (flat): it belongs in fetchurl or builtins.fetchurl, or is what nix-prefetch-url prints without --unpack"
 		} else if is(old, &probed.tree) {
-			Some(
-				"the specified hash is of the download as a file tree of one file (recursive): it is what nix hash path prints for it",
-			)
+			"the specified hash is of the download as a file tree of one file (recursive): it is what nix hash path prints for it"
 		} else if is(old, &probed.unpacked) {
-			Some(
-				"the specified hash is of the unpacked contents (recursive): it belongs in fetchzip, fetchTarball or fetchFromGitHub, or is what nix-prefetch-url prints with --unpack",
-			)
+			"the specified hash is of the unpacked contents (recursive): it belongs in fetchzip, fetchTarball or fetchFromGitHub, or is what nix-prefetch-url prints with --unpack"
 		} else {
-			None
+			return None;
 		};
-		let gives = if recursive {
-			is(got, &probed.tree) || is(got, &probed.unpacked)
-		} else {
-			is(got, &probed.flat)
-		};
-		if let Some(other) = other {
-			return Mode {
-				says: format!(
-					"{declared}, but {other}. The hash it got is {}",
-					if gives {
-						format!("that of what {url} has now")
-					} else {
-						format!(
-							"not that of what {url} has now, so the fetcher changed it or had something else"
-						)
-					}
-				),
-				established: true,
-				replace: true,
-			};
-		}
-		compared = true;
-		findings.push(format!(
-			"not of {}, for {url}{}",
-			probed.tried,
-			if gives {
-				", which has what the build got now"
+		Some((what, url, gives(probed)))
+	}) {
+		established = true;
+		format!(
+			"{declared}, but {what}. The hash it got is {} of what {url} has now",
+			if gives { "that" } else { "not that" }
+		)
+	} else if let Some((url, what)) = probed
+		.iter()
+		.find_map(|(url, probed)| Some((url, right(probed, old)?)))
+	{
+		format!("{declared}, and {url} has {what} now")
+	} else if probed.is_empty() {
+		format!(
+			"{declared}; what the specified hash is of cannot be established{}",
+			if sources.is_empty() {
+				" without an address to download"
 			} else {
 				""
 			}
-		));
+		)
+	} else {
+		let tried: Vec<String> = probed
+			.iter()
+			.map(|(url, probed)| {
+				format!(
+					"not of {}, for {url}{}",
+					probed.tried,
+					if gives(probed) {
+						", which has what the build got now"
+					} else {
+						""
+					}
+				)
+			})
+			.collect();
+		format!(
+			"{declared}; what the specified hash is of was not established ({})",
+			tried.join("; ")
+		)
+	};
+
+	let known: Vec<Option<bool>> = named
+		.iter()
+		.map(|name| {
+			let used = used?;
+			if *name == used {
+				Some(true)
+			} else if name.starts_with("mirror://") {
+				is_mirror_of(args, attributes, name, used)
+			} else {
+				Some(false)
+			}
+		})
+		.collect();
+	let transformed = set("postFetch");
+	let differ = probed.iter().enumerate().find_map(|(index, first)| {
+		let second = probed[index + 1..]
+			.iter()
+			.find(|second| !same(first.1, second.1))?;
+		Some((first.0, second.0))
+	});
+	let doubt = if let Some(used) = used
+		&& !named.is_empty()
+		&& known.iter().all(|known| *known == Some(false))
+	{
+		Some(format!(
+			"the fetcher says it used {used}, which the derivation does not name, so the hash it got is no reason to change the one in the expression"
+		))
+	} else if let Some((url, _)) = probed
+		.iter()
+		.find(|(_, probed)| !placeholder && right(probed, old).is_some())
+	{
+		Some(format!(
+			"the specified hash is right for what {url} has now. The fetcher changed what it downloaded, or had something else, from there or from elsewhere, and which of these is not known. Use the hash it got only if the fetcher is meant to change the download"
+		))
+	} else if let Some((first, second)) = differ {
+		Some(format!(
+			"{first} and {second}, which should have the same, have different contents now, so one of them is wrong, and it may be the one that was used"
+		))
+	} else if let Some((url, _)) = probed
+		.iter()
+		.find(|(_, probed)| !(placeholder && transformed) && !gives(probed))
+	{
+		Some(format!(
+			"the hash it got is not that of what {url} has now. The fetcher changes what it downloads, or had something else, and which of these is not known"
+		))
+	} else if let Some(address) = sources
+		.iter()
+		.find_map(|source| source.found.as_ref().err())
+		.filter(|_| !placeholder && sources.len() > 1)
+	{
+		Some(format!(
+			"{} was not compared ({}), and the specified hash may be right for what it had",
+			address.url, address.detail
+		))
+	} else if let Some(used) = used
+		&& !placeholder
+		&& !known.contains(&Some(true))
+		&& known.contains(&None)
+	{
+		Some(format!(
+			"the fetcher says it used {used}, and which addresses the mirror:// one stands for is not known"
+		))
+	} else {
+		None
+	};
+	let addresses = sources
+		.into_iter()
+		.map(|source| match source.found {
+			Err(address) => address,
+			Ok(probed) => {
+				let verified = !placeholder && right(&probed, old).is_some();
+				let hash = probed.flat.map_or_else(String::new, |hash| {
+					format!(", {}", hash.to_string(HashFormat::Sri, true))
+				});
+				Address::new(
+					&source.url,
+					if verified {
+						State::Verified
+					} else {
+						State::Differs
+					},
+					if verified {
+						format!("it has what the specified hash is of now, in a file{hash}")
+					} else {
+						format!("it has a file now{hash}")
+					},
+				)
+			}
+		})
+		.collect();
+	Mode {
+		says,
+		established,
+		doubt,
+		addresses,
 	}
-	open(format!(
-		"{declared}; what the specified hash is of was not established ({}){}",
-		findings.join("; "),
-		if compared {
-			". Perhaps the source has other contents now, or the hash was never right, or the fetcher changes what it downloads or had it from elsewhere"
-		} else {
-			""
-		}
-	))
 }
 
 /// The hashes of what an address has.
@@ -1083,30 +1273,58 @@ struct Probed {
 	flat: Option<Hash>,
 	/// Of the file as a tree of one file.
 	tree: Option<Hash>,
+	/// Of the contents of an archive, without a single directory around them.
 	unpacked: Option<Hash>,
+	/// Of all its contents.
+	whole: Option<Hash>,
 	/// What was hashed, and what was not and why.
 	tried: String,
 }
 
-fn probe(args: &Arguments, algo: HashAlgo, url: &str) -> Result<Probed, String> {
+/// Download `url` and hash it in all modes, as a tree with the file
+/// `executable` or not, or say why not.
+fn probe(
+	args: &Arguments,
+	algo: HashAlgo,
+	url: &str,
+	executable: bool,
+) -> Result<Probed, (State, String)> {
 	// The download goes to a file as it arrives, hashed on the way.
-	let mut file = tempfile::NamedTempFile::new()
-		.map_err(|error| format!("making a temporary file: {error}"))?;
+	let mut file = tempfile::NamedTempFile::new().map_err(|error| {
+		(
+			State::NotCompared,
+			format!("making a temporary file: {error}"),
+		)
+	})?;
 	let mut flat = Digesting::new(algo);
 	let length = match download(args, url, &mut Both(&mut flat, file.as_file_mut())) {
 		Download::Whole(length) => length,
 		Download::TooLong => {
-			return Err(format!(
-				"it is larger than {} MiB, so it was not hashed",
-				LARGEST_PROBE >> 20
+			return Err((
+				State::NotCompared,
+				format!(
+					"it is larger than {} MiB, so it was not hashed",
+					LARGEST_PROBE >> 20
+				),
 			));
 		}
-		Download::GivenUp(error) | Download::Failed(error) => return Err(error),
+		Download::GivenUp(error) => return Err((State::NotCompared, error)),
+		Download::Failed(error) => return Err((State::Failed, format!("it failed: {error}"))),
 	};
+	if executable {
+		use std::os::unix::fs::PermissionsExt as _;
+		fs::set_permissions(file.path(), fs::Permissions::from_mode(0o700)).map_err(|error| {
+			(
+				State::NotCompared,
+				format!("making the download executable: {error}"),
+			)
+		})?;
+	}
 	let mut probed = Probed {
 		flat: Some(flat.finish(algo)),
 		tree: nar_digest(algo, file.path()),
 		unpacked: None,
+		whole: None,
 		tried: "the file as downloaded, the file as a tree".into(),
 	};
 	let zip = {
@@ -1122,6 +1340,10 @@ fn probe(args: &Arguments, algo: HashAlgo, url: &str) -> Result<Probed, String> 
 		&& let Ok((mount, _)) = noxi_glue::fetch::unpack_file(archive)
 	{
 		probed.unpacked = nar_digest(algo, &mount.root);
+		probed.whole = match &mount.keep {
+			Some(all) if all.path() != mount.root => nar_digest(algo, all.path()),
+			_ => probed.unpacked.clone(),
+		};
 		probed.tried += ", its unpacked contents";
 	}
 	Ok(probed)
@@ -1359,6 +1581,9 @@ fn show(item: &Checked, asked: bool, substitutes: bool) {
 				Evidence::Download => say!(
 					"  verified  the hash is right, and an address the derivation names has this content now"
 				),
+				Evidence::Log => {
+					say!("  verified  the hash is right, and the fetcher says it came from")
+				}
 			}
 			say!(
 				"            {}      {from}",
@@ -1404,8 +1629,10 @@ fn show(item: &Checked, asked: bool, substitutes: bool) {
 		Verified::Mismatch {
 			specified,
 			got,
+			from,
+			addresses,
 			mode,
-			replace,
+			doubt,
 			locations,
 			searched,
 			..
@@ -1413,7 +1640,20 @@ fn show(item: &Checked, asked: bool, substitutes: bool) {
 			say!("  verified  no, the output of the build has another hash");
 			say!("            specified {specified}");
 			say!("            got       {got}");
+			match from {
+				Ok((url, Evidence::Log)) => {
+					say!("            from      {url}, as the fetcher says")
+				}
+				Ok((url, _)) => say!("            from      {url}, the only address it has"),
+				Err(reason) => say!("            from      not known: {reason}"),
+			}
+			if addresses.len() > 1 {
+				others(addresses, "");
+			}
 			say!("  hash      {mode}");
+			if let Some(doubt) = doubt {
+				say!("  doubt     no replacement is given: {doubt}");
+			}
 			match (locations.as_slice(), searched) {
 				([], Some(directory)) => say!(
 					"  written   not found in the Nix, JSON, lock, TOML and YAML files below {}; it may be computed or come from an input",
@@ -1443,11 +1683,6 @@ fn show(item: &Checked, asked: bool, substitutes: bool) {
 							}
 							None => say!("            as        {}", location.old),
 						}
-					}
-					if !replace {
-						say!(
-							"            no replacement is given, as the specified hash may be the right one"
-						);
 					}
 				}
 			}
@@ -1537,18 +1772,24 @@ fn to_json(item: &Checked) -> Value {
 		Verified::Mismatch {
 			specified,
 			got,
+			from,
+			addresses,
 			mode,
 			established,
-			replace,
+			doubt,
 			locations,
 			searched,
 		} => json!({
 			"result": "mismatch",
 			"specified": specified,
 			"got": got,
+			"fetchedFrom": from.as_ref().ok().map(|(url, _)| url),
+			"evidence": from.as_ref().ok().map(|(_, evidence)| evidence.name()),
+			"addresses": addresses_json(addresses),
 			"mode": mode,
 			"modeEstablished": established,
-			"replace": replace,
+			"replace": doubt.is_none(),
+			"doubt": doubt,
 			"searched": searched,
 			"locations": locations.iter().map(|location| json!({
 				"file": location.file,

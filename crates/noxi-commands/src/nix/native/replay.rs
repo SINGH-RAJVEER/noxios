@@ -3,7 +3,7 @@ use std::io::Write;
 use std::path::Path;
 use std::process::ExitCode;
 
-use noxi_build::replay::{self, Found, Program, Record};
+use noxi_build::replay::{self, Choice, Found, Record};
 use noxi_build::settings::BuildSettings;
 use noxi_store::DerivedPath;
 use serde_json::json;
@@ -13,7 +13,7 @@ use super::super::expression;
 use super::{Arguments, build_dir, local_time};
 use crate::cli::{Failure, print_error};
 
-pub(super) const USAGE: &str = "Usage: noxi build-replay [--json] [--rerun | --phase PHASE | --command COMMAND...] INSTALLABLE|DIRECTORY
+pub(super) const USAGE: &str = "Usage: noxi build-replay [--json] [--rerun | --builder | --phase PHASE | --command COMMAND...] INSTALLABLE|DIRECTORY
        noxi build-replay --prune [--json]
 
 Open a shell in the sandbox of a build that failed: the same mounts,
@@ -24,8 +24,10 @@ is used; if there is none, it is built now. What the sandbox can reach follows
 from the derivation and the settings as they are now.
 
   --command COMMAND...  run a command instead of a shell
-  --rerun               run the failed phase again, or the whole builder of a
-                        derivation without stdenv
+  --rerun               run the failed phase again, on the files as the build
+                        left them. Without stdenv, or if a phase before
+                        buildPhase failed, run the whole builder
+  --builder             run the whole builder again, in an empty directory
   --phase PHASE         run another stdenv phase
   --prune               delete the records and partial outputs of failed builds
                         whose directory is gone from its place, and the copies
@@ -33,8 +35,10 @@ from the derivation and the settings as they are now.
                         directory may only be out of reach stays and is named
   --json                print the output, exit status and differences as JSON
 
-What is known to differ from the sandbox of the build is listed first. The exit status is
-that of the command.";
+What is known to differ from the sandbox of the build is listed first. The exit
+status is that of the command, or 1 if the builder makes no output or stdenv
+leaves the phase out. If the failure of the build was not reproduced, the last
+line says so.";
 
 /// The record of the failed build `args` name, building it if none is kept.
 fn record(args: &mut Arguments) -> Result<Record, Failure> {
@@ -229,13 +233,14 @@ fn prune(args: &Arguments) -> Result<ExitCode, Failure> {
 }
 
 pub(super) fn run(mut args: Arguments) -> Result<ExitCode, Failure> {
-	let chosen = ["command", "phase", "rerun", "prune"]
+	let chosen = ["command", "phase", "rerun", "builder", "prune"]
 		.iter()
 		.filter(|name| args.has(name))
 		.count();
 	if chosen > 1 {
 		return Err(Failure::Usage(
-			"'--command', '--phase', '--rerun' and '--prune' exclude each other".into(),
+			"'--command', '--phase', '--rerun', '--builder' and '--prune' exclude each other"
+				.into(),
 		));
 	}
 	if args.has("prune") {
@@ -243,7 +248,7 @@ pub(super) fn run(mut args: Arguments) -> Result<ExitCode, Failure> {
 	}
 	if chosen == 0 && args.has("json") {
 		return Err(Failure::Usage(
-			"'--json' needs '--command', '--phase' or '--rerun'".into(),
+			"'--json' needs '--command', '--phase', '--rerun' or '--builder'".into(),
 		));
 	}
 	let record = record(&mut args)?;
@@ -259,31 +264,25 @@ pub(super) fn run(mut args: Arguments) -> Result<ExitCode, Failure> {
 	let error = |error: noxi_build::BuildError| Failure::Error(error.to_string());
 	let opened = super::super::command_store::open(&args.parsed)?;
 	let settings = BuildSettings::from_settings(&args.parsed.settings);
-	let replay =
-		replay::prepare(record, &temporary, opened.store.as_ref(), &settings).map_err(error)?;
-	let record = replay.record();
-	let program = if let Some(command) = args.own.get("command") {
-		Program::Command(command.clone())
+	let choice = if let Some(command) = args.own.get("command") {
+		Choice::Command(command.clone())
 	} else if let Some(phase) = args.own.get("phase") {
-		Program::Phase(phase[0].clone())
+		Choice::Phase(phase[0].clone())
 	} else if args.has("rerun") {
-		replay.failed_phase()
+		Choice::Failed
+	} else if args.has("builder") {
+		Choice::Builder
 	} else {
-		Program::Shell
+		Choice::Shell
 	};
-	let what = match &program {
-		Program::Shell => format!(
-			"shell {}",
-			replay.shell().unwrap_or("(the sandbox has none)")
-		),
-		Program::Command(command) => command.join(" "),
-		Program::Phase(phase) => format!("phase {phase}"),
-		Program::Builder => "the derivation's builder".into(),
-	};
+	let replay = replay::prepare(record, &temporary, opened.store.as_ref(), &settings, choice)
+		.map_err(error)?;
+	let record = replay.record();
+	let what = replay.what();
 	if args.has("json") {
 		let mut output = Vec::new();
-		let status = replay
-			.run(&program, &mut |data| output.extend_from_slice(data))
+		let outcome = replay
+			.run(&mut |data| output.extend_from_slice(data))
 			.map_err(error)?;
 		print_json(
 			&args.parsed,
@@ -292,19 +291,21 @@ pub(super) fn run(mut args: Arguments) -> Result<ExitCode, Failure> {
 				"keptDirectory": record.directory.join("build"),
 				"failedAt": record.time(),
 				"failedPhase": record.phase(),
-				"directory": if matches!(program, Program::Builder) {
-					replay.build_directory()
-				} else {
-					replay.directory()
-				},
+				"failedStatus": record.ended(),
+				"directory": replay.directory(),
 				"ran": what,
-				"differences": replay.differences(&program),
+				"differences": replay.differences(),
 				"output": String::from_utf8_lossy(&output),
-				"exitCode": status.code(),
-				"status": status.describe(),
+				"exitCode": outcome.status.code(),
+				"status": outcome.status.describe(),
+				"missingOutputs": outcome.missing,
+				"phaseLeftOut": outcome.skipped,
+				// `null` if the status is the same, as the reason may be another.
+				"reproduced": outcome.reproduced,
+				"outcome": outcome.says,
 			}),
 		)?;
-		return Ok(exit_code(&status));
+		return Ok(ExitCode::from(outcome.code()));
 	}
 	warn_line!("replaying  {}", record.drv_path());
 	warn_line!(
@@ -319,34 +320,21 @@ pub(super) fn run(mut args: Arguments) -> Result<ExitCode, Failure> {
 			None => "in an unknown phase: the builder named none".into(),
 		}
 	);
-	warn_line!(
-		"directory  {}",
-		// The whole builder starts where the build did.
-		if matches!(program, Program::Builder) {
-			replay.build_directory()
-		} else {
-			replay.directory()
-		}
-		.display()
-	);
+	warn_line!("directory  {}", replay.directory().display());
 	warn_line!("running    {what}");
 	eprintln!("known differences from the build's sandbox:");
-	for difference in replay.differences(&program) {
+	for difference in replay.differences() {
 		warn_line!("  - {difference}");
 	}
 	let mut stdout = std::io::stdout();
-	let status = replay
-		.run(&program, &mut |data| {
+	let outcome = replay
+		.run(&mut |data| {
 			let _ = stdout.write_all(data);
 			let _ = stdout.flush();
 		})
 		.map_err(error)?;
-	if !matches!(program, Program::Shell) {
-		warn_line!("{what} {}", status.describe());
+	if !replay.is_shell() {
+		warn_line!("{}", outcome.says);
 	}
-	Ok(exit_code(&status))
-}
-
-fn exit_code(status: &noxi_build::sandbox::ExitStatus) -> ExitCode {
-	ExitCode::from(status.code().unwrap_or(1))
+	Ok(ExitCode::from(outcome.code()))
 }

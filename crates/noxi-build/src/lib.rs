@@ -25,6 +25,7 @@ pub mod replay;
 pub mod running;
 pub mod sandbox;
 pub mod seccomp;
+pub mod second_build;
 pub mod settings;
 pub mod state_file;
 pub mod structured;

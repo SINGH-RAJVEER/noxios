@@ -690,8 +690,8 @@ pub fn run(parsed: Parsed) -> Result<ExitCode, Failure> {
 				options.paths = Some(paths(&parsed, store)?);
 				options.delete_referrers = parsed.has("also-referrers");
 			}
-			let result = store.collect_garbage(&options, &mut log);
-			let summary = result.as_ref().ok().cloned().unwrap_or_default();
+			let mut summary = Default::default();
+			let result = store.collect_garbage_into(&options, &mut summary, &mut log);
 			if parsed.has("dry-run") {
 				println!("{} store paths would be deleted", summary.paths.len());
 			} else {

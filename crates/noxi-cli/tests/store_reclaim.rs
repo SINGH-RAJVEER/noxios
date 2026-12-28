@@ -783,6 +783,37 @@ fn several_generations_go_at_once() {
 		assert!(fixture.path("project").join(link).is_symlink(), "{link}");
 	}
 	assert!(!fixture.path("project/p.lock").exists());
+
+	// Two commands that want the same links: whichever is late says that they
+	// are gone, and gives no advice that would not help.
+	for round in 0..8 {
+		for link in ["a", "b"] {
+			let own = fixture.derivation(&format!("{link}{round}"), "echo > $out", "");
+			fixture.build(&own, &["--out-link", link]);
+		}
+		std::thread::scope(|scope| {
+			let running = [["a", "b"], ["b", "a"]].map(|links| {
+				let mut command = noxi(&["store", "reclaim", "--delete"]);
+				command.args(links);
+				scope.spawn(move || in_time(&mut command))
+			});
+			let mut done = 0;
+			for command in running {
+				let output = command.join().unwrap();
+				let shown = String::from_utf8_lossy(&output.stderr).into_owned();
+				done += usize::from(output.status.success());
+				assert!(!shown.contains("--include-system"), "{shown}");
+				let named = ["/a", "/b"]
+					.iter()
+					.any(|link| shown.contains(&format!("project{link}")));
+				assert!(output.status.success() || named, "{shown}");
+			}
+			assert!(done > 0);
+		});
+		for link in ["a", "b"] {
+			assert!(!fixture.path("project").join(link).is_symlink(), "{link}");
+		}
+	}
 }
 
 /// A store with one rooted output, `result`, and its derivation, which nothing
@@ -1068,6 +1099,89 @@ fn content_addressed_outputs_keep_what_they_keep_with_the_reference() {
 		kept.insert(left.len());
 	}
 	assert!(kept.len() > 1, "the settings make no difference: {kept:?}");
+
+	// Derivations whose files are gone, as a damaged store has. The reference
+	// goes on without what they lead to.
+	let names = |store: &Path, suffix: &str| -> Vec<PathBuf> {
+		fs::read_dir(store.join("nix/store"))
+			.unwrap()
+			.map(|entry| entry.unwrap().path())
+			.filter(|path| path.to_str().unwrap().ends_with(suffix))
+			.collect()
+	};
+	let garbage = fixture.derivation("garbage", "echo garbage > $out", "");
+	ok(command(noxi, "ca-derivations", "")
+		.args(["build", "--impure", "--no-link", "--expr", &garbage])
+		.output()
+		.unwrap());
+	// Beside what is no store path, and a file that is no directory of a build.
+	let store = root.join("nix/store");
+	let writable = Command::new("chmod").arg("u+w").arg(&store).status();
+	assert!(writable.unwrap().success());
+	for name in ["junk", "tmp-12-3", ".tmp-link-1"] {
+		fs::write(store.join(name), "x").unwrap();
+	}
+	fs::create_dir(store.join("tmp-12-4")).unwrap();
+	for rooted in [output.as_str(), deriver] {
+		fs::remove_file(&link).unwrap();
+		symlink(rooted, &link).unwrap();
+		for (features, missing) in [
+			("ca-derivations", "-outer.drv"),
+			("ca-derivations", "-inner.drv"),
+			("ca-derivations", ".drv"),
+			("", "-outer.drv"),
+		] {
+			for keep_outputs in [false, true] {
+				let more = format!("keep-outputs = {keep_outputs}");
+				for limit in [None, Some("1")] {
+					let [theirs, ours] = [true, false].map(|theirs| {
+						number += 1;
+						let copy = fixture.path(&format!("copy{number}"));
+						ok(Command::new("cp")
+							.arg("-a")
+							.args([&root, &copy])
+							.output()
+							.unwrap());
+						for path in names(&copy, missing) {
+							fs::remove_file(path).unwrap();
+						}
+						let program = if theirs {
+							reference("nix-store")
+						} else {
+							noxi.into()
+						};
+						let mut run = command(&program, features, &more);
+						run.env("NIX_REMOTE", format!("local?root={}", copy.display()));
+						if theirs {
+							run.arg("--gc");
+							run.args(limit.map(|bytes| ["--max-freed", bytes]).iter().flatten());
+						} else {
+							run.args(["store", "gc"]);
+							run.args(limit.map(|bytes| ["--max", bytes]).iter().flatten());
+						}
+						let output = run.output().unwrap();
+						(
+							output.status.code(),
+							names(&copy, "")
+								.into_iter()
+								.filter_map(|path| Some(path.file_name()?.to_str()?.to_owned()))
+								.collect::<BTreeSet<_>>(),
+						)
+					});
+					assert_eq!(
+						ours, theirs,
+						"{rooted} {features:?} {missing} {more} {limit:?}"
+					);
+					// A file is left, whatever its name says.
+					assert!(ours.1.contains("tmp-12-3"), "{ours:?}");
+				}
+			}
+		}
+	}
+	for name in ["junk", "tmp-12-3", ".tmp-link-1"] {
+		fs::remove_file(store.join(name)).unwrap();
+	}
+	fs::remove_dir(store.join("tmp-12-4")).unwrap();
 
 	// Nor does giving up the output delete what its derivation keeps.
 	fs::remove_file(&link).unwrap();

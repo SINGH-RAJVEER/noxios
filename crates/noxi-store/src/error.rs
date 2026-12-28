@@ -22,6 +22,10 @@ pub enum Error {
 	#[error("path '{0}' is not valid")]
 	InvalidPath(String),
 
+	/// The path is registered, but there is nothing in the store directory.
+	#[error("store path '{0}' does not exist")]
+	MissingPath(String),
+
 	/// The path still has referrers, so it cannot be removed.
 	#[error("cannot delete path '{path}' because it is in use by {referrers}")]
 	PathInUse { path: String, referrers: String },

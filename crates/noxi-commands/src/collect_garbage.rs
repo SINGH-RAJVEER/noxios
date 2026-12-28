@@ -182,16 +182,15 @@ pub fn main(mut settings: Settings, args: Vec<String>) -> Result<ExitCode, Failu
 	}
 	options.keep_outputs = settings.get_bool("keep-outputs", false);
 	options.keep_derivations = settings.get_bool("keep-derivations", true);
-	let result = opened.store.collect_garbage(&options, &mut |message| {
-		if nix_compat::log::log_enabled(nix_compat::log::VerbosityLevel::Info) {
-			eprintln!("{message}");
-		}
-	});
 	// `printFreed` reports what was freed even when collection fails.
-	let results = match &result {
-		Ok(results) => results.clone(),
-		Err(_) => Default::default(),
-	};
+	let mut results = Default::default();
+	let result = opened
+		.store
+		.collect_garbage_into(&options, &mut results, &mut |message| {
+			if nix_compat::log::log_enabled(nix_compat::log::VerbosityLevel::Info) {
+				eprintln!("{message}");
+			}
+		});
 	if pruning.dry_run {
 		println!("{} store paths would be deleted", results.paths.len());
 	} else {

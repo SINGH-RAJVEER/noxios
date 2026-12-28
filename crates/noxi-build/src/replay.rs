@@ -41,6 +41,10 @@ const RECORD: &str = "record.json";
 const OLD_RECORD: &str = "noxi-replay.json";
 const OUTPUTS: &str = "outputs";
 const VARIABLES: &str = "env-vars";
+/// The files that noxi gave the builder in its build directory.
+const START: &str = "start";
+const ATTRIBUTES: &str = ".attrs.sh";
+const ATTRIBUTES_JSON: &str = ".attrs.json";
 const VERSION: u64 = 3;
 /// The records that can still be read. Version 2 had the device number of the
 /// kept directory in its identity, which is not used, and not the names of
@@ -146,10 +150,48 @@ pub(crate) fn describe(
 			}))
 			.collect::<Vec<_>>(),
 	});
-	match value {
-		Value::Object(map) => map,
-		_ => unreachable!("built as an object"),
-	}
+	let Value::Object(mut map) = value else {
+		unreachable!("built as an object");
+	};
+	map.insert(START.into(), start_files(spec).into());
+	map
+}
+
+/// The files noxi made for the builder in its build directory, which has
+/// nothing else before the builder starts.
+fn start_files(spec: &SandboxSpec<'_>) -> Map<String, Value> {
+	let directory = spec
+		.binds
+		.iter()
+		.find(|bind| bind.target == spec.build_dir_in_sandbox)
+		.and_then(|bind| fs::read_dir(&bind.source).ok());
+	directory
+		.into_iter()
+		.flatten()
+		.flatten()
+		.filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_file()))
+		.filter_map(|entry| {
+			let name = entry.file_name().into_string().ok()?;
+			Some((name, bytes_to_json(&fs::read(entry.path()).ok()?)))
+		})
+		.collect()
+}
+
+/// Note in `record` how the builder ended.
+pub(crate) fn ended(record: &mut Map<String, Value>, status: &Result<ExitStatus>) {
+	let text = match status {
+		Ok(status) => status.describe(),
+		Err(error) => error.to_string().lines().next().unwrap_or_default().into(),
+	};
+	record.insert(
+		"ended".into(),
+		json!({
+			"text": text,
+			// Whether that is the builder's own status, not why it was stopped.
+			"finished": status.is_ok(),
+			"success": status.as_ref().is_ok_and(ExitStatus::success),
+		}),
+	);
 }
 
 /// When a file was created, in nanoseconds since 1970, if its file system
@@ -241,7 +283,7 @@ fn is_record_directory(files: &Path) -> bool {
 		&& fs::read_dir(files).is_ok_and(|entries| {
 			entries.flatten().all(|entry| {
 				let name = entry.file_name();
-				[RECORD, &unfinished, OUTPUTS, VARIABLES]
+				[RECORD, &unfinished, OUTPUTS, VARIABLES, START]
 					.iter()
 					.any(|known| name == *known)
 			})
@@ -439,8 +481,11 @@ fn write_record(
 			}
 		}
 	};
-	let mut kept = Map::new();
+	let (mut kept, mut expected) = (Map::new(), Map::new());
 	for (name, path) in outputs {
+		if let Some(file) = path.file_name().and_then(|file| file.to_str()) {
+			expected.insert(name.clone(), file.into());
+		}
 		if fs::symlink_metadata(path).is_err() {
 			continue;
 		}
@@ -467,6 +512,8 @@ fn write_record(
 		record.insert("parent".into(), identity(&fs::metadata(parent)?));
 	}
 	record.insert("outputs".into(), kept.into());
+	record.insert("expected".into(), expected.into());
+	let start = record.remove(START);
 	record.insert("phase".into(), phase.into());
 	record.insert(
 		"resolvedFrom".into(),
@@ -489,6 +536,13 @@ fn write_record(
 		&& let Some(variables) = read_regular(&top.join("build").join(VARIABLES), uid)
 	{
 		write(VARIABLES, &variables)?;
+	}
+	create_directory(&files.join(START), 0o755)?;
+	for (name, contents) in start.iter().filter_map(Value::as_object).flatten() {
+		write(
+			&format!("{START}/{name}"),
+			&bytes_from_json(contents).unwrap_or_default(),
+		)?;
 	}
 	// Last, as the other files belong to a record once there is one.
 	let unfinished = format!("{RECORD}.new");
@@ -978,6 +1032,50 @@ impl Record {
 			.collect()
 	}
 
+	/// How the builder of the failed build ended, if that was recorded.
+	pub fn ended(&self) -> Option<&str> {
+		self.json["ended"]["text"].as_str()
+	}
+
+	/// The names of the outputs, and of their files in the store, that the
+	/// builder had to make.
+	fn expected(&self) -> impl Iterator<Item = (&str, &str)> {
+		self.json["expected"]
+			.as_object()
+			.into_iter()
+			.flatten()
+			.filter_map(|(name, file)| Some((name.as_str(), file.as_str()?)))
+	}
+
+	/// The files that noxi gave the builder, and whether they are as they were
+	/// then: versions before this one did not keep a copy, so they are taken
+	/// from the kept directory of the build of `uid`.
+	fn start(&self, uid: u32) -> (BTreeMap<String, Vec<u8>>, bool) {
+		if let Ok(entries) = fs::read_dir(self.files.join(START)) {
+			let files = entries
+				.flatten()
+				.filter_map(|entry| {
+					let name = entry.file_name().into_string().ok()?;
+					Some((name, fs::read(entry.path()).ok()?))
+				})
+				.collect();
+			return (files, true);
+		}
+		let kept = self.directory.join("build");
+		let files = fs::read_dir(&kept)
+			.into_iter()
+			.flatten()
+			.flatten()
+			.filter_map(|entry| entry.file_name().into_string().ok())
+			.filter(|name| {
+				name == ATTRIBUTES || name == ATTRIBUTES_JSON || name.starts_with(".attr-")
+			})
+			.filter_map(|name| Some((read_regular(&kept.join(&name), uid)?, name)))
+			.map(|(contents, name)| (name, contents))
+			.collect();
+		(files, false)
+	}
+
 	/// Delete the kept directory with everything in it, and the record.
 	pub fn remove(self) -> Result<()> {
 		noxi_store::delete_path(&self.files)?;
@@ -996,6 +1094,16 @@ impl Found {
 	}
 }
 
+/// What to run in the sandbox of a failed build, as asked for.
+pub enum Choice {
+	Shell,
+	Command(Vec<String>),
+	Phase(String),
+	/// What failed: the phase, or the whole builder.
+	Failed,
+	Builder,
+}
+
 /// What to run in the sandbox again.
 pub enum Program {
 	/// A shell on the terminal.
@@ -1008,7 +1116,33 @@ pub enum Program {
 	Builder,
 }
 
-/// A sandbox ready to run [`Program`]s of a failed build.
+/// How a replay ended.
+pub struct Outcome {
+	pub status: ExitStatus,
+	/// The outputs that the builder did not make although it succeeded, for
+	/// which the build of a derivation fails.
+	pub missing: Vec<String>,
+	/// Whether stdenv left the phase out.
+	pub skipped: bool,
+	/// Whether the failure of the build was seen again. Nothing if that is not
+	/// known, as the same exit status may have another reason.
+	pub reproduced: Option<bool>,
+	/// All that in words.
+	pub says: String,
+}
+
+impl Outcome {
+	/// The exit status for the command.
+	pub fn code(&self) -> u8 {
+		if self.skipped || !self.missing.is_empty() {
+			1
+		} else {
+			self.status.code().unwrap_or(1)
+		}
+	}
+}
+
+/// A sandbox ready to run a [`Program`] of a failed build.
 pub struct Replay {
 	/// Removed with the replay, or by a later one if this is killed.
 	top: PathBuf,
@@ -1020,7 +1154,13 @@ pub struct Replay {
 	start: BTreeMap<Vec<u8>, Vec<u8>>,
 	/// The environment commands get: the one of the failed phase, if known.
 	env: BTreeMap<Vec<u8>, Vec<u8>>,
-	/// The directory the failed phase began in, below the build directory.
+	/// Exported arrays among it, as bash declares them.
+	arrays: Vec<u8>,
+	/// The files noxi gave the builder.
+	start_files: BTreeMap<String, Vec<u8>>,
+	program: Program,
+	/// The directory the program starts in: for the builder the build
+	/// directory, and else the one below it that the failed phase began in.
 	directory: PathBuf,
 	binds: Vec<Bind>,
 	shell: Option<Shell>,
@@ -1090,13 +1230,15 @@ fn inputs(
 	Ok(inputs)
 }
 
-/// Set up the sandbox `settings` give the derivation of `record` over copies
-/// of what the build left, below `temporary`.
+/// Set up the sandbox `settings` give the derivation of `record` for `choice`,
+/// below `temporary`: over copies of what the build left, or for the whole
+/// builder as it was before that started.
 pub fn prepare(
 	record: Record,
 	temporary: &Path,
 	store: &dyn Store,
 	settings: &BuildSettings,
+	choice: Choice,
 ) -> Result<Replay> {
 	let refuse = |message: String| Err(BuildError::Other(message));
 	// The sandbox's user would be root outside it, and everything root owns
@@ -1333,6 +1475,9 @@ pub fn prepare(
 		access,
 		start: env.clone(),
 		env,
+		arrays: Vec::new(),
+		start_files: BTreeMap::new(),
+		program: Program::Builder,
 		directory: PathBuf::from(build_top),
 		binds,
 		shell: None,
@@ -1343,17 +1488,170 @@ pub fn prepare(
 		_lock: lock,
 		record,
 	};
+	replay.load(choice);
 	replay.fill()?;
 	Ok(replay)
 }
 
+/// The phases of stdenv that change the files they begin with, so that they
+/// cannot begin again where they failed. All that comes before them is quick.
+const EARLY: &[&str] = &[
+	"unpackPhase",
+	"patchPhase",
+	"updateAutotoolsGnuConfigScriptsPhase",
+	"autoreconfPhase",
+	"configurePhase",
+];
+
+/// A shell function that sets `foundMakefile` as the phases before `$1` did.
+/// `buildPhase` and `installPhase` of stdenv do not export it, and the default
+/// `checkPhase` and `installCheckPhase` do nothing without it.
+const FOUND_MAKEFILE: &[u8] = br#"noxiFoundMakefile() {
+	local -; set -f
+	local current=$1 phase word body phases="${phases[*]:-}"
+	[ -n "${makeFlags-}${makefile:-}" ] || [ -e Makefile ] || [ -e makefile ] || [ -e GNUmakefile ] || return 0
+	if [ "$(type -t definePhases)" = function ]; then definePhases; fi
+	for phase in ${phases:-buildPhase checkPhase installPhase installCheckPhase}; do
+		if [ "$phase" = "$current" ]; then return 0; fi
+		case $phase in
+			buildPhase) if [ -n "${dontBuild:-}" ]; then continue; fi ;;
+			installPhase) if [ -n "${dontInstall:-}" ]; then continue; fi ;;
+			*) continue ;;
+		esac
+		for word in ${!phase:-$phase}; do
+			body=$(declare -f -- "${word%%;*}")
+			case $word$body in *foundMakefile=1*) foundMakefile=1; return 0 ;; esac
+		done
+	done
+}
+"#;
+
 impl Replay {
-	/// Copy the kept files into the new sandbox.
+	/// Decide what to run, with the variables that its environment comes from.
+	fn load(&mut self, choice: Choice) {
+		// SAFETY: getuid cannot fail.
+		let uid = unsafe { libc::getuid() };
+		let kept = self.record.directory.join("build");
+		let recorded;
+		(self.start_files, recorded) = self.record.start(uid);
+
+		// The variables as stdenv dumped them when the phase began.
+		let build_top = PathBuf::from(self.record.text("buildDirInSandbox"));
+		let variables = read_regular(&kept.join(VARIABLES), uid)
+			.or_else(|| fs::read(self.record.files.join(VARIABLES)).ok());
+		match variables.map(|text| parse_exports(&text)) {
+			Some(Some(exports)) => {
+				self.arrays = exports.arrays;
+				let recorded = std::mem::replace(&mut self.env, exports.variables);
+				// The dump does not have what the shell itself unset.
+				for (name, value) in recorded {
+					if name == b"NIX_LOG_FD" || name == b"TERM" {
+						self.env.insert(name, value);
+					}
+				}
+				if let Some(directory) = self.env.get(b"PWD".as_slice()) {
+					let directory = PathBuf::from(std::ffi::OsStr::from_bytes(directory));
+					// Only below the build directory is what the phase saw.
+					if let Ok(relative) = directory.strip_prefix(&build_top)
+						&& kept.join(relative).is_dir()
+					{
+						self.directory = directory;
+					}
+				}
+			}
+			Some(None) => {
+				self.dumped = Err(format!(
+					"'{VARIABLES}' in the build directory cannot be read as exported variables, so the environment is the one the builder started with"
+				));
+			}
+			None => {
+				self.dumped = Err(format!(
+					"no '{VARIABLES}' of the build user is in the build directory, so the environment is the one the builder started with"
+				));
+			}
+		}
+		self.shell = self.find_shell();
+		self.program = match choice {
+			Choice::Shell => Program::Shell,
+			Choice::Command(command) => Program::Command(command),
+			Choice::Phase(phase) => Program::Phase(phase),
+			Choice::Failed => self.failed(),
+			Choice::Builder => Program::Builder,
+		};
+		if matches!(self.program, Program::Builder) {
+			self.directory = build_top;
+			if !recorded {
+				self.differences.push(
+					"files that noxi gives the builder, such as those of 'passAsFile', were not recorded by the version that ran the build, so the ones it can tell from others are as the build left them"
+						.into(),
+				);
+			}
+		}
+	}
+
+	/// The program that runs what failed again: the phase with stdenv, or else
+	/// the whole builder.
+	fn failed(&self) -> Program {
+		match self.record.phase() {
+			Some(phase)
+				if self.stdenv()
+					&& self.shell.as_ref().is_some_and(|shell| shell.bash)
+					&& self.record.json["ended"]["success"] != true
+					&& !self.is_early(phase) =>
+			{
+				Program::Phase(phase.to_owned())
+			}
+			_ => Program::Builder,
+		}
+	}
+
+	/// Whether `phase` of stdenv comes before `buildPhase` and may have
+	/// changed the files it would begin with.
+	fn is_early(&self, phase: &str) -> bool {
+		EARLY.contains(&phase)
+			|| ["prePhases", "preConfigurePhases"].iter().any(|list| {
+				self.env.get(list.as_bytes()).is_some_and(|phases| {
+					phases
+						.split(u8::is_ascii_whitespace)
+						.any(|listed| listed == phase.as_bytes())
+				})
+			})
+	}
+
+	/// Put into the new sandbox what the program is to find there.
 	fn fill(&mut self) -> Result<()> {
+		let builds = matches!(self.program, Program::Builder);
+		let build = self.top.join("build");
+		if builds {
+			create_directory(&build, 0o700)?;
+			for (name, contents) in &self.start_files {
+				fs::write(build.join(name), contents)?;
+			}
+		}
+		self.chroot = sandbox::setup_chroot(
+			&self.top.join("chroot"),
+			Path::new(store_dir()),
+			!self.access.network,
+			None,
+		)?;
+		if let Some(attributes) = self.start_files.get(ATTRIBUTES) {
+			fs::write(self.chroot.join("etc/noxi-attrs.sh"), attributes)?;
+		}
+		// SAFETY: getuid cannot fail.
+		let uid = unsafe { libc::getuid() };
+		if self.record.json["uid"] != uid {
+			self.differences.push(format!(
+				"the sandbox's user is uid {uid} outside it, and was {}",
+				self.record.json["uid"]
+			));
+		}
+		if builds {
+			return Ok(());
+		}
+
 		let record = &self.record;
 		let kept = record.directory.join("build");
 		let mut problems = Vec::new();
-		let build = self.top.join("build");
 		if fs::symlink_metadata(&kept).is_ok_and(|metadata| metadata.is_dir()) {
 			copy_tree(&kept, &build, &mut problems)?;
 			// Keeping the directory made it readable to everyone.
@@ -1365,12 +1663,6 @@ impl Replay {
 				kept.display()
 			));
 		}
-		self.chroot = sandbox::setup_chroot(
-			&self.top.join("chroot"),
-			Path::new(store_dir()),
-			!self.access.network,
-			None,
-		)?;
 		let chroot_store = self.chroot.join(store_dir().trim_start_matches('/'));
 		for (name, output) in record.outputs() {
 			match output.filter(|output| fs::symlink_metadata(output).is_ok()) {
@@ -1393,54 +1685,16 @@ impl Replay {
 				if shown < problems.len() { ", ..." } else { "" }
 			));
 		}
-		// SAFETY: getuid cannot fail.
-		let uid = unsafe { libc::getuid() };
-		if self.record.json["uid"] != uid {
-			self.differences.push(format!(
-				"the sandbox's user is uid {uid} outside it, and was {}",
-				self.record.json["uid"]
-			));
-		}
-
-		// The variables as stdenv dumped them when the phase began.
-		let build_top = PathBuf::from(self.record.text("buildDirInSandbox"));
-		let variables = read_regular(&build.join(VARIABLES), uid)
-			.or_else(|| fs::read(self.record.files.join(VARIABLES)).ok());
-		match variables.map(|text| parse_exports(&text)) {
-			Some(Some(variables)) => {
-				let recorded = std::mem::replace(&mut self.env, variables);
-				// The dump does not have what the shell itself unset.
-				for (name, value) in recorded {
-					if name == b"NIX_LOG_FD" || name == b"TERM" {
-						self.env.insert(name, value);
-					}
-				}
-				if let Some(directory) = self.env.get(b"PWD".as_slice()) {
-					let directory = PathBuf::from(std::ffi::OsStr::from_bytes(directory));
-					// Only below the build directory is what the phase saw.
-					if let Ok(relative) = directory.strip_prefix(&build_top)
-						&& build.join(relative).is_dir()
-					{
-						self.directory = directory;
-					}
-				}
-			}
-			Some(None) => {
-				self.dumped = Err(format!(
-					"'{VARIABLES}' in the build directory cannot be read as exported variables, so the environment is the one the builder started with"
-				));
-			}
-			None => {
-				self.dumped = Err(format!(
-					"no '{VARIABLES}' of the build user is in the build directory, so the environment is the one the builder started with"
-				));
-			}
-		}
-		self.shell = self.find_shell();
 		self.differences.push(
-			"processes, shell functions and unexported variables of the failed build are gone"
+			"files and outputs are as the failed build left them, not as they were when its last phase began ('--builder' runs the whole builder in an empty directory instead)"
 				.into(),
 		);
+		self.differences.push(if self.stdenv() {
+			"processes, and shell functions and unexported variables that the phases set, are gone, but for 'foundMakefile' of stdenv, which is worked out again"
+		} else {
+			"processes, shell functions and unexported variables of the failed build are gone"
+		}
+		.into());
 		Ok(())
 	}
 
@@ -1525,11 +1779,11 @@ impl Replay {
 		&self.record
 	}
 
-	/// What is not as it was during the build when `program` runs.
-	pub fn differences(&self, program: &Program) -> Vec<String> {
+	/// What is not as it was during the build when the program runs.
+	pub fn differences(&self) -> Vec<String> {
 		let mut differences = self.differences.clone();
 		// The builder itself starts as it did, without what it left.
-		let starts = matches!(program, Program::Builder);
+		let starts = matches!(self.program, Program::Builder);
 		if !starts && let Err(reason) = &self.dumped {
 			differences.push(reason.clone());
 		}
@@ -1548,19 +1802,28 @@ impl Replay {
 		differences
 	}
 
-	/// The directory commands start in.
+	/// The directory the program starts in.
 	pub fn directory(&self) -> &Path {
 		&self.directory
 	}
 
-	/// The directory the builder starts in.
-	pub fn build_directory(&self) -> &Path {
-		Path::new(self.record.text("buildDirInSandbox"))
+	/// What runs.
+	pub fn what(&self) -> String {
+		match &self.program {
+			Program::Shell => format!(
+				"shell {}",
+				self.shell
+					.as_ref()
+					.map_or("(the sandbox has none)", |shell| shell.path.as_str())
+			),
+			Program::Command(command) => command.join(" "),
+			Program::Phase(phase) => format!("phase {phase}"),
+			Program::Builder => "the derivation's builder".into(),
+		}
 	}
 
-	/// The shell commands run with, if the sandbox has one.
-	pub fn shell(&self) -> Option<&str> {
-		self.shell.as_ref().map(|shell| shell.path.as_str())
+	pub fn is_shell(&self) -> bool {
+		matches!(self.program, Program::Shell)
 	}
 
 	/// Whether the inputs have a stdenv whose functions a shell can load.
@@ -1569,26 +1832,133 @@ impl Replay {
 			.is_some_and(|setup| self.on_host(&setup).is_some())
 	}
 
+	/// The functions of the stdenv the derivation names, which is no variable
+	/// of the environment with structured attributes.
 	fn setup(&self) -> Option<PathBuf> {
-		let stdenv = self.env.get(b"stdenv".as_slice())?;
-		Some(Path::new(std::ffi::OsStr::from_bytes(stdenv)).join("setup"))
+		let stdenv = match self.env.get(b"stdenv".as_slice()) {
+			Some(stdenv) => stdenv.clone(),
+			None => {
+				let json: Value =
+					serde_json::from_slice(self.start_files.get(ATTRIBUTES_JSON)?).ok()?;
+				let stdenv = json["stdenv"].as_str().or(json["env"]["stdenv"].as_str())?;
+				stdenv.as_bytes().to_vec()
+			}
+		};
+		Some(Path::new(std::ffi::OsStr::from_bytes(&stdenv)).join("setup"))
 	}
 
-	/// The program that runs the failed phase again: the phase with stdenv, or
-	/// else the whole builder.
-	pub fn failed_phase(&self) -> Program {
-		match self.record.phase() {
-			Some(phase) if self.stdenv() && self.shell.as_ref().is_some_and(|sh| sh.bash) => {
-				Program::Phase(phase.to_owned())
+	/// What `status` of the program says about the failure of the build, whose
+	/// builder named the phases in `seen` this time.
+	fn outcome(&self, status: ExitStatus, seen: &[String]) -> Outcome {
+		let record = &self.record;
+		let what = self.what();
+		let now = status.describe();
+		let store = self.chroot.join(store_dir().trim_start_matches('/'));
+		let (failed, builds, skipped) = match &self.program {
+			Program::Builder => (true, true, false),
+			Program::Phase(phase) => (
+				record.phase() == Some(phase),
+				false,
+				status.success() && self.stdenv() && !seen.contains(phase),
+			),
+			_ => (false, false, false),
+		};
+		let missing: Vec<String> = record
+			.expected()
+			.filter(|(_, file)| {
+				builds && status.success() && fs::symlink_metadata(store.join(file)).is_err()
+			})
+			.map(|(name, _)| name.to_owned())
+			.collect();
+		let ended = &record.json["ended"];
+		let then = match record.ended() {
+			None => "how the failed build ended was not recorded".to_owned(),
+			Some(text) if ended["finished"] == true => {
+				format!("the builder of the failed build {text}")
 			}
-			_ => Program::Builder,
+			Some(text) => format!("the failed build was stopped: {text}"),
+		};
+		let (reproduced, says) = if skipped {
+			(
+				failed.then_some(false),
+				format!(
+					"{what} was not run: stdenv leaves it out by the variables of the derivation, such as doCheck, doInstallCheck, doDist and dontBuild"
+				),
+			)
+		} else if !failed {
+			(None, format!("{what} {now}"))
+		} else if !missing.is_empty() {
+			let left = record.outputs();
+			let same = ended["success"] == true
+				&& record
+					.expected()
+					.filter(|(name, _)| !left.contains_key(*name))
+					.map(|(name, _)| name)
+					.eq(missing.iter().map(String::as_str));
+			(
+				Some(same),
+				format!(
+					"{what} {now} without making output {}, so the build fails{}",
+					missing
+						.iter()
+						.map(|name| format!("'{name}'"))
+						.collect::<Vec<_>>()
+						.join(" and "),
+					if same {
+						", as it did".to_owned()
+					} else {
+						format!(". The failure of the build was not reproduced: {then}")
+					}
+				),
+			)
+		} else if status.success() && ended["success"] == true {
+			(
+				Some(false),
+				format!(
+					"{what} {now}, as it did in the failed build. The failure was not reproduced: it came after the builder, when noxi checked the outputs, which a replay does not do"
+				),
+			)
+		} else if status.success() || record.ended().is_some_and(|text| text != now) {
+			(
+				Some(false),
+				format!("{what} {now}. The failure of the build was not reproduced: {then}"),
+			)
+		} else if record.ended().is_none() {
+			(None, format!("{what} {now}; {then}"))
+		} else if builds && seen.last().map(String::as_str) != record.phase() {
+			let phase = |phase: Option<&str>| {
+				phase.map_or_else(|| "before any phase".into(), |phase| format!("in {phase}"))
+			};
+			(
+				Some(false),
+				format!(
+					"{what} {now} {}. The failure of the build was not reproduced: that was {}",
+					phase(seen.last().map(String::as_str)),
+					phase(record.phase())
+				),
+			)
+		} else {
+			(
+				None,
+				format!(
+					"{what} {now}. That is the status of the failed build too; whether it has the same reason, only the output tells"
+				),
+			)
+		};
+		Outcome {
+			status,
+			missing,
+			skipped,
+			reproduced,
+			says,
 		}
 	}
 
-	/// Run `program`, passing its output to `log`. [`Program::Shell`] takes
-	/// this process's terminal instead.
-	pub fn run(&self, program: &Program, log: &mut dyn FnMut(&[u8])) -> Result<ExitStatus> {
+	/// Run the program, passing its output to `log`. A shell takes this
+	/// process's terminal instead.
+	pub fn run(&self, log: &mut dyn FnMut(&[u8])) -> Result<Outcome> {
 		let record = &self.record;
+		let program = &self.program;
 		let shell = || {
 			self.shell.as_ref().ok_or_else(|| {
 				BuildError::Other(
@@ -1610,13 +1980,17 @@ impl Replay {
 		};
 		// Loading stdenv changes the variables, so they are set again after.
 		let prelude = |out: &mut Vec<u8>| {
+			// The attributes, before stdenv, as its default builder loads them.
+			if self.start_files.contains_key(ATTRIBUTES) {
+				out.extend_from_slice(b"source /etc/noxi-attrs.sh\n");
+			}
 			if !self.stdenv() {
 				return;
 			}
 			let setup = self.setup().expect("checked by stdenv");
 			out.extend_from_slice(b"source ");
 			out.extend_from_slice(&quoted(setup.as_os_str().as_bytes()));
-			out.extend_from_slice(b"\ntrap - EXIT ERR\nset +e +u +o pipefail\n");
+			out.extend_from_slice(b" > /dev/null\ntrap - EXIT ERR\nset +e +u +o pipefail\n");
 			for (name, value) in &self.env {
 				if is_name(name) && !is_shell_variable(name) {
 					out.extend_from_slice(b"export ");
@@ -1626,11 +2000,20 @@ impl Replay {
 					out.push(b'\n');
 				}
 			}
+			out.extend_from_slice(&self.arrays);
 			out.extend_from_slice(b"cd ");
 			out.extend_from_slice(&quoted(self.directory.as_os_str().as_bytes()));
 			out.push(b'\n');
+			let phase = match program {
+				Program::Phase(phase) => phase.as_str(),
+				_ => record.phase().unwrap_or_default(),
+			};
+			out.extend_from_slice(FOUND_MAKEFILE);
+			out.extend_from_slice(b"noxiFoundMakefile ");
+			out.extend_from_slice(&quoted(phase.as_bytes()));
+			out.extend_from_slice(b"\nunset -f noxiFoundMakefile\n");
 		};
-		let mut directory = self.directory.clone();
+		let directory = self.directory.clone();
 		let mut env = self.env.clone();
 		env.insert(b"PWD".to_vec(), directory.as_os_str().as_bytes().to_vec());
 		let interactive = matches!(program, Program::Shell);
@@ -1678,7 +2061,9 @@ impl Replay {
 				let shell = shell()?;
 				let mut script = Vec::new();
 				prelude(&mut script);
-				script.extend_from_slice(b"set -e -u -o pipefail\nif [ \"$(type -t runPhase)\" = function ]; then runPhase \"$1\"; else curPhase=$1; eval \"${!curPhase:-$curPhase}\"; fi");
+				// As in the builder: stdenv turns off `-u` when it is loaded, and
+				// its exit handler runs `failureHook`.
+				script.extend_from_slice(b"set -e -o pipefail\nif [ \"$(type -t exitHandler)\" = function ]; then trap exitHandler EXIT; fi\nif [ \"$(type -t runPhase)\" = function ]; then runPhase \"$1\"; else curPhase=$1; eval \"${!curPhase:-$curPhase}\"; fi");
 				(
 					shell.path.clone().into(),
 					vec![
@@ -1693,7 +2078,6 @@ impl Replay {
 				let strings = |value: &Value| -> Option<Vec<Vec<u8>>> {
 					value.as_array()?.iter().map(bytes_from_json).collect()
 				};
-				directory = PathBuf::from(record.text("buildDirInSandbox"));
 				// The environment the builder starts with, not the one it left.
 				env = self.start.clone();
 				(
@@ -1740,7 +2124,24 @@ impl Replay {
 			timeout: 0,
 			terminal: interactive.then_some(&relay),
 		};
-		sandbox::run_cancellable(&spec, &mut || {}, log, &interrupted)
+		let (mut line, mut seen) = (Vec::new(), Vec::new());
+		let status = sandbox::run_cancellable(
+			&spec,
+			&mut || {},
+			&mut |data: &[u8]| {
+				for part in data.split_inclusive(|byte| matches!(byte, b'\n' | b'\r')) {
+					line.extend_from_slice(part);
+					if part.ends_with(b"\n") || part.ends_with(b"\r") {
+						line.pop();
+						seen.extend(phase_of_line(&line));
+						line.clear();
+					}
+				}
+				log(data);
+			},
+			&interrupted,
+		)?;
+		Ok(self.outcome(status, &seen))
 	}
 }
 
@@ -1784,21 +2185,47 @@ fn is_shell_variable(name: &[u8]) -> bool {
 	)
 }
 
+/// The variables a shell exported.
+#[derive(Debug, Default)]
+struct Exports {
+	variables: BTreeMap<Vec<u8>, Vec<u8>>,
+	/// The declarations of exported arrays, which no process inherits.
+	arrays: Vec<u8>,
+}
+
+/// How long the array `(...)` is that `text` begins with, by the quotes that
+/// bash writes around its values.
+fn array_length(text: &[u8]) -> Option<usize> {
+	let (mut at, mut quote) = (1, None);
+	loop {
+		match (quote, *text.get(at)?) {
+			(Some(_), b'\\') => at += 1,
+			(Some(end), byte) if byte == end => quote = None,
+			(None, byte @ (b'"' | b'\'')) => quote = Some(byte),
+			(None, b')') => return Some(at + 1),
+			(None, b'\n') => return None,
+			_ => {}
+		}
+		at += 1;
+	}
+}
+
 /// Parse bash's `export` output, `declare -x NAME="VALUE"` for each variable.
-fn parse_exports(text: &[u8]) -> Option<BTreeMap<Vec<u8>, Vec<u8>>> {
-	let mut variables = BTreeMap::new();
+fn parse_exports(text: &[u8]) -> Option<Exports> {
+	let (mut variables, mut arrays) = (BTreeMap::new(), Vec::new());
 	let mut rest = text;
 	while !rest.is_empty() {
 		if rest[0] == b'\n' {
 			rest = &rest[1..];
 			continue;
 		}
+		let declaration = rest;
 		// Attributes such as `-ix` come with the `x`.
 		rest = rest
 			.strip_prefix(b"declare -")
 			.or_else(|| rest.strip_prefix(b"export "))?;
 		if let Some(space) = rest.iter().position(|b| *b == b' ')
-			&& rest[..space].iter().all(u8::is_ascii_lowercase)
+			&& rest[..space].iter().all(u8::is_ascii_alphabetic)
 			&& rest[..space].contains(&b'x')
 		{
 			rest = &rest[space + 1..];
@@ -1811,6 +2238,16 @@ fn parse_exports(text: &[u8]) -> Option<BTreeMap<Vec<u8>, Vec<u8>>> {
 			continue;
 		}
 		rest = &rest[end + 1..];
+		if rest.starts_with(b"(") {
+			rest = &rest[array_length(rest)?..];
+			let length = declaration.len() - rest.len();
+			if is_name(&name) && declaration.starts_with(b"declare -") {
+				arrays.extend_from_slice(&declaration[..length]);
+				arrays.push(b'\n');
+			}
+			rest = rest.strip_prefix(b"\n")?;
+			continue;
+		}
 		let mut value = Vec::new();
 		if let Some(quoted) = rest.strip_prefix(b"\"") {
 			rest = quoted;
@@ -1881,7 +2318,7 @@ fn parse_exports(text: &[u8]) -> Option<BTreeMap<Vec<u8>, Vec<u8>>> {
 		variables.insert(name, value);
 		rest = rest.strip_prefix(b"\n")?;
 	}
-	(!variables.is_empty()).then_some(variables)
+	(!variables.is_empty()).then_some(Exports { variables, arrays })
 }
 
 /// Copy a file tree with its modes and times. What cannot be read, and what
@@ -2148,6 +2585,10 @@ mod tests {
 		}
 	}
 
+	fn text_of(bytes: &[u8]) -> &str {
+		std::str::from_utf8(bytes).unwrap()
+	}
+
 	#[test]
 	fn exported_variables_are_read_as_bash_writes_them() {
 		let text = br#"declare -x A="plain"
@@ -2156,16 +2597,26 @@ second line"
 declare -x C=$'tab\there\n\001 \'q\''
 declare -x D
 declare -ix E="5"
+declare -ax F=([0]="a) b" [1]=$'c\'\n)')
+declare -Ax G=([x]="\")" )
+declare -x H="last"
 "#;
-		let variables = parse_exports(text).unwrap();
+		let Exports { variables, arrays } = parse_exports(text).unwrap();
 		let get = |name: &str| variables.get(name.as_bytes()).map(Vec::as_slice);
 		assert_eq!(get("A"), Some(&b"plain"[..]));
 		assert_eq!(get("B"), Some(&b"a \"q\" $x \\ `c`\nsecond line"[..]));
 		assert_eq!(get("C"), Some(&b"tab\there\n\x01 'q'"[..]));
 		assert_eq!(get("D"), None);
 		assert_eq!(get("E"), Some(&b"5"[..]));
+		assert_eq!((get("F"), get("G")), (None, None));
+		assert_eq!(get("H"), Some(&b"last"[..]));
+		assert_eq!(
+			text_of(&arrays),
+			"declare -ax F=([0]=\"a) b\" [1]=$'c\\'\\n)')\ndeclare -Ax G=([x]=\"\\\")\" )\n"
+		);
 		// Anything else is not guessed at.
 		assert!(parse_exports(b"rm -rf /\n").is_none());
 		assert!(parse_exports(b"declare -x A=\"unfinished").is_none());
+		assert!(parse_exports(b"declare -ax A=([0]=\"x\"\nrm\n").is_none());
 	}
 }

@@ -666,9 +666,15 @@ fn a_right_hash_is_not_to_be_replaced_by_that_of_a_wrong_file() {
 			let locations = found["locations"].as_array().unwrap();
 			assert!(!locations.is_empty(), "{report}");
 			assert!(locations.iter().all(|at| at["new"].is_null()), "{report}");
-			let mode = found["mode"].as_str().unwrap();
-			assert!(mode.contains("or had something else"), "{mode}");
-			assert_eq!(mode.contains(&mirror), announce, "{mode}");
+			assert_eq!(found["addresses"][0]["state"], "verified", "{report}");
+			let doubt = found["doubt"].as_str().unwrap();
+			if announce {
+				assert!(doubt.contains(&mirror), "{doubt}");
+				assert_eq!(found["fetchedFrom"], mirror, "{report}");
+			} else {
+				assert!(doubt.contains("or had something else"), "{doubt}");
+				assert!(found["fetchedFrom"].is_null(), "{report}");
+			}
 			let shown = text(
 				&fixture
 					.noxi(&["fod", "check", "--verify", "--file", ".", "source"])
@@ -677,6 +683,217 @@ fn a_right_hash_is_not_to_be_replaced_by_that_of_a_wrong_file() {
 			assert!(
 				shown.contains("no replacement is given") && !shown.contains("  replace  "),
 				"{shown}"
+			);
+		}
+	}
+}
+
+/// The hash that nothing has, which stands for an unknown one.
+const PLACEHOLDER: &str = "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+
+#[test]
+fn addresses_that_disagree_leave_the_hash_alone() {
+	let fixture = Fixture::new();
+	let server = fixture.serve();
+	for (place, contents) in [
+		("good", "right\n"),
+		("bad", "wrong\n"),
+		("again", "right\n"),
+	] {
+		fs::create_dir_all(fixture.path(&format!("{place}/tree/top"))).unwrap();
+		fs::write(fixture.path(&format!("{place}/one")), contents).unwrap();
+		fs::write(fixture.path(&format!("{place}/tree/top/file")), contents).unwrap();
+		ok(Command::new("tar")
+			.args(["--sort=name", "--mtime=@1", "--owner=0", "--group=0"])
+			// Another archive of the same contents.
+			.arg(if place == "again" { "-cf" } else { "-czf" })
+			.arg(fixture.path(&format!("{place}/one.tar.gz")))
+			.arg("-C")
+			.arg(fixture.path(&format!("{place}/tree")))
+			.arg("top")
+			.output()
+			.unwrap());
+	}
+	for (name, contents) in [("changed", "right\nmore\n"), ("another", "another\n")] {
+		fs::write(fixture.path(name), contents).unwrap();
+	}
+	fs::create_dir_all(fixture.path("added/top")).unwrap();
+	fs::write(fixture.path("added/top/file"), "right\n").unwrap();
+	fs::write(fixture.path("added/more"), "more\n").unwrap();
+	let flat = hash(&fixture, "file", "good/one");
+	let changed = hash(&fixture, "file", "changed");
+	let whole = hash(&fixture, "path", "good/tree");
+	let top = hash(&fixture, "path", "good/tree/top");
+	let added = hash(&fixture, "path", "added");
+	let other = hash(&fixture, "file", "another");
+	let mirrors = format!(
+		"mirrorsListFile = builtins.toFile \"mirrors\" \"declare -a _mirror_site=({server}/bad/ {server}/good/ )\";"
+	);
+
+	// Like `fetchurl` of nixpkgs, and `fetchzip` made of it: they say what they
+	// try and run `postFetch`.
+	let fetch = "for url in $resolved; do echo trying $url; wget -q -O $TMPDIR/file $url && break; done; [ -s $TMPDIR/file ] || exit 1; downloadedFile=$TMPDIR/file; [ -n \"$postFetch\" ] || mv $downloadedFile $out; eval \"$postFetch\"; [ -z \"$executable\" ] || chmod +x $out";
+	let executable = format!("{RECURSIVE} executable = true;");
+	let unpack =
+		|then: &str| format!("mkdir $TMPDIR/u; cd $TMPDIR/u; tar -xf $downloadedFile; {then}");
+	let strip = unpack("mv top $out");
+	let keep = unpack("mv $TMPDIR/u $out");
+	let add = unpack("echo more > more; mv $TMPDIR/u $out");
+	let more = "cat $downloadedFile > $out; echo more >> $out";
+	struct Case<'a> {
+		what: &'a str,
+		urls: &'a [&'a str],
+		file: &'a str,
+		mode: &'a str,
+		post: &'a str,
+		hash: &'a str,
+		/// Whether the hash that the build got is offered.
+		replace: bool,
+	}
+	let case = |what, urls, file, mode, post, hash, replace| Case {
+		what,
+		urls,
+		file,
+		mode,
+		post,
+		hash,
+		replace,
+	};
+	let tar = "one.tar.gz";
+	let cases = [
+		// The hash is right for the second address, however the fetcher
+		// changes what it downloads.
+		case("flat", &["bad", "good"], "one", FLAT, "", &flat, false),
+		case(
+			"changed",
+			&["bad", "good"],
+			"one",
+			FLAT,
+			more,
+			&changed,
+			false,
+		),
+		case(
+			"strip",
+			&["bad", "good"],
+			tar,
+			RECURSIVE,
+			&strip,
+			&top,
+			false,
+		),
+		case(
+			"keep",
+			&["bad", "good"],
+			tar,
+			RECURSIVE,
+			&keep,
+			&whole,
+			false,
+		),
+		case("add", &["bad", "good"], tar, RECURSIVE, &add, &added, false),
+		// It is right for none, and still one of the two is wrong.
+		case("neither", &["good", "bad"], "one", FLAT, "", &other, false),
+		// The first is what the hash may have been right for.
+		case("gone", &["gone", "good"], "one", FLAT, "", &other, false),
+		case(
+			"mode",
+			&["bad", "good"],
+			tar,
+			RECURSIVE,
+			&strip,
+			&whole,
+			false,
+		),
+		case(
+			"unknown",
+			&["bad", "good"],
+			"one",
+			FLAT,
+			"",
+			PLACEHOLDER,
+			false,
+		),
+		// The only address has something else than the build got, which
+		// `postFetch` may have made, and may not.
+		case("made", &["good"], "one", FLAT, more, &other, false),
+		case("archive", &["good"], tar, RECURSIVE, &add, &other, false),
+		// Nothing speaks against these.
+		case("one", &["good"], "one", FLAT, "", &other, true),
+		case("both", &["good", "good"], "one", FLAT, "", &other, true),
+		case("post", &["good"], "one", FLAT, more, PLACEHOLDER, true),
+		case(
+			"tree",
+			&["good", "again"],
+			tar,
+			RECURSIVE,
+			&keep,
+			&other,
+			true,
+		),
+		case("new", &["gone", "good"], "one", FLAT, "", PLACEHOLDER, true),
+		case(
+			"executable",
+			&["good"],
+			"one",
+			&executable,
+			"",
+			PLACEHOLDER,
+			true,
+		),
+	];
+	for case in cases {
+		for mirrored in [false, true] {
+			// Behind `mirror://site/` are `bad` and `good`.
+			if mirrored && case.urls != ["bad", "good"] {
+				continue;
+			}
+			let addresses: Vec<String> = case
+				.urls
+				.iter()
+				.map(|place| format!("{server}/{place}/{}", case.file))
+				.collect();
+			let resolved = addresses.join(" ");
+			let named = if mirrored {
+				format!("mirror://site/{}", case.file)
+			} else {
+				resolved.clone()
+			};
+			let source = fixture.derivation(
+				"source",
+				fetch,
+				&format!(
+					"urls = \"{named}\"; resolved = \"{resolved}\"; {mirrors} postFetch = ''{}''; outputHash = \"{}\"; {}",
+					case.post, case.hash, case.mode
+				),
+			);
+			fs::write(
+				fixture.path("project/default.nix"),
+				format!("{{ source = {source}; }}"),
+			)
+			.unwrap();
+			let (code, report) = check(&fixture, &["--verify"]);
+			let found = &report["verification"];
+			let what = format!("{} {mirrored}: {report}", case.what);
+			assert_eq!(code, Some(102), "{what}");
+			assert_eq!(found["result"], "mismatch", "{what}");
+			assert_eq!(found["replace"], case.replace, "{what}");
+			assert_eq!(found["doubt"].is_null(), case.replace, "{what}");
+			for location in found["locations"].as_array().unwrap() {
+				assert_eq!(location["new"].is_null(), !case.replace, "{what}");
+			}
+			// The one that answered is named, and what each has.
+			let used = addresses.iter().find(|url| !url.contains("/gone/"));
+			assert_eq!(
+				found["fetchedFrom"].as_str(),
+				used.map(String::as_str),
+				"{what}"
+			);
+			assert_eq!(found["evidence"], "build-log", "{what}");
+			assert_eq!(
+				found["addresses"].as_array().unwrap().len(),
+				addresses.len(),
+				"{what}"
 			);
 		}
 	}

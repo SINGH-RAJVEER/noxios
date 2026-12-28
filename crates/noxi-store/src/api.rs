@@ -272,6 +272,18 @@ pub trait Store {
 		))
 	}
 
+	/// [`Store::collect_garbage`], with what was deleted in `results` also when
+	/// it fails in the middle, if the store owner can tell.
+	fn collect_garbage_into(
+		&self,
+		options: &GcOptions,
+		results: &mut GcResults,
+		log: &mut dyn FnMut(&str),
+	) -> Result<()> {
+		*results = self.collect_garbage(options, log)?;
+		Ok(())
+	}
+
 	/// Whether `collect_garbage` can be given the paths to consider.
 	fn collects_given_paths(&self) -> Result<bool> {
 		Ok(true)
@@ -530,6 +542,15 @@ impl Store for LocalStore {
 
 	fn collect_garbage(&self, options: &GcOptions, log: &mut dyn FnMut(&str)) -> Result<GcResults> {
 		LocalStore::collect_garbage(self, options, log)
+	}
+
+	fn collect_garbage_into(
+		&self,
+		options: &GcOptions,
+		results: &mut GcResults,
+		log: &mut dyn FnMut(&str),
+	) -> Result<()> {
+		LocalStore::collect_garbage_into(self, options, results, log)
 	}
 
 	fn real_path(&self, path: &StorePath) -> PathBuf {

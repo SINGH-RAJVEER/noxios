@@ -455,6 +455,15 @@ impl Store for LocalBackend {
 		self.store.collect_garbage(options, log)
 	}
 
+	fn collect_garbage_into(
+		&self,
+		options: &noxi_store::gc::GcOptions,
+		results: &mut noxi_store::gc::GcResults,
+		log: &mut dyn FnMut(&str),
+	) -> Result<()> {
+		self.store.collect_garbage_into(options, results, log)
+	}
+
 	fn real_path(&self, path: &StorePath) -> PathBuf {
 		self.store.real_path(path)
 	}

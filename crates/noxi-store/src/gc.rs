@@ -107,6 +107,24 @@ fn to_store_path(target: &str) -> Option<StorePath> {
 	StorePath::from_bytes(base.as_bytes()).ok()
 }
 
+/// `openDirectory` with `FinalSymlink::Follow`: fails for anything else.
+pub(crate) fn open_directory(path: &Path) -> io::Result<fs::File> {
+	use std::os::unix::fs::OpenOptionsExt;
+	fs::OpenOptions::new()
+		.read(true)
+		.custom_flags(libc::O_DIRECTORY)
+		.open(path)
+}
+
+/// What another process removed first is removed, as for `deletePath`: two
+/// collectors delete the reserved space at the same time.
+fn gone(removed: io::Result<()>) -> io::Result<()> {
+	match removed {
+		Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+		removed => removed,
+	}
+}
+
 /// `deletePath` with CppNix's freed-space estimate: the size of each file
 /// with one or two links.
 pub(crate) fn delete_counting(path: &Path) -> Result<u64> {
@@ -129,12 +147,13 @@ pub(crate) fn delete_counting(path: &Path) -> Result<u64> {
 		for entry in fs::read_dir(path)? {
 			freed += delete_counting(&entry?.path())?;
 		}
-		fs::remove_dir(path).map_err(|e| Error::io(format!("removing '{}'", path.display()), e))?;
+		gone(fs::remove_dir(path))
+			.map_err(|e| Error::io(format!("removing '{}'", path.display()), e))?;
 	} else {
 		if matches!(metadata.nlink(), 1 | 2) {
 			freed += metadata.size();
 		}
-		fs::remove_file(path)
+		gone(fs::remove_file(path))
 			.map_err(|e| Error::io(format!("removing '{}'", path.display()), e))?;
 	}
 	Ok(freed)
@@ -538,6 +557,28 @@ impl LocalStore {
 		Ok(roots)
 	}
 
+	/// The outputs of the derivation `drv` that the collector knows. For a
+	/// collection of the whole store that is `queryPartialDerivationOutputMap`,
+	/// which reads the file of the derivation with `ca-derivations`, and says
+	/// `InvalidPath` if that file is gone. The database has all of them, so
+	/// given paths do not depend on the file.
+	fn gc_outputs(&self, drv: &StorePath, follow_keep: bool) -> Result<Vec<StorePath>> {
+		if follow_keep {
+			return self.query_recorded_outputs(drv);
+		}
+		match self.query_partial_derivation_output_map(drv) {
+			Ok(outputs) => Ok(outputs.into_values().flatten().collect()),
+			Err(Error::Io { source, .. })
+				if source.kind() == io::ErrorKind::NotFound
+					&& fs::symlink_metadata(self.real_path(drv))
+						.is_err_and(|e| e.kind() == io::ErrorKind::NotFound) =>
+			{
+				Err(Error::MissingPath(print(drv)))
+			}
+			Err(e) => Err(e),
+		}
+	}
+
 	/// `computeFSClosure` of `path`, optionally with derivation outputs and
 	/// derivers.
 	fn gc_closure(
@@ -545,23 +586,23 @@ impl LocalStore {
 		path: &StorePath,
 		include_outputs: bool,
 		include_derivers: bool,
+		follow_keep: bool,
 		out: &mut BTreeSet<StorePath>,
 	) -> Result<()> {
-		let mut pending = vec![path.clone()];
-		while let Some(path) = pending.pop() {
-			if out.contains(&path) {
-				continue;
-			}
+		// In the order of `computeClosure`, breadth first with sorted
+		// neighbours: the first error decides what becomes of the closure.
+		out.insert(path.clone());
+		let mut pending = VecDeque::from([path.clone()]);
+		while let Some(path) = pending.pop_front() {
 			let Some(info) = self.query_path_info(&path)? else {
-				continue;
+				// `InvalidPath`, like a file that is gone.
+				return Err(Error::MissingPath(print(&path)));
 			};
-			out.insert(path.clone());
-			pending.extend(info.references.iter().cloned());
+			let mut next: BTreeSet<StorePath> = info.references.iter().cloned().collect();
 			if include_outputs && path.name().ends_with(".drv") {
-				let outputs = self.query_partial_derivation_output_map(&path)?;
-				for output in outputs.into_values().flatten() {
+				for output in self.gc_outputs(&path, follow_keep)? {
 					if self.is_valid_path(&output)? {
-						pending.push(output);
+						next.insert(output);
 					}
 				}
 			}
@@ -569,7 +610,12 @@ impl LocalStore {
 				&& let Some(deriver) = &info.deriver
 				&& self.is_valid_path(deriver)?
 			{
-				pending.push(deriver.clone());
+				next.insert(deriver.clone());
+			}
+			for path in next {
+				if out.insert(path.clone()) {
+					pending.push_back(path);
+				}
 			}
 		}
 		Ok(())
@@ -624,8 +670,7 @@ impl LocalStore {
 		let mut keepers = Vec::new();
 		if options.keep_derivations && path.name().ends_with(".drv") {
 			// A content-addressed output is known by its realisation.
-			let outputs = self.query_partial_derivation_output_map(path)?;
-			for output in outputs.into_values().flatten() {
+			for output in self.gc_outputs(path, options.follow_keep)? {
 				if let Some(info) = self.query_path_info(&output)?
 					&& info.deriver.as_ref() == Some(path)
 				{
@@ -653,8 +698,20 @@ impl LocalStore {
 		log: &mut dyn FnMut(&str),
 	) -> Result<GcResults> {
 		let mut results = GcResults::default();
+		self.collect_garbage_into(options, &mut results, log)?;
+		Ok(results)
+	}
+
+	/// [`LocalStore::collect_garbage`], with what was deleted in `results`
+	/// also when it fails in the middle.
+	pub fn collect_garbage_into(
+		&self,
+		options: &GcOptions,
+		results: &mut GcResults,
+		log: &mut dyn FnMut(&str),
+	) -> Result<()> {
 		if options.paths.as_ref().is_some_and(BTreeSet::is_empty) {
-			return Ok(results);
+			return Ok(());
 		}
 		let should_delete = matches!(
 			options.action,
@@ -729,8 +786,9 @@ impl LocalStore {
 		 -> Result<std::result::Result<(), LimitReached>> {
 			let real = real_store.join(base_name);
 			if base_name.starts_with("tmp-") {
-				// A temporary directory another process still holds.
-				match fs::File::open(&real) {
+				// A temporary directory another process still holds, or
+				// something that is no directory, which CppNix leaves too.
+				match open_directory(&real) {
 					Ok(file) if lock_file(&file, LockType::Write, false)? => {}
 					_ => return Ok(Ok(())),
 				}
@@ -767,13 +825,19 @@ impl LocalStore {
 			let mark_alive = |path: &StorePath, alive: &mut BTreeSet<StorePath>| -> Result<()> {
 				alive.insert(path.clone());
 				let mut closure = BTreeSet::new();
-				self.gc_closure(
+				match self.gc_closure(
 					path,
 					follow_keep && options.keep_outputs,
 					follow_keep && options.keep_derivations,
+					options.follow_keep,
 					&mut closure,
-				)?;
-				alive.extend(closure);
+				) {
+					Ok(()) => alive.extend(closure),
+					// CppNix drops the whole closure, and finds each path of it
+					// alive when it comes to it.
+					Err(Error::MissingPath(_)) => {}
+					Err(e) => return Err(e),
+				}
 				Ok(())
 			};
 			while let Some(path) = todo.pop_front() {
@@ -906,7 +970,7 @@ impl LocalStore {
 					_ => "determining live/dead paths...",
 				});
 				for path in paths {
-					if maybe_delete(path, &mut alive, &mut dead, &mut results, log)?.is_err() {
+					if maybe_delete(path, &mut alive, &mut dead, results, log)?.is_err() {
 						break;
 					}
 					if !dead.contains(path) && options.action == GcAction::DeleteSpecific {
@@ -937,8 +1001,8 @@ impl LocalStore {
 					.collect();
 				for name in names {
 					let step = match StorePath::from_bytes(name.as_bytes()) {
-						Ok(path) => maybe_delete(&path, &mut alive, &mut dead, &mut results, log)?,
-						Err(_) => delete_from_store(&name, &mut results, log)?,
+						Ok(path) => maybe_delete(&path, &mut alive, &mut dead, results, log)?,
+						Err(_) => delete_from_store(&name, results, log)?,
 					};
 					if step.is_err() {
 						break;
@@ -947,14 +1011,15 @@ impl LocalStore {
 			}
 		}
 
+		// Beside what was deleted all the same, which is no store path.
 		match options.action {
 			GcAction::ReturnLive => {
-				results.paths = alive.iter().map(print).collect();
-				return Ok(results);
+				results.paths.extend(alive.iter().map(print));
+				return Ok(());
 			}
 			GcAction::ReturnDead => {
-				results.paths = dead.iter().map(print).collect();
-				return Ok(results);
+				results.paths.extend(dead.iter().map(print));
+				return Ok(());
 			}
 			_ => {}
 		}
@@ -983,7 +1048,7 @@ impl LocalStore {
 		if let Some(overlay) = &self.overlay {
 			overlay.remount(&real_store, log)?;
 		}
-		Ok(results)
+		Ok(())
 	}
 }
 

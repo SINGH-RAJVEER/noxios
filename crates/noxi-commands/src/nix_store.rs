@@ -316,9 +316,11 @@ impl NixStore<'_> {
 				writeln!(stdout, "\"{link}\" -> {}", path.to_absolute_path())?;
 			}
 		} else {
-			let result = self.store.collect_garbage(&options, &mut log);
 			// CppNix's finalizer prints the summary even if collection fails.
-			let results = result.as_ref().ok().cloned().unwrap_or_default();
+			let mut results = Default::default();
+			let result = self
+				.store
+				.collect_garbage_into(&options, &mut results, &mut log);
 			if matches!(options.action, GcAction::ReturnLive | GcAction::ReturnDead) {
 				for path in results.paths {
 					writeln!(stdout, "{path}")?;

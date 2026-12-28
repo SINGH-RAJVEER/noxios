@@ -6,7 +6,9 @@ use std::process::ExitCode;
 
 use nix_compat::store_path::StorePath;
 use noxi_build::artifact_diff::{self, Builds, Cause, Certainty, Finding, Period};
+use noxi_build::local::resolve_derivation;
 use noxi_build::replay::Record;
+use noxi_build::second_build::{Second, Watch};
 use noxi_store::{BuildMode, DerivedPath, Store, ValidPathInfo};
 use serde_json::{Value, json};
 
@@ -126,18 +128,82 @@ fn compare_paths(args: &Arguments) -> Result<Output, Failure> {
 	})
 }
 
+/// The derivation that was built for `drv`, which is another one if some of
+/// its inputs have paths that depend on their contents. Nothing if it is not
+/// known.
+fn resolved(store: &dyn Store, drv: &StorePath) -> Result<Option<StorePath>, Failure> {
+	let derivation = store.read_build_derivation(drv)?;
+	if derivation.is_fixed()
+		|| derivation.basic.input_derivations().is_empty()
+		|| !(derivation.is_deferred()
+			|| derivation.is_impure()
+			|| derivation.has_floating_outputs()
+			|| !derivation.dynamic.is_empty())
+	{
+		return Ok(Some(drv.clone()));
+	}
+	let resolved = resolve_derivation(drv, &derivation, |input, _| {
+		let known = || -> Result<_, Failure> {
+			let Some(input) = resolved(store, input)? else {
+				return Ok(None);
+			};
+			Ok(Some(
+				store
+					.query_partial_derivation_output_map(&input)?
+					.into_iter()
+					.filter_map(|(name, path)| Some((name, path?)))
+					.collect(),
+			))
+		};
+		Ok(known().ok().flatten())
+	});
+	Ok(match resolved {
+		Ok(Some((path, _))) if store.is_valid_path(&path)? => Some(path),
+		_ => None,
+	})
+}
+
 /// Build `drv` again and compare its outputs.
 fn rebuild(args: &Arguments, store: &dyn Store, drv: &StorePath) -> Result<Vec<Output>, Failure> {
+	store.build_paths(&[DerivedPath::Built {
+		drv: drv.clone(),
+		outputs: Default::default(),
+	}])?;
+	let derivation = store.read_build_derivation(drv)?;
+	let uncompared = |reason: &str| -> Vec<Output> {
+		derivation
+			.basic
+			.outputs()
+			.names()
+			.map(|name| Output {
+				name: name.to_string(),
+				path: format!("{}^{name}", drv.to_absolute_path()),
+				result: Err(reason.to_owned()),
+				kept: None,
+			})
+			.collect()
+	};
+	if derivation.is_impure() {
+		return Ok(uncompared(
+			"its derivation is impure, and each build of one is a new output",
+		));
+	}
+	let Some(drv) = &resolved(store, drv)? else {
+		return Ok(uncompared(
+			"the path of an input depends on its contents, and the derivation that was built with it is not in the store any more",
+		));
+	};
 	let target = [DerivedPath::Built {
 		drv: drv.clone(),
 		outputs: Default::default(),
 	}];
-	store.build_paths(&target)?;
-	let paths: BTreeMap<String, StorePath> = store
-		.query_partial_derivation_output_map(drv)?
-		.into_iter()
-		.filter_map(|(name, path)| Some((name, path?)))
-		.collect();
+	let mut paths = BTreeMap::new();
+	for (name, path) in store.query_partial_derivation_output_map(drv)? {
+		let Some(path) = path else {
+			return Ok(uncompared("the path of its first build is not known"));
+		};
+		paths.insert(name, path);
+	}
 	let mut infos = BTreeMap::new();
 	for (name, path) in &paths {
 		infos.insert(name.clone(), store.query_path_info(path)?);
@@ -151,6 +217,10 @@ fn rebuild(args: &Arguments, store: &dyn Store, drv: &StorePath) -> Result<Vec<O
 		name.push(".check");
 		PathBuf::from(name)
 	};
+	// A check says nothing of an output whose path depends on its contents:
+	// one that differs has another path, and nothing to be compared with.
+	let floating = derivation.has_floating_outputs();
+	let watch = Watch::start();
 	let start = now();
 	let result = store.build_paths_with_mode(&target, BuildMode::Check);
 	let second = Period {
@@ -161,17 +231,64 @@ fn rebuild(args: &Arguments, store: &dyn Store, drv: &StorePath) -> Result<Vec<O
 		use std::os::unix::fs::MetadataExt;
 		fs::symlink_metadata(path).is_ok_and(|metadata| metadata.ctime() >= start)
 	};
+	let compare = |name: &String, other: &Path| {
+		let builds = Builds {
+			periods: [period(infos[name].as_ref()), Some(second)],
+			build_dirs: vec![
+				args.parsed
+					.settings
+					.get("sandbox-build-dir")
+					.unwrap_or("/build")
+					.to_owned(),
+				builds_in.to_string_lossy().into_owned(),
+			],
+		};
+		artifact_diff::compare(&real(&paths[name]), other, &builds).map_err(|e| e.to_string())
+	};
 	let error = match result {
 		Ok(()) => {
-			return Ok(paths
-				.into_iter()
-				.map(|(name, path)| Output {
-					name,
+			let mut outputs = Vec::new();
+			for (name, path) in &paths {
+				let (result, made) = if !floating {
+					// The check compared it, or its hash is given.
+					(Ok(Vec::new()), None)
+				} else {
+					match watch.take(path) {
+						Some(Second::Same) => (Ok(Vec::new()), None),
+						Some(Second::Kept(made)) => (compare(name, &made), Some(made)),
+						Some(Second::Lost(error)) => (
+							Err(format!(
+								"the second build made another output, which could not be kept: {error}"
+							)),
+							None,
+						),
+						None => (
+							Err(
+								"its path depends on its contents, and the store that built it again does not say which path it got"
+									.into(),
+							),
+							None,
+						),
+					}
+				};
+				let kept = args.has("keep");
+				if let Some(made) = &made
+					&& !kept
+					&& noxi_store::delete_path(made).is_err()
+				{
+					nix_compat::log::logger::warn(&format!(
+						"cannot remove what the second build left: {}",
+						made.display()
+					));
+				}
+				outputs.push(Output {
+					name: name.clone(),
 					path: path.to_absolute_path(),
-					result: Ok(Vec::new()),
-					kept: None,
-				})
-				.collect());
+					result,
+					kept: made.filter(|_| kept),
+				});
+			}
+			return Ok(outputs);
 		}
 		Err(error) => error,
 	};
@@ -190,7 +307,6 @@ fn rebuild(args: &Arguments, store: &dyn Store, drv: &StorePath) -> Result<Vec<O
 	let kept = record.as_ref().map(Record::outputs).unwrap_or_default();
 	let mut outputs = Vec::new();
 	for (name, path) in &paths {
-		let first = real(path);
 		let info = infos[name].as_ref();
 		let (second_path, result) = if fresh(&check(path)) {
 			(Some(check(path)), Ok(()))
@@ -215,21 +331,8 @@ fn rebuild(args: &Arguments, store: &dyn Store, drv: &StorePath) -> Result<Vec<O
 				),
 			}
 		};
-		let result = result.and_then(|()| {
-			let builds = Builds {
-				periods: [period(info), Some(second)],
-				build_dirs: vec![
-					args.parsed
-						.settings
-						.get("sandbox-build-dir")
-						.unwrap_or("/build")
-						.to_owned(),
-					builds_in.to_string_lossy().into_owned(),
-				],
-			};
-			let other = second_path.as_deref().expect("found above");
-			artifact_diff::compare(&first, other, &builds).map_err(|e| e.to_string())
-		});
+		let result =
+			result.and_then(|()| compare(name, second_path.as_deref().expect("found above")));
 		outputs.push(Output {
 			name: name.clone(),
 			path: path.to_absolute_path(),

@@ -48,6 +48,7 @@ use crate::options::{self, DerivationOptions, DrvRef, OutputChecks, OutputChecks
 use crate::refscan::scan_for_references;
 use crate::replay;
 use crate::sandbox::{self, Bind, ChrootBinds, SandboxSpec};
+use crate::second_build;
 use crate::settings::{BuildSettings, SandboxMode};
 use crate::structured;
 use crate::user_lock::{self, BuildUser};
@@ -2258,6 +2259,15 @@ impl LocalBuilder<'_> {
 
 			if check {
 				self.compare_output(drv_path, &info, &actual, build)?;
+				if output.floating.is_some() {
+					second_build::built(
+						&output.path,
+						&self.store.real_path(&output.path),
+						&info.path,
+						&actual,
+						outputs.iter().map(|(n, o)| (&build.scratch[n], &o.path)),
+					);
+				}
 			} else {
 				if actual != real {
 					if self.mode == BuildMode::Repair {
@@ -3900,6 +3910,9 @@ impl<'b> Build<'b> {
 			})
 		});
 		let status = status.map_err(|e| self.builder.auto_gc_error(e));
+		if let Some(record) = &mut *self.record.borrow_mut() {
+			replay::ended(record, &status);
+		}
 		// `killSandbox`: nothing the builder started may outlive it.
 		if let Some(user) = &self.build_user {
 			user.kill()?;

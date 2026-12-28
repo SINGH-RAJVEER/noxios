@@ -260,6 +260,7 @@ const COMMANDS: &[Native] = &[
 			("json", Takes::Nothing),
 			("prune", Takes::Nothing),
 			("rerun", Takes::Nothing),
+			("builder", Takes::Nothing),
 			("phase", Takes::Value),
 			("command", Takes::Rest),
 		],

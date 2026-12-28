@@ -506,6 +506,26 @@ impl LocalStore {
 			.collect()
 	}
 
+	/// The outputs of a valid derivation by the database alone: the ones it was
+	/// registered with and, with `ca-derivations`, the ones that were realised.
+	pub(crate) fn query_recorded_outputs(&self, drv: &StorePath) -> Result<Vec<StorePath>> {
+		let mut outputs = self.query_derivation_outputs(drv)?;
+		if self.config.ca_derivations {
+			let db = self.db();
+			// The first is the one that counts.
+			let mut stmt = db.prepare_cached(
+				"select outputName, outputPath, min(id) from BuildTraceV3 where drvPath = ? group by outputName",
+			)?;
+			let realised = stmt
+				.query_map([drv.to_string()], |row| Ok((row.get(0)?, row.get(1)?)))?
+				.collect::<Result<Vec<(String, String)>, _>>()?;
+			for (name, path) in realised {
+				outputs.insert(name, parse_store_path(&path)?);
+			}
+		}
+		Ok(outputs.into_values().collect())
+	}
+
 	/// The outputs a valid derivation was registered with.
 	pub fn query_derivation_outputs(&self, drv: &StorePath) -> Result<BTreeMap<String, StorePath>> {
 		if let Some(overlay) = &self.overlay

@@ -221,15 +221,499 @@ fn the_failed_builder_runs_again() {
 	]);
 	let again = parse(&again);
 	assert_eq!(again["ran"], "the derivation's builder");
-	// It finds what it left the first time.
-	assert!(
-		again["output"]
-			.as_str()
-			.unwrap()
-			.contains("mkdir: can't create directory"),
-		"{again}"
-	);
+	// It starts in an empty directory, without what it left the first time.
+	let output = again["output"].as_str().unwrap();
+	assert!(output.ends_with("\nchecking\n"), "{again}");
+	assert!(!output.contains("mkdir"), "{again}");
 	assert_eq!(again["exitCode"], 7);
+	assert_eq!(again["failedStatus"], "failed with exit code 7", "{again}");
+	// The same status does not show that the reason is the same.
+	assert!(again["reproduced"].is_null(), "{again}");
+}
+
+/// What `noxi build-replay` says in JSON about `expression`, which is built
+/// first and has to fail, and its exit status.
+fn again(fixture: &Fixture, expression: &str, args: &[&str]) -> (Option<i32>, Value) {
+	let file = fixture.path("project/again.nix");
+	fs::write(&file, expression).unwrap();
+	let mut line = vec!["build-replay", "--json", "--impure", "--file"];
+	line.push(file.to_str().unwrap());
+	line.extend(args);
+	let output = fixture.noxi(&line);
+	(output.status.code(), parse(&output))
+}
+
+#[test]
+fn a_failure_that_does_not_come_back_is_said_not_to() {
+	let fixture = Fixture::new();
+	let attributes = r#"text = "from a file"; passAsFile = [ "text" ];"#;
+	// Each with what the program ends with, what the command does, and whether
+	// the failure was seen again.
+	for (name, script, rest, more, ended, code, reproduced) in [
+		(
+			"directory",
+			"mkdir x || exit 9; cat $textPath; exit 3",
+			attributes,
+			&[][..],
+			3,
+			3,
+			Value::Null,
+		),
+		// The build of a derivation without its output fails.
+		("nothing", "echo hi", "", &[], 0, 1, true.into()),
+		(
+			"half",
+			"echo hi > $out",
+			r#"outputs = [ "out" "dev" ];"#,
+			&[],
+			0,
+			1,
+			true.into(),
+		),
+		// The builder works, and what it made is refused.
+		(
+			"refused",
+			"echo $bb > $out",
+			"inherit bb; allowedReferences = [];",
+			&[],
+			0,
+			0,
+			false.into(),
+		),
+		// It was stopped, and is not now.
+		(
+			"slow",
+			"sleep 3; echo hi > $out",
+			"",
+			&["--timeout", "1"],
+			0,
+			0,
+			false.into(),
+		),
+	] {
+		let expression = fixture.derivation(name, script, rest);
+		let mut args = vec!["--rerun"];
+		args.extend(more);
+		let (status, report) = again(&fixture, &expression, &args);
+		assert_eq!(
+			report["ran"], "the derivation's builder",
+			"{name}: {report}"
+		);
+		assert_eq!(report["exitCode"], ended, "{name}: {report}");
+		assert_eq!(status, Some(code), "{name}: {report}");
+		assert_eq!(report["reproduced"], reproduced, "{name}: {report}");
+		assert_eq!(
+			report["outcome"]
+				.as_str()
+				.unwrap()
+				.contains("not reproduced"),
+			reproduced == false,
+			"{name}: {report}"
+		);
+		if name == "directory" {
+			assert_eq!(report["output"], "from a file", "{report}");
+		}
+	}
+	// A record of a version that did not note how the build ended.
+	let (_, report) = again(
+		&fixture,
+		&fixture.derivation("nothing", "echo hi", ""),
+		&["--rerun"],
+	);
+	assert_eq!(report["missingOutputs"], serde_json::json!(["out"]));
+	for entry in fs::read_dir(fixture.path("root/nix/var/nix/noxi-replay")).unwrap() {
+		let file = entry.unwrap().path().join("record.json");
+		let mut json = read_json(&file);
+		for field in ["ended", "expected"] {
+			json.as_object_mut().unwrap().remove(field);
+		}
+		fs::write(&file, json.to_string()).unwrap();
+	}
+	let expression = fixture.derivation(
+		"directory",
+		"mkdir x || exit 9; cat $textPath; exit 3",
+		attributes,
+	);
+	let (status, report) = again(&fixture, &expression, &["--rerun"]);
+	assert_eq!(status, Some(3), "{report}");
+	assert!(report["reproduced"].is_null(), "{report}");
+	assert!(
+		report["outcome"].as_str().unwrap().contains("not recorded"),
+		"{report}"
+	);
+}
+
+/// The parts of the `setup` of nixpkgs' stdenv that a replay deals with. In
+/// place of `make` a shell runs the `Makefile`.
+const SETUP: &str = r#"
+original=$-
+set -eu -o pipefail
+if [ -n "${NIX_ATTRS_JSON_FILE:-}" ]; then
+	for output in "${!outputs[@]}"; do export "$output=${outputs[$output]}"; done
+fi
+export PATH=$initialPath
+exitHandler() {
+	exitCode=$?
+	set +e
+	if [ $exitCode != 0 ]; then runHook failureHook; fi
+	return $exitCode
+}
+trap exitHandler EXIT
+runHook() { eval "${!1:-}"; }
+dumpVars() { export >| "$NIX_BUILD_TOP/env-vars"; }
+unpackPhase() { cp -r $src source; chmod -R u+w source; sourceRoot=source; }
+configurePhase() { runHook preConfigure; }
+target() {
+	if [ -z "${foundMakefile:-}" ]; then echo "no Makefile, doing nothing"; else sh ./Makefile $1; fi
+}
+buildPhase() {
+	runHook preBuild
+	if [ -z "${makeFlags-}${makefile:-}" ] && [ ! -e Makefile ]; then
+		echo "no Makefile, doing nothing"
+	else
+		foundMakefile=1
+		sh ./Makefile all
+	fi
+}
+checkPhase() { runHook preCheck; target check; runHook postCheck; }
+installPhase() { foundMakefile=1; sh ./Makefile install; runHook postInstall; }
+installCheckPhase() { target installcheck; }
+runPhase() {
+	local curPhase=$1
+	if [ $curPhase = buildPhase ] && [ -n "${dontBuild:-}" ]; then return; fi
+	if [ $curPhase = checkPhase ] && [ -z "${doCheck:-}" ]; then return; fi
+	if [ $curPhase = installCheckPhase ] && [ -z "${doInstallCheck:-}" ]; then return; fi
+	echo "Running phase: $curPhase"
+	dumpVars
+	eval "${!curPhase:-$curPhase}"
+	if [ $curPhase = unpackPhase ]; then cd $sourceRoot; fi
+}
+definePhases() {
+	if [ -z "${phases[*]:-}" ]; then
+		phases="unpackPhase configurePhase buildPhase checkPhase installPhase installCheckPhase"
+	fi
+}
+genericBuild() {
+	definePhases
+	for curPhase in ${phases[*]}; do runPhase "$curPhase"; done
+}
+[[ $original == *e* ]] || set +e
+[[ $original == *u* ]] || set +u
+"#;
+
+/// One derivation of stdenv that fails, and what a replay of it does.
+struct Phase {
+	name: &'static str,
+	/// More attributes.
+	rest: &'static str,
+	/// Fails in the `Makefile` with exit code 5.
+	target: &'static str,
+	ran: &'static str,
+	code: i32,
+	/// What the replay prints and what it does not.
+	prints: &'static str,
+	not: &'static str,
+	reproduced: Value,
+}
+
+fn phases() -> Vec<Phase> {
+	let phase = |name, rest, target, ran, code, prints, not| Phase {
+		name,
+		rest,
+		target,
+		ran,
+		code,
+		prints,
+		not,
+		reproduced: Value::Null,
+	};
+	let builder = "the derivation's builder";
+	vec![
+		phase(
+			"build",
+			"",
+			"all",
+			"phase buildPhase",
+			5,
+			"running all",
+			"doing nothing",
+		),
+		phase(
+			"check",
+			"doCheck = true;",
+			"check",
+			"phase checkPhase",
+			5,
+			"running check",
+			"doing nothing",
+		),
+		phase(
+			"install",
+			"",
+			"install",
+			"phase installPhase",
+			5,
+			"running install",
+			"File exists",
+		),
+		phase(
+			"installcheck",
+			"doInstallCheck = true;",
+			"installcheck",
+			"phase installCheckPhase",
+			5,
+			"running installcheck",
+			"doing nothing",
+		),
+		// This finds the Makefile, and the phase after it needs to know.
+		phase(
+			"dontbuild",
+			"dontBuild = true; doInstallCheck = true;",
+			"installcheck",
+			"phase installCheckPhase",
+			5,
+			"running installcheck",
+			"doing nothing",
+		),
+		// No phase found the Makefile, so the default phase did nothing.
+		phase(
+			"custom",
+			"doCheck = true; buildPhase = \"echo built\"; preCheck = \"echo $unknown\"; postCheck = \"exit 6\";",
+			"check",
+			"phase checkPhase",
+			6,
+			"doing nothing",
+			"running check",
+		),
+		phase(
+			"structured",
+			"__structuredAttrs = true; foo = [ \"a b\" \"c\" ]; buildPhase = ''echo \"<''${foo[0]}>\"; exit 8'';",
+			"",
+			"phase buildPhase",
+			8,
+			"<a b>",
+			"not found",
+		),
+		phase(
+			"structuredcheck",
+			"__structuredAttrs = true; doCheck = true; failureHook = ''echo hook'';",
+			"check",
+			"phase checkPhase",
+			5,
+			"hook",
+			"doing nothing",
+		),
+		// It cannot begin in the directory it left.
+		phase(
+			"configure",
+			"preConfigure = \"cd ..; mkdir sub; echo configuring; exit 4\";",
+			"",
+			builder,
+			4,
+			"configuring",
+			"File exists",
+		),
+		phase(
+			"structuredconfigure",
+			"__structuredAttrs = true; preConfigure = \"cd ..; mkdir sub; echo configuring; exit 4\";",
+			"",
+			builder,
+			4,
+			"configuring",
+			"File exists",
+		),
+		Phase {
+			reproduced: false.into(),
+			..phase(
+				"once",
+				"preBuild = \"[ -e ../once ] || { touch ../once; exit 7; }\";",
+				"",
+				"phase buildPhase",
+				0,
+				"running all",
+				"doing nothing",
+			)
+		},
+		Phase {
+			reproduced: false.into(),
+			..phase(
+				"another",
+				"preBuild = \"mkdir made || exit 9; exit 7\";",
+				"",
+				"phase buildPhase",
+				9,
+				"File exists",
+				"running all",
+			)
+		},
+	]
+}
+
+/// Build and replay every one of [`phases`], where `expression` gives the
+/// derivation of a name with more attributes.
+fn replay_phases(fixture: &Fixture, expression: impl Fn(&str, &str) -> String + Sync) {
+	let cases = std::sync::Mutex::new(phases());
+	std::thread::scope(|scope| {
+		for _ in 0..4 {
+			scope.spawn(|| {
+				loop {
+					let Some(case) = cases.lock().unwrap().pop() else {
+						return;
+					};
+					replay_phase(fixture, &case, &expression(case.name, case.rest));
+				}
+			});
+		}
+	});
+}
+
+fn replay_phase(fixture: &Fixture, case: &Phase, expression: &str) {
+	let directory = fixture.path("project").join(case.name);
+	let source = directory.join("src");
+	fs::create_dir_all(&source).unwrap();
+	let name = case.name;
+	let mut makefile = String::new();
+	for target in ["all", "check", "install", "installcheck"] {
+		makefile += &format!(
+			"{target}:\n\t@echo running {target}; {}\n",
+			if target == case.target {
+				"exit 5"
+			} else if target == "install" {
+				"mkdir -p $$out"
+			} else {
+				"true"
+			}
+		);
+	}
+	fs::write(source.join("Makefile"), makefile).unwrap();
+	let file = directory.join("default.nix");
+	fs::write(&file, expression).unwrap();
+	let derivation = ok(fixture.noxi(&[
+		"eval",
+		"--impure",
+		"--raw",
+		"--file",
+		file.to_str().unwrap(),
+		"drvPath",
+	])) + "^*";
+	let again = |args: &[&str]| {
+		let mut line = vec!["build-replay", "--json", derivation.as_str()];
+		line.extend(args);
+		let output = fixture.noxi(&line);
+		(output.status.code(), parse(&output))
+	};
+	let (status, report) = again(&["--rerun"]);
+	assert_eq!(report["ran"], case.ran, "{name}: {report}");
+	// GNU make has one status for every failure below it.
+	let make = !case.target.is_empty() && case.code == 5;
+	assert!(
+		status == Some(case.code) || make && status == Some(2),
+		"{name}: {report}"
+	);
+	let output = report["output"].as_str().unwrap();
+	assert!(output.contains(case.prints), "{name}: {report}");
+	assert!(!output.contains(case.not), "{name}: {report}");
+	assert_eq!(report["reproduced"], case.reproduced, "{name}: {report}");
+	if case.rest.contains("__structuredAttrs") {
+		// The functions and the attributes, for a command and any phase.
+		let (status, report) = again(&["--command", "eval", "type -t buildPhase; echo $name"]);
+		assert_eq!(status, Some(0), "{name}: {report}");
+		assert!(
+			report["output"]
+				.as_str()
+				.unwrap()
+				.contains(&format!("function\n{name}")),
+			"{name}: {report}"
+		);
+	}
+	// The whole builder does what it did.
+	let (_, report) = again(&["--builder"]);
+	assert_eq!(report["status"], report["failedStatus"], "{name}: {report}");
+	assert!(report["reproduced"].is_null(), "{name}: {report}");
+	if name == "build" {
+		let (status, report) = again(&["--phase", "checkPhase"]);
+		assert_eq!(status, Some(1), "{report}");
+		assert_eq!(report["phaseLeftOut"], true, "{report}");
+		assert!(
+			report["outcome"].as_str().unwrap().contains("was not run"),
+			"{report}"
+		);
+	}
+}
+
+#[test]
+fn phases_of_stdenv_run_again_as_in_the_build() {
+	let fixture = Fixture::new();
+	let bash = std::env::split_paths(&std::env::var_os("PATH").unwrap())
+		.filter_map(|directory| fs::canonicalize(directory.join("bash")).ok())
+		.find(|bash| bash.starts_with("/nix/store"))
+		.expect("a bash from the store on PATH");
+	let package = bash.parent().unwrap().parent().unwrap();
+	ok(std::process::Command::new(env!("CARGO_BIN_EXE_noxi"))
+		.args(["--extra-experimental-features", "nix-command"])
+		.args(["copy", "--no-check-sigs", "--to", &fixture.store()])
+		.arg(package)
+		.output()
+		.unwrap());
+	fs::write(fixture.path("project/setup"), SETUP).unwrap();
+	replay_phases(&fixture, |name, rest| {
+		// The target that an imitated make is given is a function here.
+		format!(
+			r#"let
+				bb = builtins.storePath {busybox};
+				bash = builtins.storePath {bash};
+				stdenv = derivation {{
+					name = "stdenv"; system = "x86_64-linux"; builder = "${{bb}}/bin/sh";
+					args = [ "-c" "${{bb}}/bin/mkdir $out; ${{bb}}/bin/cp ${{../setup}} $out/setup" ];
+				}};
+				makefile = builtins.toFile "makefile.sh" ''
+					recipe=$(sed -n "/^$1:/{{n;s/^\t@//;s/[$][$]/$/g;p}}" ./Makefile)
+					eval "$recipe"
+				'';
+				src = derivation {{
+					name = "src"; system = "x86_64-linux"; builder = "${{bb}}/bin/sh"; PATH = "${{bb}}/bin";
+					args = [ "-c" "cp -r ${{./src}} $out; chmod u+w $out; mv $out/Makefile $out/rules; {{ sed 's#[.]/Makefile#./rules#' ${{makefile}}; }} > $out/Makefile" ];
+				}};
+			in derivation ({{
+				name = "{name}"; system = "x86_64-linux"; builder = "${{bash}}/bin/bash";
+				args = [ "-e" (builtins.toFile "source-stdenv.sh" ''
+					if [ -e "$NIX_ATTRS_SH_FILE" ]; then . "$NIX_ATTRS_SH_FILE"; fi
+					source "$stdenv/setup"
+					source "$1"
+				'') (builtins.toFile "default-builder.sh" "genericBuild") ];
+				initialPath = "${{bb}}/bin"; inherit stdenv src;
+			}} // {{ {rest} }})"#,
+			busybox = fixture.busybox,
+			bash = package.display(),
+		)
+	});
+}
+
+#[test]
+#[ignore = "needs NOXI_NIXPKGS set to a Nixpkgs source tree whose stdenv is in the store"]
+fn phases_of_the_stdenv_of_nixpkgs_run_again_as_in_the_build() {
+	let fixture = Fixture::new();
+	let nixpkgs = std::env::var("NOXI_NIXPKGS").expect("NOXI_NIXPKGS");
+	let packages = format!(
+		"(import {nixpkgs} {{ system = \"x86_64-linux\"; config = {{}}; overlays = []; }})"
+	);
+	let stdenv = ok(fixture.noxi(&[
+		"eval",
+		"--impure",
+		"--raw",
+		"--expr",
+		&format!("builtins.unsafeDiscardStringContext {packages}.stdenv.outPath"),
+	]));
+	ok(std::process::Command::new(env!("CARGO_BIN_EXE_noxi"))
+		.args(["--extra-experimental-features", "nix-command"])
+		.args(["copy", "--no-check-sigs", "--to", &fixture.store(), &stdenv])
+		.output()
+		.unwrap());
+	replay_phases(&fixture, |name, rest| {
+		format!(
+			"{packages}.stdenv.mkDerivation {{ name = \"{name}\"; src = ./src; outputs = [ \"out\" \"dev\" ]; preInstall = \"mkdir -p $dev\"; {rest} }}"
+		)
+	});
 }
 
 #[test]
@@ -982,26 +1466,54 @@ fn wait_for(output: &mut impl Read, text: &str) {
 #[test]
 fn a_builder_does_not_outlive_noxi() {
 	let fixture = Fixture::new();
-	// A time nobody else sleeps for.
-	let time = format!("{}.1", std::process::id());
-	let builder = fixture.derivation("waits", &format!("echo started; sleep {time}; true"), "");
-	let mut child = fixture
-		.command(Path::new(env!("CARGO_BIN_EXE_noxi")))
-		.args([
-			"build",
-			"--impure",
-			"--no-link",
-			"--print-build-logs",
-			"--expr",
-			&builder,
-		])
-		.stderr(Stdio::piped())
-		.spawn()
-		.unwrap();
-	wait_for(child.stderr.as_mut().unwrap(), "started");
-	child.kill().unwrap();
-	child.wait().unwrap();
-	assert!(!outlives(&time));
+	// On this machine, and through a build hook, which has a store of its own.
+	let machine = format!("{} x86_64-linux - 1 1", fixture.path("machine").display());
+	for (number, more) in [&[][..], &["--max-jobs", "0", "--builders", &machine]]
+		.into_iter()
+		.enumerate()
+	{
+		// A time nobody else sleeps for.
+		let time = format!("{}.1{number}", std::process::id());
+		let builder = fixture.derivation("waits", &format!("echo started; sleep {time}; true"), "");
+		let mut child = fixture
+			.command(Path::new(env!("CARGO_BIN_EXE_noxi")))
+			.args([
+				"build",
+				"--impure",
+				"--no-link",
+				"--print-build-logs",
+				"--expr",
+				&builder,
+			])
+			.args(more)
+			.stderr(Stdio::piped())
+			.spawn()
+			.unwrap();
+		wait_for(child.stderr.as_mut().unwrap(), "started");
+		child.kill().unwrap();
+		child.wait().unwrap();
+		assert!(!outlives(&time), "{more:?}");
+	}
+
+	// A hook that declines a build is asked about later ones, whichever thread
+	// started it.
+	let machine = format!("{} no-such-system - 1 1", fixture.path("machine").display());
+	let mut last = "\"\"".to_owned();
+	for number in 0..4 {
+		last = fixture.derivation(
+			&format!("step{number}"),
+			"echo $last > $out",
+			&format!("last = {last};"),
+		);
+	}
+	fixture.build(&last, &["--no-link", "--builders", &machine]);
+	fs::create_dir_all(fixture.path("machine")).unwrap();
+	let machine = format!("{} x86_64-linux - 1 1", fixture.path("machine").display());
+	let slow = fixture.derivation("accepted", "sleep 2; echo done > $out", "");
+	fixture.build(
+		&slow,
+		&["--no-link", "--max-jobs", "0", "--builders", &machine],
+	);
 }
 
 #[test]

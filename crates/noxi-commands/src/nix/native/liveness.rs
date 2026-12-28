@@ -1032,6 +1032,17 @@ fn in_use(view: &View, profile: &Path, owner: Option<u32>) -> bool {
 	})
 }
 
+/// Why the link of a root cannot be looked at any more, if that is so. No flag
+/// helps then.
+fn vanished(link: &Path) -> Option<String> {
+	let error = fs::symlink_metadata(link).err()?;
+	Some(if error.kind() == std::io::ErrorKind::NotFound {
+		"its link is gone, so another command removed it meanwhile; run this again to see what is left".into()
+	} else {
+		format!("its link cannot be read: {error}")
+	})
+}
+
 /// Why `--delete` cannot or must not remove a root of `selected`, if there is
 /// one.
 fn refusal(view: &View, selected: &[&Root], current: bool, system: bool) -> Option<String> {
@@ -1045,8 +1056,8 @@ fn refusal(view: &View, selected: &[&Root], current: bool, system: bool) -> Opti
 		Ok(_) if uid == 0 && !resolved(link).starts_with(&home) => {
 			Some("it is not in the home directory of root, which runs this")
 		}
-		Ok(_) => None,
-		Err(_) => Some("it cannot be read"),
+		// `vanished` says why there is no metadata.
+		_ => None,
 	};
 	for root in selected {
 		let Some(link) = root.link() else {
@@ -1055,6 +1066,9 @@ fn refusal(view: &View, selected: &[&Root], current: bool, system: bool) -> Opti
 				describe(root)
 			));
 		};
+		if let Some(reason) = vanished(link) {
+			return Some(format!("cannot remove {}: {reason}", describe(root)));
+		}
 		let reason = match &root.kind {
 			RootKind::Generation {
 				profile,
@@ -1163,6 +1177,17 @@ fn unremovable(link: &Path) -> Option<String> {
 		})
 }
 
+/// Remove `link`, which another command may have done in this moment.
+fn unlink(link: &Path) -> Result<(), Failure> {
+	match fs::remove_file(link) {
+		Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(Failure::Error(format!(
+			"cannot remove '{}': {error}; roots named above as removed are gone, and no store path was deleted",
+			link.display()
+		))),
+		_ => Ok(()),
+	}
+}
+
 /// Remove the selected links and collect `doomed`. Every link is checked
 /// before the first one is removed.
 fn delete(
@@ -1194,14 +1219,14 @@ fn delete(
 				)));
 			}
 		}
-		if let Some(reason) = unremovable(link) {
+		if let Some(reason) = vanished(link).or_else(|| unremovable(link)) {
 			return Err(Failure::Error(format!(
 				"cannot remove '{}': {reason}; nothing was removed",
 				link.display()
 			)));
 		}
 		// The collector takes a file in `gcroots` by its name.
-		if fs::symlink_metadata(link)?.is_file() {
+		if fs::symlink_metadata(link).is_ok_and(|link| link.is_file()) {
 			if link.file_name() != Some(std::ffi::OsStr::new(&root.path.to_string())) {
 				return Err(Failure::Error(format!(
 					"'{}' is a file now; nothing was removed",
@@ -1212,7 +1237,15 @@ fn delete(
 		}
 		// The link may have been replaced since the roots were read. A link in
 		// `gcroots` may point at the link to the store.
-		let mut target = fs::read_link(link)?;
+		let read = |link: &Path| {
+			fs::read_link(link).map_err(|error| {
+				Failure::Error(format!(
+					"cannot read the link '{}': {error}; nothing was removed",
+					link.display()
+				))
+			})
+		};
+		let mut target = read(link)?;
 		if let RootKind::Direct {
 			through: Some(through),
 		} = &root.kind
@@ -1226,7 +1259,7 @@ fn delete(
 					target.display()
 				)));
 			}
-			target = fs::read_link(through)?;
+			target = read(through)?;
 		}
 		if StorePath::from_absolute_path_full(&target)
 			.ok()
@@ -1246,14 +1279,14 @@ fn delete(
 		if !removed.insert(resolved(link)) {
 			continue;
 		}
-		fs::remove_file(link)?;
+		unlink(link)?;
 		if let RootKind::Generation {
 			profile,
 			current: true,
 			..
 		} = &root.kind
 		{
-			fs::remove_file(profile)?;
+			unlink(profile)?;
 		}
 		nix_compat::log::logger::log(
 			nix_compat::log::VerbosityLevel::Notice,

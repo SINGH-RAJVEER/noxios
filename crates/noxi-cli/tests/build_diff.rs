@@ -3,6 +3,7 @@ mod common;
 
 use std::collections::BTreeMap;
 use std::fs;
+use std::process::Command;
 
 use common::{Fixture, fails, ok, text};
 use serde_json::Value;
@@ -221,6 +222,132 @@ fn each_part_that_differs_is_reported() {
 		!shown.contains('\u{1b}') && shown.contains("[31mred"),
 		"{shown}"
 	);
+}
+
+#[test]
+fn outputs_whose_path_depends_on_their_contents_are_compared() {
+	let fixture = Fixture::new();
+	let features = [
+		"--extra-experimental-features",
+		"ca-derivations impure-derivations",
+	];
+	let addressed =
+		"__contentAddressed = true; outputHashMode = \"recursive\"; outputHashAlgo = \"sha256\";";
+	let random = "cat /proc/sys/kernel/random/uuid > $out";
+	let known = fixture.derivation("known", "echo known > $out", addressed);
+	let left = || {
+		fs::read_dir(fixture.path("root/nix/store"))
+			.unwrap()
+			.map(|entry| entry.unwrap().file_name().into_string().unwrap())
+			.filter(|name| name.ends_with(".check"))
+			.count()
+	};
+	// Each with the outputs that differ.
+	for (name, script, rest, different) in [
+		("random", random, addressed.to_owned(), &["out"][..]),
+		("same", "echo same > $out", addressed.to_owned(), &[]),
+		// Their own path is part of the contents.
+		("itself", "echo $out > $out", addressed.to_owned(), &[]),
+		(
+			"both",
+			"cat /proc/sys/kernel/random/uuid > $out; echo $out >> $out",
+			addressed.to_owned(),
+			&["out"],
+		),
+		(
+			"two",
+			"cat /proc/sys/kernel/random/uuid > $a; echo $a > $b",
+			format!("{addressed} outputs = [ \"a\" \"b\" ];"),
+			&["a"],
+		),
+		// What is built is another derivation, with the path of the input.
+		(
+			"inner",
+			"cat $known /proc/sys/kernel/random/uuid > $out",
+			format!("{addressed} known = {known};"),
+			&["out"],
+		),
+		(
+			"outer",
+			"cat $known /proc/sys/kernel/random/uuid > $out",
+			format!("known = {known};"),
+			&["out"],
+		),
+		(
+			"outersame",
+			"cat $known > $out",
+			format!("known = {known};"),
+			&[],
+		),
+	] {
+		let expression = fixture.derivation(name, script, &rest);
+		let (code, report) = diff(&fixture, &expression, &features);
+		assert_eq!(
+			code,
+			Some(if different.is_empty() { 0 } else { 104 }),
+			"{name}: {report}"
+		);
+		assert_eq!(
+			report["different"],
+			!different.is_empty(),
+			"{name}: {report}"
+		);
+		for output in report["outputs"].as_array().unwrap() {
+			let changed = different.contains(&output["name"].as_str().unwrap());
+			assert_eq!(output["compared"], true, "{name}: {report}");
+			assert_eq!(output["identical"], !changed, "{name}: {report}");
+		}
+		assert_eq!(left(), 0, "{name}");
+	}
+
+	let expression = fixture.derivation("random", random, addressed);
+	let mut more = features.to_vec();
+	more.push("--keep");
+	let (_, report) = diff(&fixture, &expression, &more);
+	let kept = report["outputs"][0]["kept"].as_str().unwrap();
+	assert!(kept.ends_with("-random.check"), "{kept}");
+	assert_eq!(left(), 1);
+	let writable = Command::new("chmod").arg("u+w").arg(kept).status();
+	assert!(writable.unwrap().success());
+	fs::remove_file(kept).unwrap();
+	// An ordinary check finds nothing to compare it with, as in the reference.
+	let mut check = vec![
+		"build",
+		"--rebuild",
+		"--keep-failed",
+		"--no-link",
+		"--impure",
+	];
+	check.extend(["--expr", &expression]);
+	check.extend(features);
+	ok(fixture.noxi(&check));
+	assert_eq!(left(), 0);
+
+	// There is nothing that a second build of these could be compared with.
+	let impure = fixture.derivation("impure", random, "__impure = true;");
+	let (code, report) = diff(&fixture, &impure, &features);
+	assert_eq!(code, Some(1), "{report}");
+	assert!(report["different"].is_null(), "{report}");
+	assert_eq!(report["outputs"][0]["compared"], false, "{report}");
+	// A given hash is checked by the build itself.
+	fs::write(fixture.path("project/fixed"), "fixed\n").unwrap();
+	let hash = ok(fixture.noxi(&["hash", "file", "fixed"]));
+	let fixed = |script: &str| {
+		fixture.derivation(
+			"fixed",
+			script,
+			&format!("outputHash = \"{hash}\"; outputHashMode = \"flat\";"),
+		)
+	};
+	let (code, report) = diff(&fixture, &fixed("echo fixed > $out"), &[]);
+	assert_eq!((code, &report["different"]), (Some(0), &false.into()));
+	let error = fails(fixture.noxi(&[
+		"build-diff",
+		"--impure",
+		"--expr",
+		&fixed("echo other > $out"),
+	]));
+	assert!(error.contains("hash mismatch"), "{error}");
 }
 
 #[test]

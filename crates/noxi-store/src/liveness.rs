@@ -802,7 +802,7 @@ impl Measure {
 				},
 				Err(_) => {
 					name.starts_with("tmp-")
-						&& !fs::File::open(entry.path())
+						&& !crate::gc::open_directory(&entry.path())
 							.and_then(|file| {
 								crate::lock::lock_file(&file, crate::lock::LockType::Write, false)
 							})
