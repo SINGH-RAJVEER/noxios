@@ -110,18 +110,120 @@ const REFERENCE_FLAGS: &[&str] = &[
 const CODE_FLAGS: &[&str] = &["apply", "expr"];
 
 /// The report's format version.
-pub(super) const VERSION: u64 = 3;
+pub(super) const VERSION: u64 = 4;
 
 /// The version of the evaluator.
 const NOXI: &str = env!("CARGO_PKG_VERSION");
 
 /// What an evaluation can use that is not in a report.
 const NOT_TRACED: &[&str] = &[
-	"what builders and import-from-derivation builds read",
-	"settings that are not listed",
-	"what fetchers use besides the sources, such as Git's configuration, credentials and proxies",
-	"files whose contents the command line passes on, as with --arg-from-file",
+	"what builders and import-from-derivation builds read (what the evaluation reads of their results is)",
+	"what fetchers use besides the sources, such as Git's configuration, credentials and proxies (what they fetched is)",
 ];
+
+/// Settings that cannot change what an evaluation comes to: they are about
+/// how builds, downloads, logs and prompts are done, and who may do what.
+/// What an evaluation reads of a build or a download is recorded as such.
+/// `noxi inputs compare` is told of all others that were set.
+const WITHOUT_INFLUENCE: &[&str] = &[
+	"access-tokens",
+	"allow-new-privileges",
+	"allowed-impure-host-deps",
+	"allowed-users",
+	"always-allow-substitutes",
+	"auto-allocate-uids",
+	"auto-optimise-store",
+	"bash-prompt",
+	"bash-prompt-prefix",
+	"bash-prompt-suffix",
+	"build-dir",
+	"build-hook",
+	"build-poll-interval",
+	"build-users-group",
+	"builders",
+	"builders-use-substitutes",
+	"compress-build-log",
+	"connect-timeout",
+	"cores",
+	"diff-hook",
+	"download-buffer-size",
+	"download-speed",
+	"eval-cache",
+	"eval-profile-file",
+	"eval-profiler",
+	"eval-profiler-frequency",
+	"extra-platforms",
+	"fallback",
+	"filetransfer-retry-attempts",
+	"filetransfer-retry-delay",
+	"filetransfer-retry-delay-rate-limited",
+	"filetransfer-retry-jitter",
+	"filetransfer-retry-max-delay",
+	"filter-syscalls",
+	"fsync-metadata",
+	"fsync-store-paths",
+	"gc-reserved-space",
+	"hashed-mirrors",
+	"http-connections",
+	"http2",
+	"http3",
+	"id-count",
+	"ignored-acls",
+	"impersonate-linux-26",
+	"json-log-path",
+	"keep-build-log",
+	"keep-derivations",
+	"keep-env-derivations",
+	"keep-failed",
+	"keep-going",
+	"keep-outputs",
+	"log-lines",
+	"max-build-log-size",
+	"max-free",
+	"max-jobs",
+	"max-silent-time",
+	"max-substitution-jobs",
+	"min-free",
+	"min-free-check-interval",
+	"nar-buffer-size",
+	"narinfo-cache-meta-ttl",
+	"narinfo-cache-negative-ttl",
+	"narinfo-cache-positive-ttl",
+	"netrc-file",
+	"post-build-hook",
+	"pre-build-hook",
+	"preallocate-contents",
+	"print-missing",
+	"require-drop-supplementary-groups",
+	"require-sigs",
+	"run-diff-hook",
+	"sandbox",
+	"sandbox-build-dir",
+	"sandbox-dev-shm-size",
+	"sandbox-fallback",
+	"sandbox-paths",
+	"secret-key-files",
+	"show-trace",
+	"ssl-cert-file",
+	"stalled-download-timeout",
+	"start-id",
+	"store",
+	"substitute",
+	"substituters",
+	"sync-before-registering",
+	"system-features",
+	"timeout",
+	"trusted-public-keys",
+	"trusted-substituters",
+	"trusted-users",
+	"use-cgroups",
+	"use-sqlite-wal",
+	"user-agent-suffix",
+];
+
+/// What noxi reads of the project by itself, which are the names and versions
+/// of its inputs.
+const OWN_FILES: &[&str] = &["lock", "manifest"];
 
 /// Larger files are not looked at to see whether a text is a piece of them.
 const SMALL: u64 = 64 * 1024;
@@ -221,7 +323,9 @@ impl Recorder {
 			&& !record.written.contains(&line)
 		{
 			if let Err(error) = writeln!(record.file, "{line}") {
+				// Without it, the report would say that this was not used.
 				eprintln!("error: recording an ambient input: {error}");
+				std::process::exit(1);
 			}
 			record.written.insert(line);
 		}
@@ -268,22 +372,12 @@ impl Recorder {
 			Seen::Failed => ("failed".into(), None),
 			Seen::Exists => ("exists".into(), None),
 			Seen::Type(kind) => (kind.to_string(), None),
-			// The hash of a store path says what its files are.
-			_ if in_store && !outside => {
-				let state = match seen {
-					Seen::Contents => "contents",
-					Seen::Entries(_) => "entries",
-					_ => "copied",
-				};
-				(state.into(), None)
-			}
-			Seen::Contents => (
+			// The digest of what it names depends on what the project is, see
+			// `Run::name_links`.
+			Seen::Link(_) => ("link".into(), None),
+			Seen::Contents(contents) => (
 				"contents".into(),
-				// Anything else, such as a pipe, cannot be read again.
-				(self.key.is_some() && real.metadata().is_ok_and(|real| real.is_file()))
-					.then(|| fs::read(real).ok())
-					.flatten()
-					.and_then(|contents| self.digest("file", &contents)),
+				contents.and_then(|contents| self.digest("file", contents)),
 			),
 			Seen::Entries(entries) => {
 				let mut listing: Vec<Vec<u8>> = entries
@@ -316,6 +410,10 @@ impl Recorder {
 			"contents": contents,
 			"state": state,
 			"digest": digest,
+			"target": match seen {
+				Seen::Link(target) => Some(lossy(target)),
+				_ => None,
+			},
 		}));
 	}
 
@@ -368,11 +466,13 @@ impl Recorder {
 				original,
 				resolved,
 				registry,
+				dir,
 			} => json!({
 				"event": "registry",
 				"original": original,
 				"resolved": resolved,
 				"registry": registry,
+				"dir": dir,
 			}),
 			Ambient::Fetch {
 				what,
@@ -381,6 +481,7 @@ impl Recorder {
 				locked,
 				result,
 				tree,
+				facts,
 			} => json!({
 				"event": "fetch",
 				"what": what,
@@ -389,6 +490,7 @@ impl Recorder {
 				"locked": locked,
 				"result": result,
 				"tree": lossy(tree),
+				"facts": facts,
 			}),
 			Ambient::Begins { what, local } => json!({
 				"event": "begins",
@@ -451,7 +553,18 @@ pub(in super::super) fn record_settings(settings: &Settings) {
 	set.entry("system")
 		.or_default()
 		.get_or_insert_with(|| format!("{}-linux", std::env::consts::ARCH));
-	recorder.write(json!({"event": "settings", "settings": set}));
+	let others: BTreeMap<&str, Option<String>> = settings
+		.overridden()
+		.filter(|(name, _, _)| !SETTINGS.contains(name) && !WITHOUT_INFLUENCE.contains(name))
+		.map(|(name, value, whole)| {
+			let value = format!("{whole} {value}");
+			(
+				name,
+				recorder.digest(&format!("setting:{name}"), value.as_bytes()),
+			)
+		})
+		.collect();
+	recorder.write(json!({"event": "settings", "settings": set, "others": others}));
 }
 
 /// The command to run for the one that was given: with the store of the
@@ -546,6 +659,37 @@ fn portable(path: &str) -> String {
 	}
 }
 
+/// A reference to a place on this machine, taken apart before its path.
+fn local_reference(text: &str) -> Option<(&str, &str, &str)> {
+	let scheme = [
+		"path:",
+		"file://",
+		"git+file://",
+		"hg+file://",
+		"tarball+file://",
+		"file+file://",
+	]
+	.iter()
+	.find(|scheme| text.starts_with(**scheme))
+	.map_or(0, |scheme| scheme.len());
+	let (scheme, rest) = text.split_at(scheme);
+	let (path, rest) = rest.split_at(rest.find(['?', '#']).unwrap_or(rest.len()));
+	path.starts_with('/').then_some((scheme, path, rest))
+}
+
+/// The same for the path of a flake reference.
+fn portable_reference(text: &str) -> String {
+	match local_reference(text) {
+		Some((scheme, path, rest)) => format!("{scheme}{}{rest}", portable(path)),
+		None => text.to_owned(),
+	}
+}
+
+/// What a report shows of a flake reference or URL.
+fn show_reference(text: &str) -> Shown {
+	seal::reference(&portable_reference(text))
+}
+
 /// The same for the path in a lookup path entry.
 fn portable_entry(entry: &str) -> String {
 	match entry.split_once('=') {
@@ -611,7 +755,7 @@ fn command_words(given: &[String]) -> Words {
 	while let Some(word) = rest.next() {
 		let mut add = |word: &str, shown: Shown| result.words.push((word.to_owned(), shown));
 		if only_operands || !word.starts_with('-') || word == "-" {
-			let shown = seal::reference(word);
+			let shown = show_reference(word);
 			let whole = shown.is_whole();
 			add(word, shown);
 			if !whole {
@@ -657,13 +801,15 @@ fn command_words(given: &[String]) -> Words {
 		for (index, value) in values.iter().enumerate() {
 			let shown = match flag.name {
 				name if PATH_FLAGS.contains(&name) => {
-					if value.contains("://") {
-						seal::reference(value)
+					// noxi takes some of these as addresses, and quotes the
+					// others in its errors.
+					if value.contains([':', '?']) {
+						show_reference(value)
 					} else {
 						Shown::whole(portable(value))
 					}
 				}
-				name if REFERENCE_FLAGS.contains(&name) => seal::reference(value),
+				name if REFERENCE_FLAGS.contains(&name) => show_reference(value),
 				"include" => seal::entries(&[portable_entry(value)]).remove(0),
 				name if CODE_FLAGS.contains(&name) => {
 					result.code.push((*value).clone());
@@ -747,6 +893,14 @@ fn harmless(event: &Value, copies: &BTreeSet<String>, lookups: &[&str], project:
 				&& copies.is_empty()
 				&& Path::new(text("local")).starts_with(project)
 		}
+		// The locks of the flakes say where their inputs are from, which is
+		// shown by the rules for references.
+		"source" if OWN_FILES.contains(&text("op")) => true,
+		// Where a link leads, by which the evaluation can name other files.
+		"source" | "file" if text("state") == "link" => {
+			let from = Path::new(text("path")).parent().unwrap_or(Path::new("/"));
+			noxi_eval::canon_path(from.join(text("target"))).starts_with(project)
+		}
 		"source" | "file" if matches!(text("state"), "missing" | "exists" | "failed") => {
 			// A copy can fail because of its hash, which the error names.
 			text("op") != "copy"
@@ -805,6 +959,41 @@ impl Tree {
 	}
 }
 
+/// Things an evaluation did, by which it is compared with another one.
+#[derive(Default)]
+struct Lines {
+	lines: BTreeSet<String>,
+	/// Whether one of them does not say what came of it.
+	open: bool,
+}
+
+impl Lines {
+	/// One use of a file, which is `name` in the report.
+	fn file(&mut self, name: &str, event: &Value) {
+		self.open |= match event["state"].as_str().unwrap_or("") {
+			"contents" | "entries" | "copied" | "link" => !event["digest"].is_string(),
+			"failed" => true,
+			_ => false,
+		};
+		self.add(&json!([event["op"], name, event["state"], event["digest"]]));
+	}
+
+	fn add(&mut self, line: &Value) {
+		self.lines.insert(line.to_string());
+	}
+
+	/// A digest of them, if each says what came of it.
+	fn digest(&self, key: Option<&Key>, role: &str) -> Option<String> {
+		let lines: Vec<&str> = self.lines.iter().map(String::as_str).collect();
+		key.filter(|_| !self.open)
+			.map(|key| key.digest(role, lines.join("\n").as_bytes()))
+	}
+
+	fn json(&self, key: Option<&Key>, role: &str) -> Value {
+		json!({"uses": self.lines.len(), "digest": self.digest(key, role)})
+	}
+}
+
 /// What a report is made from.
 struct Run<'a> {
 	command: &'a [String],
@@ -839,6 +1028,199 @@ impl Run<'_> {
 			.filter(move |event| event["event"] == name)
 	}
 
+	/// `path` without what only says where the project, a copy of it or the
+	/// home directory is on this machine.
+	fn place(&self, copies: &BTreeSet<String>, path: &str) -> String {
+		let copy = split_store_path(path)
+			.filter(|(top, _)| copies.contains(&top.to_absolute_path()))
+			.map(|(_, below)| format!("<copy>/{below}"));
+		copy.unwrap_or_else(|| match below(path, &lossy(self.project)) {
+			Some(below) => format!("<project>/{}", below.display()),
+			None => portable(path),
+		})
+	}
+
+	/// The same for any text that can be a path or a reference with one.
+	fn place_text(&self, copies: &BTreeSet<String>, text: &str) -> String {
+		match local_reference(text) {
+			Some((scheme, path, rest)) => {
+				format!("{scheme}{}{rest}", self.place(copies, path))
+			}
+			None => text.to_owned(),
+		}
+	}
+
+	/// The same for all texts of a value.
+	fn place_all(&self, copies: &BTreeSet<String>, value: &Value) -> Value {
+		match value {
+			Value::String(text) => self.place_text(copies, text).into(),
+			Value::Array(items) => items
+				.iter()
+				.map(|item| self.place_all(copies, item))
+				.collect(),
+			Value::Object(fields) => fields
+				.iter()
+				.map(|(name, value)| (name.clone(), self.place_all(copies, value)))
+				.collect::<serde_json::Map<_, _>>()
+				.into(),
+			_ => value.clone(),
+		}
+	}
+
+	/// What else than its contents the evaluation can know of what it fetched.
+	fn facts(&self, copies: &BTreeSet<String>, fetch: &Value) -> Value {
+		serde_json::from_str(fetch["facts"].as_str().unwrap_or(""))
+			.map_or(Value::Null, |facts| self.place_all(copies, &facts))
+	}
+
+	/// What came of the uses of one kind of a file, some of them through links
+	/// in the project or the store.
+	fn seen(&self, events: &[&Value]) -> Value {
+		let seen = |event: &Value| json!({"state": event["state"], "digest": event["digest"]});
+		let mut names: BTreeMap<&str, Value> = BTreeMap::new();
+		for event in events {
+			let name = event["link"].as_str().or(event["path"].as_str());
+			let first = names
+				.entry(name.unwrap_or(""))
+				.or_insert_with(|| seen(event));
+			if *first != seen(event) {
+				// It changed while the evaluation ran.
+				return json!({"state": "varied", "digest": null});
+			}
+		}
+		let mut all: Vec<Value> = Vec::new();
+		for seen in names.into_values() {
+			if !all.contains(&seen) {
+				all.push(seen);
+			}
+		}
+		if all.len() < 2 {
+			return all.pop().unwrap_or(Value::Null);
+		}
+		if let Some(failed) = all.iter().find(|seen| seen["state"] == "failed") {
+			return failed.clone();
+		}
+		// A link and what it leads to are not the same, for example.
+		let mut lines = Lines::default();
+		for seen in &all {
+			lines.file("", seen);
+		}
+		json!({"state": "several", "digest": lines.digest(self.key, "several")})
+	}
+
+	/// What `noxi inputs compare` needs to find out whether an evaluation got
+	/// the same from everything that is not an entry of its own. Each event is
+	/// in an entry or here:
+	///
+	/// - `project`: what was read of the project or of a copy of it, by names
+	///   that do not depend on where it is; `trees` are the copies as a
+	///   whole, which the evaluation can know by their hash, and `facts` their
+	///   revisions and times;
+	/// - `store`: what was read of other store paths, and fetches that the
+	///   code locks;
+	/// - `places`: where things are that the evaluation can name, as a path
+	///   can end up in any text;
+	/// - `settings`: those that were set and are not listed;
+	/// - `record`: everything again. If the rest agrees and this does not, the
+	///   report lacks something.
+	fn evidence(&self, command: &Words) -> Value {
+		let copies = self.copies();
+		let place = |path: &str| self.place(&copies, path);
+		let inside = |path: &str| below(path, &lossy(self.project)).is_some();
+		let at_home = |path: &str| !inside(path) && portable(path) != path;
+		let (mut project, mut trees, mut facts) =
+			(Lines::default(), Lines::default(), Lines::default());
+		let (mut store, mut lookups, mut record) =
+			(Lines::default(), Lines::default(), Lines::default());
+		let given = |word: &str| portable_reference(word) != *word || portable_entry(word) != *word;
+		// Code of the command line can name the directory it is in, and
+		// `flake metadata` prints where the flake is.
+		let mut names_project =
+			!command.code.is_empty() || self.command.iter().any(|word| word == "metadata");
+		let mut names_home = command.words.iter().any(|(word, _)| given(word));
+		for event in self.events {
+			let text = |name: &str| event[name].as_str().unwrap_or("");
+			let mut said = event.clone();
+			if let Some(said) = said.as_object_mut() {
+				// Its position, texts of errors, and where a copy is that has
+				// another name for the evaluation.
+				for name in [
+					"at", "error", "contents", "local", "tried", "others", "facts",
+				] {
+					said.remove(name);
+				}
+				if event["name"] == "currentTime" {
+					said.remove("value");
+				}
+			}
+			match text("event") {
+				// It only says that another event can follow.
+				"begins" => continue,
+				"source" | "file" => {
+					let (path, link) = (text("path"), event["link"].as_str());
+					let name = link.unwrap_or(path);
+					let copied = split_store_path(name)
+						.is_some_and(|(top, _)| copies.contains(&top.to_absolute_path()));
+					names_project |= inside(name) && !OWN_FILES.contains(&text("op"));
+					names_home |= at_home(name) || at_home(path);
+					let own = if inside(name) || copied {
+						&mut project
+					} else {
+						&mut store
+					};
+					if text("event") == "source" {
+						own.file(&place(name), event);
+					} else if link.is_some() {
+						// What it leads to is an entry.
+						own.add(&json!(["leads to", place(name), place(path)]));
+					}
+				}
+				"fetch" => {
+					let what = json!([
+						text("what"),
+						self.place_text(&copies, text("input")),
+						self.facts(&copies, event),
+					]);
+					if self.in_project(event) {
+						trees.add(&json!([text("what"), text("tree")]));
+						facts.add(&what);
+					} else if event["locked"] == true {
+						store.add(&json!([what, text("tree")]));
+					}
+				}
+				"lookup" => {
+					let resolved = event["resolved"].as_str();
+					names_project |= resolved.is_some_and(inside);
+					names_home |= resolved.is_some_and(at_home);
+					lookups.add(&json!([text("path"), resolved.map(place)]));
+				}
+				_ => {}
+			}
+			record.add(&self.place_all(&copies, &said));
+		}
+		let digest = |role: &str, text: &str| self.key.map(|key| key.digest(role, text.as_bytes()));
+		let home = std::env::var("HOME").unwrap_or_default();
+		let here = std::env::current_dir().unwrap_or_default();
+		json!({
+			"project": project.json(self.key, "project"),
+			"trees": trees.json(self.key, "trees"),
+			"facts": facts.json(self.key, "facts"),
+			"store": store.json(self.key, "store paths"),
+			"places": {
+				"home": names_home.then(|| digest("home", &home)),
+				"project": names_project.then(|| digest("project", &lossy(self.project))),
+				"directory": digest("directory", &place(&lossy(&here))),
+				"lookups": lookups.json(self.key, "lookups"),
+			},
+			"named": {"home": names_home, "project": names_project},
+			"settings": self
+				.of("settings")
+				.last()
+				.map_or_else(|| json!({}), |event| event["others"].clone()),
+			"record": record.digest(self.key, "record"),
+		})
+	}
+
 	/// A text for the report, with a digest of `raw` if it is left out.
 	fn show(
 		&self,
@@ -855,7 +1237,8 @@ impl Run<'_> {
 	}
 
 	fn sealed(&self, shown: Shown, raw: &str) -> Value {
-		shown.json(|| Some(self.key?.digest("text", portable_entry(raw).as_bytes())))
+		let raw = portable_reference(&portable_entry(raw));
+		shown.json(|| Some(self.key?.digest("text", raw.as_bytes())))
 	}
 
 	/// A text that the user or the machine is the origin of.
@@ -1071,6 +1454,8 @@ impl Run<'_> {
 		let read = |event: &&Value| {
 			matches!(event["event"].as_str(), Some("source" | "file"))
 				&& event["state"] == "contents"
+				&& !(event["event"] == "source"
+					&& OWN_FILES.contains(&event["op"].as_str().unwrap_or("")))
 		};
 		// Nixpkgs is large, and what it asks for is known.
 		let mut trees: BTreeMap<String, bool> = BTreeMap::new();
@@ -1194,9 +1579,8 @@ impl Run<'_> {
 		// to the project or that is reached through a link. One that does not
 		// say what was seen makes the lookup as a whole unknown.
 		let tree = event["tree"].as_str().unwrap_or(resolved);
-		let mut lines: Vec<String> = Vec::new();
-		let mut complete = self.key.is_some();
-		let below_tree = Tree::new(tree);
+		let mut lines = Lines::default();
+		let (below_tree, copies) = (Tree::new(tree), self.copies());
 		for event in self.events {
 			let text = |name: &str| event[name].as_str().unwrap_or("");
 			match text("event") {
@@ -1204,37 +1588,23 @@ impl Run<'_> {
 					let Some(name) = below_tree.below(event) else {
 						continue;
 					};
-					let settled = match text("state") {
-						"contents" | "entries" | "copied" => event["digest"].is_string(),
-						"failed" => false,
-						_ => true,
-					};
-					complete &= settled;
-					lines.push(
-						json!([text("op"), name, text("state"), event["digest"]]).to_string(),
-					);
+					lines.file(&name, event);
 				}
 				"fetch" => {
 					let Some(name) = below_tree.below(event) else {
 						continue;
 					};
-					let version = version(text("result"));
-					complete &= version.is_some();
-					lines.push(json!(["fetch", name, version]).to_string());
+					// It is named by its contents. Copies of the project are
+					// compared with that.
+					let tree = text("tree");
+					let tree = (!copies.contains(tree)).then_some(tree);
+					lines.add(&json!(["fetch", name, tree]));
 				}
 				_ => {}
 			}
 		}
-		lines.sort();
-		lines.dedup();
-		lines.push(below(resolved, tree).map_or(String::new(), lossy));
-		json!({
-			"kind": "outside",
-			"digest": self
-				.key
-				.filter(|_| complete)
-				.map(|key| key.digest("tree", lines.join("\n").as_bytes())),
-		})
+		lines.add(&json!(["found", below(resolved, tree).map(lossy)]));
+		json!({"kind": "outside", "digest": lines.digest(self.key, "tree")})
 	}
 
 	fn lookup(
@@ -1422,22 +1792,48 @@ impl Run<'_> {
 				"pin": pin,
 			}));
 		}
+		// What was fetched: its contents, by the store path that they give, and
+		// what else the evaluation can know of it.
+		let copies = self.copies();
+		let fetched = |event: &Value| {
+			let digest = |role: &str, text: &str| Some(self.key?.digest(role, text.as_bytes()));
+			json!({
+				"contents": digest("fetched", event["tree"].as_str().unwrap_or("")),
+				"facts": digest("facts", &self.facts(&copies, event).to_string()),
+			})
+		};
 		for event in self.of("registry") {
 			let raw = event["original"].as_str().unwrap_or("");
 			let origin = self.origin(event);
-			let name = self.show(secrets, seal::reference(raw), raw, Kind::Reference, origin);
+			let name = self.show(secrets, show_reference(raw), raw, Kind::Reference, origin);
 			let resolved = event["resolved"].as_str().unwrap_or("");
+			let fetch = self.of("fetch").find(|fetch| fetch["input"] == resolved);
 			uses.push(json!({
 				"kind": "registry",
 				// What it became is written in the registry.
 				"resolved": self.show(
 					secrets,
-					seal::reference(resolved),
+					show_reference(resolved),
 					resolved,
 					Kind::Reference,
 					if name.is_string() { Origin::Given } else { Origin::Evaluated },
 				),
 				"registry": event["registry"],
+				"dir": event["dir"].as_str().map(|dir| {
+					let shown = show_reference(&format!("path:.?dir={dir}"));
+					self.show(
+						secrets,
+						if shown.is_whole() {
+							Shown::whole(dir)
+						} else {
+							Shown::withheld("it can hold credentials")
+						},
+						dir,
+						Kind::Reference,
+						if name.is_string() { Origin::Given } else { Origin::Evaluated },
+					)
+				}),
+				"fetched": fetch.map(fetched),
 				"pin": format!(
 					"refer to the source directly, with a revision, instead of '{}', or pin the registry entry with `noxi registry pin`",
 					seal::text(&name)
@@ -1452,7 +1848,7 @@ impl Run<'_> {
 			}
 			let raw = event["input"].as_str().unwrap_or("");
 			let origin = self.origin(event);
-			let name = self.show(secrets, seal::reference(raw), raw, Kind::Reference, origin);
+			let name = self.show(secrets, show_reference(raw), raw, Kind::Reference, origin);
 			let public = event["tree"]
 				.as_str()
 				.is_some_and(|tree| !self.nixpkgs(tree).is_null());
@@ -1461,7 +1857,7 @@ impl Run<'_> {
 				"what": event["what"],
 				"resolved": event["result"].as_str().map(|result| {
 					if self.values {
-						return json!(seal::reference(result).text());
+						return json!(show_reference(result).text());
 					}
 					let shown = if name.is_string() || name["shown"].is_string() {
 						seal::fetched(raw, result, public)
@@ -1472,6 +1868,7 @@ impl Run<'_> {
 					self.sealed(shown, result)
 				}),
 				"name": name,
+				"fetched": fetched(event),
 				// Whether the result names a revision or hash.
 				"pinned": event["result"].as_str().and_then(version).is_some(),
 				"pin": "give the fetch a hash (sha256 or narHash) or a revision, or make it a locked flake input",
@@ -1501,20 +1898,10 @@ impl Run<'_> {
 					.or_default()
 					.push(event);
 			}
-			let ops: BTreeMap<&str, Value> =
-				ops.iter()
-					.map(|(op, events)| {
-						let seen = |event: &Value| json!({"state": event["state"], "digest": event["digest"]});
-						let first = seen(events[0]);
-						let seen = if events.iter().all(|event| seen(event) == first) {
-							first
-						} else {
-							// It changed while the evaluation ran.
-							json!({"state": "varied", "digest": null})
-						};
-						(*op, seen)
-					})
-					.collect();
+			let ops: BTreeMap<&str, Value> = ops
+				.iter()
+				.map(|(op, events)| (*op, self.seen(events)))
+				.collect();
 			uses.push(json!({
 				"kind": "file",
 				"name": self.show_path(secrets, path, origin),
@@ -1532,6 +1919,27 @@ impl Run<'_> {
 			let known = entry["name"].is_string() || entry["name"]["digest"].is_string();
 			!known || seen.insert(entry.to_string())
 		});
+		// `Ambient` can say more than this knows of.
+		for event in self.events {
+			let known = [
+				"begins",
+				"builtin",
+				"env",
+				"fetch",
+				"file",
+				"lookup",
+				"lookup path",
+				"registry",
+				"settings",
+				"source",
+			];
+			if !event["event"]
+				.as_str()
+				.is_some_and(|name| known.contains(&name))
+			{
+				uses.push(json!({"kind": "unknown", "name": event["event"], "pin": null}));
+			}
+		}
 		if let Some(event) = self.of("settings").last() {
 			for name in SETTINGS {
 				let value = event["settings"][name]
@@ -1575,6 +1983,7 @@ impl Run<'_> {
 			"key": self.key.map(Key::id),
 			"values": self.values,
 			"uses": uses,
+			"evidence": self.evidence(command),
 			"hidden": hidden,
 			"settings": settings,
 			"notTraced": NOT_TRACED,
@@ -1615,6 +2024,34 @@ impl Run<'_> {
 				"pin": "use locked flake inputs, or `-I` entries that name locked sources, instead of NIX_PATH",
 			})
 		})
+	}
+}
+
+/// Give each link a digest of what it names. A place in the project is written
+/// relative to it, which can only be done once all copies of it are known.
+fn name_links(events: &mut [Value], project: &Path, key: Option<&Key>) {
+	let named: Vec<Option<String>> = {
+		let run = Run {
+			command: &[],
+			status: Default::default(),
+			errors: "",
+			events,
+			project,
+			key,
+			values: false,
+			store: None,
+			foreign: OnceCell::new(),
+		};
+		let copies = run.copies();
+		run.events
+			.iter()
+			.map(|event| Some(run.place(&copies, event["target"].as_str()?)))
+			.collect()
+	};
+	for (event, named) in events.iter_mut().zip(named) {
+		if let Some(named) = named {
+			event["digest"] = json!(key.map(|key| key.digest("link", named.as_bytes())));
+		}
 	}
 }
 
@@ -1660,7 +2097,7 @@ pub(super) fn record(args: Arguments) -> Result<ExitCode, Failure> {
 	let Ended::Output(output) = ended else {
 		return Err(Failure::Error("the command was ended early".into()));
 	};
-	let events = fs::read_to_string(&record)?
+	let mut events = fs::read_to_string(&record)?
 		.lines()
 		.enumerate()
 		.map(|(index, line)| {
@@ -1674,6 +2111,7 @@ pub(super) fn record(args: Arguments) -> Result<ExitCode, Failure> {
 		String::from_utf8_lossy(&nix_compat::log::filter_ansi_escapes(&output.stderr, true))
 			.trim_end()
 			.to_owned();
+	name_links(&mut events, &project, key.as_ref());
 	let store = command_store::open(&args.parsed).ok();
 	let report = Run {
 		command: &args.parsed.operands,

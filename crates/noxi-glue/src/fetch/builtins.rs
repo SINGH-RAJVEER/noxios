@@ -294,15 +294,21 @@ async fn fetch_tree(
 	if !store.pure_eval() && !input.is_direct() && settings.flakes {
 		let registries = store.registries().map_err(error)?;
 		let original = noxi_eval::ambient::observer().map(|_| input.clone());
-		input = noxi_flakeref::registry::lookup_in_registries(
+		let (resolved, extra) = noxi_flakeref::registry::lookup_in_registries(
 			&registries,
 			&input,
 			UseRegistries::Limited,
 		)
-		.map_err(error)?
-		.0;
+		.map_err(error)?;
+		input = resolved;
 		if let Some(original) = original {
-			super::record_registry(&registries, &original, &input, UseRegistries::Limited);
+			super::record_registry(
+				&registries,
+				&original,
+				&input,
+				&extra,
+				UseRegistries::Limited,
+			);
 		}
 	}
 	if store.pure_eval() && !input.is_locked(&settings) {
@@ -365,6 +371,7 @@ async fn fetch_tree(
 			locked: input.is_locked(&settings),
 			result: Some(&locked.display()),
 			tree: std::path::Path::new(&path.to_absolute_path()),
+			facts: &super::facts(&locked),
 		});
 	}
 	tree_attrs(&path, &locked, git)
@@ -560,6 +567,8 @@ async fn fetch_url(
 			locked: expected.is_some(),
 			result: Some(&path.to_absolute_path()),
 			tree: std::path::Path::new(&path.to_absolute_path()),
+			// Its result is only a path.
+			facts: "",
 		});
 	}
 	Ok(path_value(&path))

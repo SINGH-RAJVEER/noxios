@@ -35,11 +35,14 @@
 //! | hashes of contents, store paths made of them | not, as a small file can be guessed from its hash; with a key, as a keyed digest |
 //! | release and revision of a Nixpkgs tree | if they have the form of one |
 //! | values of variables, contents of files | never; with a key, as a keyed digest |
+//! | settings that are not listed | their names, which noxi knows; with a key, a keyed digest of the value |
+//! | what else an evaluation did, see `ambient::Run::evidence` | never; with a key, one keyed digest for all of a kind |
 //!
 //! `inputs duplicates`, `inputs releases` and `outputs` show messages of
 //! evaluations too, since these say why something cannot be done. They leave
 //! them out if the evaluation is impure or if a URL of the flake has
-//! credentials. A pure evaluation can still quote its locked inputs.
+//! credentials. A pure evaluation can still quote its locked inputs, and
+//! `docs/flakes.md` says so.
 //!
 //! The raw texts are in temporary files too: the record of an evaluation and
 //! the copy of a flake. Both are in a directory that only the user can enter,
@@ -90,6 +93,17 @@ pub(super) const PARAMETERS: &[&str] = &[
 	"type",
 	"unpack",
 	"verifyCommit",
+];
+
+/// Parameters of store addresses that say where a store is.
+const STORE_PARAMETERS: &[&str] = &[
+	"log",
+	"read-only",
+	"real",
+	"root",
+	"state",
+	"store",
+	"trusted",
 ];
 
 /// A text for a report: whole, in part, or left out with a reason.
@@ -362,13 +376,44 @@ pub(super) fn entries(texts: &[String]) -> Vec<Shown> {
 		.collect()
 }
 
-/// Whether each URL in a message is one that [`reference`] shows whole.
+/// Whether a word of a message has no parameter whose meaning is not known.
+/// Addresses of stores and flakes have some without being URLs, such as
+/// `local?root=/r&x=TOKEN` or `github:o/r?x=TOKEN`.
+fn plain_parameters(word: &str) -> bool {
+	let Some((address, query)) = word.split_once('?') else {
+		return true;
+	};
+	if address.is_empty() {
+		return true;
+	}
+	let certain = address.contains([':', '/'])
+		|| ["auto", "daemon", "dummy", "local", "unix"].contains(&address);
+	let query = query.split_once('#').map_or(query, |(query, _)| query);
+	query.split('&').all(|part| match part.split_once('=') {
+		Some((name, value)) if !name.is_empty() && only(name, "_-") => {
+			(PARAMETERS.contains(&name) || STORE_PARAMETERS.contains(&name)) && !value.contains('@')
+				|| value.chars().eq([GAP])
+		}
+		// Otherwise it can be code, such as `a?b`.
+		_ => part.is_empty() || !certain,
+	})
+}
+
+/// Whether each URL in a message is one that [`reference`] shows whole, and
+/// each other address has only known parameters.
 fn plain_urls(text: &str) -> bool {
 	let lower = text.to_ascii_lowercase();
 	if lower.contains("%3a%2f%2f") {
 		return false;
 	}
 	let ends = |c: char| c.is_whitespace() || "'\"`«»<>()".contains(c);
+	if !text
+		.split(ends)
+		.filter(|word| !word.contains("://"))
+		.all(plain_parameters)
+	{
+		return false;
+	}
 	text.match_indices("://").all(|(at, _)| {
 		let start = text[..at].rfind(ends).map_or(0, |start| {
 			start + text[start..].chars().next().map_or(1, char::len_utf8)
@@ -896,6 +941,27 @@ mod tests {
 			"https://me:p w@h/x",
 		] {
 			assert_eq!(shown(text), LEFT_OUT, "{text}");
+		}
+	}
+
+	#[test]
+	fn a_message_with_an_odd_parameter_is_left_out() {
+		for plain in [
+			"opening 'local?root=/r&read-only=true': no such file",
+			"in github:o/r/v1?narHash=sha256-A= and path:/x?lastModified=1&rev=a",
+			"attribute 'a' missing in a ? b, a?b, what? and (?:x)",
+			"what https://h/x?ref=a says",
+		] {
+			assert!(plain_urls(plain), "{plain}");
+		}
+		for odd in [
+			"unsupported store parameter 'trusted=1' in 'local?root=/r&trusted=1&x=TOKEN'",
+			"path '/p/github:o/r?token=TOKEN' does not exist",
+			"cannot open local?TOKEN",
+			"in daemon?a=TOKEN#x",
+			"in local?root=TOKEN@h",
+		] {
+			assert!(!plain_urls(odd), "{odd}");
 		}
 	}
 

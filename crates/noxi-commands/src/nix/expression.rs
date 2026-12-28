@@ -71,7 +71,9 @@ pub fn options(parsed: &Parsed, eval: bool) -> Result<Options, Failure> {
 			"arg-from-file" => {
 				let path =
 					instantiate::absolute_path(&std::env::current_dir()?, Path::new(&values[1]));
-				let contents = std::fs::read(&path).map_err(|error| {
+				let contents = std::fs::read(&path);
+				noxi_eval::ambient::reads("read", &path, &contents);
+				let contents = contents.map_err(|error| {
 					Failure::Error(format!(
 						"opening file \"{}\": {}",
 						path.display(),

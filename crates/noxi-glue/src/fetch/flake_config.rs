@@ -22,7 +22,9 @@ fn trust_file() -> Option<PathBuf> {
 }
 
 fn read_trust(path: &Path) -> io::Result<TrustedSettings> {
-	match fs::read(path) {
+	let contents = fs::read(path);
+	noxi_eval::ambient::reads("read", path, &contents);
+	match contents {
 		Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
 		Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(BTreeMap::new()),
 		Err(error) => Err(error),

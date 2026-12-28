@@ -363,8 +363,13 @@ fn read_lock(store: &EvaluatorStore, base: &Path) -> Result<LockFile, ErrorKind>
 }
 
 fn read_lock_file(store: &EvaluatorStore, path: &Path) -> Result<LockFile, ErrorKind> {
+	let given = path;
 	let path = store.physical_path(path);
-	match std::fs::read_to_string(&path) {
+	let contents = std::fs::read_to_string(&path);
+	store.note_file("lock", given, &contents, |contents| {
+		noxi_eval::ambient::Seen::Contents(Some(contents.as_bytes()))
+	});
+	match contents {
 		Ok(contents) => {
 			LockFile::parse(&store.fetch_settings(), &contents, &path.to_string_lossy())
 				.map_err(error)
@@ -1101,10 +1106,23 @@ async fn resolve_source(
 		}
 		// A missing reference lock file reads as an empty lock, as in CppNix.
 		let old = match &options.reference_lock_file {
-			Some(path) if !path.exists() => LockFile::default(),
 			Some(path) => {
-				let text = std::fs::read_to_string(path).map_err(error)?;
-				LockFile::parse(&settings, &text, &path.to_string_lossy()).map_err(error)?
+				let text = if path.exists() {
+					std::fs::read_to_string(path)
+				} else {
+					Err(std::io::ErrorKind::NotFound.into())
+				};
+				let place = std::path::absolute(path).unwrap_or_else(|_| path.clone());
+				store.note_file("lock", &place, &text, |text| {
+					noxi_eval::ambient::Seen::Contents(Some(text.as_bytes()))
+				});
+				match text {
+					Ok(text) => {
+						LockFile::parse(&settings, &text, &path.to_string_lossy()).map_err(error)?
+					}
+					Err(e) if e.kind() == std::io::ErrorKind::NotFound => LockFile::default(),
+					Err(e) => return Err(error(e)),
+				}
 			}
 			None => read_lock_file(store, &out_path.join(manifest.lock_name))?,
 		};

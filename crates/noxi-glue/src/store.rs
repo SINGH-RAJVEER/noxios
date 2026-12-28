@@ -1442,6 +1442,41 @@ impl EvaluatorStore {
 	}
 }
 
+/// The contents of a file that was read ahead for the ambient observer, and
+/// the error that ended them.
+struct ReadAhead {
+	contents: io::Cursor<Vec<u8>>,
+	error: Option<io::Error>,
+}
+
+impl ReadAhead {
+	fn new(mut file: Box<dyn io::Read>) -> Self {
+		let mut contents = Vec::new();
+		let error = file.read_to_end(&mut contents).err();
+		Self {
+			contents: io::Cursor::new(contents),
+			error,
+		}
+	}
+
+	fn seen(&self) -> Seen<'_> {
+		Seen::Contents(
+			self.error
+				.is_none()
+				.then(|| self.contents.get_ref().as_slice()),
+		)
+	}
+}
+
+impl io::Read for ReadAhead {
+	fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+		match self.contents.read(buffer)? {
+			0 if !buffer.is_empty() => self.error.take().map_or(Ok(0), Err),
+			read => Ok(read),
+		}
+	}
+}
+
 impl StoreIO {
 	fn path_exists_unobserved(&self, path: &Path) -> io::Result<bool> {
 		if self.store.check_visibility(path, false).is_err() {
@@ -1611,7 +1646,12 @@ impl EvalIO for StoreIO {
 		let real = StdIO
 			.canonicalize(&self.store.physical_path(path))
 			.map_err(|err| self.source_io_error(path, err))?;
-		Ok(self.store.logical_path(&real))
+		let found = self.store.logical_path(&real);
+		if found != path {
+			self.store
+				.note_file("follow", path, &Ok(&found), |found| Seen::Link(found));
+		}
+		Ok(found)
 	}
 
 	fn realise_path(&self, string: &NixString) -> io::Result<PathBuf> {
@@ -1796,7 +1836,12 @@ impl EvalIO for StoreIO {
 		let Some(store) = self.store.access_store()? else {
 			return Ok(None);
 		};
-		if !store.is_valid_path(&drv_path).map_err(io::Error::other)? {
+		let valid = store.is_valid_path(&drv_path).map_err(io::Error::other)?;
+		self.store
+			.note_file("derivation", path, &Ok(valid), |valid| {
+				if *valid { Seen::Exists } else { Seen::Missing }
+			});
+		if !valid {
 			return Ok(None);
 		}
 		let declaration = self
@@ -1880,6 +1925,10 @@ impl EvalIO for StoreIO {
 				let start = store_path::store_dir().len() + 1;
 				let hash = &absolute.as_bytes()[start..start + 32];
 				if bytes.windows(hash.len()).any(|window| window == hash) {
+					self.store
+						.note_file("reference", path, &Ok(&absolute), |absolute| {
+							Seen::Copied(Path::new(absolute.as_str()))
+						});
 					context = context.append(NixContextElement::Plain(absolute));
 				}
 			}
@@ -1889,14 +1938,22 @@ impl EvalIO for StoreIO {
 
 	fn read_link(&self, path: &Path) -> io::Result<PathBuf> {
 		self.store.check_visible_metadata(path)?;
-		StdIO.read_link(&self.store.physical_path(path))
+		let target = StdIO.read_link(&self.store.physical_path(path))?;
+		self.store
+			.note_file("link", path, &Ok(&target), |target| Seen::Link(target));
+		Ok(target)
 	}
 
 	fn open(&self, path: &Path) -> io::Result<Box<dyn io::Read>> {
 		let result = self.open_unobserved(path);
-		self.store
-			.note_file("read", path, &result, |_| Seen::Contents);
-		result
+		if noxi_eval::ambient::observer().is_none() {
+			return result;
+		}
+		// Another look at the file could find something else than what the
+		// evaluation gets.
+		let result = result.map(ReadAhead::new);
+		self.store.note_file("read", path, &result, ReadAhead::seen);
+		Ok(Box::new(result?))
 	}
 
 	fn file_type(&self, path: &Path) -> io::Result<FileType> {

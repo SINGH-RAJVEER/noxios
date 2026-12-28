@@ -383,7 +383,7 @@ impl LocalFlake {
 
 	/// Write an edit that was tried back, unless a file changed since it was
 	/// read. Both files are replaced, or neither.
-	pub(super) fn publish(&self, source: &str, lock: &str) -> Result<(), String> {
+	pub(super) fn publish(&self, source: &str, lock: &str) -> Result<(), publish::Failed> {
 		publish::publish(
 			&self.dir,
 			[(&self.source, source), (&self.lock_text, lock)],
@@ -700,8 +700,8 @@ mod tests {
 		fs::write(dir.join("flake.lock"), "changed").unwrap();
 		let error = flake.publish("edited", "new lock").unwrap_err();
 		assert!(
-			error.contains("changed while the edit was tried"),
-			"{error}"
+			matches!(&error, publish::Failed::Nothing(why) if why.contains("changed while the edit was tried")),
+			"{error:?}"
 		);
 		assert_eq!(
 			(read("flake.nix"), read("flake.lock")),

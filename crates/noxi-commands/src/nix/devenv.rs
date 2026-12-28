@@ -47,7 +47,17 @@ pub(super) fn implicit_project(parsed: &Parsed) -> Result<Option<PathBuf>, Failu
 
 fn manifest(root: &Path) -> Result<Value, Failure> {
 	let path = root.join("devenv.yaml");
-	let mut config = match fs::read_to_string(&path) {
+	let contents = fs::read(&path);
+	noxi_eval::ambient::reads("manifest", &path, &contents);
+	let contents = contents.and_then(|contents| {
+		String::from_utf8(contents).map_err(|_| {
+			std::io::Error::new(
+				std::io::ErrorKind::InvalidData,
+				"stream did not contain valid UTF-8",
+			)
+		})
+	});
+	let mut config = match contents {
 		Ok(text) => serde_saphyr::from_str::<Value>(&text)
 			.map_err(|e| Failure::Error(format!("{}: {e}", path.display())))?,
 		Err(e) if e.kind() == std::io::ErrorKind::NotFound => Value::Null,

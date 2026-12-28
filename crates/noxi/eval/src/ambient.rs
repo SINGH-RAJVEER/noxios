@@ -24,12 +24,14 @@ pub enum Seen<'a> {
 	Exists,
 	/// It is of this type.
 	Type(&'a FileType),
-	/// Its contents were read.
-	Contents,
+	/// Its contents were read, and were these, unless reading them failed.
+	Contents(Option<&'a [u8]>),
 	/// A directory with these entries.
 	Entries(&'a [(bytes::Bytes, FileType)]),
 	/// It was copied to this store path, which its contents determine.
 	Copied(&'a Path),
+	/// It is a link or is reached through one, and this is where it led.
+	Link(&'a Path),
 }
 
 impl Seen<'_> {
@@ -96,6 +98,8 @@ pub enum Ambient<'a> {
 		resolved: &'a str,
 		/// The registry whose entry matched first, such as `user`.
 		registry: Option<&'a str>,
+		/// The directory of the flake, if the entry names one.
+		dir: Option<&'a str>,
 	},
 	/// A source was fetched. `locked` says whether the request pinned it,
 	/// and `local` is where it is on this machine, if it is.
@@ -107,6 +111,9 @@ pub enum Ambient<'a> {
 		result: Option<&'a str>,
 		/// The store path that the evaluation reads it at.
 		tree: &'a Path,
+		/// What else the evaluation can learn of it, such as its revision
+		/// and the time of the last change, as JSON.
+		facts: &'a str,
 	},
 	/// Something starts that can bring in what is not in the sources, before
 	/// the event that says what came of it, or without one if it fails:
@@ -125,6 +132,22 @@ pub enum Ambient<'a> {
 		real: &'a Path,
 		seen: Seen<'a>,
 	},
+}
+
+/// Tell the observer about a file that a part of noxi reads for the
+/// evaluation, but not through its input and output. `path` is absolute.
+pub fn reads(op: &'static str, path: &Path, result: &std::io::Result<Vec<u8>>) {
+	if let Some(observer) = observer() {
+		observer(Ambient::File {
+			op,
+			path,
+			real: path,
+			seen: match result {
+				Ok(contents) => Seen::Contents(Some(contents)),
+				Err(error) => Seen::error(error),
+			},
+		});
+	}
 }
 
 pub type Observer = Box<dyn Fn(Ambient<'_>) + Send + Sync>;

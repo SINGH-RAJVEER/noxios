@@ -20,6 +20,7 @@ fn print(path: &StorePath) -> String {
 /// until reaching a store path, relative to `cwd`.
 pub fn follow_links_to_store_path(cwd: &Path, arg: &str) -> Result<StorePath, Failure> {
 	let mut path = crate::instantiate::absolute_path(cwd, Path::new(arg));
+	let given = path.clone();
 	let mut follows = 0;
 	while !path.starts_with(store_dir()) || path == Path::new(store_dir()) {
 		match std::fs::symlink_metadata(&path) {
@@ -35,6 +36,16 @@ pub fn follow_links_to_store_path(cwd: &Path, arg: &str) -> Result<StorePath, Fa
 		let target = std::fs::read_link(&path)?;
 		let parent = path.parent().map(Path::to_owned).unwrap_or_default();
 		path = crate::instantiate::absolute_path(&parent, &target);
+	}
+	if follows > 0
+		&& let Some(observer) = noxi_eval::ambient::observer()
+	{
+		observer(noxi_eval::ambient::Ambient::File {
+			op: "follow",
+			path: &given,
+			real: &given,
+			seen: noxi_eval::ambient::Seen::Link(&path),
+		});
 	}
 	match StorePath::from_absolute_path_full(&path) {
 		Ok((store_path, _)) if path.starts_with(store_dir()) => Ok(store_path),

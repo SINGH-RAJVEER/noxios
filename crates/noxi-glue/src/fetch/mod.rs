@@ -283,6 +283,7 @@ pub(crate) fn record_registry(
 	registries: &[Registry],
 	original: &Input,
 	resolved: &Input,
+	extra_attrs: &noxi_flakeref::input::Attrs,
 	use_registries: UseRegistries,
 ) {
 	let Some(observer) = noxi_eval::ambient::observer() else {
@@ -317,6 +318,10 @@ pub(crate) fn record_registry(
 		original: &original.display(),
 		resolved: &resolved.display(),
 		registry,
+		dir: noxi_flakeref::input::maybe_get_str_attr(extra_attrs, "dir")
+			.ok()
+			.flatten()
+			.as_deref(),
 	});
 }
 
@@ -337,8 +342,30 @@ pub(crate) fn record_source(
 			locked: requested.is_locked(&store.fetch_settings()),
 			result: Some(&locked.display()),
 			tree: Path::new(&tree.to_absolute_path()),
+			facts: &facts(locked),
 		});
 	}
+}
+
+/// The attributes of a fetched input, which the evaluation can get as those
+/// of its result.
+pub(crate) fn facts(locked: &Input) -> String {
+	let attrs: serde_json::Map<String, serde_json::Value> = locked
+		.attrs
+		.iter()
+		.filter(|(name, _)| *name != "__final")
+		.map(|(name, value)| {
+			let value = match value {
+				Attr::String(text) => text.as_str().into(),
+				Attr::Int(number) => (*number).into(),
+				Attr::Bool(value) => (*value).into(),
+				// The revision determines it, and to count takes long.
+				Attr::Lazy(_) => serde_json::Value::Null,
+			};
+			(name.clone(), value)
+		})
+		.collect();
+	serde_json::Value::Object(attrs).to_string()
 }
 
 /// `InputCache::getAccessor`: fetch `original`, resolving it through the
@@ -373,7 +400,13 @@ pub(crate) fn get_cached(
 				let (res, extra_attrs) =
 					lookup_in_registries(&registries, original, use_registries)?;
 				let resolved = res;
-				record_registry(&registries, original, &resolved, use_registries);
+				record_registry(
+					&registries,
+					original,
+					&resolved,
+					&extra_attrs,
+					use_registries,
+				);
 				let mut fetched = match lookup(&resolved) {
 					Some(fetched) => fetched,
 					None => {

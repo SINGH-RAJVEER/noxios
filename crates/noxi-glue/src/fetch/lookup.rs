@@ -53,6 +53,7 @@ fn resolve_tarball(store: &EvaluatorStore, url: &str) -> Result<PathBuf> {
 			locked: false,
 			result: Some(&path.to_absolute_path()),
 			tree: std::path::Path::new(&path.to_absolute_path()),
+			facts: "",
 		});
 	}
 	Ok(path.to_absolute_path().into())

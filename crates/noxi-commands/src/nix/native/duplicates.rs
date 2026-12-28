@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 
 use super::super::command_store::{self, print_json};
 use super::trial::{self, Copy, Graph, InputPath, LocalFlake, Noxi, OUTPUT, show_path};
-use super::{Arguments, flake_edit, plural, seal, size};
+use super::{Arguments, flake_edit, plural, publish, seal, size};
 use crate::cli::Failure;
 
 pub(super) const USAGE: &str = "Usage: noxi inputs duplicates [--flake DIR] [--json] [--test] [--all-systems] [--apply | --apply-changed] [OUTPUT...]
@@ -721,20 +721,22 @@ pub(super) fn run(args: Arguments) -> Result<ExitCode, Failure> {
 	});
 	if apply {
 		applied = Some(match &together {
-			_ if let Some(output) = untestable => Err(format!(
+			_ if let Some(output) = untestable => Err(publish::Failed::Nothing(format!(
 				"{output} does not evaluate as the flake is now, so the edits cannot be tested with it"
+			))),
+			None => Err(publish::Failed::Nothing(
+				"no candidate can be applied".to_owned(),
 			)),
-			None => Err("no candidate can be applied".to_owned()),
 			Some((_, outcome, Some(edit)))
 				if outcome.harmless()
 					|| matches!(outcome, Outcome::Evaluates(_)) && args.has("apply-changed") =>
 			{
 				flake.publish(&edit.source, &edit.lock)
 			}
-			Some((_, outcome, _)) => Err(format!(
+			Some((_, outcome, _)) => Err(publish::Failed::Nothing(format!(
 				"the edits together: {}, so nothing was written",
 				outcome.name()
-			)),
+			))),
 		});
 	}
 
@@ -803,11 +805,7 @@ pub(super) fn run(args: Arguments) -> Result<ExitCode, Failure> {
 			"test": outcome.json(),
 			"alsoAffects": edit.iter().flat_map(|edit| &edit.elsewhere).map(|path| show_path(path)).collect::<Vec<_>>(),
 		})),
-		"applied": match &applied {
-			None => Value::Null,
-			Some(Ok(())) => json!({"written": true, "error": null}),
-			Some(Err(error)) => json!({"written": false, "error": error}),
-		},
+		"applied": publish::report(applied.as_ref()),
 	});
 	secrets.seal_report(&mut report);
 	if args.has("json") {
@@ -1035,8 +1033,8 @@ fn render(report: &Value) -> String {
 			"\nwrote flake.nix and flake.lock with the edits of {}",
 			strings(&together["inputs"]).join(", ")
 		);
-	} else if let Some(error) = applied["error"].as_str() {
-		let _ = writeln!(out, "\nnothing was written: {error}");
+	} else if let Some(line) = publish::line(applied) {
+		let _ = writeln!(out, "\n{line}");
 	}
 	out
 }

@@ -21,6 +21,11 @@ pub(super) fn expand(args: Vec<String>) -> Result<(Vec<String>, Option<PathBuf>)
 	if reader.read_exact(&mut magic).is_err() || magic != *b"#!" {
 		return Ok((args, None));
 	}
+	if noxi_eval::ambient::observer().is_some() {
+		let script =
+			crate::instantiate::absolute_path(&std::env::current_dir()?, Path::new(script));
+		noxi_eval::ambient::reads("read", &script, &std::fs::read(&script));
+	}
 	let mut lines = reader.split(b'\n');
 	let _ = lines.next();
 	let mut content = String::new();

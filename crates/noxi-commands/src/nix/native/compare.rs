@@ -22,10 +22,12 @@ directory and the settings are compared too.
 
 What settles that an input is the same: the NAR hash and the path below it for
 a lookup in the store, the built-in file for <nix/...>, the keyed digest of
-everything that was read of a lookup or file outside the store and of a value,
-and the revision or hash for a fetch. The revision that a Nixpkgs tree states is only shown, since
-a changed tree keeps it. Without --key-file on both reports, values, outside
-files and texts that were left out are not comparable.
+everything that was read of a lookup or file outside the store, of the project
+and of other store paths, and of a value, and the contents or the revision of
+a fetch, also for a registry entry. The revision that a Nixpkgs tree states is
+only shown, since a changed tree keeps it. Without the same --key-file for both
+reports, values, files, places and texts that were left out are not comparable,
+so \"no differences\" (exit status 0) needs it.
 
 The exit status is 0 if everything was compared and nothing differs, 1 if
 something differs, and 2 if nothing that could be compared differs but
@@ -35,8 +37,7 @@ covers.";
 
 /// What two reports that agree say nothing about.
 const NOT_COMPARED: &[&str] = &[
-	"the files of the project itself, which the reports leave to version control",
-	"paths as such: an evaluation that puts the path of an input in a text can differ",
+	"what the command prints besides the result of the evaluation, such as progress and warnings",
 ];
 
 /// The kinds of uses, and whether one name can be there several times.
@@ -47,6 +48,7 @@ const KINDS: &[(&str, bool)] = &[
 	("file", false),
 	("lookup", true),
 	("registry", true),
+	("unknown", true),
 ];
 
 /// What a comparison of one thing came to.
@@ -211,9 +213,22 @@ impl Check {
 				Ok(())
 			}
 			"builtin" if *name == "nixPath" => self.texts(&what, field("resolved")?),
-			"builtin" | "registry" => self.text(&what, field("resolved")?),
+			"builtin" => self.text(&what, field("resolved")?),
+			"registry" => {
+				self.text(&what, field("resolved")?)?;
+				let dir = field("dir")?;
+				if !dir.is_null() {
+					self.text(&what, dir)?;
+				}
+				match field("fetched")? {
+					Value::Null => Ok(()),
+					value => self.fetched(&what, value),
+				}
+			}
+			"unknown" => Ok(()),
 			"fetch" => {
 				bool_field("pinned")?;
+				self.fetched(&what, field("fetched")?)?;
 				match field("resolved")? {
 					Value::Null => Ok(()),
 					value => self.text(&what, value),
@@ -234,6 +249,54 @@ impl Check {
 				Ok(())
 			}
 		}
+	}
+
+	fn fetched(&self, what: &str, value: &Value) -> Checked<()> {
+		let fields = self.object(&format!("what was fetched of {what}"), value)?;
+		["contents", "facts"]
+			.iter()
+			.try_for_each(|name| self.digest(what, self.field(what, fields, name)?))
+	}
+
+	/// A number of uses and their digest.
+	fn lines(&self, what: &str, value: &Value) -> Checked<()> {
+		let fields = self.object(what, value)?;
+		if !self.field(what, fields, "uses")?.is_u64() {
+			return Err(format!("{what} has no number of uses"));
+		}
+		self.digest(what, self.field(what, fields, "digest")?)
+	}
+
+	fn evidence(&self, value: &Value) -> Checked<()> {
+		let fields = self.object("the evidence", value)?;
+		let field = |name: &str| self.field("the evidence", fields, name);
+		for name in ["project", "trees", "facts", "store"] {
+			self.lines(&format!("the evidence '{name}'"), field(name)?)?;
+		}
+		self.digest("the evidence 'record'", field("record")?)?;
+		let places = self.object("the places", field("places")?)?;
+		self.lines(
+			"the places of lookups",
+			self.field("the places", places, "lookups")?,
+		)?;
+		let named = self.object("the named places", field("named")?)?;
+		for name in ["home", "project"] {
+			let named = self
+				.field("the named places", named, name)?
+				.as_bool()
+				.ok_or_else(|| format!("the place '{name}' is neither named nor not"))?;
+			let digest = self.field("the places", places, name)?;
+			self.digest("a place", digest)?;
+			if named != digest.is_string() && self.keyed {
+				return Err(format!(
+					"the place '{name}' has no digest that fits its use"
+				));
+			}
+		}
+		self.digest("a place", self.field("the places", places, "directory")?)?;
+		self.object("the settings of the evidence", field("settings")?)?
+			.values()
+			.try_for_each(|digest| self.digest("a setting", digest))
 	}
 
 	fn report(report: &Value) -> Checked<()> {
@@ -262,8 +325,10 @@ impl Check {
 		if !field("succeeded")?.is_boolean() {
 			return Err("its field 'succeeded' is not true or false".into());
 		}
-		let (command, settings, uses) = (field("command")?, field("settings")?, field("uses")?);
+		let (command, settings) = (field("command")?, field("settings")?);
+		let (uses, evidence) = (field("uses")?, field("evidence")?);
 		check.keyed = keyed;
+		check.evidence(evidence)?;
 		check.texts("the command", command)?;
 		let settings = check.object("the settings", settings)?;
 		for name in SETTINGS {
@@ -332,6 +397,8 @@ struct Compare {
 	/// Whether digests of the two reports can be compared.
 	same_key: bool,
 	different_keys: bool,
+	/// Whether what was read of the project is the same.
+	same_project: bool,
 }
 
 impl Compare {
@@ -459,6 +526,11 @@ impl Compare {
 				&y["digest"],
 			) {
 				Differs(..) => differs(),
+				// It can lead there by a link or by a name that it reads.
+				Same(_) if !self.same_project => Unknown(
+					"what was read below it is the same, but it can use files of the project, and those are not known to be the same"
+						.into(),
+				),
 				verdict => verdict,
 			},
 			_ => Unknown("one is in the store or built in, and the other is not".into()),
@@ -499,8 +571,126 @@ impl Compare {
 		}
 	}
 
+	/// Whether two fetches gave the same, if both reports have digests of that.
+	fn fetched(&self, a: &Value, b: &Value) -> Option<Verdict> {
+		let both = |name: &str| {
+			let (x, y) = (a[name].as_str()?, b[name].as_str()?);
+			self.same_key.then_some(x == y)
+		};
+		Some(match (both("contents")?, both("facts")?) {
+			(true, true) => Same("digest of what was fetched"),
+			(true, false) => Unknown(
+				"the contents are the same, but not the revision, the address or the time of the last change, which the evaluation can read"
+					.into(),
+			),
+			(false, _) => Differs(
+				a["contents"].as_str().unwrap_or("").into(),
+				b["contents"].as_str().unwrap_or("").into(),
+			),
+		})
+	}
+
+	fn registry(&self, a: &Value, b: &Value) -> Verdict {
+		let show = |entry: &Value| match &entry["dir"] {
+			Value::Null => seal::text(&entry["resolved"]),
+			dir => format!(
+				"{}, directory {}",
+				seal::text(&entry["resolved"]),
+				seal::text(dir)
+			),
+		};
+		let dir = match (a["dir"].is_null(), b["dir"].is_null()) {
+			(true, true) => Same(""),
+			(false, false) => self.texts("text", &a["dir"], &b["dir"]),
+			_ => Differs(String::new(), String::new()),
+		};
+		if let Differs(..) = dir {
+			return Differs(show(a), show(b));
+		}
+		// The text alone does not say what is there.
+		match (
+			self.texts("text", &a["resolved"], &b["resolved"]),
+			self.fetched(&a["fetched"], &b["fetched"]),
+		) {
+			(_, Some(Differs(x, y))) if show(a) == show(b) => {
+				Differs(format!("{} ({x})", show(a)), format!("{} ({y})", show(b)))
+			}
+			(Differs(..), _) | (_, Some(Differs(..))) => Differs(show(a), show(b)),
+			(unknown @ Unknown(_), _) => unknown,
+			(_, Some(verdict)) if matches!(dir, Same(_)) => verdict,
+			(_, Some(_)) => dir,
+			(_, None) => Unknown(self.no_key("a report has no digest of what it led to")),
+		}
+	}
+
+	/// Uses that are only known by one digest for all.
+	fn lines(&self, a: &Value, b: &Value) -> Verdict {
+		if a["uses"] == 0 && b["uses"] == 0 {
+			return Same("nothing was read");
+		}
+		let show = |lines: &Value| {
+			format!(
+				"{} ({})",
+				plural(lines["uses"].as_u64().unwrap_or(0) as usize, "use", "uses"),
+				lines["digest"].as_str().unwrap_or("no digest")
+			)
+		};
+		match self.digests(
+			"a report has no digest of what was read, or something could not be read",
+			"digest of what was read",
+			&a["digest"],
+			&b["digest"],
+		) {
+			Differs(..) => Differs(show(a), show(b)),
+			verdict => verdict,
+		}
+	}
+
+	/// The files of the project, and the project as a whole.
+	fn project(&self, a: &Value, b: &Value) -> Verdict {
+		let read = self.lines(&a["project"], &b["project"]);
+		let Same(by) = read else {
+			return read;
+		};
+		for (name, why) in [
+			(
+				"trees",
+				"the files that were read are the same, but not the project as a whole, and the evaluation can use the hash of that",
+			),
+			(
+				"facts",
+				"the files are the same, but not the revision or the time of the last change, which the evaluation can read",
+			),
+		] {
+			match self.lines(&a[name], &b[name]) {
+				Same(_) => {}
+				Differs(..) => return Unknown(why.into()),
+				unknown => return unknown,
+			}
+		}
+		Same(by)
+	}
+
+	/// Where something is. That only matters if the evaluation uses the name.
+	fn place(&self, a: &Value, b: &Value) -> Verdict {
+		match self.digests("a report has no digest of it", "digest", a, b) {
+			Differs(..) => Unknown(
+				"it is at another place, and an evaluation can use the name of one in its result"
+					.into(),
+			),
+			verdict => verdict,
+		}
+	}
+
 	fn fetch(&self, a: &Value, b: &Value) -> Verdict {
 		let (x, y) = (&a["resolved"], &b["resolved"]);
+		match self.fetched(&a["fetched"], &b["fetched"]) {
+			Some(Differs(..)) if !x.is_null() && seal::text(x) != seal::text(y) => {
+				return Differs(seal::text(x), seal::text(y));
+			}
+			Some(verdict) => return verdict,
+			None => {}
+		}
 		if x.is_null() || y.is_null() {
 			return Unknown("a report does not say what was fetched".into());
 		}
@@ -533,7 +723,10 @@ impl Compare {
 				return Differs(format!("{op}: {left}"), format!("{op}: {right}"));
 			} else if left == "failed" {
 				unknown = Some("it could not be read, and why can differ".into());
-			} else if matches!(left.as_str(), "contents" | "entries" | "copied") {
+			} else if matches!(
+				left.as_str(),
+				"contents" | "entries" | "copied" | "link" | "several"
+			) {
 				match self.digests(
 					"a report has no digest of what was read",
 					"digest",
@@ -555,6 +748,8 @@ impl Compare {
 			"env" => self.env(a, b),
 			"fetch" => self.fetch(a, b),
 			"file" => self.file(a, b),
+			"registry" => self.registry(a, b),
+			"unknown" => Unknown("this noxi does not know how to compare it".into()),
 			"builtin" if a["name"] == "currentTime" => {
 				Unknown("builtins.currentTime differs on every run".into())
 			}
@@ -621,10 +816,14 @@ impl Outcome {
 /// Compare two reports that were checked.
 fn outcome(left: &Value, right: &Value) -> Outcome {
 	let same_key = !left["key"].is_null() && left["key"] == right["key"];
-	let compare = Compare {
+	let mut compare = Compare {
 		same_key,
 		different_keys: !left["key"].is_null() && !right["key"].is_null() && !same_key,
+		same_project: false,
 	};
+	let (a, b) = (&left["evidence"], &right["evidence"]);
+	let project = compare.project(a, b);
+	compare.same_project = matches!(project, Same(_));
 	let mut outcome = Outcome::default();
 	outcome.add(
 		"command",
@@ -643,6 +842,29 @@ fn outcome(left: &Value, right: &Value) -> Outcome {
 			"command",
 			&json!("status"),
 			compare.texts("text", &left["status"], &right["status"]),
+		);
+	}
+
+	outcome.add("project", &json!("files that were read"), project);
+	outcome.add(
+		"store",
+		&json!("files of store paths, and locked fetches"),
+		compare.lines(&a["store"], &b["store"]),
+	);
+	for (name, what) in [("project", "the project"), ("home", "the home directory")] {
+		if [a, b].iter().any(|side| side["named"][name] == true) {
+			let verdict = compare.place(&a["places"][name], &b["places"][name]);
+			outcome.add("place", &json!(what), verdict);
+		}
+	}
+	let place = |name: &str| compare.place(&a["places"][name], &b["places"][name]);
+	outcome.add("place", &json!("the current directory"), place("directory"));
+	let (x, y) = (&a["places"]["lookups"], &b["places"]["lookups"]);
+	if x["uses"] != 0 || y["uses"] != 0 {
+		outcome.add(
+			"place",
+			&json!("the results of lookups"),
+			compare.place(&x["digest"], &y["digest"]),
 		);
 	}
 
@@ -707,6 +929,40 @@ fn outcome(left: &Value, right: &Value) -> Outcome {
 			_ => Differs(show(x), show(y)),
 		};
 		outcome.add("setting", &json!(setting), verdict);
+	}
+	// Whether these had an influence is not known.
+	let none = Map::new();
+	let [x, y] = [a, b].map(|side| side["settings"].as_object().unwrap_or(&none));
+	for name in x.keys().chain(y.keys()).collect::<BTreeSet<_>>() {
+		let verdict = match (x.get(name), y.get(name)) {
+			(Some(x), Some(y)) => match compare.digests(
+				"it is set in both, and a report has no digest of the value",
+				"digest",
+				x,
+				y,
+			) {
+				Differs(..) => Unknown("the values differ, and whether the evaluation depends on it is not known".into()),
+				verdict => verdict,
+			},
+			_ => Unknown("it is only set in one of them, and whether the evaluation depends on it is not known".into()),
+		};
+		outcome.add("setting", &json!(name), verdict);
+	}
+	// All that was recorded, in case the above does not cover something.
+	if outcome.findings.is_empty() {
+		let verdict = match compare.digests(
+			"a report has no digest of it",
+			"digest",
+			&a["record"],
+			&b["record"],
+		) {
+			Differs(..) => Unknown(
+				"the evaluations did not do the same, in a way that no other result explains"
+					.into(),
+			),
+			verdict => verdict,
+		};
+		outcome.add("record", &json!("everything that was recorded"), verdict);
 	}
 	outcome
 }
@@ -853,10 +1109,18 @@ mod tests {
 			.iter()
 			.map(|name| ((*name).to_owned(), Value::Null))
 			.collect();
+		let none = json!({"uses": 0, "digest": null});
 		json!({
 			"version": VERSION, "noxi": "1", "storeDir": "/nix/store", "status": "exit status: 0",
 			"command": ["eval"], "succeeded": true, "key": "0123456789abcdef",
 			"settings": settings, "uses": uses,
+			"evidence": {
+				"project": none, "trees": none, "facts": none, "store": none,
+				"places": {
+					"home": null, "project": null, "directory": digest("d"), "lookups": none,
+				},
+				"named": {"home": false, "project": false}, "settings": {}, "record": digest("e"),
+			},
 		})
 	}
 
@@ -948,7 +1212,8 @@ mod tests {
 
 	#[test]
 	fn fetches_are_the_same_only_if_what_was_fetched_is_known() {
-		let fetch = |pinned: bool| json!([{"kind": "fetch", "name": "a", "resolved": "https://h/a", "pinned": pinned}]);
+		let none = json!({"contents": null, "facts": null});
+		let fetch = |pinned: bool| json!([{"kind": "fetch", "name": "a", "resolved": "https://h/a", "pinned": pinned, "fetched": none}]);
 		assert!(results(fetch(true), fetch(true)).is_empty());
 		assert_eq!(results(fetch(false), fetch(false)), ["not comparable"]);
 		assert_eq!(results(fetch(true), fetch(false)), ["not comparable"]);

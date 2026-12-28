@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 use super::super::command_store::print_json;
 use super::duplicates::first_paths;
 use super::trial::{self, Copy, InputPath, LocalFlake, Noxi, OUTPUT, show_path};
-use super::{Arguments, flake_edit, seal};
+use super::{Arguments, flake_edit, publish, seal};
 use crate::cli::Failure;
 use crate::instantiate::nix_string_literal;
 
@@ -921,11 +921,7 @@ pub(super) fn run(args: Arguments) -> Result<ExitCode, Failure> {
 				"alsoAffects": migration.chosen.iter().flat_map(|chosen| &chosen.elsewhere).map(|path| show_path(path)).collect::<Vec<_>>(),
 			}),
 		}),
-		"applied": match &applied {
-			None => Value::Null,
-			Some(Ok(())) => json!({"written": true, "error": null}),
-			Some(Err(error)) => json!({"written": false, "error": error}),
-		},
+		"applied": publish::report(applied.as_ref()),
 	});
 	secrets.seal_report(&mut report);
 	if args.has("json") {
@@ -1161,8 +1157,8 @@ fn render(report: &Value) -> String {
 		let applied = &report["applied"];
 		if applied["written"] == true {
 			let _ = writeln!(out, "wrote flake.nix and flake.lock");
-		} else if let Some(error) = applied["error"].as_str() {
-			let _ = writeln!(out, "nothing was written: {error}");
+		} else if let Some(line) = publish::line(applied) {
+			let _ = writeln!(out, "{line}");
 		} else {
 			let _ = writeln!(out, "nothing was written; --apply writes it");
 		}

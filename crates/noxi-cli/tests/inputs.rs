@@ -388,12 +388,7 @@ fn reports_are_compared_by_what_can_be_known() {
 	assert_eq!(by("NOXI_TEST_SECRET"), "digest");
 	assert_eq!(by("NOXI_TEST_UNSET"), "unset");
 	assert_eq!(by("pkgs"), "digest of what was read");
-	assert!(
-		report["notCompared"]
-			.to_string()
-			.contains("the project itself"),
-		"{report}"
-	);
+	assert_eq!(by("files that were read"), "digest of what was read");
 	fs::write(&outside, "changed\n").unwrap();
 	let (code, report) = compare(&keyed, &save("c", "another-secret", &["--key-file", &key]));
 	assert_eq!(code, Some(1));
@@ -2006,6 +2001,30 @@ fn code_of_the_command_is_not_shown_by_its_errors() {
 	}
 }
 
+/// Addresses of stores and flakes can have a token without being URLs, and
+/// errors quote them.
+#[test]
+fn an_address_with_an_unknown_parameter_is_not_shown() {
+	let fixture = Fixture::new();
+	write(&fixture.path("project/default.nix"), "1");
+	let store = format!(
+		"local?root={}&trusted=1&x=LitWombat9",
+		fixture.path("root").display()
+	);
+	for (env, command) in [
+		(
+			&[("NIX_REMOTE", OsStr::new(&store))][..],
+			&["eval", "--file", "default.nix"][..],
+		),
+		(&[], &["eval", "--file", "github:o/r?token=LitWombat9"]),
+		(&[], &["eval", "--file", "x:LitWombat9@h"]),
+	] {
+		let shown = shown_reports(&fixture, env, command);
+		assert!(!shown.contains("LitWombat9"), "{command:?}: {shown}");
+		assert!(shown.contains("--file"), "{command:?}: {shown}");
+	}
+}
+
 /// What a fetch led to says again what was asked for.
 #[test]
 fn the_address_of_a_fetch_is_not_shown_by_its_result() {
@@ -2270,9 +2289,16 @@ fn a_lookup_in_the_project_is_compared_by_what_was_read() {
 		write(&pair.fixture.path("project").join(file), "\"two\"");
 		let (status, report) = pair.compare(&first, &pair.save("changed", entry, code));
 		assert_eq!(status, Some(1), "{name}: {report}");
+		// What was read of a copy of the project is compared with the project,
+		// and that says that it differs.
+		let expected = if name.starts_with("fetch") {
+			"not comparable"
+		} else {
+			"differs"
+		};
 		assert_eq!(
 			result_of(&report, "lookup", looked_up).as_deref(),
-			Some("differs"),
+			Some(expected),
 			"{name}: {report}"
 		);
 	}
@@ -2304,7 +2330,7 @@ fn a_link_into_the_tree_of_a_lookup_is_compared() {
 }
 
 #[test]
-fn two_users_with_the_same_lookup_path_agree() {
+fn two_users_with_the_same_lookup_path_differ_only_in_their_home() {
 	let pair = Pair::new();
 	let mut reports = Vec::new();
 	for user in ["me", "you"] {
@@ -2324,7 +2350,14 @@ fn two_users_with_the_same_lookup_path_agree() {
 		reports.push(file.display().to_string());
 	}
 	let (code, report) = pair.compare(&reports[0], &reports[1]);
-	assert_eq!(code, Some(0), "{report}");
+	// An evaluation can use the name of a directory below it.
+	assert_eq!(code, Some(2), "{report}");
+	assert_eq!(report["findings"].as_array().unwrap().len(), 1, "{report}");
+	assert_eq!(
+		result_of(&report, "place", "the home directory").as_deref(),
+		Some("not comparable"),
+		"{report}"
+	);
 	assert!(report["same"].to_string().contains("NIX_PATH"), "{report}");
 }
 
@@ -2480,6 +2513,10 @@ fn damaged_reports_are_refused() {
 		("/settings/system", None),
 		("/version", Some(Value::from(1))),
 		("/key", Some(Value::from("short"))),
+		("/evidence", None),
+		("/evidence/record", Some(Value::from("short"))),
+		("/evidence/project/digest", None),
+		("/evidence/named/home", None),
 	] {
 		let mut damaged = report.clone();
 		let (parent, name) = path.rsplit_once('/').unwrap();
@@ -2497,4 +2534,703 @@ fn damaged_reports_are_refused() {
 		let error = fails(pair.fixture.noxi(&["inputs", "compare", &good, &file]));
 		assert!(error.contains("is not a report"), "{path}: {error}");
 	}
+}
+
+/// Something that an evaluation reads, which is changed between two reports.
+struct Change<'a> {
+	name: &'a str,
+	/// The files before, by their path below the fixture. `@` in a text is the
+	/// fixture, and a name with `->` is a link.
+	files: &'a [(&'a str, &'a str)],
+	/// The files that are written over them, or removed if there is no text.
+	then: &'a [(&'a str, Option<&'a str>)],
+	env: &'a [(&'a str, &'a str)],
+	command: &'a [&'a str],
+	/// What is expected of the comparison, if it matters which of the two.
+	code: Option<i32>,
+	/// The kind and result of a finding that has to be there.
+	finding: Option<(&'a str, &'a str)>,
+}
+
+const CHANGE: Change = Change {
+	name: "",
+	files: &[],
+	then: &[],
+	env: &[],
+	command: &[],
+	code: Some(1),
+	finding: None,
+};
+
+const EXPR: [&str; 3] = ["eval", "--impure", "--expr"];
+
+impl Change<'_> {
+	fn put(base: &Path, name: &str, text: Option<&str>) {
+		let at = |text: &str| text.replace('@', &base.display().to_string());
+		let (name, link) = match name.split_once("->") {
+			Some((name, target)) => (name, Some(target)),
+			None => (name, None),
+		};
+		let path = base.join(name);
+		fs::create_dir_all(path.parent().unwrap()).unwrap();
+		if link.is_some() || text.is_none() {
+			let _ = fs::remove_file(&path);
+		}
+		match (link, text) {
+			(Some(target), _) => symlink(at(target), &path).unwrap(),
+			(None, Some(text)) => fs::write(&path, at(text)).unwrap(),
+			(None, None) => {}
+		}
+	}
+
+	/// Compare two reports with what the evaluations came to.
+	fn check(&self) {
+		let pair = Pair::new();
+		let base = pair.fixture.path("").components().collect::<PathBuf>();
+		let at = |text: &str| text.replace('@', &base.display().to_string());
+		let env: Vec<(&str, String)> = self.env.iter().map(|(k, v)| (*k, at(v))).collect();
+		let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (*k, v.as_str())).collect();
+		let command: Vec<String> = self.command.iter().map(|word| at(word)).collect();
+		let command: Vec<&str> = command.iter().map(String::as_str).collect();
+		for (name, text) in self.files {
+			Self::put(&base, name, Some(text));
+		}
+		let look = |name: &str| {
+			let value = run(&pair.fixture, &env, &command);
+			let mut words = vec!["--"];
+			words.extend(&command);
+			let report = ambient(
+				&pair.fixture,
+				&env,
+				&["--json", "--key-file", &pair.key],
+				&words,
+			);
+			let file = pair.fixture.path(name).display().to_string();
+			fs::write(&file, &report.stdout).unwrap();
+			((value.status.success(), text(&value.stdout)), file)
+		};
+		let (before, first) = look("first");
+		assert!(before.0, "{}: does not evaluate", self.name);
+		let (code, report) = pair.compare(&first, &look("again").1);
+		assert_eq!(code, Some(0), "{}, unchanged: {report}", self.name);
+		for (name, text) in self.then {
+			Self::put(&base, name, *text);
+		}
+		let (after, changed) = look("changed");
+		let (code, report) = pair.compare(&first, &changed);
+		assert!(
+			before == after || code != Some(0),
+			"{}: {before:?} and {after:?} are called the same: {report}",
+			self.name
+		);
+		if let Some(expected) = self.code {
+			assert_eq!(code, Some(expected), "{}: {report}", self.name);
+		}
+		if let Some((kind, result)) = self.finding {
+			assert!(
+				report["findings"]
+					.as_array()
+					.unwrap()
+					.iter()
+					.any(|finding| finding["kind"] == kind && finding["result"] == result),
+				"{}: {report}",
+				self.name
+			);
+		}
+	}
+}
+
+const REGISTRY: (&str, &str) = (
+	"registry.json",
+	r#"{"version":2,"flakes":[{"from":{"type":"indirect","id":"foo"},"to":{"type":"path","path":"@/project/foo"}}]}"#,
+);
+const REGISTRIES: (&str, &str) = (
+	"NIX_CONFIG",
+	"experimental-features = nix-command flakes\nflake-registry = @/registry.json",
+);
+
+#[test]
+fn a_link_is_compared_by_where_it_leads() {
+	let import = |expression| [EXPR[0], EXPR[1], EXPR[2], expression];
+	for change in [
+		Change {
+			name: "a link in a lookup to another directory of the project",
+			files: &[
+				("project/x/default.nix", "import ./l"),
+				("project/x/l->../p", ""),
+				("project/p/default.nix", "\"1\""),
+				("project/q/default.nix", "\"2\""),
+			],
+			then: &[("project/x/l->../q", None)],
+			env: &[("NIX_PATH", "x=@/project/x")],
+			command: &import("import <x>"),
+			finding: Some(("lookup", "differs")),
+			..CHANGE
+		},
+		Change {
+			name: "a file of the project that a lookup leads to",
+			files: &[
+				("project/x/default.nix", "import ./l"),
+				("project/x/l->../p", ""),
+				("project/p/default.nix", "\"1\""),
+			],
+			then: &[("project/p/default.nix", Some("\"2\""))],
+			env: &[("NIX_PATH", "x=@/project/x")],
+			command: &import("import <x>"),
+			finding: Some(("lookup", "not comparable")),
+			..CHANGE
+		},
+		Change {
+			name: "a file beside a lookup",
+			files: &[
+				("project/x/default.nix", "import ../y.nix"),
+				("project/y.nix", "\"1\""),
+			],
+			then: &[("project/y.nix", Some("\"2\""))],
+			env: &[("NIX_PATH", "x=@/project/x")],
+			command: &import("import <x>"),
+			finding: Some(("project", "differs")),
+			..CHANGE
+		},
+		Change {
+			name: "a file of the project that a lookup outside of it reads",
+			files: &[
+				("x/default.nix", "import ../project/y.nix"),
+				("project/y.nix", "\"1\""),
+			],
+			then: &[("project/y.nix", Some("\"2\""))],
+			env: &[("NIX_PATH", "x=@/x")],
+			command: &import("import <x>"),
+			finding: Some(("lookup", "not comparable")),
+			..CHANGE
+		},
+		Change {
+			name: "a link of the project",
+			files: &[
+				("project/l->a.nix", ""),
+				("project/a.nix", "\"1\""),
+				("project/b.nix", "\"2\""),
+			],
+			then: &[("project/l->b.nix", None)],
+			command: &import("import ./l"),
+			..CHANGE
+		},
+		Change {
+			name: "a link above what is read, with the same contents",
+			files: &[
+				("project/l->a", ""),
+				("project/a/x/default.nix", "toString ./."),
+				("project/b/x/default.nix", "toString ./."),
+			],
+			then: &[("project/l->b", None)],
+			command: &import("import ./l/x"),
+			code: None,
+			..CHANGE
+		},
+		Change {
+			name: "a link outside",
+			files: &[("l->a", ""), ("a", "1"), ("b", "2")],
+			then: &[("l->b", None)],
+			command: &import("builtins.readFile @/l"),
+			finding: Some(("file", "differs")),
+			..CHANGE
+		},
+		Change {
+			name: "a link of the project to another file outside",
+			files: &[
+				("project/l.nix->../a.nix", ""),
+				("a.nix", "\"1\""),
+				("b.nix", "\"2\""),
+			],
+			then: &[("project/l.nix->../b.nix", None)],
+			command: &import("import ./l.nix"),
+			..CHANGE
+		},
+		Change {
+			name: "a lookup that leads to another place with the same contents",
+			files: &[("l->a", ""), ("a/f", ""), ("b/f", "")],
+			then: &[("l->b", None)],
+			env: &[("NIX_PATH", "x=@/l")],
+			command: &import("toString <x>"),
+			finding: Some(("place", "not comparable")),
+			..CHANGE
+		},
+		Change {
+			name: "a file that a lookup did not find",
+			files: &[("project/x/a", "1")],
+			then: &[("project/x/z", Some(""))],
+			env: &[("NIX_PATH", "x=@/project/x")],
+			command: &import("builtins.pathExists (<x> + \"/../x/z\")"),
+			..CHANGE
+		},
+	] {
+		change.check();
+	}
+}
+
+#[test]
+fn a_registry_entry_is_compared_by_what_it_leads_to() {
+	let flake = |value: &str| format!("{{ outputs = _: {{ v = \"{value}\"; }}; }}");
+	let (one, two) = (flake("1"), flake("2"));
+	let to_dir = |dir: &str| {
+		REGISTRY.1.replace(
+			"\"path\":\"@/project/foo\"",
+			&format!("\"path\":\"@/project/foo\",\"dir\":\"{dir}\""),
+		)
+	};
+	let (dir_a, dir_b) = (to_dir("a"), to_dir("b"));
+	let registry = Some(("registry", "differs"));
+	for change in [
+		Change {
+			name: "an operand",
+			files: &[REGISTRY, ("project/foo/flake.nix", &one)],
+			then: &[("project/foo/flake.nix", Some(&two))],
+			env: &[REGISTRIES],
+			command: &["eval", "--impure", "foo#v"],
+			finding: registry,
+			..CHANGE
+		},
+		Change {
+			name: "getFlake",
+			files: &[REGISTRY, ("project/foo/flake.nix", &one)],
+			then: &[("project/foo/flake.nix", Some(&two))],
+			env: &[REGISTRIES],
+			command: &[
+				"eval",
+				"--impure",
+				"--expr",
+				"(builtins.getFlake \"foo\").v",
+			],
+			finding: registry,
+			..CHANGE
+		},
+		Change {
+			name: "a lookup path entry",
+			files: &[REGISTRY, ("project/foo/default.nix", "\"1\"")],
+			then: &[("project/foo/default.nix", Some("\"2\""))],
+			env: &[REGISTRIES, ("NIX_PATH", "x=flake:foo")],
+			command: &["eval", "--impure", "--expr", "import <x>"],
+			finding: registry,
+			..CHANGE
+		},
+		Change {
+			name: "the directory of an entry",
+			files: &[
+				("registry.json", &dir_a),
+				("project/foo/a/flake.nix", &one),
+				("project/foo/b/flake.nix", &two),
+			],
+			then: &[("registry.json", Some(&dir_b))],
+			env: &[REGISTRIES],
+			command: &["eval", "--impure", "foo#v"],
+			finding: registry,
+			..CHANGE
+		},
+	] {
+		change.check();
+	}
+}
+
+#[test]
+fn what_the_command_line_names_is_compared() {
+	let flake = |value: &str| format!("{{ outputs = _: {{ v = \"{value}\"; }}; }}");
+	let (one, two) = (flake("1"), flake("2"));
+	let with_input = (
+		"project/flake.nix",
+		"{ inputs.dep.url = \"path:@/dep\"; outputs = i: { v = i.dep.v; }; }",
+	);
+	let project = Some(("project", "differs"));
+	for change in [
+		Change {
+			name: "a flake in the project",
+			files: &[("project/foo/flake.nix", &one)],
+			then: &[("project/foo/flake.nix", Some(&two))],
+			command: &["eval", "path:@/project/foo#v"],
+			finding: project,
+			..CHANGE
+		},
+		Change {
+			name: "a file in the project",
+			files: &[("project/a.nix", "\"1\"")],
+			then: &[("project/a.nix", Some("\"2\""))],
+			command: &["eval", "--file", "a.nix"],
+			finding: project,
+			..CHANGE
+		},
+		Change {
+			name: "--arg-from-file in the project",
+			files: &[("project/t", "1"), ("project/a.nix", "{ t }: t")],
+			then: &[("project/t", Some("2"))],
+			command: &["eval", "--file", "a.nix", "--arg-from-file", "t", "t"],
+			finding: project,
+			..CHANGE
+		},
+		Change {
+			name: "--arg-from-file outside",
+			files: &[("t", "1"), ("project/a.nix", "{ t }: t")],
+			then: &[("t", Some("2"))],
+			command: &["eval", "--file", "a.nix", "--arg-from-file", "t", "@/t"],
+			finding: Some(("file", "differs")),
+			..CHANGE
+		},
+		Change {
+			name: "-I",
+			files: &[("project/x/default.nix", "\"1\"")],
+			then: &[("project/x/default.nix", Some("\"2\""))],
+			command: &["eval", "--impure", "-I", "x=./x", "--expr", "import <x>"],
+			finding: Some(("lookup", "differs")),
+			..CHANGE
+		},
+		Change {
+			name: "--override-input",
+			files: &[
+				with_input,
+				("dep/flake.nix", &two),
+				("other/flake.nix", &one),
+			],
+			then: &[("other/flake.nix", Some(&two))],
+			command: &[
+				"eval",
+				"path:@/project#v",
+				"--override-input",
+				"dep",
+				"path:@/other",
+			],
+			finding: Some(("fetch", "differs")),
+			..CHANGE
+		},
+		Change {
+			name: "a setting that is not listed",
+			files: &[(
+				"project/a.nix",
+				"let f = n: if n == 0 then 0 else 1 + f (n - 1); in f 50",
+			)],
+			then: &[("home/.config/nix/nix.conf", Some("max-call-depth = 20"))],
+			command: &["eval", "--file", "a.nix"],
+			code: None,
+			finding: Some(("setting", "not comparable")),
+			..CHANGE
+		},
+	] {
+		change.check();
+	}
+}
+
+#[test]
+fn places_and_times_are_compared_if_they_can_be_used() {
+	let time = "(builtins.fetchTree { type = \"path\"; path = \"@/dep\"; }).lastModified";
+	Change {
+		name: "the time of a source with the same contents",
+		files: &[("dep/a", "1")],
+		then: &[],
+		command: &[EXPR[0], EXPR[1], EXPR[2], time],
+		code: Some(0),
+		..CHANGE
+	}
+	.check();
+	let pair = Pair::new();
+	write(&pair.fixture.path("dep/a"), "1");
+	let base = pair.fixture.path("dep/a");
+	let time = time.replace("@/dep", &pair.fixture.path("dep").display().to_string());
+	let first = pair.save("first", "", &time);
+	fs::File::open(&base)
+		.unwrap()
+		.set_modified(std::time::SystemTime::now() + Duration::from_secs(5))
+		.unwrap();
+	let (code, report) = pair.compare(&first, &pair.save("later", "", &time));
+	assert_eq!(code, Some(2), "{report}");
+	assert!(
+		report["findings"]
+			.to_string()
+			.contains("the contents are the same"),
+		"{report}"
+	);
+
+	// The answer for a path of the store that is gone afterwards.
+	let path = pair.add("dep");
+	let code = format!("builtins.pathExists \"{path}\"");
+	let first = pair.save("there", "", &code);
+	ok(pair.fixture.noxi(&["store", "delete", &path]));
+	let (code, report) = pair.compare(&first, &pair.save("gone", "", &code));
+	assert_eq!(code, Some(1), "{report}");
+
+	// An operand that two users have at the same place below their homes.
+	let mut reports = Vec::new();
+	for user in ["ann", "bob"] {
+		let home = pair.fixture.path(user);
+		write(&home.join("p/flake.nix"), "{ outputs = _: { v = 1; }; }");
+		let operand = format!("path:{}#v", home.join("p").display());
+		let report = ok(ambient(
+			&pair.fixture,
+			&[("HOME", home.to_str().unwrap())],
+			&["--json", "--key-file", &pair.key],
+			&["--", "eval", &operand],
+		));
+		let file = pair.fixture.path(&format!("{user}.json"));
+		fs::write(&file, report).unwrap();
+		reports.push(file.display().to_string());
+	}
+	let (_, report) = pair.compare(&reports[0], &reports[1]);
+	assert_eq!(result_of(&report, "command", "arguments"), None, "{report}");
+
+	// The same code in another check-out, whose name it can use.
+	let mut reports = Vec::new();
+	for dir in ["one", "two"] {
+		let project = pair.fixture.path(dir);
+		write(&project.join("a.nix"), "toString ./.");
+		let report = ok(ambient(
+			&pair.fixture,
+			&[],
+			&[
+				"--json",
+				"--key-file",
+				&pair.key,
+				"--project",
+				&project.to_string_lossy(),
+			],
+			&[
+				"--",
+				"eval",
+				"--file",
+				&project.join("a.nix").to_string_lossy(),
+			],
+		));
+		let file = pair.fixture.path(&format!("{dir}.json"));
+		fs::write(&file, report).unwrap();
+		reports.push(file.display().to_string());
+	}
+	let (code, report) = pair.compare(&reports[0], &reports[1]);
+	assert_ne!(code, Some(0), "{report}");
+	assert_eq!(
+		result_of(&report, "place", "the project").as_deref(),
+		Some("not comparable"),
+		"{report}"
+	);
+	assert_eq!(
+		result_of(&report, "project", "files that were read"),
+		None,
+		"{report}"
+	);
+}
+
+/// Numbers that are the same in each run.
+struct Numbers(u64);
+
+impl Numbers {
+	fn below(&mut self, limit: usize) -> usize {
+		self.0 = self
+			.0
+			.wrapping_mul(6_364_136_223_846_793_005)
+			.wrapping_add(1_442_695_040_888_963_407);
+		((self.0 >> 33) as usize) % limit
+	}
+
+	fn of<'a>(&mut self, items: &[&'a str]) -> &'a str {
+		items[self.below(items.len())]
+	}
+}
+
+/// Files that read each other in a random way: what one evaluation comes to
+/// before and after a random change of one of them, and what `compare` says.
+/// `NOXI_TEST_CASES` sets how many are tried.
+#[test]
+fn no_change_of_a_result_is_called_the_same() {
+	const FILES: usize = 6;
+	const PLACES: &[&str] = &[
+		"project",
+		"project/d",
+		"project/look",
+		"tree",
+		"tree/d",
+		"outside",
+	];
+	const WAYS: &[&str] = &[
+		"import FILE",
+		"import FILE",
+		"builtins.readFile FILE",
+		"builtins.readFileType FILE",
+		"builtins.toJSON (builtins.pathExists FILE)",
+		"builtins.hashFile \"sha256\" FILE",
+		"builtins.toJSON (builtins.readDir DIR)",
+		"\"${FILE}\"",
+		"builtins.path { path = FILE; name = \"n\"; }",
+		"builtins.path { path = DIR; name = \"n\"; filter = _: type: type != \"symlink\"; }",
+		"builtins.readFile \"${DIR}/NAME\"",
+		"toString (dirOf FILE)",
+		"builtins.toJSON (builtins.fetchTree { type = \"path\"; path = toString DIR; }).lastModified",
+		"(builtins.fetchTree { type = \"path\"; path = toString DIR; }).narHash",
+		"import ((builtins.fetchTree { type = \"path\"; path = toString DIR; }) + \"/NAME\")",
+		"builtins.getEnv \"NOXI_TEST_SECRET\"",
+	];
+	let cases: usize = std::env::var("NOXI_TEST_CASES")
+		.ok()
+		.and_then(|count| count.parse().ok())
+		.unwrap_or(40);
+	let workers = 4;
+	std::thread::scope(|scope| {
+		for worker in 0..workers {
+			scope.spawn(move || {
+				for case in (worker..cases).step_by(workers) {
+					random_change(case as u64, FILES, PLACES, WAYS);
+				}
+			});
+		}
+	});
+}
+
+fn random_change(seed: u64, count: usize, places: &[&str], ways: &[&str]) {
+	let mut numbers = Numbers(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ 0x5851_f42d);
+	numbers.below(2);
+	let pair = Pair::new();
+	let base = pair.fixture.path("").components().collect::<PathBuf>();
+	for dir in [
+		"project/look",
+		"project/d",
+		"tree/d",
+		"outside",
+		"project/flake",
+	] {
+		fs::create_dir_all(base.join(dir)).unwrap();
+	}
+	// A file reads only those after it, so that there is an end.
+	let files: Vec<PathBuf> = (0..count)
+		.map(|index| base.join(numbers.of(places)).join(format!("n{index}.nix")))
+		.collect();
+	let reading = |numbers: &mut Numbers, from: usize| {
+		let to = from + 1 + numbers.below(count - from - 1);
+		let path = &files[to];
+		let (dir, name) = (path.parent().unwrap(), format!("n{to}.nix"));
+		let written = |path: &Path, numbers: &mut Numbers| {
+			for (prefix, tree) in [("x", "tree"), ("y", "project/look")] {
+				if let Ok(below) = path.strip_prefix(base.join(tree))
+					&& numbers.below(3) > 0
+				{
+					let name = Path::new(prefix).join(below).display().to_string();
+					return format!("<{}>", name.trim_end_matches('/'));
+				}
+			}
+			if numbers.below(2) == 0 {
+				return format!("(/. + \"{}\")", path.display());
+			}
+			let up = files[from].parent().unwrap().strip_prefix(&base).unwrap();
+			let ups = "../".repeat(up.components().count());
+			format!("./{ups}{}", path.strip_prefix(&base).unwrap().display())
+		};
+		let way = numbers.of(ways).replace("NAME", &name);
+		let way = way.replace("FILE", &written(path, numbers));
+		way.replace("DIR", &written(dir, numbers))
+	};
+	let contents = |numbers: &mut Numbers, index: usize| {
+		if index + 1 == count {
+			return format!("\"v{}\"", numbers.below(1000));
+		}
+		let parts = 1 + numbers.below(2);
+		let parts: Vec<String> = (0..parts).map(|_| reading(numbers, index)).collect();
+		format!("\"{}\" + {}", numbers.below(1000), parts.join(" + "))
+	};
+	let put = |numbers: &mut Numbers, index: usize| {
+		let path = &files[index];
+		let _ = fs::remove_file(path);
+		if index > 0 && index + 1 < count && numbers.below(3) == 0 {
+			let to = &files[index + 1 + numbers.below(count - index - 1)];
+			symlink(to, path).unwrap();
+		} else {
+			fs::write(path, contents(numbers, index)).unwrap();
+		}
+	};
+	for index in 0..count {
+		put(&mut numbers, index);
+	}
+	let registry = REGISTRY.1.replace(
+		"@/project/foo",
+		&format!("{}/project/flake", base.display()),
+	);
+	write(&base.join("registry.json"), &registry);
+	write(
+		&base.join("project/flake/flake.nix"),
+		"{ outputs = _: { v = builtins.readFile ./data; }; }",
+	);
+	write(&base.join("project/flake/data"), "1");
+	let config = REGISTRIES.1.replace('@', &base.display().to_string());
+	let path = format!("x={0}/tree:y={0}/project/look", base.display());
+	let first = files[0].display().to_string();
+	let code = format!("import {first}");
+	let from_file = format!("{{ t }}: t + import {first}");
+	let from_flake = format!("(builtins.getFlake \"foo\").v + import {first}");
+	write(&base.join("project/args.nix"), &from_file);
+	let last = files[count - 1].display().to_string();
+	let command: Vec<&str> = match numbers.below(5) {
+		0 => vec!["eval", "--impure", "--file", &first],
+		1 => vec![
+			"eval",
+			"--impure",
+			"--file",
+			"args.nix",
+			"--arg-from-file",
+			"t",
+			&last,
+		],
+		2 => vec!["eval", "--impure", "--expr", &from_flake],
+		3 => vec!["eval", "--impure", "foo#v"],
+		_ => vec!["eval", "--impure", "--expr", &code],
+	};
+	let look = |name: &str, secret: &str| {
+		let env = [
+			("NIX_PATH", path.as_str()),
+			("NIX_CONFIG", config.as_str()),
+			("NOXI_TEST_SECRET", secret),
+		];
+		let value = run(&pair.fixture, &env, &command);
+		let mut words = vec!["--"];
+		words.extend(&command);
+		let report = ambient(
+			&pair.fixture,
+			&env,
+			&["--json", "--key-file", &pair.key],
+			&words,
+		);
+		assert_eq!(value.status.success(), report.status.success());
+		let file = pair.fixture.path(name).display().to_string();
+		fs::write(&file, &report.stdout).unwrap();
+		((value.status.success(), text(&value.stdout)), file)
+	};
+	let (before, report) = look("first", "1");
+	let (code, compared) = pair.compare(&report, &look("again", "1").1);
+	assert_eq!(
+		code,
+		Some(if before.0 { 0 } else { 2 }),
+		"{seed}: {compared}"
+	);
+	let mut secret = "1";
+	let index = numbers.below(count);
+	let what = match numbers.below(8) {
+		0 => {
+			let _ = fs::remove_file(&files[index]);
+			"removed"
+		}
+		1 => {
+			let _ = fs::remove_file(&files[index]);
+			fs::create_dir(&files[index]).unwrap();
+			"a directory"
+		}
+		2 => {
+			secret = "2";
+			"a variable"
+		}
+		3 => {
+			write(&base.join("project/flake/data"), "2");
+			"the flake"
+		}
+		_ => {
+			put(&mut numbers, index);
+			"written again"
+		}
+	};
+	let (after, changed) = look("changed", secret);
+	let (code, compared) = pair.compare(&report, &changed);
+	assert!(
+		before == after || code != Some(0),
+		"{seed}: {} {what}, {command:?}: {before:?} and {after:?} are called the same: {compared}",
+		files[index].display()
+	);
 }
