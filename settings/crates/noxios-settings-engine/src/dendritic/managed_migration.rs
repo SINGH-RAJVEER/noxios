@@ -43,35 +43,15 @@ impl FileChange {
 			.iter()
 			.map(|change| files::Backup::take(&change.path))
 			.collect::<Result<Vec<_>>>()?;
-		for (index, change) in changes.iter().enumerate() {
-			let result = (|| {
-				ensure!(
-					read(&change.path)? == change.before,
-					"{} changed during the migration",
-					change.path.display()
-				);
-				match &change.after {
-					Some(content) => files::write(&change.path, content),
-					None => fs::remove_file(&change.path)
-						.with_context(|| format!("removing {}", change.path.display())),
-				}
-			})();
+		for change in changes {
+			let before = change.before.as_deref().map(str::as_bytes);
+			let result = match (&change.after, before) {
+				(Some(content), before) => files::write(&change.path, before, content),
+				(None, Some(before)) => files::remove(&change.path, before),
+				(None, None) => Ok(()),
+			};
 			if let Err(error) = result {
-				let mut failed = Vec::new();
-				for (previous, backup) in changes[..index].iter().zip(backups).rev() {
-					if !read(&previous.path).is_ok_and(|content| content == previous.after) {
-						failed.push(format!(
-							"{} changed during rollback",
-							previous.path.display()
-						));
-					} else if let Err(err) = backup.restore() {
-						failed.push(format!("{err:#}"));
-					}
-				}
-				if failed.is_empty() {
-					return Err(error);
-				}
-				return Err(error.context(format!("rollback errors: {}", failed.join(", "))));
+				return Err(files::restored(backups, error));
 			}
 		}
 		Ok(())

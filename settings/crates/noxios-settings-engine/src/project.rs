@@ -18,6 +18,15 @@ pub struct Listed {
 	pub line: usize,
 }
 
+/// An entry of the list that is not the plain name of a package.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Unread {
+	/// Its first line, shortened.
+	pub text: String,
+	/// One-based.
+	pub line: usize,
+}
+
 /// The text of a `devenv.nix`.
 #[derive(Debug, Clone)]
 pub struct ProjectFile(Doc);
@@ -69,6 +78,41 @@ impl ProjectFile {
 					attr: clean_token(&entry.token, list.with_pkgs)?,
 					line: entry.line + 1,
 				})
+			})
+			.collect())
+	}
+
+	/// The entries of the list that [`Self::listed`] leaves out.
+	///
+	/// # Errors
+	///
+	/// Fails when the packages are computed.
+	pub fn unread(&self) -> Result<Vec<Unread>> {
+		let Some(list) = self.0.find_list(self.option())? else {
+			return Ok(Vec::new());
+		};
+		let read: Vec<_> = self
+			.0
+			.entries(&list)
+			.into_iter()
+			.filter(|entry| clean_token(&entry.token, list.with_pkgs).is_some())
+			.map(|entry| (entry.line, entry.range.0))
+			.collect();
+		Ok(self
+			.0
+			.elements(self.option())?
+			.into_iter()
+			.filter(|(at, _)| !read.contains(at))
+			.map(|((line, _), text)| {
+				let first = text.lines().next().unwrap_or_default();
+				let mut shown: String = first.chars().take(60).collect();
+				if shown.len() < text.len() {
+					shown.push_str("...");
+				}
+				Unread {
+					text: shown,
+					line: line + 1,
+				}
 			})
 			.collect())
 	}
@@ -151,6 +195,31 @@ mod tests {
 				1
 			)),
 			raw
+		);
+	}
+
+	#[test]
+	fn an_entry_that_is_no_name_is_said_to_be_unread() {
+		let file = ProjectFile::parse(
+			"{ pkgs, own, ... }:\n{\n\tpackages = [\n\t\tpkgs.a\n\t\town.tool # ours\n\t\t(pkgs.b.override {\n\t\t\tx = 1;\n\t\t}) pkgs.c\n\t\t(pkgs.d)\n\t];\n}\n",
+		)
+		.unwrap();
+		let listed: Vec<_> = file.listed().unwrap();
+		assert_eq!(listed.len(), 1, "{listed:?}");
+		let unread: Vec<_> = file
+			.unread()
+			.unwrap()
+			.into_iter()
+			.map(|unread| (unread.text, unread.line))
+			.collect();
+		assert_eq!(
+			unread,
+			[
+				("own.tool".into(), 5),
+				("(pkgs.b.override {...".into(), 6),
+				("pkgs.c".into(), 8),
+				("(pkgs.d)".into(), 9),
+			]
 		);
 	}
 

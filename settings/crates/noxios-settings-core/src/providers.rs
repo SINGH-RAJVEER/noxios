@@ -13,6 +13,8 @@ use std::path::{Component, Path, PathBuf};
 
 use anyhow::{Context, Result};
 use noxios_settings_config::Target;
+use noxios_settings_engine::failure::pname;
+use noxios_settings_engine::manifest::Reach;
 use noxios_settings_engine::nix_cli::{eval_impure_json, nix_string, split_attr};
 use noxios_settings_engine::overrides::OverridesFile;
 use noxios_settings_engine::preflight::{ConfigKind, ConfigRef};
@@ -20,7 +22,8 @@ use noxios_settings_engine::wiring::attr_name;
 use serde::Serialize;
 
 use crate::applications::{Change, Declared, Owner};
-use crate::project::Project;
+use crate::engine::OverridesFault;
+use crate::project::{Project, unread_text};
 use crate::report_view::{Question, ReportView, Step};
 use crate::{Engine, Op};
 
@@ -578,9 +581,17 @@ pub async fn explain(
 		)
 	});
 	let mut declarations = declarations(engine, &names);
-	declarations.extend(project_declarations(environment, &names));
+	let nothing = path.is_empty() && providers.is_empty() && declarations.is_empty();
+	let project = project_declarations(environment, &names, nothing || evaluate.is_some()).await;
+	declarations.extend(project.found);
 	let problems = engine.overrides_problems();
-	let incomplete = !problems.is_empty();
+	let incomplete = project.incomplete
+		|| problems.iter().any(|problem| {
+			matches!(
+				problem.fault,
+				OverridesFault::Unreadable | OverridesFault::Edited
+			)
+		});
 	let mut unknowns: Vec<String> = problems
 		.into_iter()
 		.map(|problem| {
@@ -590,6 +601,7 @@ pub async fn explain(
 			}
 			text
 		})
+		.chain(project.unknown)
 		.collect();
 	unknowns.extend([
 		"Shell aliases, functions, and the shell's cached command locations; `type -a` in that shell shows them.".to_owned(),
@@ -691,8 +703,22 @@ impl Explanation {
 			self.providers
 				.iter()
 				.flat_map(|provider| {
+					let application = match provider.kind {
+						ProfileKind::Applications | ProfileKind::MachineApplications
+							if provider.certain && !provider.elements.is_empty() =>
+						{
+							format!(" ({})", provider.elements.join(", "))
+						}
+						_ => String::new(),
+					};
+					// Packages that share a name differ in what they provide.
+					let provides = if provider.provides_executable && self.providers.len() > 1 {
+						format!(", which has the command {}", self.name)
+					} else {
+						String::new()
+					};
 					let mut lines = vec![format!(
-						"{}: {} in {}",
+						"{}: {}{application} in {}{provides}",
 						provider.label,
 						store_name(&provider.package),
 						provider.profile.display()
@@ -994,31 +1020,118 @@ fn generation_holds(environment: &Path, package: &Path) -> bool {
 	environment == package || links_to(environment, package)
 }
 
-/// Packages the project around the current directory lists. Its other modules
-/// can add more, which only evaluating it would show.
-fn project_declarations(environment: &Environment, names: &BTreeSet<String>) -> Vec<Declaration> {
-	let project = environment
-		.directory
-		.as_deref()
-		.and_then(|dir| Project::discover(dir).ok().flatten());
-	let Some(project) = project else {
-		return Vec::new();
+/// What the project around the current directory says about a package.
+#[derive(Default)]
+struct InProject {
+	found: Vec<Declaration>,
+	unknown: Option<String>,
+	/// The package may be there all the same.
+	incomplete: bool,
+}
+
+/// Looks for `names` in the project around the current directory: in its list,
+/// and when that cannot settle it, or with `evaluate`, in its environment,
+/// which also has what other modules add.
+async fn project_declarations(
+	environment: &Environment,
+	names: &BTreeSet<String>,
+	evaluate: bool,
+) -> InProject {
+	let unknown = |text: String| InProject {
+		unknown: Some(text),
+		incomplete: true,
+		..InProject::default()
 	};
-	// A list that is computed names nothing, as in the user's own files.
-	project
-		.listed()
-		.unwrap_or_default()
-		.into_iter()
-		.filter(|listed| names.contains(&last_name(&listed.attr)) || names.contains(&listed.attr))
-		.map(|listed| Declaration {
-			place: "packages of the project, for `noxi develop`".into(),
+	let Some(dir) = environment.directory.as_deref() else {
+		return InProject::default();
+	};
+	let project = match Project::discover(dir) {
+		Ok(Some(project)) => project,
+		Ok(None) => return InProject::default(),
+		Err(error) => return unknown(format!("The project around this directory: {error:#}")),
+	};
+	let file = project.file.display();
+	let list = project.listed();
+	if let Ok((listed, _)) = &list {
+		let found: Vec<Declaration> = listed
+			.iter()
+			.filter(|item| names.contains(&last_name(&item.attr)) || names.contains(&item.attr))
+			.map(|item| Declaration {
+				name: item.attr.clone(),
+				place: "packages of the project, for `noxi develop`".into(),
+				file: Some(project.file.clone()),
+				line: Some(item.line),
+				removal: format!("{} remove {}", project.command(), item.attr),
+				op: None,
+			})
+			.collect();
+		if !found.is_empty() {
+			return InProject {
+				found,
+				..InProject::default()
+			};
+		}
+	}
+	let unread = match list {
+		Ok((_, unread)) if unread.is_empty() => None,
+		Ok((_, unread)) => Some(format!("{file} has {}", unread_text(&unread))),
+		Err(error) => Some(format!("The packages in {file}: {error:#}")),
+	};
+	if unread.is_none() && !evaluate {
+		return InProject {
+			unknown: Some(format!(
+				"Packages that other modules of the project add. `{} list` shows the whole environment.",
+				project.command()
+			)),
+			..InProject::default()
+		};
+	}
+	let asked = {
+		let project = project.clone();
+		tokio::task::spawn_blocking(move || project.environment()).await
+	};
+	let packages = match asked.context("evaluating the project").flatten() {
+		Ok(environment) => environment.packages,
+		Err(error) => {
+			return unknown(match unread {
+				Some(unread) => format!("{unread}. Evaluating the project failed: {error:#}"),
+				None => format!(
+					"Packages that modules add to the project of {file}: evaluating it failed: {error:#}"
+				),
+			});
+		}
+	};
+	let found: Vec<Declaration> = packages
+		.iter()
+		.filter(|package| names.contains(pname(package)))
+		.map(|package| Declaration {
+			name: package.clone(),
+			place: "environment of the project, for `noxi develop`".into(),
 			file: Some(project.file.clone()),
-			line: Some(listed.line),
-			removal: format!("{} remove {}", project.command(), listed.attr),
+			line: None,
+			removal: format!(
+				"take it out of {file} or of the module that adds it; Settings edits only plain entries in the list there"
+			),
 			op: None,
-			name: listed.attr,
 		})
-		.collect()
+		.collect();
+	if !found.is_empty() {
+		return InProject {
+			found,
+			..InProject::default()
+		};
+	}
+	// An attribute and the name of its package can differ.
+	unread.map_or_else(InProject::default, |unread| {
+		unknown(format!(
+			"{unread}. No package in the environment of the project has the name you asked for; it has {}",
+			if packages.is_empty() {
+				"none".to_owned()
+			} else {
+				packages.join(", ")
+			}
+		))
+	})
 }
 
 /// Packages and flake outputs the user's files declare, managed or by hand.
@@ -1102,6 +1215,9 @@ fn declarations(engine: &Engine, names: &BTreeSet<String>) -> Vec<Declaration> {
 		});
 	}
 	for scope in [Target::HomeManager, Target::NixosSystem] {
+		if *engine.overrides_used(scope) == Reach::No {
+			continue;
+		}
 		let file = engine.config.overrides_file_for(scope);
 		let (overrides, edit) = OverridesFile::new(file.clone())
 			.inspect()

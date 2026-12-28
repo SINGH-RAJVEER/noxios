@@ -481,8 +481,7 @@ pub fn remove_from_source(
 	if !trailing_newline && out.ends_with('\n') {
 		out.pop();
 	}
-	noxios_settings_config::files::write(path, out)
-		.with_context(|| format!("writing {}", path.display()))?;
+	noxios_settings_config::files::write(path, Some(raw.as_bytes()), out)?;
 	Ok(removed)
 }
 
@@ -519,8 +518,7 @@ pub fn remove_flake_package_from_source(
 	if !trailing_newline && out.ends_with('\n') {
 		out.pop();
 	}
-	noxios_settings_config::files::write(path, out)
-		.with_context(|| format!("writing {}", path.display()))?;
+	noxios_settings_config::files::write(path, Some(raw.as_bytes()), out)?;
 	Ok(true)
 }
 

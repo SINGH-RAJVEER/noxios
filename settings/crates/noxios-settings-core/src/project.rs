@@ -19,7 +19,7 @@ use noxios_settings_engine::build::engine_program;
 use noxios_settings_engine::failure::pname;
 use noxios_settings_engine::nix_cli::error_line;
 use noxios_settings_engine::package_status::{PackageStatus, package_status};
-use noxios_settings_engine::project::{Listed, ProjectFile};
+use noxios_settings_engine::project::{Listed, ProjectFile, Unread};
 use noxios_settings_engine::source::PackageSource;
 use serde::{Deserialize, Serialize};
 
@@ -27,6 +27,7 @@ use crate::report_view::ReportView;
 
 const FILE: &str = "devenv.nix";
 const LOCK: &str = "devenv.lock";
+const YAML: &str = "devenv.yaml";
 
 /// The closest project with a `devenv.nix`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -51,6 +52,10 @@ pub struct ProjectStatus {
 	pub source: Option<PackageSource>,
 	/// What the list in the file names.
 	pub listed: Vec<Listed>,
+	/// Its entries that are expressions, which Settings does not read.
+	pub unread: Vec<Unread>,
+	/// Whether the list could be read at all.
+	pub list_known: bool,
 	/// `None` when the project could not be evaluated.
 	pub environment: Option<Environment>,
 	/// Why something above is missing, or why the list cannot be edited.
@@ -87,6 +92,7 @@ pub struct ProjectApplied {
 	#[serde(flatten)]
 	pub project: Project,
 	pub summary: Vec<String>,
+	pub notes: Vec<String>,
 	pub environment: Environment,
 }
 
@@ -137,14 +143,23 @@ impl Project {
 		}
 	}
 
-	/// What the list in the file names. Nothing is evaluated.
-	pub fn listed(&self) -> Result<Vec<Listed>> {
-		self.read()?.listed().with_context(|| self.uneditable())
+	/// What the list in the file names, and its entries that are expressions.
+	/// Nothing is evaluated.
+	pub fn listed(&self) -> Result<(Vec<Listed>, Vec<Unread>)> {
+		let file = self.read()?;
+		let read = || anyhow::Ok((file.listed()?, file.unread()?));
+		read().with_context(|| self.uneditable())
+	}
+
+	/// What is in the environment, also from other modules. This evaluates the
+	/// project, and changes neither it nor its lock.
+	pub fn environment(&self) -> Result<Environment> {
+		evaluate(&self.root)
 	}
 
 	fn uneditable(&self) -> String {
 		format!(
-			"Settings cannot edit the packages in {}",
+			"Settings cannot edit the packages in {}, so change them there yourself",
 			self.file.display()
 		)
 	}
@@ -177,13 +192,20 @@ impl Project {
 				return Err(error).with_context(|| format!("reading {}", path.display()));
 			}
 		};
+		serde_json::from_slice::<serde::de::IgnoredAny>(&lock).with_context(|| {
+			format!(
+				"{} is damaged; restore it from version control, or delete it and run `noxi env lock` in {}",
+				path.display(),
+				self.root.display()
+			)
+		})?;
 		PackageSource::from_lock(&lock, system)
 			.with_context(|| format!("finding the project's nixpkgs in {}", path.display()))
 	}
 
 	/// The files a change was checked against.
 	fn inputs(&self) -> Result<BTreeMap<&'static str, Option<Vec<u8>>>> {
-		[FILE, LOCK, "devenv.yaml", "devenv.local.nix"]
+		[FILE, LOCK, YAML, "devenv.local.nix"]
 			.into_iter()
 			.map(|name| {
 				let path = self.root.join(name);
@@ -200,14 +222,18 @@ impl Project {
 		let mut problems = Vec::new();
 		let mut keep = |error: anyhow::Error| problems.push(format!("{error:#}"));
 		let source = self.source(system).map_err(&mut keep).ok();
-		let listed = self.listed().map_err(&mut keep).unwrap_or_default();
+		let list = self.listed().map_err(&mut keep).ok();
+		let list_known = list.is_some();
+		let (listed, unread) = list.unwrap_or_default();
 		let environment = source
 			.as_ref()
-			.and_then(|_| evaluate(&self.root).map_err(&mut keep).ok());
+			.and_then(|_| self.environment().map_err(&mut keep).ok());
 		ProjectStatus {
 			project: self.clone(),
 			source,
 			listed,
+			unread,
+			list_known,
 			environment,
 			problems,
 		}
@@ -238,7 +264,7 @@ impl Project {
 				}
 				ProjectChange::Add(attr) => {
 					let status = package_status(&source, attr).await?;
-					self.check(&source, &status, inputs["devenv.yaml"].as_deref())?;
+					self.check(&source, &status, inputs[YAML].as_deref())?;
 					let name = status.name.clone().unwrap_or_else(|| attr.clone());
 					summary.push(format!("add {attr}: {name} from {source}"));
 					for concern in status.concerns() {
@@ -248,12 +274,20 @@ impl Project {
 					file.add(attr).with_context(|| self.uneditable())?;
 				}
 				ProjectChange::Remove(attr) => {
-					ensure!(
-						known,
-						"{attr} is not in the packages list of {}, so there is nothing to remove; `{} list` shows what is",
-						self.file.display(),
-						self.command()
-					);
+					if !known {
+						let unread = file.unread().with_context(|| self.uneditable())?;
+						ensure!(
+							unread.is_empty(),
+							"{attr} is not a plain entry in the packages list of {}, which also has {}; if one of these is {attr}, take it out there yourself",
+							self.file.display(),
+							unread_text(&unread)
+						);
+						bail!(
+							"{attr} is not in the packages list of {}, so there is nothing to remove; `{} list` shows what is",
+							self.file.display(),
+							self.command()
+						);
+					}
 					removed += file.remove(attr).with_context(|| self.uneditable())?;
 					summary.push(format!("remove {attr}"));
 				}
@@ -304,32 +338,33 @@ impl Project {
 				status.concerns().join("; ")
 			);
 		}
-		let yaml = yaml.map(String::from_utf8_lossy).unwrap_or_default();
+		let path = self.root.join(YAML);
+		let allows = Allows::read(yaml).with_context(|| format!("reading {}", path.display()))?;
 		let name = status.name.as_deref().unwrap_or(attr);
 		for (refused, what, allowed, hint) in [
 			(
 				status.broken,
 				"broken",
-				switched_on(&yaml, "allow_broken"),
-				"allow_broken: true".to_owned(),
+				allows.broken,
+				"nixpkgs.allow_broken: true".to_owned(),
 			),
 			(
 				status.unfree,
 				"unfree",
-				switched_on(&yaml, "allow_unfree"),
-				"allow_unfree: true".to_owned(),
+				allows.unfree,
+				"nixpkgs.allow_unfree: true".to_owned(),
 			),
 			(
 				!status.vulnerabilities.is_empty(),
 				"insecure",
-				names_package(&yaml, name),
+				allows.insecure.iter().any(|item| item == name),
 				format!("{name} under nixpkgs.permitted_insecure_packages"),
 			),
 		] {
 			ensure!(
 				!refused || allowed,
 				"nixpkgs marks {attr} as {what}, and {} does not allow that; the project decides it with `{hint}`",
-				self.root.join("devenv.yaml").display()
+				path.display()
 			);
 		}
 		Ok(())
@@ -383,43 +418,81 @@ impl Project {
 			);
 		}
 		if plan.changed {
-			files::write(&self.file, &plan.text)?;
+			files::write(
+				&self.file,
+				plan.inputs.get(FILE).and_then(Option::as_deref),
+				&plan.text,
+			)?;
 		}
 		Ok(ProjectApplied {
 			project: self.clone(),
 			summary: plan.summary.clone(),
+			notes: files::notices(),
 			environment: plan.after.clone(),
 		})
 	}
 }
 
-/// Whether a line of `yaml` sets `key` to true. The key has one meaning
-/// wherever a `devenv.yaml` can have it.
-fn switched_on(yaml: &str, key: &str) -> bool {
-	yaml.lines().any(|line| {
-		let line = line.split(" #").next().unwrap_or_default();
-		line.split_once(':')
-			.is_some_and(|(name, value)| name.trim() == key && value.trim() == "true")
-	})
+/// What a `devenv.yaml` lets nixpkgs build. noxi reads it the same way, in
+/// `crates/noxi-commands/src/nix/devenv.nix`: what `nixpkgs` has comes before
+/// the same key beside it, and other keys allow nothing.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Allows {
+	unfree: bool,
+	broken: bool,
+	insecure: Vec<String>,
 }
 
-/// Whether `yaml` lists `name` as an item of its own.
-fn names_package(yaml: &str, name: &str) -> bool {
-	let quotes = |c: char| c == '"' || c == '\'' || c.is_whitespace();
-	yaml.lines().any(|line| {
-		let line = line.split(" #").next().unwrap_or_default().trim();
-		let items = match line.strip_prefix("- ") {
-			Some(item) => item,
-			None => line
-				.strip_prefix("permitted_insecure_packages:")
-				.map(str::trim)
-				.and_then(|list| list.strip_prefix('[')?.strip_suffix(']'))
-				.unwrap_or_default(),
+impl Allows {
+	fn read(yaml: Option<&[u8]>) -> Result<Self> {
+		#[derive(Default, Deserialize)]
+		struct Nixpkgs {
+			allow_unfree: Option<bool>,
+			allow_broken: Option<bool>,
+			permitted_insecure_packages: Option<Vec<String>>,
+		}
+		#[derive(Default, Deserialize)]
+		struct Manifest {
+			allow_unfree: Option<bool>,
+			allow_broken: Option<bool>,
+			nixpkgs: Option<Nixpkgs>,
+		}
+		let Some(yaml) = yaml else {
+			return Ok(Self::default());
 		};
-		items
-			.split(',')
-			.any(|item| item.trim_matches(quotes) == name)
-	})
+		let yaml = std::str::from_utf8(yaml)?;
+		let yaml: serde_json::Value = serde_saphyr::from_str(yaml)?;
+		let manifest: Option<Manifest> = serde_json::from_value(yaml)?;
+		let Manifest {
+			allow_unfree,
+			allow_broken,
+			nixpkgs,
+		} = manifest.unwrap_or_default();
+		let nixpkgs = nixpkgs.unwrap_or_default();
+		let on = |inner: Option<bool>, outer: Option<bool>| inner.or(outer).unwrap_or(false);
+		Ok(Self {
+			unfree: on(nixpkgs.allow_unfree, allow_unfree),
+			broken: on(nixpkgs.allow_broken, allow_broken),
+			insecure: nixpkgs.permitted_insecure_packages.unwrap_or_default(),
+		})
+	}
+}
+
+/// "2 entries that are expressions, at line 4: (pkgs.a); at line 6: tool".
+#[must_use]
+pub(crate) fn unread_text(unread: &[Unread]) -> String {
+	let places: Vec<String> = unread
+		.iter()
+		.map(|entry| format!("at line {}: {}", entry.line, entry.text))
+		.collect();
+	format!(
+		"{} that Settings does not read, {}",
+		match unread.len() {
+			1 => "1 entry".to_owned(),
+			count => format!("{count} entries"),
+		},
+		places.join("; ")
+	)
 }
 
 /// `names` without one of each in `other`.
@@ -510,6 +583,15 @@ fn evaluate(root: &Path) -> Result<Environment> {
 }
 
 impl ProjectStatus {
+	/// What to say about a list without entries.
+	fn nothing_listed(&self) -> Option<&'static str> {
+		(self.listed.is_empty() && self.unread.is_empty()).then_some(if self.list_known {
+			"none"
+		} else {
+			"not known, see the problems below"
+		})
+	}
+
 	#[must_use]
 	pub fn view(&self) -> ReportView {
 		let mut view = ReportView::new(format!(
@@ -518,14 +600,12 @@ impl ProjectStatus {
 		));
 		view.section(
 			"Listed in devenv.nix",
-			if self.listed.is_empty() {
-				vec!["none".into()]
-			} else {
-				self.listed
-					.iter()
-					.map(|listed| format!("{} at line {}", listed.attr, listed.line))
-					.collect()
-			},
+			self.listed
+				.iter()
+				.map(|listed| format!("{} at line {}", listed.attr, listed.line))
+				.chain((!self.unread.is_empty()).then(|| unread_text(&self.unread)))
+				.chain(self.nothing_listed().map(str::to_owned))
+				.collect(),
 		);
 		if let Some(environment) = &self.environment {
 			view.section(
@@ -573,6 +653,7 @@ impl ProjectApplied {
 	pub fn view(&self) -> ReportView {
 		let mut view = ReportView::new(format!("Changed {}", self.project.file.display()));
 		view.section("Changes", self.summary.clone());
+		view.section("Notes", self.notes.clone());
 		view.section(
 			"Next",
 			vec![
@@ -585,20 +666,59 @@ impl ProjectApplied {
 
 #[cfg(test)]
 mod tests {
-	use super::{names_package, switched_on, without};
+	use super::{Allows, without};
 
 	#[test]
-	fn a_project_allows_what_its_yaml_says() {
-		let yaml = "allow_unfree: true # for the editor\nnixpkgs:\n  allow_broken: false\n  permitted_insecure_packages:\n    - \"old-1.0\"\n";
-		assert!(switched_on(yaml, "allow_unfree"));
-		assert!(!switched_on(yaml, "allow_broken"));
-		assert!(!switched_on("# allow_unfree: true\n", "allow_unfree"));
-		assert!(names_package(yaml, "old-1.0"));
-		assert!(!names_package(yaml, "old-1"));
-		assert!(names_package(
-			"permitted_insecure_packages: [ a-1, 'b-2' ]",
-			"b-2"
-		));
+	fn a_project_allows_what_noxi_reads_in_its_yaml() {
+		let read = |yaml: &str| Allows::read(Some(yaml.as_bytes()));
+		for (yaml, unfree, broken) in [
+			("", false, false),
+			("nixpkgs:\n#  allow_unfree: true\n", false, false),
+			("allow_unfree: true # for the editor\n", true, false),
+			("\"allow_unfree\": True\n", true, false),
+			(
+				"nixpkgs: { allow_unfree: true, allow_broken: true }\n",
+				true,
+				true,
+			),
+			(
+				"allow_broken: true\nnixpkgs:\n  allow_broken: false\n",
+				false,
+				false,
+			),
+			("# allow_unfree: true\n", false, false),
+			(
+				"nixpkgs:\n  per_platform:\n    aarch64-linux:\n      allow_unfree: true\n",
+				false,
+				false,
+			),
+			(
+				"nixpkgs:\n  permitted_unfree_packages:\n    - closed\n",
+				false,
+				false,
+			),
+		] {
+			let allows = read(yaml).unwrap();
+			assert_eq!((allows.unfree, allows.broken), (unfree, broken), "{yaml}");
+			assert!(allows.insecure.is_empty(), "{yaml}");
+		}
+		for (yaml, insecure) in [
+			(
+				"nixpkgs:\n  permitted_insecure_packages:\n    - \"old-1.0\"\n",
+				&["old-1.0"][..],
+			),
+			(
+				"nixpkgs: { permitted_insecure_packages: [ a-1, 'b-2' ] }\n",
+				&["a-1", "b-2"],
+			),
+			("permitted_insecure_packages: [ a-1 ]\n", &[]),
+			("nixpkgs:\n  permitted_unfree_packages:\n    - a-1\n", &[]),
+		] {
+			assert_eq!(read(yaml).unwrap().insecure, insecure, "{yaml}");
+		}
+		for yaml in ["nixpkgs: {\n", "allow_unfree: \"yes\"\n", "- a\n"] {
+			assert!(read(yaml).is_err(), "{yaml}");
+		}
 	}
 
 	#[test]

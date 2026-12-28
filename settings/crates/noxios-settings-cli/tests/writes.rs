@@ -7,6 +7,7 @@ mod support;
 
 use std::collections::BTreeMap;
 use std::fs;
+use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 use std::os::unix::process::ExitStatusExt as _;
 use std::path::{Path, PathBuf};
 use std::process::Output;
@@ -48,8 +49,10 @@ fn put_back(dir: &Path, saved: &Tree) {
 
 fn unfinished(path: &Path) -> bool {
 	path.file_name().is_some_and(|name| {
-		name.to_string_lossy()
-			.starts_with(".noxios-settings-write-")
+		let name = name.to_string_lossy();
+		[".noxios-settings-write-", ".noxios-settings-swap-"]
+			.iter()
+			.any(|prefix| name.starts_with(prefix))
 	})
 }
 
@@ -158,7 +161,7 @@ fn traced(fixture: &Fixture, options: &[&str], command: &[&str]) -> (Output, Str
 	let mut outer = vec!["strace", "-qq", "-y", "-s", "0", "-o", &log];
 	outer.extend([
 		"-e",
-		"trace=write,rename,renameat,renameat2,unlink,unlinkat,fsync,fchmod,fchown,mkdir",
+		"trace=write,rename,renameat,renameat2,linkat,unlink,unlinkat,fsync,fchmod,fchown,mkdir",
 	]);
 	for option in options {
 		outer.extend(["-e", option]);
@@ -183,10 +186,8 @@ fn a_disk_that_starts_to_fail_costs_nothing(change: usize, dendritic: bool) {
 	for (failing, restores) in [
 		// No room, which a rename does not need.
 		(&["fsync:error=ENOSPC"][..], true),
-		// No file can take the place of another.
-		(&["renameat:error=EIO"][..], false),
-		// Nor get a new name.
-		(&["renameat:error=EIO", "renameat2:error=EIO"][..], false),
+		// No file can take the place of another, or get a new name.
+		(&["renameat2:error=EIO"][..], false),
 	] {
 		let (mut refused, mut kept) = (0, 0);
 		for from in 1.. {
@@ -194,15 +195,7 @@ fn a_disk_that_starts_to_fail_costs_nothing(change: usize, dendritic: bool) {
 			again();
 			let options: Vec<String> = failing
 				.iter()
-				.map(|call| {
-					// Only a restore gives files new names.
-					let from = if call.starts_with("renameat2") {
-						1
-					} else {
-						from
-					};
-					format!("inject={call}:when={from}+")
-				})
+				.map(|call| format!("inject={call}:when={from}+"))
 				.collect();
 			let options: Vec<&str> = options.iter().map(String::as_str).collect();
 			let (output, _) = traced(&fixture, &options, &command);
@@ -354,6 +347,71 @@ fn a_kill_costs_nothing(change: usize, dendritic: bool) {
 		}
 	}
 	assert!(killed > 3, "{command:?}: {killed} calls");
+}
+
+#[test]
+fn a_file_that_something_is_mounted_at_is_refused_in_one_plain_sentence() {
+	let (fixture, command) = before(0, false);
+	let home = fixture.path("config/home.nix");
+	let text = fs::read(&home).expect("home.nix");
+	fixture.script(
+		"mounted",
+		"bb=$1; file=$2; shift 2\n$bb mount --bind $file $file && exec \"$@\"\n",
+	);
+	let [script, file] =
+		[fixture.path("mounted"), home.clone()].map(|path| path.display().to_string());
+	let busybox = busybox().display().to_string();
+	let output = fixture.run_in(
+		&[
+			"unshare",
+			"--user",
+			"--map-root-user",
+			"--mount",
+			&script,
+			&busybox,
+			&file,
+		],
+		&command,
+	);
+	let said = String::from_utf8_lossy(&output.stderr).into_owned();
+	assert_eq!(output.status.code(), Some(1), "{said}");
+	assert!(said.contains("is a mount point"), "{said}");
+	assert_eq!(said.matches(&file).count(), 1, "{said}");
+	assert_eq!(fs::read(&home).expect("home.nix"), text);
+}
+
+/// The kernel refuses to give a file to a group that the user is not in. That
+/// needs a group from outside, so strace refuses it for one of the user's.
+#[test]
+fn a_file_of_a_group_that_the_user_is_not_in_is_changed_for_nobody_else() {
+	let (fixture, command) = before(0, false);
+	let home = fixture.path("config/home.nix");
+	let own = fs::metadata(&home).expect("home.nix").gid();
+	let mut groups = [0; 64];
+	// SAFETY: the buffer has room for the number of groups given.
+	let count = unsafe { libc::getgroups(64, groups.as_mut_ptr()) };
+	let count = usize::try_from(count).expect("groups");
+	let Some(other) = groups[..count].iter().find(|group| **group != own) else {
+		eprintln!("skipped: this user is in one group only");
+		return;
+	};
+	std::os::unix::fs::chown(&home, None, Some(*other)).expect("another group");
+	fs::set_permissions(&home, fs::Permissions::from_mode(0o664)).expect("mode");
+	let (output, _) = traced(&fixture, &["inject=fchown:error=EPERM"], &command);
+	let said = String::from_utf8_lossy(&output.stderr).into_owned();
+	assert!(output.status.success(), "{said}");
+	assert!(
+		said.contains(&format!("belongs to group {own} now")),
+		"{said}"
+	);
+	let text = fs::read_to_string(&home).expect("home.nix");
+	assert!(text.contains("finder"), "{text}");
+	let metadata = fs::metadata(&home).expect("home.nix");
+	assert_eq!(
+		(metadata.gid(), metadata.mode() & 0o7777),
+		(own, 0o644),
+		"{said}"
+	);
 }
 
 /// Every change in both layouts, each as a test of its own because together

@@ -23,7 +23,7 @@ pub mod system_options;
 pub mod wiring;
 
 pub use build::{
-	BuildEvent, NIXOS_HOST, engine_program, flake_has_home_configuration, home_configuration_name,
+	BuildEvent, NIXOS_HOST, engine_program, flake_home_configuration, home_configuration_name,
 	home_manager_switch_cmd, rebuild, system_host, system_switch_cmd,
 };
 pub use flakes::{FlakeDetails, FlakeHit, fetch_flake_details, search_flakes};

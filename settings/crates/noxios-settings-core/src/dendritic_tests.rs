@@ -342,7 +342,7 @@ fn aliases_inline_root_definitions_and_extra_imports_are_discovered() {
 			.iter()
 			.any(|file| file.path.ends_with("extra.nix"))
 	);
-	let engine = Engine::with_config(dir.config()).unwrap();
+	let mut engine = Engine::with_config(dir.config()).unwrap();
 	engine.write_manifest(Target::NixosSystem).unwrap();
 	assert_eq!(
 		std::fs::read_to_string(root.join("flake.nix")).unwrap(),
@@ -668,8 +668,13 @@ fn dendritic_overrides_are_native_modules_that_read_back() {
 			"{}",
 			file.path().display()
 		);
-		file.write(&overrides, scope == Target::HomeManager, &config.nix_format)
-			.unwrap();
+		file.write(
+			None,
+			&overrides,
+			scope == Target::HomeManager,
+			&config.nix_format,
+		)
+		.unwrap();
 		let source = std::fs::read_to_string(file.path()).unwrap();
 		assert!(source.contains("flake.modules."), "{source}");
 		assert!(source.contains("noxios-settingsOverrides-h"), "{source}");
@@ -805,7 +810,7 @@ fn dendritic_discovery_ignores_excluded_files_and_import_comments() {
 		"# ./noxios-settings-home-packages.nix is only a comment\n",
 	);
 	std::fs::write(config.flake_file(), source).unwrap();
-	let engine = Engine::with_config(config.clone()).unwrap();
+	let mut engine = Engine::with_config(config.clone()).unwrap();
 	assert_eq!(
 		engine.import_state(Target::HomeManager),
 		ImportState::Imported
@@ -929,7 +934,9 @@ fn root_overrides_stop_adoption_while_native_ones_stay() {
 		pins: Default::default(),
 	};
 	let native = OverridesFile::new(config.overrides_file_for(Target::HomeManager));
-	native.write(&overrides, true, &config.nix_format).unwrap();
+	native
+		.write(None, &overrides, true, &config.nix_format)
+		.unwrap();
 	let layout = Layout::discover(&root).unwrap().unwrap();
 	layout.plan_managed_migration(false).unwrap();
 

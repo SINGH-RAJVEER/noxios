@@ -28,7 +28,7 @@ pub async fn run(args: &RemoveArgs, global: &GlobalArgs) -> Result<ExitCode> {
 	let mut summary = Vec::new();
 	let mut problems = Vec::new();
 	for name in &args.packages {
-		if engine.is_tracked(name, scope) {
+		if engine.is_recorded(name, scope) {
 			summary.push(format!("remove {name} [{}]", scope.tag()));
 			ops.push(Op::Uninstall {
 				name: name.clone(),

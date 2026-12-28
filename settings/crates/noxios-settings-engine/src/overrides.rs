@@ -281,29 +281,14 @@ impl OverridesFile {
 
 	/// Writes the module if it still has the bytes `previous` that
 	/// [`Self::load_for_edit`] returned.
-	pub fn write_over(
+	pub fn write(
 		&self,
 		previous: Option<&[u8]>,
 		overrides: &Overrides,
 		home: bool,
 		style: &noxios_settings_config::NixFormat,
 	) -> Result<()> {
-		anyhow::ensure!(
-			fs::read(&self.path).ok().as_deref() == previous,
-			"{} changed while this change was prepared; run it again",
-			self.path.display()
-		);
-		self.write(overrides, home, style)
-	}
-
-	pub fn write(
-		&self,
-		overrides: &Overrides,
-		home: bool,
-		style: &noxios_settings_config::NixFormat,
-	) -> Result<()> {
-		crate::dendritic::write(&self.path, render(overrides, home), style)
-			.with_context(|| format!("writing {}", self.path.display()))
+		crate::dendritic::write(&self.path, previous, render(overrides, home), style)
 	}
 }
 
@@ -356,7 +341,7 @@ mod tests {
 			file.load_for_edit(false, &style).unwrap(),
 			(Overrides::default(), None)
 		);
-		file.write(&overrides, false, &style).unwrap();
+		file.write(None, &overrides, false, &style).unwrap();
 		let (read, previous) = file.load_for_edit(false, &style).unwrap();
 		assert_eq!(read, overrides);
 		let written = std::fs::read_to_string(file.path()).unwrap();
@@ -375,7 +360,7 @@ mod tests {
 		);
 		// Nor is a module that changed after it was read overwritten.
 		let error = file
-			.write_over(previous.as_deref(), &overrides, false, &style)
+			.write(previous.as_deref(), &overrides, false, &style)
 			.unwrap_err()
 			.to_string();
 		assert!(error.contains("changed while"), "{error}");

@@ -220,6 +220,39 @@ fn info_reports_what_nixpkgs_records_and_only_checked_alternatives() {
 	assert!(said.contains("alias"), "{said}");
 }
 
+#[test]
+fn info_offers_no_package_that_nixpkgs_wants_replaced_as_well() {
+	let fixture = Fixture::new();
+	let set = fixture.path("nixpkgs/default.nix");
+	let old = "node_18 = builtins.warn";
+	let text = std::fs::read_to_string(&set).unwrap().replace(
+		old,
+		&format!(
+			"oldnode = builtins.warn \"'oldnode' has been renamed to 'node_18'\" packages.node_18;\n{old}"
+		),
+	);
+	std::fs::write(&set, text).unwrap();
+	fixture.lock("nixpkgs");
+	let offered = |package: &str| -> Vec<String> {
+		let output = fixture.run(&["info", "--json", package]);
+		let info: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+		info["alternatives"]
+			.as_array()
+			.unwrap()
+			.iter()
+			.map(|alternative| alternative["attr"].as_str().unwrap().to_owned())
+			.collect()
+	};
+	// Its new name warns too, and its old name is no other package.
+	assert!(!offered("oldnode").contains(&"node_18".to_owned()));
+	assert_eq!(offered("node_18"), ["finder"]);
+	let said = String::from_utf8(fixture.run(&["info", "oldnode"]).stdout).unwrap();
+	assert!(
+		said.contains("node_18 (named by nixpkgs) is not offered"),
+		"{said}"
+	);
+}
+
 /// Writes the table nixpkgs channels ship.
 fn executable_index(fixture: &Fixture, tree: &str, rows: &[(&str, &str)]) {
 	let path = fixture.path(tree).join("programs.sqlite");
@@ -952,6 +985,71 @@ fn an_overrides_module_that_was_edited_by_hand_is_read_as_it_is() {
 }
 
 #[test]
+fn a_pin_in_a_module_that_nothing_imports_is_not_reported_as_active() {
+	let fixture = Fixture::new();
+	fixture.package_set("old", "0.5");
+	fixture.lock_with_old("nixpkgs", "old");
+	let home = |command: &[&str]| {
+		let args = [&["--target", "home-manager"], command].concat();
+		said(&fixture, &args)
+	};
+	let change = |command: &[&str]| home(&[command, &["--yes", "--no-rebuild"]].concat());
+	let (pinned, text) = change(&["pin", "finder", "--revision", OLD_REVISION]);
+	assert!(pinned, "{text}");
+	let (_, text) = home(&["why", "finder"]);
+	assert!(text.contains("pin to nixpkgs 0123456789ab"), "{text}");
+	let main = fixture.path("config/home.nix");
+	let module = fixture.path("config/noxios-settings-home-overrides.nix");
+	let generated = std::fs::read_to_string(&module).unwrap();
+	let imported = std::fs::read_to_string(&main).unwrap();
+	let import = "./noxios-settings-home-overrides.nix";
+	assert!(imported.contains(import), "{imported}");
+
+	// As a comment, or taken out.
+	for replacement in [format!("# {import}\n"), String::new()] {
+		let alone = imported.replace(import, &replacement);
+		std::fs::write(&main, &alone).unwrap();
+		assert_eq!(fixture.json(&["pins", "--json"]), serde_json::json!([]));
+		for command in [&["pins"][..], &["list"], &["doctor"], &["status"]] {
+			let (_, text) = home(command);
+			assert!(text.contains("no effect"), "{command:?}: {text}");
+			assert!(!text.contains("0123456789ab"), "{command:?}: {text}");
+		}
+		let (_, text) = home(&["why", "finder"]);
+		assert!(!text.contains("pin to nixpkgs"), "{text}");
+		assert!(text.contains("Nothing imports"), "{text}");
+		// Nothing installs it, so there is something to install.
+		let (installed, text) = change(&["install", "finder"]);
+		assert!(installed && !text.contains("already managed"), "{text}");
+		assert!(
+			evaluated(&fixture, "home.nix", "home.packages").contains("finder-1.0"),
+			"{text}"
+		);
+		assert_eq!(std::fs::read_to_string(&module).unwrap(), generated);
+	}
+	// The same pin again makes it take effect.
+	std::fs::write(&main, imported.replace(import, "")).unwrap();
+	let (pinned, text) = change(&["pin", "finder", "--revision", OLD_REVISION]);
+	assert!(pinned && text.contains("imports it again"), "{text}");
+	assert!(std::fs::read_to_string(&main).unwrap().contains(import));
+	assert_eq!(
+		fixture.json(&["pins", "--json"])[0]["revision"],
+		OLD_REVISION
+	);
+
+	// A module that something else imports is in use.
+	std::fs::write(&main, imported.replace(import, "./more.nix")).unwrap();
+	fixture.write(
+		"config/more.nix",
+		&format!("{{ imports = [ {import} ]; }}\n"),
+	);
+	assert_eq!(
+		fixture.json(&["pins", "--json"])[0]["revision"],
+		OLD_REVISION
+	);
+}
+
+#[test]
 fn a_refused_install_says_what_the_configuration_would_build() {
 	let mut fixture = Fixture::new();
 	fixture.set("NOXIOS_SETTINGS_HOST", "probe");
@@ -994,6 +1092,29 @@ fn a_refused_install_says_what_the_configuration_would_build() {
 		text.contains("is refused with the settings and overlays of nixosConfigurations.probe"),
 		"{text}"
 	);
+	// The usual name of a Home Manager configuration has the host.
+	let flake = std::fs::read_to_string(fixture.path("config/flake.nix")).unwrap();
+	fixture.write(
+		"config/flake.nix",
+		&flake.replace(
+			"nixosConfigurations.probe",
+			"homeConfigurations.\"tester@probe\"",
+		),
+	);
+	let text = fixture.fails(&[
+		"--channel",
+		&channel,
+		"--target",
+		"home-manager",
+		"install",
+		"finder",
+		"--dry-run",
+	]);
+	assert!(
+		text.contains("Installing it would build 9.9 from")
+			&& text.contains("homeConfigurations.\"tester@probe\""),
+		"{text}"
+	);
 	// Without a configuration to ask, that is said.
 	fixture.write("config/flake.nix", "{ outputs = _: { }; }\n");
 	let text = install(&fixture, "closed");
@@ -1031,13 +1152,16 @@ fn names_that_need_quotes_are_written_with_them() {
 		.concat();
 		fixture.ok(&args)
 	};
-	for list in ["with pkgs; [ viewer ]", "[\n\t\tpkgs.viewer\n\t]"] {
+	for (list, spelled) in [
+		("with pkgs; [ viewer ]", NAME),
+		("[\n\t\tpkgs.viewer\n\t]", "haskellPackages.\"3d-view\""),
+	] {
 		fixture.write(
 			"config/home.nix",
 			&format!("{{ pkgs, ... }}:\n{{\n\thome.packages = {list};\n}}\n"),
 		);
 		let packages = || evaluated(&fixture, "home.nix", "home.packages");
-		change(&["install", NAME]);
+		change(&["install", spelled]);
 		assert_eq!(packages(), both, "{list}");
 		change(&["remove", NAME]);
 		assert_eq!(packages(), one, "{list}");

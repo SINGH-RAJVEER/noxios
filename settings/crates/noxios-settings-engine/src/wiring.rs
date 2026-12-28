@@ -39,8 +39,7 @@ pub fn ensure_flake_input(flake_file: &Path, repo: &str) -> Result<String> {
 		return Ok(name);
 	}
 	let updated = inputs.insert(&source, &name, repo, follows);
-	noxios_settings_config::files::write(flake_file, updated)
-		.with_context(|| format!("writing {}", flake_file.display()))?;
+	noxios_settings_config::files::write(flake_file, Some(source.as_bytes()), updated)?;
 	Ok(name)
 }
 
@@ -68,13 +67,12 @@ pub fn remove_flake_input(flake_file: &Path, name: &str) -> Result<bool> {
 	}
 	entries.sort_by_key(|entry| std::cmp::Reverse(entry.start));
 
-	let mut updated = source;
+	let mut updated = source.clone();
 	for entry in entries {
 		let (start, end) = removal_span(&updated, entry.start, entry.end);
 		updated.replace_range(start..end, "");
 	}
-	noxios_settings_config::files::write(flake_file, updated)
-		.with_context(|| format!("writing {}", flake_file.display()))?;
+	noxios_settings_config::files::write(flake_file, Some(source.as_bytes()), updated)?;
 	Ok(true)
 }
 
@@ -133,13 +131,12 @@ pub fn ensure_inputs_passed(file: &Path, constructor: &str, setting: &str) -> Re
 		.find('{')
 		.map(|offset| constructor_pos + offset)
 		.context("could not find configuration arguments")?;
-	let mut updated = source;
+	let mut updated = source.clone();
 	updated.insert_str(
 		open + 1,
 		&format!("\n\t\t{setting} = {{ inherit inputs; }};"),
 	);
-	noxios_settings_config::files::write(file, updated)
-		.with_context(|| format!("writing {}", file.display()))
+	noxios_settings_config::files::write(file, Some(source.as_bytes()), updated)
 }
 
 /// Adds `inherit inputs;` to an existing `setting = { ... };` in `file`.
@@ -163,10 +160,9 @@ pub fn pass_inputs_through(file: &Path, setting: &str) -> Result<bool> {
 	if contains_word(&source[value..close], "inputs") {
 		return Ok(true);
 	}
-	let mut updated = source;
+	let mut updated = source.clone();
 	updated.insert_str(value + 1, " inherit inputs;");
-	noxios_settings_config::files::write(file, updated)
-		.with_context(|| format!("writing {}", file.display()))?;
+	noxios_settings_config::files::write(file, Some(source.as_bytes()), updated)?;
 	Ok(true)
 }
 
@@ -201,8 +197,7 @@ pub fn ensure_home_manager_special_args(file: &Path) -> Result<()> {
 			file.display()
 		);
 	}
-	noxios_settings_config::files::write(file, updated)
-		.with_context(|| format!("writing {}", file.display()))?;
+	noxios_settings_config::files::write(file, Some(source.as_bytes()), updated)?;
 	ensure_module_arg(file, "inputs")
 }
 
@@ -220,10 +215,9 @@ fn ensure_module_arg(file: &Path, arg: &str) -> Result<()> {
 	if !is_function || contains_word(&source[open..close], arg) {
 		return Ok(());
 	}
-	let mut updated = source;
+	let mut updated = source.clone();
 	updated.insert_str(open + 1, &format!(" {arg},"));
-	noxios_settings_config::files::write(file, updated)
-		.with_context(|| format!("writing {}", file.display()))
+	noxios_settings_config::files::write(file, Some(source.as_bytes()), updated)
 }
 
 /// Whether the flake's outputs function binds the whole input set as

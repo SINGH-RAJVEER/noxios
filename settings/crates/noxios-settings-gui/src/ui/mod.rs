@@ -201,7 +201,12 @@ impl SettingsApp {
 					.child(action)
 					.children(detail.map(|text| div().text_sm().text_color(muted).child(text)))
 			});
-			dialog.title("Rebuild recovery").child(
+			let title = if remedies.is_empty() {
+				"What went wrong"
+			} else {
+				"Rebuild recovery"
+			};
+			dialog.title(title).child(
 				v_flex()
 					.gap_2()
 					.child(div().child(error.clone()))
@@ -231,11 +236,17 @@ impl SettingsApp {
 				},
 			))
 			.child(div().flex_1().truncate().child(self.status.clone()))
-			.when(!self.session.remedies().is_empty(), |bar| {
+			.when(self.session.last_error.is_some(), |bar| {
+				// The bar has one line, which cuts off what an error names last.
+				let label = if self.session.remedies().is_empty() {
+					"Details"
+				} else {
+					"Recovery options"
+				};
 				bar.child(
 					Button::new("rebuild-recovery")
 						.xsmall()
-						.label("Recovery options")
+						.label(label)
 						.on_click(
 							cx.listener(|this, _, window, cx| this.open_recovery(window, cx)),
 						),
@@ -247,7 +258,7 @@ impl SettingsApp {
 						.max_w_1_2()
 						.truncate()
 						.text_color(cx.theme().danger)
-						.child(format!("Last rebuild failed: {error}")),
+						.child(format!("Last change failed: {error}")),
 				)
 				.child(
 					Button::new("dismiss-error")

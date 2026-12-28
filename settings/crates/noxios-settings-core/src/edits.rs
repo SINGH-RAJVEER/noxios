@@ -3,11 +3,10 @@
 //! Each file is copied beside itself before the first write, so going back
 //! needs no disk space.
 
-use std::io::ErrorKind;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
-use anyhow::{Context, Result};
-use noxios_settings_config::files::Backup;
+use anyhow::Result;
+use noxios_settings_config::files::{self, Backup};
 
 /// The files one change touched, with what they held before it.
 #[derive(Default)]
@@ -19,16 +18,7 @@ struct Touched {
 	path: PathBuf,
 	before: Option<Vec<u8>>,
 	backup: Backup,
-	/// What this change left in the file. Anything else is someone's edit.
-	written: Option<Vec<u8>>,
-}
-
-fn read(path: &Path) -> Result<Option<Vec<u8>>> {
-	match std::fs::read(path) {
-		Ok(bytes) => Ok(Some(bytes)),
-		Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
-		Err(error) => Err(error).with_context(|| format!("reading {}", path.display())),
-	}
+	moment: u64,
 }
 
 impl FileEdits {
@@ -39,30 +29,23 @@ impl FileEdits {
 		write: impl FnOnce() -> Result<T>,
 	) -> Result<T> {
 		for path in paths {
-			let now = read(path)?;
+			let now = files::read(path)?;
 			match self.files.iter().find(|file| &file.path == path) {
 				Some(file) => anyhow::ensure!(
-					file.written == now,
+					files::written_since(path, file.moment).unwrap_or_else(|| file.before.clone())
+						== now,
 					"{} changed while this change was applied; run it again",
 					path.display()
 				),
 				None => self.files.push(Touched {
 					path: path.clone(),
-					before: now.clone(),
+					before: now,
+					moment: files::moment(),
 					backup: Backup::take_if_writable(path)?,
-					written: now,
 				}),
 			}
 		}
-		let result = write();
-		for file in &mut self.files {
-			if paths.contains(&file.path)
-				&& let Ok(now) = read(&file.path)
-			{
-				file.written = now;
-			}
-		}
-		result
+		write()
 	}
 
 	/// Puts every file back, and returns `error` with what became of them. A
@@ -70,23 +53,6 @@ impl FileEdits {
 	pub(crate) fn undo(self, error: anyhow::Error) -> anyhow::Error {
 		let mut problems = Vec::new();
 		for file in self.files.into_iter().rev() {
-			let now = read(&file.path);
-			if matches!(&now, Ok(now) if *now == file.before) {
-				continue;
-			}
-			if !matches!(&now, Ok(now) if *now == file.written) {
-				let before = file.before.map_or_else(String::new, |bytes| {
-					format!(
-						"; before this change it held:\n{}",
-						String::from_utf8_lossy(&bytes)
-					)
-				});
-				problems.push(format!(
-					"{} was changed by something else meanwhile and stays as it is now{before}",
-					file.path.display(),
-				));
-				continue;
-			}
 			if let Err(error) = file.backup.restore() {
 				problems.push(format!("{error:#}"));
 			}
@@ -112,10 +78,9 @@ mod tests {
 		let mut edits = FileEdits::default();
 		edits
 			.step(&[ours.clone(), theirs.clone(), new.clone()], || {
-				for path in [&ours, &theirs, &new] {
-					std::fs::write(path, "written")?;
-				}
-				Ok(())
+				files::write(&ours, Some(b"old"), "written")?;
+				files::write(&theirs, Some(b"old pins"), "written")?;
+				files::write(&new, None, "written")
 			})
 			.unwrap();
 		std::fs::write(&theirs, "edited").unwrap();
@@ -123,7 +88,9 @@ mod tests {
 			.step(std::slice::from_ref(&theirs), || Ok(()))
 			.unwrap_err();
 		let said = format!("{:#}", edits.undo(error));
-		assert!(said.contains("old pins"), "{said}");
+		let kept = dir.path().join("theirs.noxios-settings-before");
+		assert!(said.contains(&kept.display().to_string()), "{said}");
+		assert_eq!(std::fs::read_to_string(kept).unwrap(), "old pins");
 		assert!(said.contains("run it again"), "{said}");
 		assert_eq!(std::fs::read_to_string(&ours).unwrap(), "old");
 		assert_eq!(std::fs::read_to_string(&theirs).unwrap(), "edited");

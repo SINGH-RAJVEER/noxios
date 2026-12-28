@@ -15,7 +15,7 @@ use noxios_settings_config::Target;
 use noxios_settings_engine::manifest::FlakeOutput;
 use noxios_settings_engine::wiring::attr_name;
 use noxios_settings_engine::{
-	PackageMode, engine_program, flake_has_home_configuration, home_configuration_name, system_host,
+	PackageMode, engine_program, flake_home_configuration, home_configuration_name, system_host,
 };
 use serde::{Deserialize, Serialize};
 
@@ -193,7 +193,7 @@ fn on_path(profile: &Path, path: Option<&OsStr>) -> bool {
 /// The flake attribute holding `scope`'s profile environment: the same
 /// `noxios-settings.profile` value the activation script sets the profile to.
 #[must_use]
-pub fn installable(config_dir: &Path, scope: Target, standalone_home: bool) -> String {
+pub fn installable(config_dir: &Path, scope: Target, standalone_home: Option<&str>) -> String {
 	let nixos = attr_name(&system_host());
 	let user = noxios_settings_engine::dendritic::Layout::discover(config_dir)
 		.ok()
@@ -205,14 +205,15 @@ pub fn installable(config_dir: &Path, scope: Target, standalone_home: bool) -> S
 		Target::NixosSystem => {
 			format!("nixosConfigurations.{nixos}.config.noxios-settings.profile")
 		}
-		Target::HomeManager if standalone_home => {
-			format!("homeConfigurations.{user}.config.noxios-settings.profile")
-		}
-		Target::HomeManager => {
-			format!(
+		Target::HomeManager => match standalone_home {
+			Some(output) => format!(
+				"homeConfigurations.{}.config.noxios-settings.profile",
+				attr_name(output)
+			),
+			None => format!(
 				"nixosConfigurations.{nixos}.config.home-manager.users.{user}.noxios-settings.profile"
-			)
-		}
+			),
+		},
 	};
 	format!("{}#{attr}", config_dir.display())
 }
@@ -249,8 +250,11 @@ pub fn update_command(config_dir: &Path) -> RebuildCommand {
 /// Builds `scope`'s profile environment into a new profile generation.
 /// Evaluating the flake decides where a Home Manager configuration lives.
 pub async fn command(config_dir: &Path, scope: Target) -> Result<RebuildCommand> {
-	let standalone = scope == Target::HomeManager && flake_has_home_configuration(config_dir).await;
-	build_command(config_dir, scope, standalone)
+	let standalone = match scope {
+		Target::HomeManager => flake_home_configuration(config_dir).await,
+		Target::NixosSystem => None,
+	};
+	build_command(config_dir, scope, standalone.as_deref())
 }
 
 /// Build the profile from the same selected host/user as mutation and recovery.
@@ -304,7 +308,7 @@ pub async fn command_for(
 fn build_command(
 	config_dir: &Path,
 	scope: Target,
-	standalone_home: bool,
+	standalone_home: Option<&str>,
 ) -> Result<RebuildCommand> {
 	let args = vec![
 		"build".into(),
@@ -451,17 +455,17 @@ mod tests {
 		for (scope, standalone, attr) in [
 			(
 				Target::NixosSystem,
-				false,
+				None,
 				"nixosConfigurations.noxios.config.noxios-settings.profile".to_string(),
 			),
 			(
 				Target::HomeManager,
-				true,
-				format!("homeConfigurations.{user}.config.noxios-settings.profile"),
+				Some("me@box"),
+				"homeConfigurations.\"me@box\".config.noxios-settings.profile".to_string(),
 			),
 			(
 				Target::HomeManager,
-				false,
+				None,
 				format!(
 					"nixosConfigurations.noxios.config.home-manager.users.{user}.noxios-settings.profile"
 				),

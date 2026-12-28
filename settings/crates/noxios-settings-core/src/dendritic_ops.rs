@@ -38,7 +38,7 @@ impl Engine {
 					.plan_remove_packages(*from == Target::HomeManager, names)?
 					.0
 			}
-			Op::Uninstall { name, .. } if !self.is_tracked(name, op.scope()) => {
+			Op::Uninstall { name, .. } if !self.is_recorded(name, op.scope()) => {
 				layout
 					.plan_remove_packages(home, std::slice::from_ref(name))?
 					.0
@@ -104,7 +104,7 @@ impl Engine {
 		let (names, from, remove) = match op {
 			Op::Migrate { names, .. } => (names.clone(), scope, false),
 			Op::MigrateAcross { names, from, .. } => (names.clone(), *from, false),
-			Op::Uninstall { name, .. } if !self.is_tracked(name, scope) => {
+			Op::Uninstall { name, .. } if !self.is_recorded(name, scope) => {
 				(vec![name.clone()], scope, true)
 			}
 			_ => return Ok(false),

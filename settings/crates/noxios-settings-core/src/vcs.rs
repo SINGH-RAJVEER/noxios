@@ -197,7 +197,7 @@ impl Vcs {
 					config_root: self.root.clone(),
 				}));
 			}
-			if parent.join(".git").exists() {
+			if is_git(&parent.join(".git")) {
 				let root = text(run(parent, "git", &["rev-parse", "--show-toplevel"])?)?;
 				return Ok(Some(Repository {
 					backend: Backend::Git,
@@ -842,6 +842,12 @@ impl Vcs {
 		fs::File::open(self.journal_path.parent().context("journal directory")?)?.sync_all()?;
 		Ok(())
 	}
+}
+
+/// Whether `path`, a `.git`, makes its directory a repository. Git passes over
+/// a directory that has no `HEAD`.
+fn is_git(path: &Path) -> bool {
+	path.is_file() || path.join("HEAD").symlink_metadata().is_ok()
 }
 
 fn valid_commit_id(value: &str) -> bool {
@@ -1569,6 +1575,17 @@ mod tests {
 		let detected = Vcs::for_root(&jj_root).unwrap().repository().unwrap();
 		assert_eq!(detected.backend, Backend::Jj);
 		assert_eq!(detected.root, jj_root);
+	}
+
+	#[test]
+	fn an_empty_git_directory_above_is_no_repository() {
+		let temp = repo("vcs-empty-git");
+		let vcs = &temp.vcs;
+		fs::create_dir(vcs.root.join(".git")).unwrap();
+		let child = vcs.root.join("config");
+		fs::create_dir(&child).unwrap();
+		let detected = Vcs::for_root(&child).unwrap().detect().unwrap();
+		assert!(detected.is_none(), "{detected:?}");
 	}
 
 	#[test]

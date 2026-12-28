@@ -63,6 +63,7 @@ pub struct Bisect {
 impl Bisect {
 	/// Writes the packages the running step left out back into the manifest.
 	pub fn put_back(&self, engine: &mut Engine) -> anyhow::Result<()> {
+		engine.reload()?;
 		for package in &self.testing {
 			engine.manifest_for_mut(self.scope).add(package);
 		}
@@ -72,6 +73,7 @@ impl Bisect {
 
 /// Writes held-back packages back into their manifests without rebuilding.
 pub fn put_back_held(engine: &mut Engine, held_back: &[HeldBack]) -> anyhow::Result<()> {
+	engine.reload()?;
 	for scope in [Target::HomeManager, Target::NixosSystem] {
 		let mut any = false;
 		for held in held_back.iter().filter(|held| held.scope == scope) {

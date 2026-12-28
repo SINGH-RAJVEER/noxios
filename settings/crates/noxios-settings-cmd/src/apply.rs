@@ -464,13 +464,17 @@ pub(crate) async fn run_activation(
 		});
 	}
 	// Whether the edits are in the configuration or still in the copy.
+	let state = match (&kept, &outcome) {
+		(None, _) | (_, Outcome::Succeeded) => "Your configuration is saved.".to_owned(),
+		(Some(draft), _) => draft::state(draft),
+	};
 	let state_note = if kept.is_some() {
 		format!(
-			"Your configuration was not changed. The edited copy is kept; `{} resume --discard` drops it.",
+			"{state} The edited copy is kept; `{} resume --discard` drops it.",
 			crate::program()
 		)
 	} else {
-		"Your configuration is saved.".to_string()
+		state.clone()
 	};
 	let retry = format!(
 		"{} --target {} {}",
@@ -528,7 +532,7 @@ pub(crate) async fn run_activation(
 			if !seen.conflict.is_empty() {
 				// Fixing files by hand cannot settle this; the copy has to
 				// take one side.
-				eprintln!("Your configuration was not changed.");
+				eprintln!("{state}");
 				explain_conflict(&retry);
 			} else if error.contains(draft::NOT_AS_BUILT) {
 				// The error tells when it helps to repeat this.

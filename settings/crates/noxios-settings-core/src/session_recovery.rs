@@ -5,7 +5,6 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-use anyhow::Context as _;
 use noxios_settings_config::{CheckLevel, Target};
 use noxios_settings_engine::failure::{FailureKind, RebuildFailure, pname};
 use noxios_settings_engine::preflight::read_locked_nixpkgs;
@@ -192,6 +191,9 @@ impl Session {
 			&mut noxios_settings_engine::Manifest,
 		),
 	) -> Result<(), String> {
+		self.engine
+			.reload()
+			.map_err(|error| format!("Could not read the configuration: {error:#}"))?;
 		let mut reporter = LogReporter::new();
 		let written =
 			self.engine
@@ -290,11 +292,13 @@ impl Session {
 		let paths: Vec<PathBuf> = batch.files.keys().cloned().collect();
 		noxios_settings_config::files::together(&paths, || {
 			for (path, bytes) in &batch.files {
-				match bytes {
-					Some(bytes) => noxios_settings_config::files::write(path, bytes)?,
-					None if path.exists() => std::fs::remove_file(path)
-						.with_context(|| format!("removing {}", path.display()))?,
-					None => {}
+				let written = batch.written.get(path).and_then(Option::as_deref);
+				match (bytes, written) {
+					(Some(bytes), written) => {
+						noxios_settings_config::files::write(path, written, bytes)?;
+					}
+					(None, Some(written)) => noxios_settings_config::files::remove(path, written)?,
+					(None, None) => {}
 				}
 			}
 			Ok(())
@@ -372,10 +376,13 @@ impl Session {
 		let (scope, testing, build) = (bisect.scope, bisect.testing.clone(), bisect.build);
 		self.save_recovery()
 			.map_err(|error| format!("Could not save package check: {error:#}"))?;
-		for package in &testing {
-			self.engine.manifest_for_mut(scope).remove(package);
-		}
-		if let Err(error) = self.engine.write_manifest(scope) {
+		let written = self.engine.reload().and_then(|()| {
+			for package in &testing {
+				self.engine.manifest_for_mut(scope).remove(package);
+			}
+			self.engine.write_manifest(scope)
+		});
+		if let Err(error) = written {
 			self.end_bisect();
 			return Err(format!("Could not leave packages out: {error:#}"));
 		}

@@ -7,7 +7,7 @@ use anyhow::{Context as _, Result};
 use noxios_settings_config::{Config, Target};
 use noxios_settings_engine::{
 	Manifest, PackageMode, SettingsManifest,
-	manifest::{FlakeOutput, ImportStatus, ManagedFile, ensure_imported},
+	manifest::{FlakeOutput, ImportStatus, ManagedFile, Reach, ensure_imported},
 	scan::{ExternalPackage, ScanTarget, remove_from_source, scan},
 };
 
@@ -62,15 +62,31 @@ pub struct Engine {
 	pub home_settings: SettingsManifest,
 	/// Options set in `noxios-settings-system-settings.nix`.
 	pub nixos_settings: SettingsManifest,
+	/// What the files held when all of that was loaded. A write that follows
+	/// from it does not replace anything else.
+	seen: noxios_settings_config::files::Texts,
+	/// Whether the overrides modules of Home Manager and of NixOS are loaded.
+	used: [Reach; 2],
+}
+
+/// What is wrong with the pins of a target.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OverridesFault {
+	/// They cannot be read, and are missing from [`Engine::managed_packages`].
+	Unreadable,
+	/// The module was edited by hand, and its pins could be read all the same.
+	Edited,
+	/// Nothing imports the module, so its pins have no effect.
+	Unused,
+	/// Whether something imports the module cannot be told.
+	Unsure,
 }
 
 /// Why the pins of a target are not certain.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OverridesProblem {
 	pub scope: Target,
-	/// Its pins could be read all the same. Otherwise they are missing from
-	/// [`Engine::managed_packages`].
-	pub readable: bool,
+	pub fault: OverridesFault,
 	pub text: String,
 }
 
@@ -79,15 +95,25 @@ impl OverridesProblem {
 	#[must_use]
 	pub fn short(&self) -> String {
 		let scope = self.scope.label();
-		if self.readable {
-			format!(
-				"The module with the pins for {scope} was edited by hand; `noxi settings doctor` shows where."
-			)
-		} else {
-			format!(
-				"The packages pinned for {scope} are not known; `noxi settings doctor` says why."
-			)
-		}
+		let (what, more) = match self.fault {
+			OverridesFault::Unreadable => (
+				format!("The packages pinned for {scope} are not known"),
+				"says why",
+			),
+			OverridesFault::Edited => (
+				format!("The module with the pins for {scope} was edited by hand"),
+				"shows where",
+			),
+			OverridesFault::Unused => (
+				format!("The pins for {scope} have no effect, because nothing imports them"),
+				"shows them",
+			),
+			OverridesFault::Unsure => (
+				format!("The pins for {scope} may have no effect"),
+				"says why",
+			),
+		};
+		format!("{what}; `noxi settings doctor` {more}.")
 	}
 }
 
@@ -125,6 +151,8 @@ impl Engine {
 	/// operation starts from the files as the user left them rather than
 	/// from what was loaded earlier.
 	pub fn reload(&mut self) -> Result<()> {
+		// Before anything is loaded, so that an edit in between is noticed.
+		self.seen = crate::vcs::operation_files(&self.config);
 		self.home_manifest = load_manifest(&self.config, Target::HomeManager)?;
 		self.nixos_manifest = load_manifest(&self.config, Target::NixosSystem)?;
 		self.home_settings =
@@ -132,6 +160,7 @@ impl Engine {
 		self.nixos_settings =
 			crate::configurations::settings_file(&self.config, Target::NixosSystem)?.load()?;
 		self.refresh_externals();
+		self.look_for_overrides();
 		Ok(())
 	}
 
@@ -187,6 +216,7 @@ impl Engine {
 		if !config.config_migration && crate::configurations::selected_layout(&config)?.is_none() {
 			crate::config_migration::upgrade_on_startup(&config)?;
 		}
+		let seen = crate::vcs::operation_files(&config);
 		let home_manifest = load_manifest(&config, Target::HomeManager)?;
 		let nixos_manifest = load_manifest(&config, Target::NixosSystem)?;
 		let external_packages = scan_externals(&config, &home_manifest, &nixos_manifest);
@@ -195,7 +225,7 @@ impl Engine {
 			crate::configurations::settings_file(&config, Target::HomeManager)?.load()?;
 		let nixos_settings =
 			crate::configurations::settings_file(&config, Target::NixosSystem)?.load()?;
-		Ok(Self {
+		let mut engine = Self {
 			identity: config.identity(),
 			config,
 			home_manifest,
@@ -204,7 +234,11 @@ impl Engine {
 			flakes,
 			home_settings,
 			nixos_settings,
-		})
+			seen,
+			used: [Reach::Yes, Reach::Yes],
+		};
+		engine.look_for_overrides();
+		Ok(engine)
 	}
 
 	/// Builds an engine from parts, without touching the filesystem.
@@ -224,6 +258,8 @@ impl Engine {
 			flakes: Vec::new(),
 			home_settings: SettingsManifest::default(),
 			nixos_settings: SettingsManifest::default(),
+			seen: noxios_settings_config::files::Texts::default(),
+			used: [Reach::Yes, Reach::Yes],
 		}
 	}
 
@@ -252,10 +288,7 @@ impl Engine {
 				name: name.clone(),
 				scope,
 			}));
-			let overrides = noxios_settings_engine::overrides::OverridesFile::new(
-				self.config.overrides_file_for(scope),
-			);
-			if let Ok(overrides) = overrides.load() {
+			if let Ok(overrides) = self.overrides(scope) {
 				out.extend(
 					overrides
 						.pins
@@ -268,52 +301,170 @@ impl Engine {
 		out
 	}
 
+	/// Whether the configuration loads the overrides module of `scope`. Every
+	/// reader of pins has to ask, because one that is not loaded has no effect.
+	#[must_use]
+	pub const fn overrides_used(&self, scope: Target) -> &Reach {
+		let [home, system] = &self.used;
+		match scope {
+			Target::HomeManager => home,
+			Target::NixosSystem => system,
+		}
+	}
+
+	/// The pins and priorities that `scope` has, which are none when nothing
+	/// loads the module they are in.
+	pub fn overrides(&self, scope: Target) -> Result<noxios_settings_engine::overrides::Overrides> {
+		if *self.overrides_used(scope) == Reach::No {
+			return Ok(Default::default());
+		}
+		self.recorded_overrides(scope)
+	}
+
+	/// The pins and priorities in the module of `scope`, loaded or not.
+	pub fn recorded_overrides(
+		&self,
+		scope: Target,
+	) -> Result<noxios_settings_engine::overrides::Overrides> {
+		noxios_settings_engine::overrides::OverridesFile::new(self.config.overrides_file_for(scope))
+			.load()
+	}
+
+	/// Finds out what [`Self::overrides_used`] returns.
+	fn look_for_overrides(&mut self) {
+		self.used = [Target::HomeManager, Target::NixosSystem].map(|scope| {
+			let module = self.config.overrides_file_for(scope);
+			if !module.exists() {
+				return Reach::Yes;
+			}
+			match crate::configurations::selected_layout(&self.config) {
+				Ok(Some(layout)) => match layout.is_loaded(&module) {
+					Ok(true) => Reach::Yes,
+					Ok(false) => Reach::No,
+					Err(error) => Reach::Unknown(format!("{error:#}")),
+				},
+				Err(error) => Reach::Unknown(format!("{error:#}")),
+				Ok(None) => {
+					let main = self.config.main_file_for(scope);
+					if noxios_settings_engine::manifest::imports(&main, &module) {
+						return Reach::Yes;
+					}
+					noxios_settings_engine::manifest::reaches(
+						&[
+							main,
+							self.config.main_file_for(scope.other()),
+							self.config.flake_file(),
+						],
+						&self.config.config_root(),
+						&module,
+					)
+				}
+			}
+		});
+	}
+
 	/// Overrides modules that Settings can no longer write, because they
-	/// cannot be read or were edited by hand.
+	/// cannot be read or were edited by hand, or that have no effect.
 	#[must_use]
 	pub fn overrides_problems(&self) -> Vec<OverridesProblem> {
 		[Target::HomeManager, Target::NixosSystem]
 			.into_iter()
-			.filter_map(|scope| {
+			.flat_map(|scope| {
 				let file = noxios_settings_engine::overrides::OverridesFile::new(
 					self.config.overrides_file_for(scope),
 				);
-				let (readable, text) = match file.inspect() {
-					Ok((_, None)) => return None,
-					Ok((_, Some(edit))) => (
-						true,
+				let inspected = file.inspect();
+				let used = match &inspected {
+					Ok((overrides, _)) if !overrides.is_empty() => {
+						self.unused_overrides(scope, file.path(), overrides)
+					}
+					_ => None,
+				};
+				let damaged = match inspected {
+					Ok((_, None)) => None,
+					Ok((_, Some(edit))) => Some((
+						OverridesFault::Edited,
 						format!(
 							"packages pinned for {} are listed as {} has them, which was edited by hand. Settings changes nothing in it until that is undone. {edit}",
 							scope.label(),
 							file.path().display()
 						),
-					),
-					Err(error) => (
-						false,
+					)),
+					Err(error) => Some((
+						OverridesFault::Unreadable,
 						format!(
 							"packages pinned for {} are not known: {error:#}",
 							scope.label()
 						),
-					),
+					)),
 				};
-				Some(OverridesProblem {
-					scope,
-					readable,
-					text,
-				})
+				used.into_iter()
+					.chain(damaged)
+					.map(move |(fault, text)| OverridesProblem { scope, fault, text })
 			})
 			.collect()
 	}
 
-	/// True if `name` is already tracked in `scope`'s manifest.
+	/// What to know about `overrides`, which `file` has, when nothing may load
+	/// that.
+	fn unused_overrides(
+		&self,
+		scope: Target,
+		file: &Path,
+		overrides: &noxios_settings_engine::overrides::Overrides,
+	) -> Option<(OverridesFault, String)> {
+		let main = self.config.main_file_for(scope);
+		let names: Vec<&str> = overrides
+			.pins
+			.keys()
+			.chain(&overrides.priorities)
+			.map(String::as_str)
+			.collect();
+		let names = names.join(", ");
+		let label = scope.label();
+		match self.overrides_used(scope) {
+			Reach::Yes => None,
+			Reach::No => Some((
+				OverridesFault::Unused,
+				format!(
+					"nothing imports {}, so what it has for {label} has no effect: {names}. Import it in {} to use it again, or take a package out of it with `noxi settings remove NAME --target {}`",
+					file.display(),
+					main.display(),
+					match scope {
+						Target::HomeManager => "home-manager",
+						Target::NixosSystem => "nixos",
+					}
+				),
+			)),
+			Reach::Unknown(why) => Some((
+				OverridesFault::Unsure,
+				format!(
+					"{} does not import {}, and whether something else does cannot be told: {why}. Without an import, what it has for {label} has no effect: {names}",
+					main.display(),
+					file.display()
+				),
+			)),
+		}
+	}
+
+	/// True if Settings adds `name` to `scope`, from its list or by a pin that
+	/// has an effect.
 	#[must_use]
 	pub fn is_tracked(&self, name: &str, scope: Target) -> bool {
 		self.manifest_for(scope).packages.contains(name)
-			|| noxios_settings_engine::overrides::OverridesFile::new(
-				self.config.overrides_file_for(scope),
-			)
-			.load()
-			.is_ok_and(|overrides| overrides.pins.contains_key(name))
+			|| self
+				.overrides(scope)
+				.is_ok_and(|overrides| overrides.pins.contains_key(name))
+	}
+
+	/// Like [`Self::is_tracked`], also for a pin or a priority that has no
+	/// effect, but can be removed.
+	#[must_use]
+	pub fn is_recorded(&self, name: &str, scope: Target) -> bool {
+		self.manifest_for(scope).packages.contains(name)
+			|| self.recorded_overrides(scope).is_ok_and(|overrides| {
+				overrides.pins.contains_key(name) || overrides.priorities.contains(name)
+			})
 	}
 
 	/// Whether `scope` has a main config file, which a package migrated
@@ -367,7 +518,9 @@ impl Engine {
 		let Ok(source) = std::fs::read_to_string(&main_file) else {
 			return ImportState::MainFileMissing;
 		};
-		if source.contains(name) {
+		if source.contains(name)
+			&& noxios_settings_engine::manifest::imports(&main_file, &managed_file)
+		{
 			ImportState::Imported
 		} else {
 			ImportState::NotImported
@@ -382,8 +535,25 @@ impl Engine {
 		self.flakes = scan_flakes(&self.config);
 	}
 
+	/// Runs `change`, which writes what follows from the loaded files. One that
+	/// somebody edited since is not replaced.
+	fn expecting<T>(&mut self, change: impl FnOnce(&mut Self) -> T) -> T {
+		let mut seen = std::mem::take(&mut self.seen);
+		let result = noxios_settings_config::files::expecting(&mut seen, || change(self));
+		// Unless everything was loaded again.
+		if self.seen.is_empty() {
+			self.seen = seen;
+		}
+		self.look_for_overrides();
+		result
+	}
+
 	/// Writes `scope`'s manifest to its managed file in the right format.
-	pub fn write_manifest(&self, scope: Target) -> Result<ManagedFile> {
+	pub fn write_manifest(&mut self, scope: Target) -> Result<ManagedFile> {
+		self.expecting(|engine| engine.save_manifest(scope))
+	}
+
+	fn save_manifest(&self, scope: Target) -> Result<ManagedFile> {
 		self.ensure_identity()?;
 		anyhow::ensure!(
 			self.config.home_configuration.is_none() || scope == Target::HomeManager,
@@ -516,7 +686,7 @@ impl Engine {
 		scope: Target,
 		source_edits: &[noxios_settings_engine::dendritic::SourceEdit],
 		known: &std::collections::BTreeMap<PathBuf, Option<Vec<u8>>>,
-	) -> Result<Vec<(PathBuf, noxios_settings_config::files::Backup)>> {
+	) -> Result<Vec<noxios_settings_config::files::Backup>> {
 		let mut writable = vec![
 			self.config.flake_file(),
 			self.config.config_root().join("flake.lock"),
@@ -541,10 +711,7 @@ impl Engine {
 		writable
 			.into_iter()
 			.filter(|path| known.contains_key(path))
-			.map(|path| {
-				let backup = noxios_settings_config::files::Backup::take_if_writable(&path)?;
-				Ok((path, backup))
-			})
+			.map(|path| noxios_settings_config::files::Backup::take_if_writable(&path))
 			.collect()
 	}
 
@@ -570,14 +737,31 @@ impl Engine {
 		} else {
 			crate::config_migration::ensure_adopted(&self.config, op.scope())?;
 		}
+		// Another Settings may be changing the files until it gives the lock back.
+		let journal = crate::vcs::AppliedJournal::acquire(&self.config)?;
 		// A previous operation or the user may have edited the files.
 		self.reload()?;
+		let result =
+			self.expecting(|engine| engine.apply_loaded(op, dendritic, &journal, reporter));
+		for notice in noxios_settings_config::files::notices() {
+			reporter.warn(notice);
+		}
+		result
+	}
+
+	/// [`Self::apply`] with everything loaded.
+	fn apply_loaded(
+		&mut self,
+		op: &Op,
+		dendritic: Option<noxios_settings_engine::dendritic::Layout>,
+		journal: &crate::vcs::AppliedJournal,
+		reporter: &mut dyn Reporter,
+	) -> Result<()> {
 		let source_edits = if let Some(layout) = &dendritic {
 			self.dendritic_source_edits(layout, op)?
 		} else {
 			Vec::new()
 		};
-		let journal = crate::vcs::AppliedJournal::acquire(&self.config)?;
 		let before = crate::vcs::operation_files(&self.config);
 		let backups = match &dendritic {
 			// A pin change puts its own files back.
@@ -602,11 +786,11 @@ impl Engine {
 			self.apply_inner(op, reporter)
 		})();
 		if let Err(mut error) = result {
-			if let Some(path) = replaced
-				&& let Err(problem) = std::fs::remove_file(&path)
+			if let Some((path, backup)) = replaced
+				&& let Err(problem) = backup.restore()
 			{
 				error = error.context(format!(
-					"{} was deleted before and is empty now, because it could not be removed again: {problem}",
+					"{} was deleted before and is there now, because it could not be removed again: {problem:#}",
 					path.display()
 				));
 			}
@@ -615,25 +799,7 @@ impl Engine {
 				self.nixos_manifest = system;
 				self.home_settings = home_settings;
 				self.nixos_settings = system_settings;
-				let mut problems = Vec::new();
-				for (path, backup) in backups {
-					if let Some(edit) = source_edits.iter().find(|edit| edit.path == path)
-						&& std::fs::read(&path).is_ok_and(|now| {
-							now != edit.after.as_bytes() && before.get(&path) != Some(&Some(now))
-						}) {
-						reporter.warn(format!(
-							"Left a concurrent source edit intact in {}.",
-							path.display()
-						));
-						continue;
-					}
-					if let Err(error) = backup.restore() {
-						problems.push(format!("{error:#}"));
-					}
-				}
-				if !problems.is_empty() {
-					error = error.context(problems.join("\n"));
-				}
+				error = noxios_settings_config::files::restored(backups, error);
 				self.refresh_externals();
 			} else if self.reload().is_err() {
 				self.home_manifest = home;
@@ -643,7 +809,7 @@ impl Engine {
 			}
 			return Err(error);
 		}
-		if let Some(path) = replaced {
+		if let Some((path, _)) = replaced {
 			git_track(&path, reporter);
 			reporter.warn(format!(
 				"{} was deleted, but {} imports it. An empty one was written; pin the packages it held again.",
@@ -699,10 +865,7 @@ impl Engine {
 				// Only a package the module lists needs it rewritten, so a
 				// module edited by hand blocks removing that package alone. An
 				// unreadable module could list any package.
-				let listed = noxios_settings_engine::overrides::OverridesFile::new(
-					self.config.overrides_file_for(scope),
-				)
-				.load()?;
+				let listed = self.recorded_overrides(scope)?;
 				if listed.pins.contains_key(name) || listed.priorities.contains(name) {
 					return self.edit_overrides(
 						scope,
@@ -807,26 +970,44 @@ impl Engine {
 impl Engine {
 	/// Writes an empty overrides module where the main file imports one that
 	/// was deleted, because the configuration cannot be evaluated without it.
-	/// Returns the module when it was written.
-	fn replace_deleted_overrides(&self, scope: Target) -> Result<Option<PathBuf>> {
+	/// Returns the module when it was written, and how to take it back.
+	fn replace_deleted_overrides(
+		&self,
+		scope: Target,
+	) -> Result<Option<(PathBuf, noxios_settings_config::files::Backup)>> {
 		let path = self.config.overrides_file_for(scope);
 		if path.exists()
 			|| !noxios_settings_engine::manifest::imports(&self.config.main_file_for(scope), &path)
 		{
 			return Ok(None);
 		}
+		let backup = noxios_settings_config::files::Backup::take(&path)?;
 		noxios_settings_engine::overrides::OverridesFile::new(&path).write(
+			None,
 			&noxios_settings_engine::overrides::Overrides::default(),
 			scope == Target::HomeManager,
 			&self.config.nix_format,
 		)?;
-		Ok(Some(path))
+		Ok(Some((path, backup)))
 	}
 
 	/// Changes `scope`'s overrides module and its package list as one change:
 	/// both are written and the module is imported, or every file and the
 	/// manifest in memory are as they were.
 	pub(crate) fn edit_overrides(
+		&mut self,
+		scope: Target,
+		label: &str,
+		reporter: &mut dyn Reporter,
+		edit: impl FnOnce(
+			&mut noxios_settings_engine::overrides::Overrides,
+			&mut Manifest,
+		) -> Result<()>,
+	) -> Result<()> {
+		self.expecting(|engine| engine.edit_loaded_overrides(scope, label, reporter, edit))
+	}
+
+	fn edit_loaded_overrides(
 		&mut self,
 		scope: Target,
 		label: &str,
@@ -860,27 +1041,62 @@ impl Engine {
 		];
 		// Being killed between two writes must leave a package in both files
 		// rather than in neither, so additions come before removals.
+		let unused = *self.overrides_used(scope) == Reach::No;
+		// Taking something out of a module that has no effect does not make the
+		// rest of it take effect.
+		let removes = overrides != before
+			&& overrides
+				.pins
+				.iter()
+				.all(|(name, locked)| before.pins.get(name) == Some(locked))
+			&& overrides.priorities.is_subset(&before.priorities)
+			&& new.packages.is_subset(&old.packages);
+		let connects = !unused || !removes;
+		if unused && connects {
+			// The list has these already, and two versions would collide.
+			overrides
+				.pins
+				.retain(|name, _| !new.packages.contains(name));
+			let again: Vec<&str> = overrides
+				.pins
+				.keys()
+				.filter(|name| before.pins.contains_key(*name))
+				.chain(overrides.priorities.intersection(&before.priorities))
+				.map(String::as_str)
+				.collect();
+			if !again.is_empty() {
+				reporter.warn(format!(
+					"Nothing imported {}. This change imports it again, so all of it takes effect: {}.",
+					file.path().display(),
+					again.join(", ")
+				));
+			}
+		}
 		let mut both = new.clone();
 		both.packages.extend(old.packages.iter().cloned());
-		let adds = overrides
-			.pins
-			.keys()
-			.any(|name| !before.pins.contains_key(name))
+		let adds = unused && connects
+			|| overrides
+				.pins
+				.keys()
+				.any(|name| !before.pins.contains_key(name))
 			|| !overrides.priorities.is_subset(&before.priorities);
 		let mut edits = crate::edits::FileEdits::default();
 		let mut told = crate::LogReporter::new();
 		let written = (|| -> Result<()> {
 			if both.packages != old.packages {
 				*self.manifest_for_mut(scope) = both.clone();
-				edits.step(&paths, || self.write_manifest(scope).map(|_| ()))?;
+				edits.step(&paths, || self.save_manifest(scope).map(|_| ()))?;
 			}
 			edits.step(&paths, || {
-				file.write_over(
+				file.write(
 					previous.as_deref(),
 					&overrides,
 					home,
 					&self.config.nix_format,
 				)?;
+				if !connects {
+					return Ok(());
+				}
 				let imported = note_import(&main_file, file.path(), &mut told);
 				// Without its import a new pin or priority does nothing.
 				if adds {
@@ -896,7 +1112,7 @@ impl Engine {
 			})?;
 			if new.packages != both.packages {
 				*self.manifest_for_mut(scope) = new.clone();
-				edits.step(&paths, || self.write_manifest(scope).map(|_| ()))?;
+				edits.step(&paths, || self.save_manifest(scope).map(|_| ()))?;
 			}
 			Ok(())
 		})();
@@ -1131,6 +1347,7 @@ mod tests {
 			);
 			overrides
 				.write(
+					None,
 					&noxios_settings_engine::overrides::Overrides {
 						priorities: ["fd".to_string()].into(),
 						..Default::default()

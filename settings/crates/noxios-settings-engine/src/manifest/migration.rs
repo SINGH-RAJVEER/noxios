@@ -112,18 +112,18 @@ pub fn migrate_flake_file(
 		let updated = replace_imports(&source, &file, legacy, Some(packages))
 			.with_context(|| format!("updating imports in {}", file.display()))?;
 		if updated != source {
-			changes.insert(file, updated);
+			changes.insert(file, (source, updated));
 		}
 	}
 	// Write the combined content before any import starts referring to it.
 	let mut paths = vec![packages.to_path_buf(), legacy.to_path_buf()];
 	paths.extend(changes.keys().cloned());
 	files::together(&paths, || {
-		files::write(packages, &combined)?;
-		for (file, updated) in &changes {
-			files::write(file, updated)?;
+		files::write(packages, previous.as_deref().map(str::as_bytes), &combined)?;
+		for (file, (source, updated)) in &changes {
+			files::write(file, Some(source.as_bytes()), updated)?;
 		}
-		fs::remove_file(legacy).with_context(|| format!("removing {}", legacy.display()))
+		files::remove(legacy, old.as_bytes())
 	})
 	.with_context(|| format!("migrating {}", legacy.display()))?;
 	Ok(true)
@@ -240,6 +240,13 @@ fn signature(source: &str) -> Result<Vec<(Kind, String)>> {
 /// anything is written, and the files already changed are restored when a
 /// write fails. Returns the files whose imports changed.
 pub fn retire_modules(modules: &[&Path], sources: &[PathBuf]) -> Result<Vec<PathBuf>> {
+	let retired: Vec<(&Path, Vec<u8>)> = modules
+		.iter()
+		.map(|module| {
+			let text = fs::read(module).with_context(|| format!("reading {}", module.display()))?;
+			Ok((*module, text))
+		})
+		.collect::<Result<_>>()?;
 	let mut files = BTreeSet::new();
 	for source in sources {
 		collect_sources(source, &mut files)?;
@@ -262,19 +269,115 @@ pub fn retire_modules(modules: &[&Path], sources: &[PathBuf]) -> Result<Vec<Path
 			}
 		}
 		if updated != source {
-			changes.insert(file, updated);
+			changes.insert(file, (source, updated));
 		}
 	}
 	let paths: Vec<PathBuf> = changes.keys().cloned().collect();
 	files::together(&paths, || {
-		changes
-			.iter()
-			.try_for_each(|(file, updated)| files::write(file, updated))
+		changes.iter().try_for_each(|(file, (source, updated))| {
+			files::write(file, Some(source.as_bytes()), updated)
+		})
 	})?;
-	for module in modules {
-		fs::remove_file(module).with_context(|| format!("removing {}", module.display()))?;
+	for (module, text) in &retired {
+		files::remove(module, text)?;
 	}
 	Ok(changes.into_keys().collect())
+}
+
+/// Whether a configuration loads a module.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Reach {
+	Yes,
+	No,
+	/// A file computes what it imports, for this reason.
+	Unknown(String),
+}
+
+/// Whether one of `roots`, or a file they name by a literal path, names
+/// `module`. Paths in comments do not count. What cannot be followed, and any
+/// other file in `config` that names the module, leaves it open.
+#[must_use]
+pub fn reaches(roots: &[PathBuf], config: &Path, module: &Path) -> Reach {
+	let wanted = resolved(module);
+	let name = module.file_name().and_then(|name| name.to_str());
+	let mut queue: Vec<PathBuf> = roots.iter().map(|root| resolved(root)).collect();
+	let mut seen = BTreeSet::new();
+	let mut open = None;
+	while let Some(mut file) = queue.pop() {
+		if file.is_dir() {
+			file.push("default.nix");
+			if !file.exists() {
+				open.get_or_insert_with(|| {
+					format!(
+						"the configuration uses the directory {}",
+						file.with_file_name("").display()
+					)
+				});
+				continue;
+			}
+		}
+		if !seen.insert(file.clone()) {
+			continue;
+		}
+		let source = match fs::read_to_string(&file) {
+			Ok(source) => source,
+			Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+			Err(error) => {
+				open.get_or_insert_with(|| format!("{} cannot be read: {error}", file.display()));
+				continue;
+			}
+		};
+		let directory = file.parent().unwrap_or(Path::new("/"));
+		for node in rnix::Root::parse(&source).syntax().descendants() {
+			let text = node.to_string();
+			let computes = match node.kind() {
+				Kind::NODE_PATH_REL | Kind::NODE_PATH_ABS if !text.contains("${") => {
+					if let Some(path) = literal_path(&node, directory) {
+						if path == wanted {
+							return Reach::Yes;
+						}
+						if path.is_dir() || path.extension().is_some_and(|kind| kind == "nix") {
+							queue.push(path);
+						}
+					}
+					false
+				}
+				Kind::NODE_PATH_REL | Kind::NODE_PATH_ABS => true,
+				Kind::NODE_IDENT => ["readDir", "listFilesRecursive"].contains(&text.as_str()),
+				Kind::NODE_STRING => name.is_some_and(|name| text.contains(name)),
+				_ => false,
+			};
+			if computes {
+				open.get_or_insert_with(|| format!("{} computes what it imports", file.display()));
+			}
+		}
+	}
+	if let Some(open) = open {
+		return Reach::Unknown(open);
+	}
+	let mut files = BTreeSet::new();
+	let _ = collect_nix(config, &mut files, true);
+	for file in files {
+		let file = resolved(&file);
+		if file == wanted || seen.contains(&file) {
+			continue;
+		}
+		let names = |source: String| {
+			let directory = file.parent().unwrap_or(Path::new("/")).to_path_buf();
+			name.is_some_and(|name| source.contains(name))
+				&& rnix::Root::parse(&source)
+					.syntax()
+					.descendants()
+					.any(|node| literal_path(&node, &directory).as_ref() == Some(&wanted))
+		};
+		if fs::read_to_string(&file).is_ok_and(names) {
+			return Reach::Unknown(format!(
+				"{} names it, but nothing seems to import that file",
+				file.display()
+			));
+		}
+	}
+	Reach::No
 }
 
 fn collect_sources(path: &Path, files: &mut BTreeSet<PathBuf>) -> Result<()> {
@@ -618,6 +721,12 @@ pub fn check_legacy_imports(root: &Path, home_main: &Path, nixos_main: &Path) ->
 				|| legacy.contains(&alias_target)
 			{
 				ensure!(
+					file.starts_with(&root) || !real.starts_with(&root),
+					"{} is reached through a symbolic link, and an old module there has to be folded in; name the real directory once, with `NOXIOS_SETTINGS_CONFIG_DIR={}`",
+					file.display(),
+					root.display()
+				);
+				ensure!(
 					local && target == resolved && import_list(&node) && parsed.errors().is_empty(),
 					"cannot safely rewrite {text} in {}; move the reference into a literal relative imports or modules list under {} before migration",
 					file.display(),
@@ -927,6 +1036,7 @@ mod tests {
 		fs::write(&external, original).unwrap();
 		let err = check_legacy_imports(&root, &home, &system).unwrap_err();
 		assert!(err.to_string().contains("more.nix"));
+		assert!(!err.to_string().contains("symbolic link"), "{err}");
 		assert_eq!(fs::read_to_string(&external).unwrap(), original);
 		assert_eq!(fs::read_to_string(&legacy).unwrap(), "{}");
 	}
@@ -1004,6 +1114,34 @@ mod tests {
 				.to_string()
 				.contains("alias")
 		);
+	}
+
+	#[cfg(unix)]
+	#[test]
+	fn preflight_names_the_directory_behind_a_link() {
+		let fixture = Fixture::new("preflight-linked-root");
+		let root = fixture.0.join("real");
+		let link = fixture.0.join("link");
+		fs::create_dir(&root).unwrap();
+		std::os::unix::fs::symlink(&root, &link).unwrap();
+		fs::write(root.join("noxios-settings-home-settings.nix"), "{}").unwrap();
+		fs::write(
+			root.join("home.nix"),
+			"{ imports = [ ./noxios-settings-home-settings.nix ]; }",
+		)
+		.unwrap();
+		let check = |root: &Path| {
+			check_legacy_imports(
+				root,
+				&root.join("home.nix"),
+				&root.join("configuration.nix"),
+			)
+		};
+		let said = check(&link).unwrap_err().to_string();
+		let real = root.canonicalize().unwrap();
+		let hint = format!("NOXIOS_SETTINGS_CONFIG_DIR={}", real.display());
+		assert!(said.contains(&hint), "{said}");
+		check(&real).unwrap();
 	}
 
 	#[test]

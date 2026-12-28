@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use anyhow::Result;
 use noxios_settings_config::{Config, Target};
-use noxios_settings_engine::build::flake_has_home_configuration;
+use noxios_settings_engine::build::flake_home_configuration;
 use noxios_settings_engine::options::{
 	OptionEntry, OptionKind, OptionQuery, OptionSet, OptionSource, fetch_options_from,
 };
@@ -69,12 +69,19 @@ pub(crate) async fn evaluated_target(
 	scope: Target,
 ) -> Result<(OptionSource, String, String)> {
 	let root = config.home_manager_dir();
+	let mut output = None;
 	let source = match scope {
 		Target::HomeManager if config.home_configuration.is_some() => OptionSource::Home,
 		Target::NixosSystem => OptionSource::Nixos,
 		Target::HomeManager if config.native_modules_dir.is_some() => OptionSource::HomeInNixos,
-		Target::HomeManager if flake_has_home_configuration(&root).await => OptionSource::Home,
-		Target::HomeManager => OptionSource::HomeInNixos,
+		Target::HomeManager => {
+			output = flake_home_configuration(&root).await;
+			if output.is_some() {
+				OptionSource::Home
+			} else {
+				OptionSource::HomeInNixos
+			}
+		}
 	};
 	let host = config
 		.nixos_host
@@ -84,6 +91,7 @@ pub(crate) async fn evaluated_target(
 		.and_then(|layout| layout.home_user)
 		.map(|user| config.home_configuration.clone().unwrap_or(user))
 		.or_else(|| config.home_configuration.clone())
+		.or(output)
 		.or_else(|| config.home_user.clone())
 		.unwrap_or_else(|| std::env::var("USER").unwrap_or_else(|_| "user".into()));
 	Ok((source, host, user))

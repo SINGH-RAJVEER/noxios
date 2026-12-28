@@ -479,6 +479,7 @@ fn why_tells_applications_with_the_same_package_name_apart() {
 			said.contains(&format!("{command} remove finder_2\n")),
 			"{said}"
 		);
+		assert!(said.contains("finder-1.0 (finder_2) "), "{said}");
 		// The same for the package that shares the name, and only for it.
 		let answer = fixture.json(&["why", "--json", "finder2"]);
 		for provider in answer["providers"].as_array().unwrap() {
@@ -497,6 +498,24 @@ fn why_tells_applications_with_the_same_package_name_apart() {
 		fixture.ok(&[scope, &["remove", "finder_2", "--yes"]].concat());
 		let status = fixture.json(&[scope, &["list", "--json"]].concat());
 		assert!(status["applications"]["finder"].is_object(), "{status}");
+	}
+
+	// With the command on PATH both packages called finder-1.0 are listed, and
+	// the one that supplies it is named.
+	fixture.ok(&["apps", "add", "finder_2", "--yes"]);
+	let programs = "home/.local/state/nix/profiles/noxios-applications/bin";
+	let path = [fixture.path("bin"), fixture.path(programs)].map(|dir| dir.display().to_string());
+	fixture.set("PATH", path.join(":"));
+	let said = fixture.ok(&["why", "finder2"]);
+	let user = "user applications: finder-1.0 (";
+	let listed: Vec<&str> = said.lines().filter(|line| line.contains(user)).collect();
+	assert_eq!(listed.len(), 2, "{said}");
+	for line in listed {
+		assert_eq!(
+			line.contains("(finder_2)"),
+			line.ends_with(", which has the command finder2"),
+			"{said}"
+		);
 	}
 }
 
@@ -629,4 +648,37 @@ fn a_generation_that_was_replaced_under_its_number_is_noticed() {
 		said.contains("Generation 2 is theirs, and it has resolver 1.0"),
 		"{said}"
 	);
+}
+
+#[test]
+fn an_application_that_somebody_adds_while_a_change_is_planned_stays() {
+	let mut fixture = Fixture::new();
+	fixture.machine_applications();
+	fixture.ok(&["apps", "--machine", "add", "finder", "--yes"]);
+	// The other administrator is done before the dry run of this change is.
+	let real = fixture.path("engine/nix-real");
+	fs::rename(fixture.path("engine/nix"), &real).unwrap();
+	let dir = fixture.path("").display().to_string();
+	fs::create_dir(fixture.path("other")).unwrap();
+	fixture.script(
+		"engine/nix",
+		&format!(
+			"case \" $* \" in *\" --dry-run \"*) if [ -e {dir}theirs ]; then {busybox} rm {dir}theirs; HOME={dir}other XDG_CACHE_HOME={dir}other/cache XDG_CONFIG_HOME={dir}other/config XDG_STATE_HOME={dir}other/state '{settings}' apps --machine add file --yes > {dir}said 2>&1 || exit 1; fi ;; esac\nexec {real} \"$@\"\n",
+			busybox = support::busybox().display(),
+			settings = env!("CARGO_BIN_EXE_noxios-settings"),
+			real = real.display(),
+		),
+	);
+	fixture.write("theirs", "");
+	let said = fixture.fails(&["apps", "--machine", "add", "viewer", "--yes"]);
+	assert!(!fixture.path("theirs").exists(), "{said}");
+	assert!(said.contains("plan it again"), "{said}");
+	let status = fixture.json(&["apps", "--machine", "list", "--json"]);
+	let names: Vec<&String> = status["applications"].as_object().unwrap().keys().collect();
+	assert_eq!(names, ["file", "finder"], "{status}");
+	// Planned again, it keeps both.
+	fixture.ok(&["apps", "--machine", "add", "viewer", "--yes"]);
+	let status = fixture.json(&["apps", "--machine", "list", "--json"]);
+	let names: Vec<&String> = status["applications"].as_object().unwrap().keys().collect();
+	assert_eq!(names, ["file", "finder", "viewer"], "{status}");
 }

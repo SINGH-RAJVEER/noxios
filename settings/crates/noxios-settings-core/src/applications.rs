@@ -505,9 +505,17 @@ impl Applications {
 	) -> Result<Plan> {
 		let _lock = self.lock()?;
 		let mut notes: Vec<String> = self.recover()?.into_iter().collect();
+		// Before anything that this plan is made from, and compared with after
+		// it, so that nobody else's change goes unseen.
+		let generation = active_generation(&self.paths.profile);
 		let (base, current) = match self.read_after(notes.first())? {
 			Some((raw, declaration)) => (Some(raw), Some(declaration)),
 			None => (None, self.active()?),
+		};
+		let active = if self.shared() {
+			current.clone()
+		} else {
+			read_embedded(&self.paths.profile)
 		};
 		if base.is_none()
 			&& !self.shared()
@@ -542,7 +550,6 @@ impl Applications {
 					.into(),
 			);
 		}
-		let active = read_embedded(&self.paths.profile);
 		if let (Some(before), Some(active)) = (&before, &active) {
 			summary.extend(unrequested(before, active, &declaration));
 		}
@@ -570,6 +577,7 @@ impl Applications {
 				duplicates.extend(self.duplicate_packages(environment, &application.name));
 			}
 		}
+		self.check_generation(&generation)?;
 		Ok(Plan {
 			owner: self.paths.owner,
 			changed: base.is_none() && !self.shared()
@@ -579,7 +587,7 @@ impl Applications {
 			source: declaration.source.clone(),
 			declaration,
 			base,
-			generation: active_generation(&self.paths.profile),
+			generation,
 			profile: self.paths.profile.clone(),
 			builds: dry.0,
 			downloads: dry.1,
@@ -769,11 +777,11 @@ impl Applications {
 		let before = SystemState::read();
 		let staged = self.stage(&plan.declaration)?;
 		let (built, _root) = self.realize(staged.path()).await?;
+		let known = self.generations();
 		// The build can take minutes, so what the plan was made against is
 		// checked again right before it is replaced.
 		self.check_fresh(plan)?;
 
-		let known = self.generations();
 		let complaint = if self.shared() {
 			self.set(&built).await?
 		} else {
@@ -1034,7 +1042,7 @@ impl Applications {
 
 	fn applied(&self, built: PathBuf, before: SystemState, environment: &Environment) -> Applied {
 		let system = SystemState::read();
-		let mut notes = Vec::new();
+		let mut notes = noxios_settings_config::files::notices();
 		if !environment.on_path(&self.paths.profile.join("bin")) {
 			notes.push(format!(
 				"Not on this process's PATH. Run programs from {}, or use `{} connect`.",
@@ -1152,8 +1160,12 @@ impl Applications {
 				self.paths.declaration.display()
 			);
 		}
+		self.check_generation(&plan.generation)
+	}
+
+	fn check_generation(&self, planned: &Active) -> Result<()> {
 		anyhow::ensure!(
-			active_generation(&self.paths.profile) == plan.generation,
+			active_generation(&self.paths.profile) == *planned,
 			"the application profile changed since this plan was made; plan it again"
 		);
 		Ok(())
@@ -1203,8 +1215,12 @@ impl Applications {
 		};
 		fs::create_dir_all(&self.paths.state)
 			.with_context(|| format!("creating {}", self.paths.state.display()))?;
-		files::write(&self.paths.journal(), &serde_json::to_vec(&journal)?)?;
-		files::write(&self.paths.declaration, after.as_bytes())
+		files::write_own(&self.paths.journal(), &serde_json::to_vec(&journal)?)?;
+		files::write(&self.paths.declaration, before, after).inspect_err(|_| {
+			// Nothing was saved, so there is nothing for the next command to
+			// undo.
+			let _ = self.finish_journal();
+		})
 	}
 
 	/// Checks that the saved declaration is the one that was built, then
@@ -1295,18 +1311,22 @@ impl Applications {
 	/// edit made to it meanwhile stays, and `before` is kept beside the lock.
 	fn restore(&self, before: Option<&[u8]>, after: &str) -> Result<String> {
 		let path = &self.paths.declaration;
-		let now = match fs::read(path) {
-			Ok(raw) => Some(raw),
-			Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-			Err(error) => {
-				return Err(error).with_context(|| format!("reading {}", path.display()));
+		let ours = Some(after.as_bytes());
+		let back = if files::read(path)?.as_deref() == ours {
+			let put = match before {
+				Some(raw) => files::write(path, ours, raw),
+				None => files::remove(&resolved(path), after.as_bytes()),
+			};
+			match put {
+				Ok(()) => true,
+				Err(error) if files::read(path)?.as_deref() == ours => return Err(error),
+				// An edit came first.
+				Err(_) => false,
 			}
+		} else {
+			false
 		};
-		let said = if now.as_deref() == Some(after.as_bytes()) {
-			match before {
-				Some(raw) => files::write(path, raw)?,
-				None => fs::remove_file(resolved(path)).context("removing the declaration")?,
-			}
+		let said = if back {
 			"nothing was changed".to_owned()
 		} else {
 			let mut said = format!(
@@ -1314,8 +1334,7 @@ impl Applications {
 				path.display()
 			);
 			if let Some(raw) = before {
-				let kept = self.paths.state.join("applications-before.nix");
-				files::write(&kept, raw)?;
+				let kept = files::aside(&self.paths.state.join("applications-before.nix"), raw)?;
 				said.push_str(&format!(
 					"; the declaration before this change is in {}",
 					kept.display()
@@ -1364,6 +1383,7 @@ impl Applications {
 		};
 		let journal: Journal =
 			serde_json::from_slice(&raw).context("reading the application journal")?;
+		files::settle(&self.paths.declaration);
 		let saved = fs::read_to_string(&self.paths.declaration).ok();
 		if fs::canonicalize(&self.paths.profile).ok().as_ref() == Some(&journal.environment) {
 			self.finish_journal()?;

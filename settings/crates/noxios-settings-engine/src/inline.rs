@@ -297,6 +297,38 @@ impl Doc {
 	/// Binding it to anything other than a literal list is an error, since a
 	/// second binding noxios-settings added would not evaluate.
 	pub(crate) fn find_list(&self, attr: &str) -> Result<Option<List>> {
+		let Some((binding, list, with_pkgs)) = self.list_node(attr)? else {
+			return Ok(None);
+		};
+		let source = self.render();
+		Ok(Some(List {
+			attr_line: position(&source, binding.text_range().start().into()).0,
+			open: position(&source, list.text_range().start().into()),
+			close: position(&source, usize::from(list.text_range().end()) - 1),
+			with_pkgs,
+		}))
+	}
+
+	/// Where every item of the list bound to `attr` starts, and its text, also
+	/// of those that [`Self::entries`] skips.
+	pub(crate) fn elements(&self, attr: &str) -> Result<Vec<(Pos, String)>> {
+		let Some((_, list, _)) = self.list_node(attr)? else {
+			return Ok(Vec::new());
+		};
+		let source = self.render();
+		Ok(list
+			.children()
+			.map(|item| {
+				(
+					position(&source, item.text_range().start().into()),
+					item.to_string(),
+				)
+			})
+			.collect())
+	}
+
+	/// The binding of `attr`, its list, and whether that follows `with pkgs`.
+	fn list_node(&self, attr: &str) -> Result<Option<(SyntaxNode, SyntaxNode, bool)>> {
 		let Some(binding) = self.find_attr(attr) else {
 			return Ok(None);
 		};
@@ -321,20 +353,7 @@ impl Doc {
 			list.kind() == Kind::NODE_LIST,
 			"{attr} is not written as a plain list"
 		);
-		let source = self.render();
-		let position = |offset: usize| {
-			let prefix = &source[..offset];
-			(
-				prefix.bytes().filter(|byte| *byte == b'\n').count(),
-				prefix.rsplit('\n').next().unwrap_or_default().len(),
-			)
-		};
-		Ok(Some(List {
-			attr_line: position(usize::from(binding.text_range().start())).0,
-			open: position(usize::from(list.text_range().start())),
-			close: position(usize::from(list.text_range().end()) - 1),
-			with_pkgs,
-		}))
+		Ok(Some((binding, list, with_pkgs)))
 	}
 
 	/// The items at the top level of `list`. Items inside nested
@@ -760,6 +779,15 @@ impl Doc {
 	}
 }
 
+/// The line and the column of a byte in `source`.
+fn position(source: &str, offset: usize) -> Pos {
+	let prefix = &source[..offset];
+	(
+		prefix.bytes().filter(|byte| *byte == b'\n').count(),
+		prefix.rsplit('\n').next().unwrap_or_default().len(),
+	)
+}
+
 /// The part of `line` before a `#` comment that is not inside a string.
 pub(crate) fn code(line: &str) -> &str {
 	let mut in_string = false;
@@ -1153,13 +1181,14 @@ fn save(doc: &Doc, original: &Doc, path: &Path) -> Result<()> {
 			"edit would produce invalid Nix in {}",
 			path.display()
 		);
+		let raw =
+			std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
 		ensure!(
-			&Doc::read(path)? == original,
+			&Doc::parse(&raw) == original,
 			"{} changed while noxios-settings was editing it",
 			path.display()
 		);
-		noxios_settings_config::files::write(path, doc.nested())
-			.with_context(|| format!("writing {}", path.display()))?;
+		noxios_settings_config::files::write(path, Some(raw.as_bytes()), doc.nested())?;
 	}
 	Ok(())
 }

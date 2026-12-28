@@ -659,6 +659,7 @@ impl Session {
 			}
 			let mut activation = crate::Activation::Packages;
 			let mut applied = 0_usize;
+			let started = noxios_settings_config::files::moment();
 			let mut record = recovery::BatchRecord {
 				scope,
 				packages: Self::installed_by(&batch),
@@ -667,17 +668,19 @@ impl Session {
 				written: Default::default(),
 				written_journal: 0,
 			};
+			// Starting the rebuild clears the log, so these follow it.
+			let mut notes = Vec::new();
+			let mut refused = None;
 			for op in batch {
 				let required = self.engine.activation_for(std::slice::from_ref(&op));
 				let mut reporter = LogReporter::new();
 				let result = self.engine.apply(&op, &mut reporter);
 				let draft = self.engine.config.draft.clone();
-				self.log
-					.extend(reporter.into_lines().into_iter().map(|line| {
-						draft
-							.as_ref()
-							.map_or_else(|| line.clone(), |draft| draft.live_text(&line))
-					}));
+				notes.extend(reporter.into_lines().into_iter().map(|line| {
+					draft
+						.as_ref()
+						.map_or_else(|| line.clone(), |draft| draft.live_text(&line))
+				}));
 				match result {
 					Ok(()) => {
 						applied = applied.saturating_add(1);
@@ -685,12 +688,16 @@ impl Session {
 							activation = crate::Activation::Configuration;
 						}
 					}
-					Err(e) => self
-						.log
-						.push(format!("{}: failed to write manifest: {e}", op.label())),
+					Err(e) => {
+						let text = format!("{}: {e:#}", op.label());
+						notes.push(text.clone());
+						refused.get_or_insert(text);
+					}
 				}
 			}
 			if applied == 0 {
+				self.log.append(&mut notes);
+				self.last_error = refused;
 				self.log.push(format!(
 					"No queued {} changes could be written.",
 					scope.label()
@@ -699,13 +706,22 @@ impl Session {
 				continue;
 			}
 			let label = format!("apply {applied} queued {} change(s)", scope.label());
-			record.written = crate::vcs::operation_files(&self.engine.config);
+			// Not what the files hold now, which can be an edit already.
+			record.written = crate::vcs::operation_files(&self.engine.config)
+				.into_keys()
+				.map(|path| {
+					let written = noxios_settings_config::files::written_since(&path, started)
+						.unwrap_or_else(|| record.files.get(&path).cloned().flatten());
+					(path, written)
+				})
+				.collect();
 			record
 				.files
 				.retain(|path, before| record.written.get(path) != Some(before));
 			record.written_journal = crate::vcs::journal_len(&self.engine.config);
 			self.batch = Some(record);
 			self.start_activation(scope, label.clone(), activation);
+			self.log.append(&mut notes);
 			return Some(label);
 		}
 	}
@@ -742,12 +758,15 @@ impl Session {
 		let mut steps = Vec::new();
 		let mut notes = Vec::new();
 		let mut applied = 0_usize;
+		let mut refused = None;
 		for op in batch {
 			let mut reporter = LogReporter::new();
 			let result = self.engine.apply(&op, &mut reporter);
 			notes.extend(reporter.into_lines());
 			if let Err(e) = result {
-				notes.push(format!("{}: failed to write manifest: {e}", op.label()));
+				let text = format!("{}: {e:#}", op.label());
+				notes.push(text.clone());
+				refused.get_or_insert(text);
 				continue;
 			}
 			applied = applied.saturating_add(1);
@@ -755,6 +774,7 @@ impl Session {
 		}
 		if applied == 0 {
 			self.log.extend(notes);
+			self.last_error = refused;
 			self.log.push(format!(
 				"No queued {} changes could be written.",
 				scope.label()
@@ -1132,8 +1152,12 @@ impl Session {
 					}
 					Err(error) => {
 						self.last_error = Some(format!("{label}: {error}"));
-						if self.engine.config.draft.is_some() {
-							self.push_log(draft::KEPT_NOTE.into());
+						if let Some(draft) = &self.engine.config.draft {
+							let note = format!(
+								"{} The edited copy is kept, and the next rebuild uses it; Undo drops it.",
+								draft::state(draft)
+							);
+							self.push_log(note);
 						}
 						// An update writes no batch, so one left by an earlier
 						// failure is not what broke it.
@@ -1656,6 +1680,7 @@ mod tests {
 		for package in ["a", "b"] {
 			session.engine.manifest_for_mut(scope).add(package);
 		}
+		session.engine.write_manifest(scope).unwrap();
 		let _cancel = session.fake_build(scope, "apply two packages");
 		session.batch = Some(recovery::BatchRecord {
 			scope,

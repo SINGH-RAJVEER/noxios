@@ -207,6 +207,90 @@ fn a_project_that_allows_a_package_gets_it() {
 }
 
 #[test]
+fn a_project_allows_only_what_noxi_reads_in_its_yaml() {
+	for (yaml, allowed) in [
+		("nixpkgs: { allow_unfree: true }\n", true),
+		(
+			"allow_unfree: true\nnixpkgs: { allow_unfree: false }\n",
+			false,
+		),
+		(
+			"nixpkgs:\n  per_platform:\n    aarch64-linux:\n      allow_unfree: true\n",
+			false,
+		),
+		(
+			"nixpkgs:\n  permitted_unfree_packages:\n    - closed\n",
+			false,
+		),
+	] {
+		let fixture = project(yaml);
+		let at = fixture.path(DIR).display().to_string();
+		let add = ["apps", "--project", &at, "add", "closed", "--yes"];
+		if allowed {
+			fixture.ok(&add);
+			assert!(read(&fixture, FILE).contains("pkgs.closed"), "{yaml}");
+		} else {
+			let said = fixture.fails(&add);
+			assert!(
+				said.contains("nixpkgs.allow_unfree: true"),
+				"{yaml}: {said}"
+			);
+			assert_eq!(read(&fixture, FILE), TEXT, "{yaml}");
+		}
+	}
+}
+
+#[test]
+fn a_package_that_the_list_does_not_name_plainly_is_found_or_said_to_be_unread() {
+	let mut fixture = project("");
+	let at = fixture.path(DIR).display().to_string();
+	fixture.current_dir = Some(DIR.into());
+	// From another module of the project.
+	let said = fixture.ok(&["why", "orphan"]);
+	assert!(
+		said.contains("orphan-1.0: environment of the project"),
+		"{said}"
+	);
+
+	// As an expression, and in a list that is computed.
+	fixture.write("work/app/nix/more.nix", "{ }\n");
+	let plain = "\t\tpkgs.finder # searching\n";
+	let expression = TEXT.replace(plain, "\t\tpkgs.finder\n\t\t(pkgs.orphan)\n");
+	let computed = TEXT
+		.replace(plain, "\t\tpkgs.orphan\n")
+		.replace("\t];\n\tscripts", "\t] ++ [ pkgs.resolver ];\n\tscripts");
+	for text in [&expression, &computed] {
+		fixture.write(FILE, text);
+		let said = fixture.ok(&["why", "orphan"]);
+		assert!(
+			said.contains("orphan-1.0: environment of the project"),
+			"{said}"
+		);
+	}
+	let said = fixture.ok(&["apps", "--project", "list"]);
+	assert!(said.contains("not known"), "{said}");
+	fixture.write(FILE, &expression);
+	let said = fixture.ok(&["apps", "--project", "list"]);
+	assert!(
+		said.contains("1 entry that Settings does not read, at line 8: (pkgs.orphan)"),
+		"{said}"
+	);
+	let status = fixture.json(&["apps", "--project", "list", "--json"]);
+	assert_eq!(status["unread"][0]["line"], 8, "{status}");
+	let said = fixture.fails(&["apps", "--project", "remove", "orphan", "--yes"]);
+	assert!(said.contains("at line 8: (pkgs.orphan)"), "{said}");
+
+	// What cannot be looked up is not said to be absent.
+	fs::remove_file(fixture.path("engine/noxi")).unwrap();
+	let said = fixture.fails(&["why", "orphan"]);
+	assert!(said.contains("could not be read"), "{said}");
+	assert!(
+		said.contains(&format!("{at}/devenv.nix has 1 entry")),
+		"{said}"
+	);
+}
+
+#[test]
 fn a_project_that_changes_during_the_check_is_not_overwritten() {
 	let fixture = project("");
 	let at = fixture.path(DIR).display().to_string();

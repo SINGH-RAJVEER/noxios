@@ -9,7 +9,9 @@ use serde::{Deserialize, Serialize};
 use crate::wiring::attr_name;
 
 mod migration;
-pub use migration::{check_legacy_imports, fold_inline_scope, migrate_flake_file, retire_modules};
+pub use migration::{
+	Reach, check_legacy_imports, fold_inline_scope, migrate_flake_file, reaches, retire_modules,
+};
 pub(crate) use migration::{
 	import_list, literal_path, merge_generated_flakes, resolved as resolved_path,
 };
@@ -36,8 +38,7 @@ pub fn ensure_home_nix(dir: &Path) -> Result<()> {
          \x20 programs.home-manager.enable = true;\n\
          }}\n"
 	);
-	noxios_settings_config::files::write(&home_nix, content)
-		.with_context(|| format!("writing {}", home_nix.display()))?;
+	noxios_settings_config::files::write(&home_nix, None, content)?;
 	Ok(())
 }
 
@@ -297,16 +298,15 @@ impl ManagedFile {
 		if self.is_inline() {
 			return crate::inline::write_packages(&self.path, home, manifest, &self.format);
 		}
-		self.write(rendered_module(
-			manifest,
-			&ManagedFlakeFile::new(&self.path).load()?,
-			home,
-		))
+		let before = noxios_settings_config::files::read(&self.path)?;
+		self.write(
+			before.as_deref(),
+			rendered_module(manifest, &ManagedFlakeFile::new(&self.path).load()?, home),
+		)
 	}
 
-	fn write(&self, content: String) -> Result<()> {
-		crate::dendritic::write(&self.path, content, &self.format)
-			.with_context(|| format!("writing {}", self.path.display()))
+	fn write(&self, before: Option<&[u8]>, content: String) -> Result<()> {
+		crate::dendritic::write(&self.path, before, content, &self.format)
 	}
 }
 
@@ -335,9 +335,13 @@ impl ManagedFlakeFile {
 			return crate::inline::write_flakes(&self.path, home, manifest, mode);
 		}
 		let managed = ManagedFile::new(&self.path).with_format(self.format);
+		let before = noxios_settings_config::files::read(&self.path)?;
 		let mut packages = managed.load()?;
 		packages.mode = mode;
-		managed.write(rendered_module(&packages, manifest, home))
+		managed.write(
+			before.as_deref(),
+			rendered_module(&packages, manifest, home),
+		)
 	}
 
 	/// Marks a hand-written `input#package` line in the user's own file as
@@ -687,8 +691,8 @@ pub fn write_profile_module(path: &Path, home: bool) -> Result<()> {
 	if let Some(parent) = path.parent() {
 		fs::create_dir_all(parent)?;
 	}
-	noxios_settings_config::files::write(path, rendered_profile_module(home))
-		.with_context(|| format!("writing {}", path.display()))
+	let before = noxios_settings_config::files::read(path)?;
+	noxios_settings_config::files::write(path, before.as_deref(), rendered_profile_module(home))
 }
 
 pub(crate) fn rendered_profile_module(home: bool) -> String {
@@ -727,7 +731,13 @@ pub fn write_home_integration(path: &Path, enabled: bool, format: &NixFormat) ->
 	if let Some(parent) = path.parent() {
 		fs::create_dir_all(parent)?;
 	}
-	crate::dendritic::write(path, rendered_home_integration(enabled), format)
+	let before = noxios_settings_config::files::read(path)?;
+	crate::dendritic::write(
+		path,
+		before.as_deref(),
+		rendered_home_integration(enabled),
+		format,
+	)
 }
 
 pub(crate) fn rendered_home_integration(enabled: bool) -> String {
@@ -788,8 +798,7 @@ pub fn ensure_imported(main_file: &Path, managed_file: &Path) -> Result<ImportSt
 		(updated, ImportStatus::CreatedList)
 	};
 
-	noxios_settings_config::files::write(main_file, new_content)
-		.with_context(|| format!("writing {}", main_file.display()))?;
+	noxios_settings_config::files::write(main_file, Some(raw.as_bytes()), new_content)?;
 	Ok(status)
 }
 

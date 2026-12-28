@@ -9,7 +9,7 @@ use noxios_settings_config::Target;
 use noxios_settings_core::profile::{self, SetupStatus};
 use noxios_settings_core::rebuild;
 use noxios_settings_core::{Op, RebuildCommand};
-use noxios_settings_engine::{PackageMode, flake_has_home_configuration};
+use noxios_settings_engine::{PackageMode, flake_home_configuration};
 
 use crate::apply::{ApplyOpts, Plan, execute};
 use crate::cli::{EXIT_FAILURE, GlobalArgs};
@@ -74,7 +74,9 @@ async fn setup(apply: &ApplyOpts, global: &GlobalArgs) -> Result<ExitCode> {
 	let home_inside_nixos = scope == Target::HomeManager
 		&& engine.config.home_configuration.is_none()
 		&& (engine.config.native_modules_dir.is_some()
-			|| !flake_has_home_configuration(&engine.config.home_manager_dir()).await);
+			|| flake_home_configuration(&engine.config.home_manager_dir())
+				.await
+				.is_none());
 	let mut summary = vec![format!(
 		"move the {} packages into the profile at {}",
 		scope.label(),

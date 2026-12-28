@@ -285,11 +285,12 @@ fn overrides(engine: &Engine) -> Check {
 }
 
 async fn home_configuration(config_dir: &Path) -> Check {
-	if noxios_settings_engine::build::flake_has_home_configuration(config_dir).await {
+	if let Some(output) = noxios_settings_engine::build::flake_home_configuration(config_dir).await
+	{
 		Check {
 			name: "home-manager",
 			level: Level::Ok,
-			detail: "flake exposes a standalone homeConfigurations output".into(),
+			detail: format!("flake exposes homeConfigurations.\"{output}\""),
 		}
 	} else {
 		Check {

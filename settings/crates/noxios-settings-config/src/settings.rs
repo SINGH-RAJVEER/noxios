@@ -1,5 +1,4 @@
 use std::fs::{self, File, OpenOptions};
-use std::io::ErrorKind;
 #[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
@@ -9,30 +8,32 @@ use anyhow::{Context, Result};
 use crate::{Config, TelemetrySettings};
 
 pub(crate) fn load(path: &Path) -> Result<Config> {
-	let raw = match fs::read_to_string(path) {
-		Ok(raw) => raw,
-		Err(error) if error.kind() == ErrorKind::NotFound => {
-			return Ok(Config {
-				telemetry: TelemetrySettings::fresh_install(),
-				..Config::default()
-			});
-		}
-		Err(error) => return Err(error).with_context(|| format!("reading {}", path.display())),
+	parse(path, crate::files::read(path)?.as_deref())
+}
+
+/// What `raw`, the text of `path`, sets. No file is a fresh install.
+fn parse(path: &Path, raw: Option<&[u8]>) -> Result<Config> {
+	let Some(raw) = raw else {
+		return Ok(Config {
+			telemetry: TelemetrySettings::fresh_install(),
+			..Config::default()
+		});
 	};
-	serde_json::from_str(&raw).with_context(|| format!("parsing {}", path.display()))
+	serde_json::from_slice(raw).with_context(|| format!("parsing {}", path.display()))
 }
 
 pub(crate) fn save(path: &Path, config: &Config) -> Result<()> {
 	let path = write_path(path)?;
 	let _lock = lock(&path)?;
+	let raw = crate::files::read(&path)?;
 	let mut saved = config.clone();
 	// A theme/search save from a stale instance must never change consent.
-	saved.telemetry = if !path.exists() && config.telemetry.revision != 0 {
+	saved.telemetry = if raw.is_none() && config.telemetry.revision != 0 {
 		TelemetrySettings::default()
 	} else {
-		load(&path)?.telemetry
+		parse(&path, raw.as_deref())?.telemetry
 	};
-	write(&path, &saved)
+	write(&path, raw.as_deref(), &saved)
 }
 
 pub(crate) fn set_telemetry_enabled(path: &Path, enabled: bool) -> Result<TelemetrySettings> {
@@ -45,9 +46,10 @@ pub(crate) fn update_telemetry(
 ) -> Result<TelemetrySettings> {
 	let path = write_path(path)?;
 	let _lock = lock(&path)?;
-	let mut saved = load(&path)?;
+	let raw = crate::files::read(&path)?;
+	let mut saved = parse(&path, raw.as_deref())?;
 	saved.telemetry = change(saved.telemetry)?;
-	write(&path, &saved)?;
+	write(&path, raw.as_deref(), &saved)?;
 	Ok(saved.telemetry)
 }
 
@@ -80,8 +82,8 @@ fn write_path(path: &Path) -> Result<std::path::PathBuf> {
 	)
 }
 
-fn write(path: &Path, config: &Config) -> Result<()> {
-	crate::files::write_private(path, serde_json::to_vec_pretty(config)?)
+fn write(path: &Path, before: Option<&[u8]>, config: &Config) -> Result<()> {
+	crate::files::write_private(path, before, serde_json::to_vec_pretty(config)?)
 }
 
 #[cfg(test)]

@@ -88,7 +88,14 @@ async fn a_plan_is_refused_once_the_declaration_moved() {
 		..declaration()
 	})
 	.unwrap();
-	files::write(&applications.paths.declaration, theirs.as_bytes()).unwrap();
+	files::write(
+		&applications.paths.declaration,
+		files::read(&applications.paths.declaration)
+			.unwrap()
+			.as_deref(),
+		theirs.as_bytes(),
+	)
+	.unwrap();
 	let error = applications
 		.apply(&stale, &environment(dir.path()))
 		.await
@@ -133,7 +140,7 @@ fn an_unfinished_change_never_overwrites_a_later_edit() {
 	let dotfiles = dir.path().join("dotfiles/applications.nix");
 	fs::create_dir_all(declaration.parent().unwrap()).unwrap();
 	std::os::unix::fs::symlink(&dotfiles, declaration).unwrap();
-	files::write(declaration, b"before").unwrap();
+	files::write(declaration, None, b"before").unwrap();
 	let mode = std::os::unix::fs::PermissionsExt::from_mode(0o640);
 	fs::set_permissions(&dotfiles, mode).unwrap();
 	let mode =

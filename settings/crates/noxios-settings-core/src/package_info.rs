@@ -76,11 +76,23 @@ pub async fn package_info(
 			continue;
 		}
 		let status = package_status(source, &candidate).await?;
-		if status.usable() {
+		// One that nixpkgs wants replaced as well is no way out.
+		let current = !status.alias
+			&& status.warnings.is_empty()
+			&& !status
+				.problems
+				.iter()
+				.any(|problem| problem.kind == "deprecated");
+		if status.usable() && current {
+			let same = !status.outputs.is_empty() && status.outputs == info.status.outputs;
 			info.alternatives.push(Alternative {
 				attr: candidate,
 				version: status.version,
-				reason,
+				reason: if same {
+					"the same package under the name nixpkgs keeps".into()
+				} else {
+					reason
+				},
 			});
 		} else {
 			info.notes.push(format!(

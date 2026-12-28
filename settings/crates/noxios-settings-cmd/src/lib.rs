@@ -47,6 +47,9 @@ pub fn run_from(
 		.build()
 		.map_err(anyhow::Error::from)
 		.and_then(|runtime| runtime.block_on(cli.run()));
+	for notice in noxios_settings_config::files::notices() {
+		eprintln!("Warning: {notice}");
+	}
 	match result {
 		Ok(code) => code,
 		Err(error) => {

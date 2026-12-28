@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use anyhow::Context as _;
 use noxios_settings_config::{CheckLevel, Config, RunOptions, Target};
 use noxios_settings_engine::build::{
-	BuildEvent, engine_program, flake_has_home_configuration, home_manager_switch_cmd, rebuild,
+	BuildEvent, engine_program, flake_home_configuration, home_manager_switch_cmd, rebuild,
 	system_host, system_switch_cmd,
 };
 use noxios_settings_engine::nix_log::NixLog;
@@ -139,8 +139,8 @@ pub async fn resolve(config_dir: &Path, scope: Target) -> RebuildCommand {
 	match scope {
 		Target::NixosSystem => nixos(config_dir),
 		Target::HomeManager => {
-			if flake_has_home_configuration(config_dir).await {
-				let (program, args) = home_manager_switch_cmd(config_dir);
+			if let Some(output) = flake_home_configuration(config_dir).await {
+				let (program, args) = home_manager_switch_cmd(config_dir, &output);
 				RebuildCommand {
 					program,
 					args,
@@ -187,11 +187,7 @@ pub async fn resolve_for(config: &Config, scope: Target) -> anyhow::Result<Rebui
 					via_nixos_fallback: false,
 				});
 			}
-			let (program, mut args) = home_manager_switch_cmd(&root);
-			*args
-				.last_mut()
-				.expect("Home Manager command includes a flake reference") =
-				format!("{}#{}", root.display(), layout.host);
+			let (program, args) = home_manager_switch_cmd(&root, &layout.host);
 			return Ok(RebuildCommand {
 				program,
 				args,
@@ -445,6 +441,8 @@ pub async fn run_activation_for(
 		if !run_commands(lock_update, &tx, &mut cancel).await {
 			return;
 		}
+		// An edit from here on is told from what the update wrote.
+		noxios_settings_config::files::adopt([lock_path.as_path()]);
 		let switches: Vec<RebuildCommand> = commands.collect();
 		for switch in &switches {
 			match run_check(switch, &managed, &config.run, log, &tx, &mut cancel).await {
@@ -516,18 +514,18 @@ pub async fn update_commands_for(config: &Config) -> anyhow::Result<Vec<RebuildC
 			resolve_for(config, scope).await?,
 		]);
 	}
-	let standalone = flake_has_home_configuration(&root).await;
-	Ok(update_commands(&root, standalone))
+	let standalone = flake_home_configuration(&root).await;
+	Ok(update_commands(&root, standalone.as_deref()))
 }
 
 /// The steps of a full system update: refresh every flake input, switch
 /// NixOS, then switch a standalone Home Manager configuration. Without one,
 /// Home Manager is a NixOS module and the NixOS switch already applied it.
 #[must_use]
-pub fn update_commands(config_dir: &Path, standalone_home: bool) -> Vec<RebuildCommand> {
+pub fn update_commands(config_dir: &Path, standalone_home: Option<&str>) -> Vec<RebuildCommand> {
 	let mut commands = vec![profile::update_command(config_dir), nixos(config_dir)];
-	if standalone_home {
-		let (program, args) = home_manager_switch_cmd(config_dir);
+	if let Some(output) = standalone_home {
+		let (program, args) = home_manager_switch_cmd(config_dir, output);
 		commands.push(RebuildCommand {
 			program,
 			args,
@@ -1108,12 +1106,12 @@ mod tests {
 	#[test]
 	fn an_update_refreshes_the_lock_before_switching_each_configuration() {
 		let dir = Path::new("/tmp/nixos");
-		let module = update_commands(dir, false);
+		let module = update_commands(dir, None);
 		assert_eq!(module.len(), 2);
 		assert_eq!(module[0].display(), "nix flake update --flake /tmp/nixos");
 		assert_eq!(module[1], nixos(dir));
 
-		let standalone = update_commands(dir, true);
+		let standalone = update_commands(dir, Some("me@box"));
 		assert_eq!(standalone.len(), 3);
 		assert!(standalone[2].display().contains("switch"));
 		assert!(standalone[2].display().contains("/tmp/nixos#"));

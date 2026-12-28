@@ -1,6 +1,6 @@
 use super::*;
 use crate::dendritic::FileChange;
-use noxios_settings_config::files::{Backup, restored};
+use noxios_settings_config::files::{self, Backup};
 
 const LEGACY_HEADER: &str =
 	"# Managed by noxios-settings. Do not edit by hand.\n# noxios-settings:generated-inputs ";
@@ -122,22 +122,24 @@ pub(super) fn change(
 	let mut after = before.clone();
 	after.replace_range(range, unwrap_inputs(&updated)?);
 	// flake-file's program writes the flake and its lock by itself.
-	let module = Backup::take(&path)?;
-	let mut backups = vec![
+	let lock = root.join("flake.lock");
+	let backups = vec![
 		Backup::take(flake)?,
-		Backup::take(&root.join("flake.lock"))?,
+		Backup::take(&lock)?,
+		Backup::take(&path)?,
 	];
 	crate::dendritic::FileChange::apply_all(&[crate::dendritic::FileChange {
 		path: path.clone(),
-		before: Some(before.clone()),
-		after: Some(after.clone()),
+		before: Some(before),
+		after: Some(after),
 	}])?;
 	let result = (|| {
 		let output = std::process::Command::new(crate::build::engine_program("nix"))
 			.current_dir(root)
 			.args(["run", &format!("path:{}#write-flake", root.display())])
-			.output()
-			.context("running flake-file's write-flake app")?;
+			.output();
+		files::adopt([flake, &lock]);
+		let output = output.context("running flake-file's write-flake app")?;
 		anyhow::ensure!(
 			output.status.success(),
 			"write-flake failed: {}",
@@ -160,11 +162,7 @@ pub(super) fn change(
 		Ok(())
 	})();
 	if let Err(error) = result {
-		// Somebody else's edit to the module stays.
-		if fs::read_to_string(&path).is_ok_and(|now| now == after) {
-			backups.push(module);
-		}
-		return Err(restored(backups, error));
+		return Err(files::restored(backups, error));
 	}
 	Ok(Some(true))
 }

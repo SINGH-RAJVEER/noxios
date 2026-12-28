@@ -171,7 +171,7 @@ impl PackageSource {
 
 	/// Reads the root flake's `nixpkgs` input, through any `follows`.
 	pub fn from_lock(lock: &[u8], system: &str) -> Result<Self> {
-		let lock: Value = serde_json::from_slice(lock).context("parsing flake.lock")?;
+		let lock: Value = serde_json::from_slice(lock).context("parsing the lock file")?;
 		let node = lock_input(&lock, "nixpkgs")?;
 		let locked = lock["nodes"][&node]
 			.get("locked")

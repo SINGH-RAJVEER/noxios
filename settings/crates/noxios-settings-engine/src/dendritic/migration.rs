@@ -20,9 +20,9 @@ impl SourceEdit {
 		}
 		let paths: Vec<PathBuf> = edits.iter().map(|edit| edit.path.clone()).collect();
 		files::together(&paths, || {
-			edits
-				.iter()
-				.try_for_each(|edit| files::write(&edit.path, &edit.after))
+			edits.iter().try_for_each(|edit| {
+				files::write(&edit.path, Some(edit.before.as_bytes()), &edit.after)
+			})
 		})
 	}
 }

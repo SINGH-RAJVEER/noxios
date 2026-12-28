@@ -1046,7 +1046,9 @@ impl Layout {
 		Ok(out)
 	}
 
-	fn updated_imports(&self, file: &Path) -> Result<Option<String>> {
+	/// The root flake as it is, and with an import of `file`, unless it has
+	/// that already.
+	fn updated_imports(&self, file: &Path) -> Result<Option<(String, String)>> {
 		if file.starts_with(self.tree.join("noxios-settings/hosts"))
 			|| file.starts_with(self.tree.join("noxios-settings/homes"))
 		{
@@ -1097,13 +1099,13 @@ impl Layout {
 			replacement.insert_str(offset, &insertion);
 			replacement
 		};
-		let mut updated = source;
+		let mut updated = source.clone();
 		updated.replace_range(
 			std::ops::Range::<usize>::from(module.text_range()),
 			&replacement,
 		);
 		parsed(&updated)?;
-		Ok(Some(updated))
+		Ok(Some((source, updated)))
 	}
 
 	pub fn is_loaded(&self, file: &Path) -> Result<bool> {
@@ -1186,10 +1188,14 @@ impl Layout {
 	}
 
 	pub fn ensure_loaded(&self, file: &Path) -> Result<ImportStatus> {
-		let Some(updated) = self.updated_imports(file)? else {
+		let Some((source, updated)) = self.updated_imports(file)? else {
 			return Ok(ImportStatus::AlreadyImported);
 		};
-		files::write(&self.root.join("flake.nix"), updated)?;
+		files::write(
+			&self.root.join("flake.nix"),
+			Some(source.as_bytes()),
+			updated,
+		)?;
 		Ok(ImportStatus::InsertedIntoList)
 	}
 
@@ -1277,44 +1283,42 @@ pub(crate) fn rendered(path: &Path, content: String, style: &NixFormat) -> Resul
 	}
 }
 
-/// Write the generated module and its root import as one recoverable edit.
+/// Write the generated module, which held `previous` when `content` was worked
+/// out, and its root import as one recoverable edit.
 ///
 /// `style` formats the module body; files noxios-settings does not own never pass
 /// through here.
-pub(crate) fn write(path: &Path, content: String, style: &NixFormat) -> Result<()> {
+pub(crate) fn write(
+	path: &Path,
+	previous: Option<&[u8]>,
+	content: String,
+	style: &NixFormat,
+) -> Result<()> {
 	let content = crate::format::format(&content, style);
-	let previous = fs::read(path).ok();
 	if let Some(layout) = Layout::for_file(path)? {
 		layout.validate_import(path)?;
 		ensure!(
-			previous
-				.as_ref()
-				.is_none_or(|bytes| String::from_utf8_lossy(bytes)
-					.lines()
-					.any(|line| line == MARKER)),
+			previous.is_none_or(|bytes| String::from_utf8_lossy(bytes)
+				.lines()
+				.any(|line| line == MARKER)),
 			"{} is a conventional module; automatic conversion of existing managed modules is not supported yet",
 			path.display()
 		);
 		let rendered = layout.render_indented(path, &content, &style.unit())?;
 		let flake = layout.root.join("flake.nix");
-		let old_flake = fs::read_to_string(&flake)?;
 		let updated = layout.updated_imports(path)?;
-		ensure!(
-			fs::read_to_string(&flake)? == old_flake && fs::read(path).ok() == previous,
-			"configuration changed during integration planning; retry the operation"
-		);
 		files::together(&[path.to_path_buf(), flake.clone()], || {
-			files::write(path, rendered)?;
-			updated.map_or(Ok(()), |updated| files::write(&flake, updated))
+			files::write(path, previous, rendered)?;
+			updated.map_or(Ok(()), |(source, updated)| {
+				files::write(&flake, Some(source.as_bytes()), updated)
+			})
 		})?;
 	} else {
 		ensure!(
-			!previous
-				.as_ref()
-				.is_some_and(|bytes| String::from_utf8_lossy(bytes).contains(MARKER)),
+			!previous.is_some_and(|bytes| String::from_utf8_lossy(bytes).contains(MARKER)),
 			"dendritic layout disappeared; refusing to replace a flake-parts module with a plain module"
 		);
-		files::write(path, content)?;
+		files::write(path, previous, content)?;
 	}
 	Ok(())
 }

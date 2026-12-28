@@ -8,6 +8,7 @@ use tokio::process::{Child, Command};
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::timeout;
 
+use crate::nix_cli::{nix_string, nix_strings};
 use crate::nix_log::NixLog;
 
 #[derive(Debug, Clone)]
@@ -75,18 +76,16 @@ pub(crate) fn find_in_nix_profiles(name: &str) -> Option<PathBuf> {
 		.find(|p| p.exists())
 }
 
-/// The `homeConfigurations` attribute, and the Home Manager user, that every
-/// home rebuild and profile build targets.
+/// The Home Manager user that every home rebuild and profile build targets.
 #[must_use]
 pub fn home_configuration_name() -> String {
 	std::env::var("USER").unwrap_or_else(|_| "user".into())
 }
 
-/// Returns (command, args) for `home-manager switch --flake <config_dir>#<user>`.
+/// Returns (command, args) for `home-manager switch --flake <config_dir>#<output>`.
 /// Falls back to `nix run nixpkgs#home-manager -- switch` when the binary is absent.
-pub fn home_manager_switch_cmd(config_dir: &Path) -> (String, Vec<String>) {
-	let user = home_configuration_name();
-	let flake_ref = format!("{}#{}", config_dir.display(), user);
+pub fn home_manager_switch_cmd(config_dir: &Path, output: &str) -> (String, Vec<String>) {
+	let flake_ref = format!("{}#{output}", config_dir.display());
 	if let Some(bin) = find_in_nix_profiles("home-manager") {
 		(
 			bin.to_string_lossy().into_owned(),
@@ -107,31 +106,44 @@ pub fn home_manager_switch_cmd(config_dir: &Path) -> (String, Vec<String>) {
 	}
 }
 
-/// Checks whether the flake at `config_dir` exposes a standalone
-/// `homeConfigurations.<user>` output. When false, home-manager packages must
-/// be applied via `nixos-rebuild` because the user wires home-manager in as a
-/// NixOS module rather than as a separate flake output.
-pub async fn flake_has_home_configuration(config_dir: &Path) -> bool {
+/// The names that the standalone Home Manager configuration of this user can
+/// have, `USER` and `USER@HOST` as `home-manager` knows them.
+fn home_outputs() -> Vec<String> {
 	let user = home_configuration_name();
+	let machine = std::fs::read_to_string("/proc/sys/kernel/hostname").unwrap_or_default();
+	let hosts = [system_host(), machine.trim().to_owned()];
+	let mut names = vec![user.clone()];
+	for host in hosts {
+		let name = format!("{user}@{host}");
+		if !host.is_empty() && !names.contains(&name) {
+			names.push(name);
+		}
+	}
+	names
+}
+
+/// Which `homeConfigurations` output the flake at `config_dir` has for this
+/// user. Without one, home-manager packages must be applied via
+/// `nixos-rebuild`, because the user wires home-manager in as a NixOS module
+/// rather than as a separate flake output.
+pub async fn flake_home_configuration(config_dir: &Path) -> Option<String> {
 	let nix = engine_program("nix");
 	// As a path, so that files Git does not know yet are seen.
 	let expr = format!(
-		"let f = builtins.getFlake \"path:{}\"; in f ? homeConfigurations && f.homeConfigurations ? \"{}\"",
-		config_dir.display(),
-		user,
+		"let homes = (builtins.getFlake {}).homeConfigurations or {{ }}; in builtins.filter (name: builtins.hasAttr name homes) {}",
+		nix_string(&format!("path:{}", config_dir.display())),
+		nix_strings(home_outputs()),
 	);
 	let output = Command::new(nix)
 		.args(["eval", "--impure", "--json", "--expr", &expr])
 		.stdout(Stdio::piped())
 		.stderr(Stdio::null())
 		.output()
-		.await;
-	match output {
-		Ok(out) if out.status.success() => std::str::from_utf8(&out.stdout)
-			.map(|s| s.trim() == "true")
-			.unwrap_or(false),
-		_ => false,
-	}
+		.await
+		.ok()
+		.filter(|output| output.status.success())?;
+	let found: Vec<String> = serde_json::from_slice(&output.stdout).ok()?;
+	found.into_iter().next()
 }
 
 /// The `nixosConfigurations` output every NixOS rebuild applies, and so the

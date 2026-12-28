@@ -6,6 +6,7 @@ use anyhow::{Result, bail};
 use clap::Args;
 use noxios_settings_core::inquiry::{check_install, installs_as_shown};
 use noxios_settings_core::{Op, scope_matches};
+use noxios_settings_engine::nix_cli::{attr_from_code, split_attr};
 use noxios_settings_engine::search::{PackageCatalog, SearchHit};
 
 use crate::apply::{ApplyOpts, Plan, execute};
@@ -140,6 +141,16 @@ pub async fn run(args: &InstallArgs, global: &GlobalArgs) -> Result<ExitCode> {
 pub fn resolve(catalog: &PackageCatalog, name: &str) -> Result<SearchHit> {
 	if let Some(exact) = catalog.get(name) {
 		return Ok(exact.clone());
+	}
+	// The catalog joins names with dots, also those that have a dot.
+	if name.contains('"')
+		&& let Some(attr) = attr_from_code(name)
+		&& let Some(hit) = catalog.get(&split_attr(&attr).join("."))
+	{
+		return Ok(SearchHit {
+			attr,
+			..hit.clone()
+		});
 	}
 	match catalog.with_pname(name).as_slice() {
 		[only] => Ok((*only).clone()),

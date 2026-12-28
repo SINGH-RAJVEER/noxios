@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use anyhow::{Context, Result, bail, ensure};
-use noxios_settings_config::{Config, Draft, RunOptions, Target};
+use noxios_settings_config::{Config, Draft, RunOptions, Target, files};
 use noxios_settings_engine::build::{BuildEvent, engine_program, rebuild, system_host};
 use noxios_settings_engine::nix_log::NixLog;
 use noxios_settings_engine::noxi_log::{NoxiLog, errors};
@@ -24,9 +24,6 @@ use crate::{Activation, PersistedState, profile};
 /// Shown once when edits start to go to a staged copy.
 pub const STAGED_NOTE: &str =
 	"Editing a copy of the configuration; it is saved once the copy builds.";
-
-/// Shown when a build fails and the copy is kept.
-pub const KEPT_NOTE: &str = "Your configuration was not changed. The edited copy is kept, and the next rebuild uses it; Undo drops it.";
 
 /// Begins the error of a rebuild that stopped because the copy and the
 /// configuration both changed the files it names; [`settle`] resolves it.
@@ -314,6 +311,51 @@ fn conflict(outcome: &Value) -> Vec<String> {
 	}
 }
 
+/// One sentence about the files of the configuration after a rebuild that
+/// stopped before it said that it saved the copy. The files are compared, since
+/// a save can have been interrupted.
+#[must_use]
+pub fn state(draft: &Draft) -> String {
+	match saved(draft) {
+		Ok((_, 0)) => "Your configuration has everything that the edited copy has.".into(),
+		Ok((files, _)) if files.is_empty() => "Your configuration was not changed.".into(),
+		Ok((files, _)) => format!(
+			"These files of your configuration already have the text of the edited copy: {}. The next rebuild saves the rest.",
+			files.join(", ")
+		),
+		Err(error) => {
+			format!("Whether your configuration was changed is not known: {error:#}.")
+		}
+	}
+}
+
+/// The changed files of the copy that the configuration has as well, and how
+/// many changed files there are.
+fn saved(draft: &Draft) -> Result<(Vec<String>, usize)> {
+	let report = candidate(&["show", &draft.id])?;
+	let candidate = &report["candidate"];
+	let field = |name: &str| {
+		candidate[name]
+			.as_str()
+			.map(PathBuf::from)
+			.with_context(|| format!("noxi did not name the {name} of the copy"))
+	};
+	let (root, source) = (field("root")?, field("source")?);
+	let changes = candidate["changes"]
+		.as_array()
+		.context("noxi did not name the changes of the copy")?;
+	let mut files = Vec::new();
+	for change in changes {
+		let path = change["path"]
+			.as_str()
+			.context("noxi named a change without a path")?;
+		if files::read(&root.join(path))? == files::read(&source.join(path))? {
+			files.push(root.join(path).display().to_string());
+		}
+	}
+	Ok((files, changes.len()))
+}
+
 /// Whether the copy still exists.
 #[must_use]
 pub fn exists(draft: &Draft) -> bool {
@@ -489,6 +531,9 @@ impl Runner<'_> {
 		// The error of one that failed names them.
 		if let Ended::Done(report) = &ended {
 			self.kept(kept(&report["outcome"])).await;
+			for note in strings(&report["outcome"]["notes"]) {
+				self.line(note).await;
+			}
 		}
 		ended
 	}
@@ -665,6 +710,7 @@ async fn perform(
 		}
 	}
 
+	// An edit from here on is told from what the update wrote.
 	let updated = std::fs::read(&lock).ok();
 
 	let mut steps = Vec::new();
@@ -699,13 +745,21 @@ async fn perform(
 					}
 					// The update is what failed; other edits may still build.
 					if std::fs::read(&lock).ok() == updated {
-						match &before {
-							Some(before) => noxios_settings_config::files::write(&lock, before)?,
-							None => {
-								let _ = std::fs::remove_file(&lock);
+						let put = match (&before, &updated) {
+							(Some(before), updated) => {
+								files::write(&lock, updated.as_deref(), before)
+							}
+							(None, Some(updated)) => files::remove(&lock, updated),
+							(None, None) => Ok(()),
+						};
+						match put {
+							Ok(()) => runner.line(rebuild::UPDATE_RESTORED_NOTE).await,
+							Err(error) => {
+								runner
+									.line(format!("The lock file was not put back: {error:#}"))
+									.await;
 							}
 						}
-						runner.line(rebuild::UPDATE_RESTORED_NOTE).await;
 					} else {
 						// Someone edited it, and that is not ours to undo.
 						let kept = "flake.lock in the copy changed since the update, so it was left as it is.";
@@ -782,7 +836,15 @@ async fn perform(
 	{
 		Ended::Done(_) => {}
 		Ended::Cancelled => return Ok(false),
-		Ended::Failed(report, error) if report.is_null() => bail!(error),
+		Ended::Failed(report, error) if report.is_null() => {
+			// It was killed, maybe with some files replaced. noxi puts those
+			// back when it opens the copy again.
+			match candidate(&["refresh", &draft.id]) {
+				Ok(report) => runner.kept(kept(&report["outcome"])).await,
+				Err(undo) => bail!("{error}; what it had saved was not undone: {undo:#}"),
+			}
+			bail!(error)
+		}
 		Ended::Failed(report, _) => bail!(failure(&report["outcome"])),
 	}
 	let _ = runner.tx.send(BuildEvent::Saved).await;

@@ -585,6 +585,68 @@ fn an_edit_right_before_the_activation_is_not_activated() {
 	assert_eq!(machine.read("activation.log"), "switch\n");
 }
 
+#[test]
+fn a_save_that_is_killed_is_undone_before_it_is_said_that_nothing_changed() {
+	let machine = Machine::flake();
+	let found = machine.path("found.nix");
+	// The noxi that saves the copy dies at one sync after another.
+	fs::create_dir(machine.path("engine")).unwrap();
+	std::os::unix::fs::symlink(machine.engine.join("nix"), machine.path("engine/nix")).unwrap();
+	let noxi = machine.path("engine/noxi");
+	let settings = |nth: usize, args: &[&str]| {
+		fs::write(
+			&noxi,
+			format!(
+				"#!/bin/sh\ncase \" $* \" in *\" publish \"*) strace -f -qq -o /dev/null -e trace=fsync -e inject=fsync:signal=KILL:when={nth} '{noxi}' \"$@\" && exit; cp '{live}' '{found}'; kill -KILL $$ ;; esac\nexec '{noxi}' \"$@\"\n",
+				noxi = machine.engine.join("noxi").display(),
+				live = machine.path("etc/nixos/configuration.nix").display(),
+				found = found.display(),
+			),
+		)
+		.unwrap();
+		fs::set_permissions(&noxi, fs::Permissions::from_mode(0o755)).unwrap();
+		let output = machine
+			.isolated(env!("CARGO_BIN_EXE_noxios-settings"))
+			.env("NOXIOS_SETTINGS_ENGINE_DIR", machine.path("engine"))
+			.args(args)
+			.output()
+			.unwrap();
+		let text = String::from_utf8_lossy(&output.stderr).into_owned();
+		(output.status.success(), text)
+	};
+	let mut saved = 0;
+	for nth in 1.. {
+		assert!(nth < 40);
+		let args: &[&str] = if nth == 1 {
+			&["-t", "nixos", "remove", "jq", "--yes"]
+		} else {
+			&["-t", "nixos", "apply", "--yes"]
+		};
+		let (done, text) = settings(nth, args);
+		let live = machine.read("etc/nixos/configuration.nix");
+		if done {
+			assert!(!live.contains("jq"), "{text}");
+			break;
+		}
+		if fs::read_to_string(&found).unwrap() != CONFIGURATION {
+			saved += 1;
+		}
+		assert!(text.contains("The change was not applied"), "{nth}: {text}");
+		assert!(text.contains("The edited copy is kept"), "{nth}: {text}");
+		if text.contains("Your configuration was not changed.") {
+			assert_eq!(live, CONFIGURATION, "{nth}: {text}");
+		} else {
+			// It ended, and died before it could say so.
+			assert!(text.contains("has everything"), "{nth}: {text}");
+			assert!(!live.contains("jq"), "{nth}: {text}");
+			fs::write(machine.path("etc/nixos/configuration.nix"), CONFIGURATION).unwrap();
+			settings(1000, &["resume", "--discard"]);
+			break;
+		}
+	}
+	assert!(saved > 0, "no kill found the new text saved");
+}
+
 /// What a `noxi system candidate` command leaves that is killed after it put
 /// a version of `old.nix` aside: the list of what was not named yet.
 fn killed_before_it_named(root: &Path) {

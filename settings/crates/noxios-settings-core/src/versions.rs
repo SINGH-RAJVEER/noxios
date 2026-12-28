@@ -11,7 +11,6 @@ use std::collections::BTreeSet;
 use anyhow::{Context, Result, bail};
 use noxios_settings_config::{Config, Target};
 use noxios_settings_engine::nix_cli::{self, eval_impure_json, flake_args, nix_string};
-use noxios_settings_engine::overrides::OverridesFile;
 use noxios_settings_engine::package_status::{package_status, select_expr};
 use noxios_settings_engine::preflight::{ConfigRef, LockedNixpkgs};
 use noxios_settings_engine::search::PackageCatalog;
@@ -596,13 +595,10 @@ async fn readable(target: &ConfigRef) -> Result<(), String> {
 	}
 }
 
-/// The pins `scope` holds, by attribute.
+/// The pins `scope` has, by attribute. Those in a module that nothing loads
+/// have no effect and are not here.
 pub fn pins(engine: &Engine, scope: Target) -> Result<Vec<(String, LockedNixpkgs)>> {
-	Ok(OverridesFile::new(engine.config.overrides_file_for(scope))
-		.load()?
-		.pins
-		.into_iter()
-		.collect())
+	Ok(engine.overrides(scope)?.pins.into_iter().collect())
 }
 
 impl Versions {

@@ -159,8 +159,13 @@ impl SettingsFile {
 		if !crate::inline::is_generated(&self.path) {
 			return crate::inline::write_settings(&self.path, manifest);
 		}
-		crate::dendritic::write(&self.path, render(manifest), &self.format)
-			.with_context(|| format!("writing {}", self.path.display()))
+		let before = noxios_settings_config::files::read(&self.path)?;
+		crate::dendritic::write(
+			&self.path,
+			before.as_deref(),
+			render(manifest),
+			&self.format,
+		)
 	}
 }
 

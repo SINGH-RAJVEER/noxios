@@ -301,10 +301,10 @@ async fn pin(args: &PinArgs, global: &GlobalArgs) -> Result<ExitCode> {
 async fn unpin(args: &UnpinArgs, global: &GlobalArgs) -> Result<ExitCode> {
 	let mut engine = global.engine()?;
 	let scope = engine.config.target;
-	let pinned = pins(&engine, scope)?;
+	let pinned = engine.recorded_overrides(scope)?.pins;
 	for package in &args.packages {
 		anyhow::ensure!(
-			pinned.iter().any(|(name, _)| name == package),
+			pinned.contains_key(package),
 			"{package} is not pinned for {}",
 			target_name(scope)
 		);

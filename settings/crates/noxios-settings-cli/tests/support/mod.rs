@@ -359,9 +359,8 @@ impl Fixture {
 			.env("NOXIOS_SETTINGS_RELEASE_FILES", "http://127.0.0.1:1")
 			.env("NOXIOS_SETTINGS_GITHUB_API", "http://127.0.0.1:1")
 			.envs(&self.env);
-		if let Some(dir) = &self.current_dir {
-			command.current_dir(self.path(dir));
-		}
+		// Not where the test runs, which is a project itself.
+		command.current_dir(self.path(self.current_dir.as_deref().unwrap_or("home")));
 		command
 	}
 
