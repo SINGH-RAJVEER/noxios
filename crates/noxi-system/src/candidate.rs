@@ -53,6 +53,7 @@
 //! and writes to it after it was looked at in step 2, and step 2 itself on a
 //! file system without `renameat2`.
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::fs::{self, File};
@@ -69,11 +70,13 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
+use self::access::Access;
 use self::aside::{Aside, move_out, trade};
 use crate::engine::{self, Overrides};
 use crate::rebuild::{self, BuildRequest, Display, SourceChoice};
 use crate::snapshot::{SourceKind, Status};
 
+mod access;
 mod aside;
 
 pub const USAGE: &str = "usage: noxi system candidate new [--flake PATH[#HOST] | --file PATH [--attr ATTR] [--nixos-config PATH]] [--json]
@@ -493,9 +496,11 @@ struct Replacement {
 	/// link there leads to. Journals of version 1 do not have it.
 	#[serde(default)]
 	target: Option<PathBuf>,
-	/// The original's permissions.
+	/// The original's permissions. Journals before `access` have only the mode.
 	#[serde(default)]
 	mode: Option<u32>,
+	#[serde(default)]
+	access: Option<Access>,
 	/// Of the published file, to know it when it cannot be read.
 	#[serde(default)]
 	written: Option<Stamp>,
@@ -738,8 +743,10 @@ fn take(path: &Path, expected: Option<&str>, swap: &Path) -> io::Result<bool> {
 /// step, unless `to` is not `before` when it is replaced: then `false`. The
 /// owner stays that of the file it replaces, or of the directory. It is an
 /// error if `from` is not what was recorded any more. `prefix` names the file
-/// while it is written, and `swap` is its name once it is complete. `mode` is
-/// for a file that has to get the mode it once had.
+/// while it is written, and `swap` is its name once it is complete. `once` is
+/// for a file that has to get the mode, group and access list it once had;
+/// others get those of the file they replace. The text returned says when the
+/// group could not be kept.
 fn replace(
 	from: &Path,
 	to: &Path,
@@ -747,8 +754,8 @@ fn replace(
 	after: &str,
 	prefix: &str,
 	swap: &Path,
-	mode: Option<u32>,
-) -> io::Result<bool> {
+	once: Option<Access>,
+) -> io::Result<(bool, Option<String>)> {
 	let dir = to
 		.parent()
 		.ok_or_else(|| io::Error::other("a file has no directory"))?;
@@ -766,6 +773,7 @@ fn replace(
 	};
 	let named = |e: io::Error| io::Error::new(e.kind(), format!("{}: {e}", from.display()));
 	let metadata = from.symlink_metadata().map_err(named)?;
+	let mut regrouped = None;
 	if metadata.is_symlink() {
 		let mut link = from.read_link()?;
 		// A link into the copy stands for one into the original.
@@ -789,21 +797,24 @@ fn replace(
 		// A file that is replaced keeps its mode but for what the content
 		// says about it: whether it can be executed.
 		let new = metadata.permissions().mode();
-		let mode = match (mode, to.symlink_metadata()) {
-			(Some(mode), _) => mode,
-			(None, Ok(old)) if old.is_file() => {
-				let old = old.permissions().mode();
-				match (new & 0o111 != 0, old & 0o111 != 0) {
+		let access = match once {
+			Some(once) => Some(once),
+			None => Access::of(to)?.map(|access| {
+				let old = access.mode;
+				let mode = match (new & 0o111 != 0, old & 0o111 != 0) {
 					(true, false) => old | (old & 0o444) >> 2 | 0o100,
 					(false, true) => old & !0o111,
 					_ => old,
-				}
-			}
-			_ => new,
+				};
+				Access { mode, ..access }
+			}),
 		};
-		temporary
-			.as_file()
-			.set_permissions(fs::Permissions::from_mode(mode & 0o7777))?;
+		match access {
+			Some(access) => regrouped = access.give(temporary.as_file())?,
+			None => temporary
+				.as_file()
+				.set_permissions(fs::Permissions::from_mode(new & 0o7777))?,
+		}
 		if let Ok(modified) = metadata.modified() {
 			temporary.as_file().set_modified(modified)?;
 		}
@@ -818,7 +829,8 @@ fn replace(
 	}
 	let done = put(swap, to, before, after)?;
 	sync_dir(dir);
-	Ok(done)
+	let regrouped = regrouped.map(|note| format!("{} {note}", to.display()));
+	Ok((done, regrouped.filter(|_| done)))
 }
 
 // Versions that are put aside.
@@ -853,6 +865,8 @@ struct Publish {
 	/// The configuration.
 	root: PathBuf,
 	journal: Journal,
+	/// Files that could not keep their group.
+	notes: RefCell<Vec<String>>,
 }
 
 /// What became of the original files.
@@ -989,7 +1003,36 @@ impl Publish {
 			dir: dir.to_owned(),
 			root: root.to_owned(),
 			journal,
+			notes: RefCell::default(),
 		}))
+	}
+
+	/// Put the version `after` of `file`, which is at `from`, in its place,
+	/// unless `before` is not there: `false`.
+	fn replace(
+		&self,
+		file: &Replacement,
+		from: &Path,
+		before: Option<&str>,
+		after: &str,
+		once: Option<Access>,
+	) -> io::Result<bool> {
+		let (done, note) = replace(
+			from,
+			&self.target(file),
+			before,
+			after,
+			&self.prefix(),
+			&self.swap(file),
+			once,
+		)?;
+		let mut notes = self.notes.borrow_mut();
+		if let Some(note) = note
+			&& !notes.contains(&note)
+		{
+			notes.push(note);
+		}
+		Ok(done)
 	}
 
 	fn target(&self, file: &Replacement) -> PathBuf {
@@ -1083,15 +1126,8 @@ impl Publish {
 			let Some(after) = &file.after else { continue };
 			let target = self.target(file);
 			let written = step().and_then(|()| {
-				replace(
-					&source.join(&file.path),
-					&target,
-					file.before.as_deref(),
-					after,
-					&self.prefix(),
-					&self.swap(file),
-					None,
-				)
+				let from = source.join(&file.path);
+				self.replace(file, &from, file.before.as_deref(), after, None)
 			});
 			if !written.map_err(|e| failed("replace", &target, e))? {
 				return Err(edited(file));
@@ -1182,15 +1218,13 @@ impl Publish {
 					&& link_above(&self.root, &file.path).is_none()
 					&& step()
 						.and_then(|()| {
-							replace(
-								&backup,
-								&target,
-								current.as_deref(),
-								before,
-								&self.prefix(),
-								&self.swap(file),
-								file.mode,
-							)
+							let once = match (&file.access, file.mode) {
+								(None, Some(mode)) => {
+									Access::of(&target)?.map(|access| Access { mode, ..access })
+								}
+								(access, _) => access.clone(),
+							};
+							self.replace(file, &backup, current.as_deref(), before, once)
 						})
 						.map_err(during("restore", &target))?;
 				if written {
@@ -1493,6 +1527,8 @@ pub struct Candidate {
 	/// Versions of files that this or an earlier command put aside, and that
 	/// have to be named.
 	kept: Vec<Kept>,
+	/// What else has to be said about the files that were written.
+	notes: Vec<String>,
 }
 
 impl Candidates {
@@ -1560,6 +1596,7 @@ impl Candidates {
 			dir,
 			record,
 			kept: Vec::new(),
+			notes: Vec::new(),
 		})
 	}
 
@@ -1707,6 +1744,7 @@ impl Candidates {
 				published: false,
 			},
 			kept: Vec::new(),
+			notes: Vec::new(),
 		})
 	}
 
@@ -2656,6 +2694,7 @@ impl Candidate {
 				continue;
 			};
 			let undone = publish.restore();
+			self.notes.append(&mut publish.notes.borrow_mut());
 			if !undone.is_clean() {
 				let failed = !undone.failed.is_empty();
 				let error =
@@ -2745,6 +2784,34 @@ impl Candidate {
 					.help("the candidate is discarded; remove what is left of it there yourself")
 			})
 		})
+	}
+
+	/// Refuse a publish that would replace a file that cannot be replaced and
+	/// stay what it is, before anything is written.
+	fn replaceable(&self, changed: &[Change]) -> Result<()> {
+		let mut reasons = Vec::new();
+		let mut files = Vec::new();
+		for change in changed.iter().filter(|change| change.kind != "removed") {
+			let target = self
+				.record
+				.followed
+				.get(&change.path)
+				.cloned()
+				.unwrap_or_else(|| self.record.root.join(&change.path));
+			if let Some(reason) = access::obstacle(&target) {
+				reasons.push(format!("{} {reason}", target.display()));
+				files.push(change.path.clone());
+			}
+		}
+		if reasons.is_empty() {
+			return Ok(());
+		}
+		Err(Error::new(
+			codes::PUBLISH,
+			format!("{}; nothing was written", reasons.join("; ")),
+		)
+		.files(files)
+		.help("once these files can be replaced, publish again"))
 	}
 
 	/// Get ready to write the copy's changes over the original: keep the
@@ -2903,18 +2970,14 @@ impl Candidate {
 				.and_then(|_| self.source().join(name).symlink_metadata().ok())
 				.map(|metadata| Stamp::of(&metadata));
 			let number = journal.files.len();
-			let mut mode = None;
+			let mut access = None;
 			if before.is_some() {
 				let kept = backup.join(number.to_string());
 				copy_entry(&target, &kept).map_err(during("keep", &target))?;
 				if raw(&kept).map_err(during("read", &kept))? != before {
 					return Err(edited(name));
 				}
-				mode = target
-					.symlink_metadata()
-					.ok()
-					.filter(|metadata| metadata.is_file())
-					.map(|metadata| metadata.permissions().mode() & 0o7777);
+				access = Access::of(&target).map_err(during("read", &target))?;
 			}
 			if after.is_some() {
 				let parents = Path::new(name).ancestors().skip(1);
@@ -2926,7 +2989,8 @@ impl Candidate {
 				after,
 				backup: number,
 				target: Some(target),
-				mode,
+				mode: access.as_ref().map(|access| access.mode),
+				access,
 				written,
 			});
 		}
@@ -2989,6 +3053,7 @@ impl Candidate {
 			dir: self.dir.clone(),
 			root: root.clone(),
 			journal,
+			notes: RefCell::default(),
 		};
 		for file in &publish.journal.files {
 			// Only if someone removed the journal of an unfinished publish.
@@ -3294,6 +3359,8 @@ struct Done {
 	summary: Vec<String>,
 	/// Versions of files that were put aside, by this or an earlier command.
 	kept: Vec<Kept>,
+	/// What else has to be said about the files that were written.
+	notes: Vec<String>,
 	outcome: Outcome,
 }
 
@@ -3507,6 +3574,7 @@ fn publish(candidate: &mut Candidate, display: Display, err: &mut dyn Write) -> 
 		}
 		let staged = candidate.manifest(&candidate.source(), true)?;
 		let changed = file_changes(&candidate.record.base, &staged);
+		candidate.replaceable(&changed)?;
 		console.begin(
 			"publish",
 			"Publishing",
@@ -3570,7 +3638,9 @@ fn publish(candidate: &mut Candidate, display: Display, err: &mut dyn Write) -> 
 			fs::remove_file(&journal).map_err(during("remove", &journal))?;
 			Ok(now)
 		})();
-		let now = written.map_err(|e| publish.undo(e))?;
+		let now = written.map_err(|e| publish.undo(e));
+		candidate.notes.append(&mut publish.notes.borrow_mut());
+		let now = now?;
 		candidate.record.published = true;
 		candidate.record.base = now;
 		candidate.record.followed = followed;
@@ -3634,6 +3704,8 @@ pub(crate) struct Overwritten {
 	pub changed: Vec<Change>,
 	/// Where every version that was replaced or removed is.
 	pub kept: Vec<Kept>,
+	/// Files that could not keep their group.
+	pub notes: Vec<String>,
 }
 
 impl Candidate {
@@ -3782,13 +3854,15 @@ impl Candidate {
 				}
 				aside.announce()?;
 				let publish = candidate.begin(&changed, &staged)?;
-				publish
+				let written = publish
 					.apply(&candidate.source())
 					.and_then(|()| {
 						let journal = candidate.dir.join(JOURNAL);
 						fs::remove_file(&journal).map_err(during("remove", &journal))
 					})
-					.map_err(|e| publish.undo(e))
+					.map_err(|e| publish.undo(e));
+				candidate.notes.append(&mut publish.notes.borrow_mut());
+				written
 			})();
 			candidate.kept.extend(aside.close());
 			written?;
@@ -3797,6 +3871,7 @@ impl Candidate {
 			Ok(Overwritten {
 				changed,
 				kept: std::mem::take(&mut candidate.kept),
+				notes: std::mem::take(&mut candidate.notes),
 			})
 		})
 	}
@@ -3932,6 +4007,7 @@ fn perform(args: &Arguments, err: &mut dyn Write) -> Result<Done> {
 	let candidates = Candidates::open()?;
 	let ended = |mut candidate: Candidate, outcome| Done {
 		kept: std::mem::take(&mut candidate.kept),
+		notes: std::mem::take(&mut candidate.notes),
 		candidate: Some(candidate),
 		report: None,
 		summary: Vec::new(),
@@ -4042,13 +4118,14 @@ pub fn run_command(
 		report: None,
 		summary: Vec::new(),
 		kept: Vec::new(),
+		notes: Vec::new(),
 		outcome: Outcome::Failed(e),
 	});
 	if let Outcome::Failed(error) = &mut done.outcome {
 		error.name(std::mem::take(&mut done.kept));
 	}
 	let mut failed = true;
-	let outcome = match &done.outcome {
+	let mut outcome = match &done.outcome {
 		Outcome::Success => {
 			failed = false;
 			json!({ "status": "success", "kept": kept_json(&done.kept) })
@@ -4066,6 +4143,9 @@ pub fn run_command(
 			error_json(error)
 		}
 	};
+	if !done.notes.is_empty() {
+		outcome["notes"] = json!(done.notes);
+	}
 	let written = if args.json {
 		writeln!(
 			out,
@@ -4081,7 +4161,10 @@ pub fn run_command(
 		let kept = |out: &mut dyn Write| {
 			done.kept
 				.iter()
-				.try_for_each(|kept| writeln!(out, "kept: {}", kept.text()))
+				.try_for_each(|kept| writeln!(out, "kept: {}", kept.text()))?;
+			done.notes
+				.iter()
+				.try_for_each(|note| writeln!(out, "note: {note}"))
 		};
 		let summary = |out: &mut dyn Write| {
 			done.summary
@@ -4561,6 +4644,80 @@ mod tests {
 			fs::read_to_string(next.source().join("a.nix")).unwrap(),
 			"edited"
 		);
+	}
+
+	#[test]
+	fn a_published_file_keeps_its_access_list_and_attributes() {
+		let fixture = Fixture::new(false, &[("etc/a.nix", "old"), ("etc/gone.nix", "old")]);
+		let list = access::list(&[
+			(1, 6, u32::MAX),
+			(2, 4, 12),
+			(4, 4, u32::MAX),
+			(0x10, 6, u32::MAX),
+			(0x20, 0, u32::MAX),
+		]);
+		let paths = ["etc/a.nix", "etc/gone.nix"].map(|name| fixture.path(name));
+		for path in &paths {
+			let file = File::options().write(true).open(path).unwrap();
+			// Not every file system has them.
+			if access::set(&file, access::LIST, &list).is_err()
+				|| access::set(&file, c"user.note", b"kept").is_err()
+			{
+				return;
+			}
+		}
+		// What the directory gives every new file is not for these.
+		let etc = File::open(fixture.path("etc")).unwrap();
+		access::set(&etc, c"system.posix_acl_default", &list).unwrap();
+		let before = paths.each_ref().map(|path| Access::of(path).unwrap());
+
+		let mut candidate = fixture.stage().unwrap();
+		let source = candidate.source();
+		fs::write(source.join("a.nix"), "new").unwrap();
+		fs::write(source.join("flake.nix"), "new").unwrap();
+		fs::remove_file(source.join("gone.nix")).unwrap();
+		candidate.publish_all().unwrap();
+		assert_eq!(fixture.read("etc/a.nix").unwrap(), "new");
+		assert_eq!(Access::of(&paths[0]).unwrap(), before[0]);
+		let flake = Access::of(&fixture.path("etc/flake.nix")).unwrap().unwrap();
+		assert_eq!(
+			access::attribute(&fixture.path("etc/flake.nix"), access::LIST).unwrap(),
+			None
+		);
+		assert_eq!(flake.mode & 0o7, 0o4);
+
+		// Undone, also the file that was removed has them again.
+		candidate.with_lock(Candidate::recover).unwrap();
+		assert_eq!(fixture.read("etc/gone.nix").unwrap(), "old");
+		let after = paths.each_ref().map(|path| Access::of(path).unwrap());
+		assert_eq!(after, before);
+	}
+
+	#[test]
+	fn a_publish_refuses_a_file_that_cannot_stay_what_it_is() {
+		let fixture = Fixture::new(false, &[("etc/a.nix", "old"), ("etc/b.nix", "old")]);
+		let candidate = fixture.stage().unwrap();
+		for name in ["a.nix", "b.nix"] {
+			fs::write(candidate.source().join(name), "new").unwrap();
+		}
+		fs::hard_link(fixture.path("etc/a.nix"), fixture.path("twin")).unwrap();
+		let sealed = fs::Permissions::from_mode(0o444);
+		fs::set_permissions(fixture.path("etc/b.nix"), sealed).unwrap();
+		let e = candidate
+			.replaceable(&candidate.changes().unwrap())
+			.unwrap_err();
+		assert!(e.message.contains("another hard link"), "{}", e.message);
+		assert!(
+			e.message.ends_with("; nothing was written"),
+			"{}",
+			e.message
+		);
+		// Root may write to a read-only file.
+		let writable = File::options()
+			.write(true)
+			.open(fixture.path("etc/b.nix"))
+			.is_ok();
+		assert_eq!(e.files.contains(&"b.nix".to_owned()), !writable);
 	}
 
 	#[test]

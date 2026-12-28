@@ -519,6 +519,8 @@ pub(crate) struct Restored {
 	pub changes: Vec<Change>,
 	pub others: Vec<String>,
 	pub kept: Vec<Kept>,
+	/// Files that could not keep their group.
+	pub notes: Vec<String>,
 	pub dry_run: bool,
 	/// What builds the restored configuration.
 	pub check: String,
@@ -557,11 +559,11 @@ pub(crate) fn restore(
 		let content = |digest: &str| found.contents.read(digest);
 		let others =
 			candidate.substitute(&found.record.files, &found.record.modes, &content, exact)?;
-		let (changes, kept) = if dry_run {
-			(candidate.changes()?, Vec::new())
+		let (changes, kept, notes) = if dry_run {
+			(candidate.changes()?, Vec::new(), Vec::new())
 		} else {
 			let done = candidate.overwrite()?;
-			(done.changed, done.kept)
+			(done.changed, done.kept, done.notes)
 		};
 		let source = match origin.choice() {
 			SourceChoice::Flake(reference) => format!("--flake {reference}"),
@@ -584,6 +586,7 @@ pub(crate) fn restore(
 			changes,
 			others,
 			kept,
+			notes,
 			dry_run,
 			check: format!("noxi system build {source}"),
 		})
@@ -606,6 +609,7 @@ impl Restored {
 				.iter()
 				.map(|kept| json!({ "path": kept.path, "file": kept.file }))
 				.collect::<Vec<_>>(),
+			"notes": self.notes,
 			"check": self.check,
 		})
 	}
@@ -632,6 +636,9 @@ impl Restored {
 		};
 		if let Some(kept) = self.kept_in() {
 			text.push_str(&format!(", and {kept}"));
+		}
+		for note in &self.notes {
+			text.push_str(&format!("; {note}"));
 		}
 		text
 	}
@@ -680,6 +687,7 @@ impl Restored {
 				.map(|change| format!("  {} {}", change.kind, change.path)),
 		);
 		lines.extend(kept);
+		lines.extend(self.notes.iter().cloned());
 		if !self.others.is_empty() {
 			lines.push(format!(
 				"left as they are, since the snapshot does not have them: {}",
