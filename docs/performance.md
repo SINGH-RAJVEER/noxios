@@ -1181,7 +1181,7 @@ Not landed:
 
 The installed noxi 0.0.5 preview maps 16 shared objects at launch. Most of a short command's time goes to those mappings, not to evaluation. All timings below come from an AMD Ryzen AI 9 HX 370 with its TSC at 1996.25 MHz. Launches were paired, in random order, after warmups.
 
-glibc's `LD_DEBUG=statistics` over 300 launches of `noxi --version` attributed 0.170 ms of the 2.720 ms median to the dynamic loader. Relocation took 0.104 ms of that, covering 3,296 symbol lookups and 48,220 relative relocations. Removing every symbol lookup could save at most about 0.1 ms; see `docs/store-path-linking.md` on the `store-path-linking` branch.
+glibc's `LD_DEBUG=statistics` over 300 launches of `noxi --version` attributed 0.170 ms of the 2.720 ms median to the dynamic loader. Relocation took 0.104 ms of that, covering 3,296 symbol lookups and 48,220 relative relocations. Removing every symbol lookup could save at most about 0.1 ms; see `docs/store-path-linking.md`.
 
 An empty C program linked against the same 16 files took 1.687 ms, against 0.500 ms when it kept only glibc, libm and libgcc_s. The median paired difference was 1.170 ms over 1,000 pairs. The 12 extra objects added 0.46 ms of user time and 0.81 ms of system time per launch, so most of the cost is mapping and faulting the libraries in. Adding one library at a time to the smaller program, with its own dependencies, gave these median paired costs:
 
@@ -1200,7 +1200,7 @@ An empty C program linked against the same 16 files took 1.687 ms, against 0.500
 
 noxi does not call OpenSSL or libxml2. libarchive brings both in, OpenSSL for encrypted zip archives and digests and libxml2 for the xar format. noxi uses libarchive only to unpack archives and for binary cache compression filters, and neither needs those libraries. The package therefore builds libarchive with `xarSupport = false` and `--without-openssl`. AES-encrypted zip and xar archives can no longer be read. libarchive's own test suite fails only `test_read_format_zip_ppmd8_aes256_streaming` in that configuration, so the package skips it.
 
-Two copies of the installed noxi binary differed only in their RUNPATH, which pointed at libarchive 3.8.9 from the flake's nixpkgs built either way. `benchmarks/noxi-startup.py` from the `store-path-linking` branch compared them with 300 output-checked pairs per command and two seeds:
+Two copies of the installed noxi binary differed only in their RUNPATH, which pointed at libarchive 3.8.9 from the flake's nixpkgs built either way. `benchmarks/noxi-startup.py` compared them with 300 output-checked pairs per command and two seeds:
 
 | Command | Stock libarchive | Without OpenSSL and libxml2 | Speedup and 95% interval, seed 0 | Seed 1 |
 | --- | ---: | ---: | ---: | ---: |
