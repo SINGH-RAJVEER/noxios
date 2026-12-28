@@ -264,7 +264,11 @@ impl Contents {
 }
 
 fn git(dir: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
-	let output = Command::new("git")
+	let mut command = Command::new("git");
+	for name in candidate::GIT_PLACES {
+		command.env_remove(name);
+	}
+	let output = command
 		.arg("-C")
 		.arg(dir)
 		.args(args)
@@ -518,6 +522,8 @@ pub(crate) struct Restored {
 	pub snapshot: String,
 	pub changes: Vec<Change>,
 	pub others: Vec<String>,
+	/// Recorded files that Git ignores by now, which were left out.
+	pub ignored: Vec<String>,
 	pub kept: Vec<Kept>,
 	/// Files that could not keep their group.
 	pub notes: Vec<String>,
@@ -538,7 +544,8 @@ impl Found {
 }
 
 /// Put the files of `found` back. With `exact`, files it did not have are
-/// put aside too.
+/// put aside too. A dry run works in a temporary directory of its own, and
+/// changes nothing else.
 pub(crate) fn restore(
 	found: &Found,
 	exact: bool,
@@ -552,15 +559,34 @@ pub(crate) fn restore(
 		kept: Vec::new(),
 		help: None,
 	};
-	let all = Candidates::open()?;
-	let mut candidate = all.stage(&origin.choice(), origin.nixos_config.as_deref(), None)?;
+	let mut all = Candidates::open()?;
+	let mut scratch = None;
+	if dry_run {
+		if let Some(id) = all.unfinished(&origin.root)? {
+			return Err(candidate::Error {
+				code: codes::PUBLISH,
+				help: Some(format!(
+					"`noxi system candidate refresh {id}` undoes it, and so does restoring without a dry run"
+				)),
+				..unusable(format!(
+					"a publish of candidate {id} to {} was interrupted, or is still going on; a dry run does not undo it",
+					origin.root.display()
+				))
+			});
+		}
+		let dir = tempfile::tempdir()
+			.map_err(|e| unusable(format!("cannot create a temporary directory: {e}")))?;
+		all = Candidates::at(dir.path().join("candidates"));
+		scratch = Some(dir);
+	}
+	let mut candidate = all.stage_restoration(origin)?;
 	let result = (|| {
 		found.same_place(&candidate).map_err(unusable)?;
 		let content = |digest: &str| found.contents.read(digest);
-		let others =
+		let substituted =
 			candidate.substitute(&found.record.files, &found.record.modes, &content, exact)?;
 		let (changes, kept, notes) = if dry_run {
-			(candidate.changes()?, Vec::new(), Vec::new())
+			(candidate.rehearse()?, Vec::new(), Vec::new())
 		} else {
 			let done = candidate.overwrite()?;
 			(done.changed, done.kept, done.notes)
@@ -584,15 +610,18 @@ pub(crate) fn restore(
 			root: origin.root.clone(),
 			snapshot: found.snapshot.id.clone(),
 			changes,
-			others,
+			others: substituted.others,
+			ignored: substituted.ignored,
 			kept,
 			notes,
 			dry_run,
 			check: format!("noxi system build {source}"),
 		})
 	})();
-	// One that still has to be undone stays, and the next command does that.
-	let _ = candidate.discard();
+	if scratch.is_none() {
+		// One that still has to be undone stays, and the next command does that.
+		let _ = candidate.discard();
+	}
 	result
 }
 
@@ -604,6 +633,7 @@ impl Restored {
 			"dry_run": self.dry_run,
 			"changes": changes_json(&self.changes),
 			"other_files": self.others,
+			"ignored": self.ignored,
 			"kept": self
 				.kept
 				.iter()
@@ -637,10 +667,20 @@ impl Restored {
 		if let Some(kept) = self.kept_in() {
 			text.push_str(&format!(", and {kept}"));
 		}
-		for note in &self.notes {
+		for note in self.ignored_text().iter().chain(&self.notes) {
 			text.push_str(&format!("; {note}"));
 		}
 		text
+	}
+
+	/// Which recorded files were left out.
+	fn ignored_text(&self) -> Option<String> {
+		(!self.ignored.is_empty()).then(|| {
+			format!(
+				"not restored, because Git ignores them there now: {}",
+				self.ignored.join(", ")
+			)
+		})
 	}
 
 	/// Where the versions that were replaced are. Every one is below a
@@ -665,12 +705,14 @@ impl Restored {
 	pub fn lines(&self) -> Vec<String> {
 		let root = self.root.display();
 		let kept = self.kept_in();
+		let ignored = self.ignored_text();
 		if self.changes.is_empty() {
 			let same = format!(
-				"{root} already has the files snapshot {} recorded",
+				"{root} already has the {}files snapshot {} recorded",
+				if ignored.is_some() { "other " } else { "" },
 				self.snapshot
 			);
-			return std::iter::once(same).chain(kept).collect();
+			return std::iter::once(same).chain(ignored).chain(kept).collect();
 		}
 		let mut lines = vec![format!(
 			"{} {root} from snapshot {}:",
@@ -686,6 +728,7 @@ impl Restored {
 				.iter()
 				.map(|change| format!("  {} {}", change.kind, change.path)),
 		);
+		lines.extend(ignored);
 		lines.extend(kept);
 		lines.extend(self.notes.iter().cloned());
 		if !self.others.is_empty() {

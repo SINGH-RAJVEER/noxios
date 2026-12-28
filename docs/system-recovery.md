@@ -117,7 +117,14 @@ After a rollback, a note says what the generation was built from, how many files
 note: generation 118 was built from /etc/nixos as snapshot 0007 recorded it; 2 files there are different now, so the next switch builds another system. `noxi system source restore 118` puts them back and keeps the current versions
 ```
 
-`noxi system source restore`, and `--restore-source` for both rollbacks, put the files back with the rules of [saving a candidate](system-commands.md#candidates). Every file that is replaced is put aside first, and the message names the directory with those versions. The commit that is checked out does not change; the files are changed as by an editor. Files the generation did not have stay, and are listed, unless `--exact` is given; then they are put aside with the others. A file Git ignores is never touched. A file that is still there keeps its mode, and one that comes back gets the mode it had.
+`noxi system source restore`, and `--restore-source` for both rollbacks, put the files back with the rules of [saving a candidate](system-commands.md#candidates). Every file that is replaced is put aside first, and the message names the directory with those versions. For that reason a file with another hard link or a read-only file is replaced, where `publish` refuses it: the other name of a hard link keeps the old content. The commit that is checked out does not change; the files are changed as by an editor. Files the generation did not have stay, and are listed, unless `--exact` is given; then they are put aside with the others. A file Git ignores is never touched. A file that is still there keeps its mode, and one that comes back gets the mode it had.
+
+- `--dry-run` changes nothing, not even in noxi's own state: it works on a copy in a temporary directory. If a publish of a candidate of this configuration was interrupted, it stops with `R0004` and names the command that undoes it, since only then is it known what a restoration would replace.
+- A directory that is a link by now is replaced by a real one, the link is put aside, and nothing behind it is changed.
+- A recorded file that Git ignores by now is left out and named, and the others are restored. The JSON has it in `ignored`.
+- If a recorded file is there and cannot be read, its version cannot be put aside, so the restoration stops with `R0006`, names it and changes nothing.
+- If the restoration of a rollback worked and the profile then cannot be switched, the message says which files were replaced and where their versions are.
+- If a restoration is killed, the next one, or the next command that changes a candidate of this configuration, undoes it, removes its copy, and names what was put aside.
 
 A snapshot from before this was recorded can be restored when its configuration was a clean Git commit that the repository still has. Otherwise it is refused with `R0006`: a commit with unknown changes on top is not the source. A rollback without `--restore-source` is never stopped by this.
 
@@ -215,7 +222,7 @@ The tests are in `crates/noxi-cli/tests` and run the real `noxi` on a pretend ma
 
 - `system_boot.rs`: systems with systemd-boot and GRUB files on a small tmpfs in a user namespace. A switch that does not fit is refused before the profile moves, and the same switch with `--ignore-boot-space` runs out of space for real. An ignored test, `the_estimate_is_what_the_builder_of_nixpkgs_does`, runs the systemd-boot builder of `NOXI_NIXPKGS` itself, with stand-ins only for `bootctl` and `nix-env`, and with specialisations: the free space afterwards is the estimated one, the installation succeeds in exactly the space the estimate asks for, and it fails with one block less.
 - `system_recover.rs`: activations that forget a unit, fail, fail again after a repair, and are killed, with retry and return, a second activation beside the first, and a way back that is gone.
-- `system_source.rs`: uncommitted changes in a Git flake through each way of restoring, `--exact`, and noxi killed after the configuration was replaced.
+- `system_source.rs`: uncommitted changes in a Git flake through each way of restoring, `--exact`, noxi killed after the configuration was replaced, directories that are links by now, a dry run after an interrupted publish, and a rollback whose profile cannot be switched.
 - `system_data.rs`: backups, refusals, names of units, broken backups, the version of data that was kept, the choice of a backup, restoration, a rollback that fails, a full disk, signals and kills during a backup and a restoration, services that do not start again, and evidence about undeclared services.
 
 ## Limits

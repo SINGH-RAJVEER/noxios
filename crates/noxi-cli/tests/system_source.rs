@@ -67,6 +67,10 @@ impl Fixture {
 	/// Switch to the configuration as it is.
 	fn switch(&self, more: &[&str]) {
 		let reference = format!("{}#host", self.machine.path("etc/nixos").display());
+		self.switch_to(&[&["--flake", reference.as_str()], more].concat());
+	}
+
+	fn switch_to(&self, source: &[&str]) {
 		// The real program would activate what the profile points at.
 		let program = self.machine.path("switch-to-configuration");
 		self.machine.write(
@@ -82,8 +86,8 @@ impl Fixture {
 			std::os::unix::fs::PermissionsExt::from_mode(0o755),
 		)
 		.unwrap();
-		let args = ["system", "switch", "--flake", &reference];
-		self.run(&[&args[..], more].concat()).success();
+		self.run(&[&["system", "switch"], source].concat())
+			.success();
 	}
 
 	fn command(&self, args: &[&str]) -> Command {
@@ -433,4 +437,164 @@ fn a_rollback_that_moved_the_profile_and_stopped_is_not_complete() {
 	assert_eq!(f.generation(), "system-1-link");
 	let run = f.run(&["system", "recover", "--json"]).failure();
 	assert_eq!(run.json()["status"], "failed");
+}
+
+#[test]
+fn a_directory_that_is_a_link_by_now_is_replaced_and_not_written_through() {
+	const SYSTEM: &str =
+		"lib.system { packages = [ (lib.package (import ./mods/name.nix) { }) ]; }";
+	for (dry_run, is_flake) in [(true, true), (true, false), (false, true), (false, false)] {
+		let machine = Machine::new();
+		machine.flake(SYSTEM);
+		machine.write(
+			"etc/nixos/default.nix",
+			&format!(
+				"let lib = import ./lib.nix; in {{ config.system.build.toplevel = {SYSTEM}; }}"
+			),
+		);
+		let source = if is_flake {
+			["--flake".to_owned(), machine.reference()]
+		} else {
+			let file = machine.path("etc/nixos/default.nix");
+			["--file".to_owned(), file.to_str().unwrap().to_owned()]
+		};
+		let source = [source[0].as_str(), source[1].as_str()];
+		let f = Fixture { machine };
+		f.write("mods/name.nix", "\"one-1.0\"\n");
+		f.switch_to(&source);
+
+		f.write("mods/name.nix", "\"two-1.0\"\n");
+		f.switch_to(&source);
+
+		// The modules move to another place, and are edited there.
+		let (mods, moved) = (f.machine.path("etc/nixos/mods"), f.machine.path("dotfiles"));
+		fs::rename(&mods, &moved).unwrap();
+		std::os::unix::fs::symlink(&moved, &mods).unwrap();
+		let mine = "\"three-1.0\" # not saved anywhere else\n";
+		f.machine.write("dotfiles/name.nix", mine);
+
+		let args: &[&str] = if dry_run {
+			&["system", "source", "restore", "1", "--dry-run"]
+		} else {
+			&["system", "rollback", "--to", "1", "--restore-source"]
+		};
+		let run = f.run(args);
+		assert_eq!(f.machine.read("dotfiles/name.nix"), mine, "{}", run.err);
+		assert_eq!(f.machine.list("dotfiles"), ["name.nix"]);
+		let run = run.success();
+		if dry_run {
+			assert_eq!(fs::read_link(&mods).unwrap(), moved);
+			assert!(!f.machine.path("state/noxi/candidates").exists());
+			continue;
+		}
+		assert!(!mods.is_symlink());
+		assert_eq!(f.read("mods/name.nix"), "\"one-1.0\"\n");
+		// The link itself was put aside.
+		assert!(
+			run.err.contains("the versions that were there are in "),
+			"{}",
+			run.err
+		);
+		let kept = f.machine.path("state/noxi/candidates/kept");
+		let [dir] = &fs::read_dir(kept)
+			.unwrap()
+			.map(Result::unwrap)
+			.collect::<Vec<_>>()[..]
+		else {
+			panic!("{}", run.err);
+		};
+		let versions = fs::read_dir(dir.path()).unwrap().map(Result::unwrap);
+		let links = versions.filter(|version| {
+			fs::read_link(version.path().join("mods")).is_ok_and(|link| link == moved)
+		});
+		assert_eq!(links.count(), 1);
+	}
+}
+
+#[test]
+fn a_dry_run_does_not_undo_an_interrupted_publish() {
+	let f = Fixture::new();
+	f.switch(&[]);
+	f.write("package.nix", "\"two-1.0\"\n");
+	let reference = f.machine.path("etc/nixos").display().to_string();
+	let new = f
+		.run(&[
+			"system",
+			"candidate",
+			"new",
+			"--flake",
+			&reference,
+			"--json",
+		])
+		.success()
+		.json();
+	let id = new["candidate"]["id"].as_str().unwrap();
+	// It was killed after it created a directory.
+	fs::create_dir(f.machine.path("etc/nixos/made")).unwrap();
+	let journal = json!({
+		"version": 2,
+		"root": reference,
+		"files": [],
+		"directories": ["made"],
+		"tracked": [],
+	});
+	let path = format!("state/noxi/candidates/{id}/publish.json");
+	f.machine.write(&path, &journal.to_string());
+	let state = f.machine.list("state/noxi/candidates");
+
+	let restore = ["system", "source", "restore", "1"];
+	let run = f.run(&[&restore[..], &["--dry-run"]].concat()).failure();
+	assert!(run.err.contains("error[R0004]"), "{}", run.err);
+	assert!(
+		run.err.contains(&format!("candidate refresh {id}")),
+		"{}",
+		run.err
+	);
+	assert!(f.machine.path("etc/nixos/made").is_dir());
+	assert!(f.machine.path(&path).exists());
+	assert_eq!(f.machine.list("state/noxi/candidates"), state);
+
+	f.run(&restore).success();
+	assert!(!f.machine.path("etc/nixos/made").exists());
+	assert!(!f.machine.path(&path).exists());
+	assert_eq!(f.read("package.nix"), "\"one-1.0\"\n");
+}
+
+#[test]
+fn a_rollback_that_cannot_switch_the_profile_says_that_the_source_was_restored() {
+	let f = Fixture::new();
+	f.switch(&[]);
+	f.write("package.nix", "\"two-1.0\"\n");
+	f.switch(&[]);
+	let mine = "\"three-1.0\" # not saved anywhere\n";
+	f.write("package.nix", mine);
+	let writable = |mode| {
+		let mode = std::os::unix::fs::PermissionsExt::from_mode(mode);
+		fs::set_permissions(f.machine.path("profiles"), mode).unwrap();
+	};
+	writable(0o555);
+	let run = f.run(&["system", "rollback", "--to", "1", "--restore-source"]);
+	writable(0o755);
+	let run = run.failure();
+	assert_eq!(f.generation(), "system-2-link");
+	assert_eq!(f.read("package.nix"), "\"one-1.0\"\n");
+	assert!(run.err.contains("modified package.nix"), "{}", run.err);
+	let line = run.err.split("the versions that were there are in ").nth(1);
+	let dir = line
+		.unwrap_or_else(|| panic!("{}", run.err))
+		.lines()
+		.next()
+		.unwrap();
+	assert_eq!(
+		fs::read_to_string(Path::new(dir).join("package.nix")).unwrap(),
+		mine
+	);
+	// It was said, so no later command has to.
+	let run = f.run(&["system", "source", "restore", "2"]).success();
+	assert!(
+		!run.err.contains(dir) && !run.out.contains(dir),
+		"{}{}",
+		run.out,
+		run.err
+	);
 }

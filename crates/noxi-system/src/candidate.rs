@@ -43,13 +43,31 @@
 //! | undo, recovery | [`Publish::end`] | `backup/` goes after the journal, which goes when all files are back or kept |
 //! | refresh | [`Candidate::carry_over`] | exchanged with the new version in `kept`, or renamed to there, and looked at there |
 //! | restore a source | [`Candidate::overwrite`] | as a publish, and every version it replaces is copied to `kept` before |
-//! | build | [`Candidate::copy_vcs`] | `.git` and `.jj` of the copy are renamed to `kept` if there are commits of their own in them |
+//! | restore a source | [`Candidate::sweep`] | the copy of a restoration that was killed goes, after its `backup/` was looked at as below; one that is at work is locked |
+//! | build | [`Candidate::copy_vcs`] | `.git` and `.jj` of the copy are renamed to `kept` if there are commits of their own in them, or something else in the index |
 //! | refresh | [`borrow_repository`] | moves the branch and the index of the copy to those of the original and deletes nothing: commits stay in the reflog, and other branches and stashes where they are |
 //! | resume | [`Candidate::keep_backup`] | originals in `backup/` without a journal are renamed to `kept` |
 //! | discard | [`Candidate::discard`] | the copy is what the user gives up; `backup/` is looked at as above. All of it under the lock |
 //!
 //! Directories are only removed with `rmdir`, which leaves them if anything
-//! is in them. What the rule cannot cover is a program that keeps a file open
+//! is in them.
+//!
+//! A directory above a file can be a link by now, or become one at any
+//! moment, and what is behind it is not the operation's to change. So nothing
+//! below the configuration or the copy is created, written, renamed or
+//! removed by its path alone: [`Spot`] opens the directories above it one
+//! after the other, none through a link, and the change is made in the one it
+//! found.
+//!
+//! | What | Where |
+//! | --- | --- |
+//! | the original's files and swap files | [`Publish::at`] gives [`take`], and [`replace`] by way of [`Publish::replace`], paths that lead through the open directory |
+//! | the original's directories | [`Publish::create_dir`], [`Publish::remove_dir`] |
+//! | the copy's files, links and directories | [`Candidate::spot`], [`Candidate::clear_copy`] |
+//! | `.git` and `.jj` of the copy | [`Candidate::check_copy`] refuses a copy, and a repository of a Git flake, that is a link; [`borrow_repository`] writes by [`Spot`] |
+//! | an earlier source | [`Candidate::substitute`] puts it in the copy by the same functions, and a dry run has a copy in a temporary directory |
+//!
+//! What the rule cannot cover is a program that keeps a file open
 //! and writes to it after it was looked at in step 2, and step 2 itself on a
 //! file system without `renameat2`.
 
@@ -59,7 +77,7 @@ use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt, chown, symlink};
+use std::os::unix::fs::{MetadataExt, PermissionsExt, fchown, symlink};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -72,12 +90,15 @@ use sha2::{Digest, Sha256};
 
 use self::access::Access;
 use self::aside::{Aside, move_out, trade};
+use self::inside::Spot;
+pub(crate) use self::inside::rename_with;
 use crate::engine::{self, Overrides};
 use crate::rebuild::{self, BuildRequest, Display, SourceChoice};
 use crate::snapshot::{SourceKind, Status};
 
 mod access;
 mod aside;
+mod inside;
 
 pub const USAGE: &str = "usage: noxi system candidate new [--flake PATH[#HOST] | --file PATH [--attr ATTR] [--nixos-config PATH]] [--json]
        noxi system candidate build CANDIDATE [--attr ATTR] [--json] [--events] [--print-build-logs]
@@ -92,6 +113,8 @@ const RECORD: &str = "candidate.json";
 const JOURNAL: &str = "publish.json";
 const SOURCE: &str = "source";
 const BACKUP: &str = "backup";
+/// In the copy of a restoration: locked while that runs.
+const ALIVE: &str = "restoring";
 /// Next to the candidates: versions of files that were put aside.
 const KEPT: &str = "kept";
 const VERSION: u32 = 1;
@@ -347,11 +370,30 @@ fn walk(root: &Path) -> io::Result<Vec<String>> {
 	Ok(found)
 }
 
+/// What a Git hook, or a command that Git runs, has in its environment. It
+/// names a repository, an index or a directory for objects, and Git would use
+/// that instead of the one of the directory it is run for.
+pub(crate) const GIT_PLACES: [&str; 8] = [
+	"GIT_DIR",
+	"GIT_COMMON_DIR",
+	"GIT_WORK_TREE",
+	"GIT_INDEX_FILE",
+	"GIT_OBJECT_DIRECTORY",
+	"GIT_ALTERNATE_OBJECT_DIRECTORIES",
+	"GIT_NAMESPACE",
+	"GIT_PREFIX",
+];
+
 fn git(dir: &Path) -> Command {
 	let mut command = Command::new("git");
+	for name in GIT_PLACES {
+		command.env_remove(name);
+	}
 	command
 		.arg("-C")
 		.arg(dir)
+		// The repository is in `dir`, or there is none.
+		.env("GIT_CEILING_DIRECTORIES", dir.parent().unwrap_or(dir))
 		.env("GIT_OPTIONAL_LOCKS", "0")
 		.env("LC_ALL", "C")
 		.stdin(Stdio::null());
@@ -465,6 +507,10 @@ struct Record {
 	/// The last builds, all of one source.
 	built: Vec<Built>,
 	published: bool,
+	/// It is the copy with which an earlier source is restored, and goes when
+	/// that is done.
+	#[serde(default)]
+	restoring: bool,
 }
 
 /// A link that leads into the copy, and in the original to the same place.
@@ -630,33 +676,6 @@ fn copy_entry(from: &Path, to: &Path) -> io::Result<()> {
 	Ok(())
 }
 
-/// `renameat2`: with `RENAME_EXCHANGE` both paths trade places, and with
-/// `RENAME_NOREPLACE` nothing may be at `to`. `None` when the file system
-/// cannot do that.
-pub(crate) fn rename_with(from: &Path, to: &Path, flags: libc::c_uint) -> io::Result<Option<()>> {
-	let path = |path: &Path| std::ffi::CString::new(path.as_os_str().as_bytes());
-	let (from, to) = (path(from)?, path(to)?);
-	// SAFETY: both are NUL-terminated strings that outlive the call.
-	let result = unsafe {
-		libc::syscall(
-			libc::SYS_renameat2,
-			libc::AT_FDCWD,
-			from.as_ptr(),
-			libc::AT_FDCWD,
-			to.as_ptr(),
-			flags,
-		)
-	};
-	if result == 0 {
-		return Ok(Some(()));
-	}
-	let error = io::Error::last_os_error();
-	match error.raw_os_error() {
-		Some(libc::EINVAL | libc::ENOSYS | libc::EOPNOTSUPP) => Ok(None),
-		_ => Err(error),
-	}
-}
-
 /// Put the finished file `swap` at `to`, unless `to` is not `before` then:
 /// `false`. What is replaced is looked at once more when nobody can edit it
 /// there any longer. `swap` is only deleted when it was found to be `before`
@@ -745,8 +764,8 @@ fn take(path: &Path, expected: Option<&str>, swap: &Path) -> io::Result<bool> {
 /// error if `from` is not what was recorded any more. `prefix` names the file
 /// while it is written, and `swap` is its name once it is complete. `once` is
 /// for a file that has to get the mode, group and access list it once had;
-/// others get those of the file they replace. The text returned says when the
-/// group could not be kept.
+/// others get those of the file they replace. The text returned says what became
+/// of the file when the group could not be kept.
 fn replace(
 	from: &Path,
 	to: &Path,
@@ -829,7 +848,6 @@ fn replace(
 	}
 	let done = put(swap, to, before, after)?;
 	sync_dir(dir);
-	let regrouped = regrouped.map(|note| format!("{} {note}", to.display()));
 	Ok((done, regrouped.filter(|_| done)))
 }
 
@@ -1017,22 +1035,18 @@ impl Publish {
 		after: &str,
 		once: Option<Access>,
 	) -> io::Result<bool> {
-		let (done, note) = replace(
-			from,
-			&self.target(file),
-			before,
-			after,
-			&self.prefix(),
-			&self.swap(file),
-			once,
-		)?;
-		let mut notes = self.notes.borrow_mut();
-		if let Some(note) = note
-			&& !notes.contains(&note)
-		{
-			notes.push(note);
-		}
-		Ok(done)
+		self.at(file, |path, swap| {
+			let (done, note) = replace(from, path, before, after, &self.prefix(), swap, once)?;
+			// Its path only means something while the directory is open.
+			let note = note.map(|note| format!("{} {note}", self.target(file).display()));
+			let mut notes = self.notes.borrow_mut();
+			if let Some(note) = note
+				&& !notes.contains(&note)
+			{
+				notes.push(note);
+			}
+			Ok(done)
+		})
 	}
 
 	fn target(&self, file: &Replacement) -> PathBuf {
@@ -1043,6 +1057,46 @@ impl Publish {
 
 	fn backup(&self, file: &Replacement) -> PathBuf {
 		self.dir.join(BACKUP).join(file.backup.to_string())
+	}
+
+	/// Whether a link took the place of a directory above `file`, so that
+	/// whatever is at its path now is not what the publish is about.
+	fn is_linked(&self, file: &Replacement) -> bool {
+		let target = self.target(file);
+		if target.starts_with(&self.root) {
+			return link_above(&self.root, &file.path).is_some();
+		}
+		// It had no links in it when it was found.
+		let parent = target.parent().unwrap_or(&target);
+		fs::canonicalize(parent).is_ok_and(|real| real != parent)
+	}
+
+	/// Do `work` with the paths of `file` and of its swap file. They lead to the
+	/// directory that was found, also when a link takes its place meanwhile.
+	/// `false` if one did before.
+	fn at(
+		&self,
+		file: &Replacement,
+		work: impl FnOnce(&Path, &Path) -> io::Result<bool>,
+	) -> io::Result<bool> {
+		let target = self.target(file);
+		let spot = match target.strip_prefix(&self.root) {
+			Ok(name) => Spot::at(&self.root, name),
+			// It had no links in it when it was found.
+			Err(_) => Spot::at(Path::new("/"), target.strip_prefix("/").unwrap_or(&target)),
+		};
+		match spot {
+			Err(_) if self.is_linked(file) => Ok(false),
+			Err(e) => Err(e),
+			Ok(spot) => {
+				let path = spot.path()?;
+				let swap = self.swap(file);
+				work(
+					&path,
+					&path.with_file_name(swap.file_name().unwrap_or_default()),
+				)
+			}
+		}
 	}
 
 	/// The name of `file` while it is exchanged with its new version.
@@ -1061,18 +1115,25 @@ impl Publish {
 
 	/// Create `name` for the owner of the directory it is in.
 	fn create_dir(&self, name: &str, mode: Option<u32>) -> io::Result<()> {
-		let dir = self.root.join(name);
-		fs::create_dir(&dir)?;
-		if let Some(parent) = dir.parent().and_then(|parent| parent.metadata().ok()) {
+		let spot = Spot::at(&self.root, name)?;
+		spot.create_new_dir()?;
+		let dir = spot.open_dir()?;
+		let parent = self.root.join(name);
+		if let Some(parent) = parent.parent().and_then(|parent| parent.metadata().ok()) {
 			// SAFETY: `geteuid` has no preconditions.
 			if unsafe { libc::geteuid() } == 0 {
-				chown(&dir, Some(parent.uid()), Some(parent.gid()))?;
+				fchown(&dir, Some(parent.uid()), Some(parent.gid()))?;
 			}
 		}
 		if let Some(mode) = mode {
-			fs::set_permissions(&dir, fs::Permissions::from_mode(mode & 0o7777))?;
+			dir.set_permissions(fs::Permissions::from_mode(mode & 0o7777))?;
 		}
 		Ok(())
+	}
+
+	/// Remove `name` if it is an empty directory.
+	fn remove_dir(&self, name: &str) -> io::Result<()> {
+		Spot::at(&self.root, name)?.remove_dir()
 	}
 
 	/// Write the files of the copy at `source`. Whoever calls this ends the
@@ -1085,12 +1146,12 @@ impl Publish {
 			)
 		};
 		// An edit since the conflict check is not overwritten.
-		let edited = |file: &Replacement| {
+		let edited = |name: &str| {
 			Error::new(
 				codes::SOURCE_CHANGED,
 				"the configuration was edited while it was published",
 			)
-			.files(vec![file.path.clone()])
+			.files(vec![name.to_owned()])
 		};
 		for file in self
 			.journal
@@ -1100,9 +1161,13 @@ impl Publish {
 		{
 			let target = self.target(file);
 			step().map_err(|e| failed("remove", &target, e))?;
-			let taken = take(&target, file.before.as_deref(), &self.swap(file));
-			if !taken.map_err(|e| failed("remove", &target, e))? {
-				return Err(edited(file));
+			let taken = self.at(file, |path, swap| take(path, file.before.as_deref(), swap));
+			let taken = match taken {
+				Err(e) if is_missing(&e) => false,
+				taken => taken.map_err(|e| failed("remove", &target, e))?,
+			};
+			if !taken || self.is_linked(file) {
+				return Err(edited(&file.path));
 			}
 		}
 		for (name, _) in self.journal.removed.iter().rev() {
@@ -1110,17 +1175,20 @@ impl Publish {
 			let needed = self.journal.files.iter().any(|file| {
 				file.after.is_some() && (file.path == *name || is_below(name, &file.path))
 			});
-			let removed = step().and_then(|()| fs::remove_dir(&dir));
+			let removed = step().and_then(|()| self.remove_dir(name));
 			match removed {
+				Err(_) if link_above(&self.root, name).is_some() => return Err(edited(name)),
 				// Something the copy does not know about is in it.
 				Err(e) if e.kind() == io::ErrorKind::DirectoryNotEmpty && !needed => {}
 				removed => removed.map_err(|e| failed("remove", &dir, e))?,
 			}
 		}
 		for name in &self.journal.directories {
-			step()
-				.and_then(|()| self.create_dir(name, None))
-				.map_err(|e| failed("create", &self.root.join(name), e))?;
+			let created = step().and_then(|()| self.create_dir(name, None));
+			if link_above(&self.root, name).is_some() {
+				return Err(edited(name));
+			}
+			created.map_err(|e| failed("create", &self.root.join(name), e))?;
 		}
 		for file in &self.journal.files {
 			let Some(after) = &file.after else { continue };
@@ -1129,8 +1197,10 @@ impl Publish {
 				let from = source.join(&file.path);
 				self.replace(file, &from, file.before.as_deref(), after, None)
 			});
-			if !written.map_err(|e| failed("replace", &target, e))? {
-				return Err(edited(file));
+			let written = written.map_err(|e| failed("replace", &target, e))?;
+			// Writing takes a moment.
+			if !written || self.is_linked(file) {
+				return Err(edited(&file.path));
 			}
 		}
 		if !self.journal.tracked.is_empty() {
@@ -1166,12 +1236,12 @@ impl Publish {
 		let (added, replaced): (Vec<_>, Vec<_>) =
 			journal.files.iter().partition(|file| file.before.is_none());
 		for file in added {
-			let target = self.target(file);
 			let mut remove = || -> io::Result<bool> {
 				let current = self.current(file)?;
 				if current == file.after {
 					step()?;
-					let taken = take(&target, file.after.as_deref(), &self.swap(file))?;
+					let taken =
+						self.at(file, |path, swap| take(path, file.after.as_deref(), swap))?;
 					undone.restored |= taken;
 					if taken {
 						return Ok(true);
@@ -1190,7 +1260,9 @@ impl Publish {
 			// Only when nothing else was put there.
 			let dir = self.root.join(name);
 			if dir.symlink_metadata().is_ok_and(|dir| dir.is_dir()) {
-				match step().and_then(|()| fs::remove_dir(&dir)) {
+				match step().and_then(|()| self.remove_dir(name)) {
+					// One behind a link is another one.
+					Err(_) if link_above(&self.root, name).is_some() => {}
 					Err(e) if e.kind() != io::ErrorKind::DirectoryNotEmpty => {
 						undone.failed.push((name.clone(), e.to_string()));
 					}
@@ -1199,7 +1271,9 @@ impl Publish {
 			}
 		}
 		for (name, mode) in &journal.removed {
-			if matches!(raw(&self.root.join(name)), Ok(None)) {
+			if link_above(&self.root, name).is_some() {
+				undone.edited.push(name.clone());
+			} else if matches!(raw(&self.root.join(name)), Ok(None)) {
 				match step().and_then(|()| self.create_dir(name, Some(*mode))) {
 					Ok(()) => undone.restored = true,
 					Err(e) => undone.failed.push((name.clone(), e.to_string())),
@@ -1215,7 +1289,7 @@ impl Publish {
 					return Ok(true);
 				}
 				let written = current == file.after
-					&& link_above(&self.root, &file.path).is_none()
+					&& !self.is_linked(file)
 					&& step()
 						.and_then(|()| {
 							let once = match (&file.access, file.mode) {
@@ -1402,6 +1476,7 @@ impl Publish {
 			.journal
 			.files
 			.iter()
+			.filter(|file| !self.is_linked(file))
 			.filter_map(|file| self.target(file).parent().map(Path::to_owned))
 			.collect();
 		for entry in dirs
@@ -1424,39 +1499,58 @@ impl Publish {
 	/// replaced, and goes back there. If something else is there by now, it
 	/// stays where it is, under a name of its own.
 	fn settle_one(&self, file: &Replacement, undone: &mut Undone) -> io::Result<()> {
-		let (swap, target) = (self.swap(file), self.target(file));
-		let Some(left) = version(&swap)? else {
+		if version(&self.swap(file))?.is_none() {
+			return Ok(());
+		}
+		if !self.at(file, |path, swap| {
+			self.settle_at(file, path, swap, undone).map(|()| true)
+		})? {
+			// Someone moved the directory with it in it, and put a link there.
+			undone.edited.push(file.path.clone());
+		}
+		Ok(())
+	}
+
+	/// The same, where the file is at `target` and its swap file at `swap`.
+	fn settle_at(
+		&self,
+		file: &Replacement,
+		target: &Path,
+		swap: &Path,
+		undone: &mut Undone,
+	) -> io::Result<()> {
+		let Some(left) = version(swap)? else {
 			return Ok(());
 		};
 		if !self.is_spare(file, &left) {
-			let there = version(&target)?;
+			let there = version(target)?;
 			step()?;
-			racing(&target);
+			racing(target);
 			match &there {
-				None => match rename_with(&swap, &target, libc::RENAME_NOREPLACE) {
+				None => match rename_with(swap, target, libc::RENAME_NOREPLACE) {
 					Err(e) if e.kind() != io::ErrorKind::AlreadyExists => return Err(e),
 					_ => {}
 				},
-				Some(ours) if there == file.after => give_back(&swap, &target, ours)?,
+				Some(ours) if there == file.after => give_back(swap, target, ours)?,
 				Some(_) => {}
 			}
 			if Some(&left) != file.before.as_ref() {
 				undone.edited.push(file.path.clone());
-			} else if version(&target)? == file.before {
+			} else if version(target)? == file.before {
 				undone.restored = true;
 			}
 		}
 		// The exchange can have brought another edit here.
-		let Some(left) = version(&swap)? else {
+		let Some(left) = version(swap)? else {
 			return Ok(());
 		};
 		step()?;
 		if self.is_spare(file, &left) {
-			return fs::remove_file(&swap);
+			return fs::remove_file(swap);
 		}
 		for number in 1.. {
-			let name = target.with_file_name(format!("{}{number}", self.edit_prefix(&target)));
-			match rename_with(&swap, &name, libc::RENAME_NOREPLACE) {
+			let name = target.with_file_name(format!("{}{number}", self.edit_prefix(target)));
+			match rename_with(swap, &name, libc::RENAME_NOREPLACE) {
 				Ok(Some(())) => break,
 				Ok(None) => return Err(io::ErrorKind::Unsupported.into()),
 				Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
@@ -1483,7 +1577,9 @@ impl Publish {
 		let mut found = self.edits_beside(&self.target(file));
 		found.retain(|path| !self.journal.edits.contains(path));
 		let swap = self.swap(file);
-		if version(&swap).is_ok_and(|left| left.is_some_and(|left| !self.is_spare(file, &left))) {
+		if version(&swap).is_ok_and(|left| {
+			left.is_some_and(|left| self.is_linked(file) || !self.is_spare(file, &left))
+		}) {
 			found.push(swap);
 		}
 		found
@@ -1529,6 +1625,8 @@ pub struct Candidate {
 	kept: Vec<Kept>,
 	/// What else has to be said about the files that were written.
 	notes: Vec<String>,
+	/// The lock of a restoration on its copy.
+	alive: Option<Held>,
 }
 
 impl Candidates {
@@ -1597,6 +1695,7 @@ impl Candidates {
 			record,
 			kept: Vec::new(),
 			notes: Vec::new(),
+			alive: None,
 		})
 	}
 
@@ -1618,9 +1717,26 @@ impl Candidates {
 		Ok(ids)
 	}
 
-	/// Every candidate, or why it cannot be used.
+	/// Every candidate, or why it cannot be used. The copy of a restoration
+	/// is only one when that was killed.
 	pub fn list(&self) -> Result<Vec<Result<Candidate>>> {
-		Ok(self.having(RECORD)?.iter().map(|id| self.get(id)).collect())
+		Ok(self
+			.having(RECORD)?
+			.iter()
+			.filter(|id| !is_alive(&self.dir.join(id)))
+			.map(|id| self.get(id))
+			.collect())
+	}
+
+	/// The candidate with an unfinished publish of `root`, which another
+	/// command undoes or is still at. Nothing is changed.
+	pub(crate) fn unfinished(&self, root: &Path) -> Result<Option<String>> {
+		for id in self.having(JOURNAL)? {
+			if Publish::load(&self.dir.join(&id), root)?.is_some() {
+				return Ok(Some(id));
+			}
+		}
+		Ok(None)
 	}
 
 	/// The configuration `choice` names, as a candidate that is not copied.
@@ -1742,9 +1858,11 @@ impl Candidates {
 				commits: BTreeMap::new(),
 				built: Vec::new(),
 				published: false,
+				restoring: false,
 			},
 			kept: Vec::new(),
 			notes: Vec::new(),
+			alive: None,
 		})
 	}
 
@@ -1755,7 +1873,17 @@ impl Candidates {
 		nixos_config: Option<&Path>,
 		hostname: Option<&str>,
 	) -> Result<Candidate> {
-		let mut candidate = self.draft(choice, nixos_config, hostname)?;
+		self.stage_draft(self.draft(choice, nixos_config, hostname)?)
+	}
+
+	/// Copy the configuration of `origin`, to restore an earlier source with.
+	pub(crate) fn stage_restoration(&self, origin: &Origin) -> Result<Candidate> {
+		let mut candidate = self.draft(&origin.choice(), origin.nixos_config.as_deref(), None)?;
+		candidate.record.restoring = true;
+		self.stage_draft(candidate)
+	}
+
+	fn stage_draft(&self, mut candidate: Candidate) -> Result<Candidate> {
 		fs::create_dir_all(&self.dir).map_err(during("create", &self.dir))?;
 		// Configurations can hold secrets.
 		let _ = fs::set_permissions(&self.dir, fs::Permissions::from_mode(0o700));
@@ -1774,6 +1902,12 @@ impl Candidates {
 			}
 		}
 		let copied = candidate.with_lock(|candidate| {
+			if candidate.record.restoring {
+				let path = candidate.dir.join(ALIVE);
+				candidate.alive = hold(&path, true).map_err(during("lock", &path))?;
+				// Whenever it is killed, the next command knows what this is.
+				candidate.save()?;
+			}
 			candidate.recover()?;
 			candidate.copy()?;
 			candidate.save()
@@ -1784,6 +1918,21 @@ impl Candidates {
 		}
 		Ok(candidate)
 	}
+}
+
+/// Lock the file at `path`. A new one is waited for, since `is_alive` can have
+/// it for a moment. `None` if it is not there, or another process has it.
+fn hold(path: &Path, new: bool) -> io::Result<Option<Held>> {
+	let Some(file) = open_lock_file(path, new)? else {
+		return Ok(None);
+	};
+	Ok(lock_file(&file, LockType::Write, new)?.then_some(Held(file)))
+}
+
+/// Whether the candidate in `dir` is the copy of a restoration that runs.
+fn is_alive(dir: &Path) -> bool {
+	let path = dir.join(ALIVE);
+	path.symlink_metadata().is_ok() && matches!(hold(&path, false), Ok(None))
 }
 
 /// The id of a candidate that this process creates.
@@ -1824,6 +1973,7 @@ fn default_nixos_config() -> Result<PathBuf> {
 
 /// A locked file, which is unlocked when this goes. Closing it is not enough:
 /// a process that another thread is just starting has it open as well.
+#[derive(Debug)]
 struct Held(File);
 
 impl Drop for Held {
@@ -1840,6 +1990,43 @@ impl Candidate {
 	/// The directory to edit: the copy of [`Candidate::root`].
 	pub fn source(&self) -> PathBuf {
 		self.dir.join(SOURCE)
+	}
+
+	/// The place of `name` in the copy, to change what is there. The
+	/// directories above it are created if they are missing.
+	fn spot(&self, name: &str) -> io::Result<Spot> {
+		// From the candidate's directory, since `source` can be a link too.
+		Spot::making(&self.dir, Path::new(SOURCE).join(name))
+	}
+
+	/// Remove whatever is in the place of `name` in the copy, and nothing that
+	/// is behind a link.
+	fn clear_copy(&self, name: &str) -> Result<()> {
+		self.spot(name)
+			.and_then(|spot| spot.clear(&self.dir))
+			.map_err(during("remove", &self.source().join(name)))
+	}
+
+	/// Refuse a copy that is a link, or whose repository is one: changing it
+	/// would change something else, such as the original.
+	fn check_copy(&self) -> Result<()> {
+		let mut paths = vec![self.source()];
+		if self.record.layout == Layout::GitFlake {
+			paths.push(self.source().join(".git"));
+		}
+		for path in paths {
+			if path.symlink_metadata().is_ok_and(|found| !found.is_dir()) {
+				return Err(Error::unusable(format!(
+					"{} is not the directory that noxi made, and what it leads to is not changed",
+					path.display()
+				))
+				.help(format!(
+					"put the directory back, or run `noxi system candidate discard {}`, which leaves what it leads to alone, and begin again",
+					self.id()
+				)));
+			}
+		}
+		Ok(())
 	}
 
 	/// The directory that was copied.
@@ -2075,6 +2262,16 @@ impl Candidate {
 			.filter(|change| {
 				!is_result(&now, &change.path) && !is_result(&self.record.base, &change.path)
 			})
+			.map(|change| {
+				if change.kind == "removed" && self.is_denied(&change.path) {
+					Change {
+						kind: "unreadable",
+						..change
+					}
+				} else {
+					change
+				}
+			})
 			.collect();
 		for (name, target) in &self.record.followed {
 			if self.leads_outside(name).as_ref() != Some(target)
@@ -2088,6 +2285,38 @@ impl Candidate {
 		}
 		changed.sort_by(|a, b| a.path.cmp(&b.path));
 		Ok(changed)
+	}
+
+	/// Whether the original has a file `name` that cannot be read, or perhaps
+	/// has one, in a directory that cannot be looked into.
+	fn is_denied(&self, name: &str) -> bool {
+		let root = &self.record.root;
+		let denied = |e: io::Error| e.kind() == io::ErrorKind::PermissionDenied;
+		link_above(root, name).is_none()
+			&& (entry(root, name, &self.record.followed).is_err_and(denied)
+				|| self.record.followed.contains_key(name)
+					&& root.join(name).metadata().is_err_and(denied))
+	}
+
+	/// Refuse to go on when files that were copied cannot be read in the
+	/// original by now: that they are gone, or changed, would be a guess.
+	fn check_original(&self) -> Result<()> {
+		let denied: Vec<String> = self
+			.record
+			.base
+			.iter()
+			.filter(|(name, entry)| *entry != "d" && self.is_denied(name))
+			.map(|(name, _)| name.clone())
+			.collect();
+		if denied.is_empty() {
+			return Ok(());
+		}
+		Err(Error::unusable(format!(
+			"these files of {} were copied and cannot be read any more; nothing was changed",
+			self.record.root.display()
+		))
+		.files(denied)
+		.help("make them readable again, or remove them, then run the command again"))
 	}
 
 	/// The file outside of the configuration that the link `name` leads to.
@@ -2125,7 +2354,7 @@ impl Candidate {
 		let (root, source) = (self.record.root.clone(), self.source());
 		fs::create_dir(&source).map_err(during("create", &source))?;
 		if self.record.layout == Layout::GitFlake {
-			borrow_repository(&root, &source).map_err(|e| {
+			borrow_repository(&root, &source, self.record.restoring).map_err(|e| {
 				Error::unusable(format!(
 					"cannot copy the repository {}: {e}",
 					root.display()
@@ -2136,7 +2365,10 @@ impl Candidate {
 		}
 		self.record.followed = self.outside()?;
 		for name in self.names(&root)? {
-			self.copy_one(&name)?;
+			// Git still lists the files of a directory that a link replaced.
+			if link_above(&root, &name).is_none() {
+				self.copy_one(&name)?;
+			}
 		}
 		self.record.base = self.manifest(&root, false)?;
 		for name in &self.record.unreadable {
@@ -2163,26 +2395,32 @@ impl Candidate {
 		if self.record.layout != Layout::Directory || self.record.kind != "flake" {
 			return Ok(());
 		}
+		self.check_copy()?;
 		let mut aside = Aside::new(&self.dir, &self.record.root);
 		let copied = (|| {
 			for name in [".git", ".jj"] {
 				let (from, to) = (self.record.root.join(name), self.source().join(name));
-				if let Ok(metadata) = to.symlink_metadata() {
+				let spot = self.spot(name).map_err(during("replace", &to))?;
+				if to.symlink_metadata().is_ok() {
 					let there = commits(&to);
 					if there.is_none() || self.record.commits.get(name) != there.as_ref() {
 						let room = aside.room(name)?;
 						aside.expect(name, room.clone(), Vec::new());
 						aside.announce()?;
-						move_out(&to, &room).map(drop)
-					} else if metadata.is_dir() {
-						fs::remove_dir_all(&to)
+						move_out(&spot, &room).map(drop)
 					} else {
-						fs::remove_file(&to)
+						spot.clear(&self.dir)
 					}
 					.map_err(during("replace", &to))?;
 				}
 				if from.symlink_metadata().is_ok() {
-					copy_tree(&from, &to).map_err(during("copy", &from))?;
+					tempfile::tempdir_in(&self.dir)
+						.and_then(|dir| {
+							let copy = dir.path().join(name);
+							copy_tree(&from, &copy)?;
+							inside::rename(&copy, &spot)
+						})
+						.map_err(during("copy", &from))?;
 				}
 				match commits(&to) {
 					Some(copied) => self.record.commits.insert(name.to_owned(), copied),
@@ -2203,11 +2441,9 @@ impl Candidate {
 			// Git still knows a file that was deleted.
 			return Ok(());
 		};
-		if let Some(parent) = to.parent() {
-			fs::create_dir_all(parent).map_err(during("create", parent))?;
-		}
+		let spot = self.spot(name).map_err(during("create", &to))?;
 		if metadata.is_dir() {
-			return fs::create_dir_all(&to).map_err(during("create", &to));
+			return spot.create_dir().map_err(during("create", &to));
 		}
 		if metadata.is_symlink() {
 			if !self.record.followed.contains_key(name) {
@@ -2218,7 +2454,7 @@ impl Candidate {
 				}
 				return tempfile::Builder::new()
 					.make_in(&self.dir, |path| symlink(&link, path))
-					.and_then(|copy| copy.into_temp_path().persist(&to).map_err(|e| e.error))
+					.and_then(|copy| inside::rename(copy.path(), &spot))
 					.map_err(during("copy", &from));
 			}
 		} else if !metadata.is_file() {
@@ -2226,9 +2462,9 @@ impl Candidate {
 		}
 		let copied = tempfile::NamedTempFile::new_in(&self.dir).and_then(|copy| {
 			copy_file(&from, copy.path())?;
-			copy.persist(&to).map_err(|e| e.error)
+			inside::rename(copy.path(), &spot)
 		});
-		match copied.map(drop) {
+		match copied {
 			Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
 				self.record.unreadable.push(name.to_owned());
 				Ok(())
@@ -2367,6 +2603,7 @@ impl Candidate {
 		if self.record.layout != Layout::GitFlake {
 			return Ok(());
 		}
+		self.check_copy()?;
 		let new: Vec<String> = self
 			.changes()?
 			.into_iter()
@@ -2408,9 +2645,14 @@ impl Candidate {
 	fn refresh(&mut self, settle: Settle, only: &[String]) -> Result<Vec<String>> {
 		self.with_lock(|candidate| {
 			candidate.recover()?;
+			candidate.check_copy()?;
 			candidate.record.followed = candidate.outside()?;
+			candidate.check_original()?;
 			let root = candidate.record.root.clone();
 			let now = candidate.manifest(&root, false)?;
+			let mut unreadable = candidate.names(&root)?;
+			unreadable.retain(|name| !now.contains_key(name) && candidate.is_denied(name));
+			candidate.record.unreadable = unreadable;
 			let staged = candidate.staged(&now)?;
 			let base = candidate.record.base.clone();
 			let settled = |name: &str| {
@@ -2580,27 +2822,30 @@ impl Candidate {
 				continue;
 			}
 			racing(&path);
-			move_out(&path, &room).map_err(during("replace", &path))?;
+			self.spot(name)
+				.and_then(|spot| move_out(&spot, &room))
+				.map_err(during("replace", &path))?;
 		}
 		let is_dir =
 			|manifest: &Manifest, name: &str| manifest.get(name).is_some_and(|entry| entry == "d");
 		for name in base.keys().rev() {
 			if is_dir(&base, name) && !is_dir(now, name) {
-				// Unless the copy has something else in it.
-				let _ = fs::remove_dir(source.join(name));
+				// Unless the copy has something else in it, or a link above it.
+				let _ = Spot::at(&self.dir, Path::new(SOURCE).join(name))
+					.and_then(|spot| spot.remove_dir());
 			}
 		}
 		for name in now.keys() {
 			if is_dir(now, name) && !is_dir(&base, name) {
 				// A file of the copy in its place is a conflict.
-				let _ = fs::create_dir_all(source.join(name));
+				let _ = self.spot(name).and_then(|spot| spot.create_dir());
 			}
 		}
 		for (name, room, there, relinked) in replaced {
 			let path = source.join(name);
 			step().map_err(during("replace", &path))?;
 			racing(&path);
-			remove_empty(&path);
+			inside::remove_empty(&self.dir, &Path::new(SOURCE).join(name));
 			// Something can be in the way that was not there before: a file or a
 			// link in the place of a directory, or the reverse.
 			let blocked = Path::new(name)
@@ -2625,10 +2870,10 @@ impl Candidate {
 				edited.insert(name.clone());
 				continue;
 			}
-			let parent = path.parent().unwrap_or(&source);
-			fs::create_dir_all(parent).map_err(during("create", parent))?;
 			racing(&path);
-			trade(&room, &path).map_err(during("replace", &path))?;
+			self.spot(name)
+				.and_then(|spot| trade(&room, &spot))
+				.map_err(during("replace", &path))?;
 			racing(&path);
 			self.record.relinked.remove(name);
 			if let Some(relinked) = relinked {
@@ -2638,7 +2883,7 @@ impl Candidate {
 		}
 		if self.record.layout == Layout::GitFlake {
 			step().map_err(during("read", &root))?;
-			borrow_repository(&root, &source).map_err(Error::unusable)?;
+			borrow_repository(&root, &source, false).map_err(Error::unusable)?;
 		}
 
 		let mut conflicts = BTreeMap::new();
@@ -2681,6 +2926,40 @@ impl Candidate {
 		Ok(self.record.conflicts.keys().cloned().collect())
 	}
 
+	/// Name `kept` as well.
+	fn name(&mut self, kept: Vec<Kept>) {
+		for kept in kept {
+			if !self.kept.iter().any(|named| named.file == kept.file) {
+				self.kept.push(kept);
+			}
+		}
+	}
+
+	/// Remove the copies of restorations of the same configuration that were
+	/// killed. Nobody edited them, and what is left of files of the
+	/// configuration in them is put aside. One that cannot be removed stays.
+	fn sweep(&mut self, all: &Candidates) -> Result<()> {
+		for id in all.having(ALIVE)? {
+			let dir = all.dir.join(&id);
+			if dir == self.dir || is_alive(&dir) {
+				continue;
+			}
+			let Ok(mut left) = all.get(&id) else {
+				continue;
+			};
+			if !left.record.restoring || left.record.root != self.record.root {
+				continue;
+			}
+			left.kept.clone_from(&self.kept);
+			let settled = left.keep_backup();
+			self.name(left.kept);
+			if settled.is_ok() {
+				let _ = remove_whole(&dir);
+			}
+		}
+		Ok(())
+	}
+
 	/// Undo a publish that was interrupted, for any candidate of the same
 	/// configuration. A candidate that cannot be read for another reason is
 	/// not in the way of that.
@@ -2688,7 +2967,7 @@ impl Candidate {
 		let Some(all) = self.dir.parent().map(|dir| Candidates::at(dir.to_owned())) else {
 			return Ok(());
 		};
-		self.kept.extend(aside::untold(&all.dir, &self.record.root));
+		self.name(aside::untold(&all.dir, &self.record.root));
 		for id in all.having(JOURNAL)? {
 			let Some(publish) = Publish::load(&all.dir.join(id), &self.record.root)? else {
 				continue;
@@ -2706,6 +2985,7 @@ impl Candidate {
 				});
 			}
 		}
+		self.sweep(&all)?;
 		self.keep_backup()
 	}
 
@@ -2730,6 +3010,14 @@ impl Candidate {
 		for original in entries {
 			let original = original.map_err(during("read", &backup))?.path();
 			let found = version(&original).map_err(during("read", &original))?;
+			// A restoration puts everything aside before it replaces it.
+			if self
+				.kept
+				.iter()
+				.any(|kept| version(&kept.file).is_ok_and(|there| there == found))
+			{
+				continue;
+			}
 			// Its name is only in the journal. The files that had this content
 			// when they were copied are what it can be of.
 			let mut names = record
@@ -2773,16 +3061,8 @@ impl Candidate {
 	pub(crate) fn discard(&mut self) -> Result<()> {
 		self.with_lock(|candidate| {
 			candidate.recover()?;
-			let dir = &candidate.dir;
-			racing(dir);
-			// In one step, so that a part of it is never taken for a candidate.
-			let name = dir.file_name().unwrap_or_default().to_string_lossy();
-			let gone = dir.with_file_name(format!(".discarded-{name}"));
-			fs::rename(dir, &gone).map_err(during("remove", dir))?;
-			fs::remove_dir_all(&gone).map_err(|e| {
-				during("remove", &gone)(e)
-					.help("the candidate is discarded; remove what is left of it there yourself")
-			})
+			racing(&candidate.dir);
+			remove_whole(&candidate.dir)
 		})
 	}
 
@@ -2791,7 +3071,10 @@ impl Candidate {
 	fn replaceable(&self, changed: &[Change]) -> Result<()> {
 		let mut reasons = Vec::new();
 		let mut files = Vec::new();
-		for change in changed.iter().filter(|change| change.kind != "removed") {
+		for change in changed.iter().filter(|change| {
+			// One behind a link is another one, and stays what it is.
+			change.kind != "removed" && link_above(&self.record.root, &change.path).is_none()
+		}) {
 			let target = self
 				.record
 				.followed
@@ -2814,15 +3097,11 @@ impl Candidate {
 		.help("once these files can be replaced, publish again"))
 	}
 
-	/// Get ready to write the copy's changes over the original: keep the
-	/// files that are replaced, and write the journal.
-	fn begin(&self, changed: &[Change], staged: &Manifest) -> Result<Publish> {
+	/// Refuse changes that cannot be written to the original. Nothing is
+	/// changed.
+	fn check_changes(&self, changed: &[Change], staged: &Manifest) -> Result<()> {
 		let record = &self.record;
 		let root = &record.root;
-		let failed = |e: Error| Error {
-			code: codes::PUBLISH,
-			..e
-		};
 		let removed: BTreeSet<&str> = changed
 			.iter()
 			.filter(|change| change.kind == "removed")
@@ -2867,6 +3146,14 @@ impl Candidate {
 			})
 			.map(|change| change.path.clone())
 			.collect();
+		if !unknown.is_empty() && record.restoring {
+			return Err(Error::new(
+				codes::SOURCE_RESTORE,
+				"something is in the place of these recorded files that Git ignores, or that is no file or cannot be read; nothing was written",
+			)
+			.files(unknown)
+			.help("move what is there out of the configuration, then run the command again"));
+		}
 		if !unknown.is_empty() {
 			return Err(Error::new(
 				codes::PUBLISH,
@@ -2896,6 +3183,24 @@ impl Candidate {
 			.files(names.into_iter().cloned().collect())
 			.help("give them the same content, or replace one of them with a file in the configuration"));
 		}
+		Ok(())
+	}
+
+	/// Get ready to write the copy's changes over the original: keep the
+	/// files that are replaced, and write the journal.
+	fn begin(&self, changed: &[Change], staged: &Manifest) -> Result<Publish> {
+		self.check_changes(changed, staged)?;
+		let record = &self.record;
+		let root = &record.root;
+		let failed = |e: Error| Error {
+			code: codes::PUBLISH,
+			..e
+		};
+		let removed: BTreeSet<&str> = changed
+			.iter()
+			.filter(|change| change.kind == "removed")
+			.map(|change| change.path.as_str())
+			.collect();
 
 		// Nothing in it is needed, since `recover` has been here.
 		let backup = self.dir.join(BACKUP);
@@ -3009,6 +3314,10 @@ impl Candidate {
 			gone.extend(only(&record.base, staged));
 		}
 		let dir_mode = |name: &str| {
+			// One behind a link is another one.
+			if link_above(root, name).is_some() {
+				return None;
+			}
 			root.join(name)
 				.symlink_metadata()
 				.ok()
@@ -3118,11 +3427,14 @@ impl Candidate {
 				"closure": built.closure.to_string_lossy(),
 			})).collect::<Vec<_>>(),
 			"published": record.published,
+			"restoring": record.restoring,
 		})
 	}
 
 	fn write_text(&self, out: &mut dyn Write) -> io::Result<()> {
-		let state = if self.record.published {
+		let state = if self.record.restoring {
+			"left by a restoration that was interrupted; the next command that changes a candidate of this configuration removes it"
+		} else if self.record.published {
 			"published"
 		} else if self.is_built().unwrap_or(false) {
 			"built"
@@ -3272,8 +3584,8 @@ fn copy_tree(from: &Path, to: &Path) -> io::Result<()> {
 }
 
 /// The commits that the version-control directory `dir`, `.git` or `.jj`,
-/// knows by a name: branches, stashes, and what jj keeps. `None` when that
-/// cannot be read.
+/// knows by a name: branches, stashes, and what jj keeps; of `.git` also the
+/// index and what `HEAD` was before. `None` when that cannot be read.
 fn commits(dir: &Path) -> Option<String> {
 	let mut store = dir.to_owned();
 	if dir.file_name() == Some(OsStr::new(".jj")) {
@@ -3282,24 +3594,24 @@ fn commits(dir: &Path) -> Option<String> {
 	if !store.is_dir() {
 		return Some(String::new());
 	}
-	let read = |args: &[&str]| {
-		run(Command::new("git")
-			.arg("--git-dir")
-			.arg(&store)
-			.args(args)
-			.env("LC_ALL", "C")
-			.stdin(Stdio::null()))
-	};
+	let read = |args: &[&str]| run(git(dir).arg("--git-dir").arg(&store).args(args));
 	let mut hasher = Sha256::new();
 	hasher.update(read(&["for-each-ref"]).ok()?);
 	// A new repository has no commit yet.
 	hasher.update(read(&["rev-parse", "--verify", "--quiet", "HEAD"]).unwrap_or_default());
+	if store == dir {
+		// What was only staged, or committed and reset.
+		hasher.update(read(&["ls-files", "--stage", "-z"]).ok()?);
+		hasher.update(fs::read(store.join("logs/HEAD")).unwrap_or_default());
+	}
 	let digest = hasher.finalize();
 	Some(digest.iter().map(|byte| format!("{byte:02x}")).collect())
 }
 
-/// Make `to` a repository at the same commit as `from`, using its objects.
-fn borrow_repository(from: &Path, to: &Path) -> std::result::Result<(), String> {
+/// Make `to` a repository at the same commit as `from`, using its objects. With
+/// `excluding`, it also ignores what only `info/exclude` of `from` names, so
+/// that a restoration does not write files which a flake would not see.
+fn borrow_repository(from: &Path, to: &Path, excluding: bool) -> std::result::Result<(), String> {
 	let text = |args: &[&str]| -> std::result::Result<String, String> {
 		run(git(from).args(args)).map(|out| String::from_utf8_lossy(&out).trim().to_owned())
 	};
@@ -3317,9 +3629,24 @@ fn borrow_repository(from: &Path, to: &Path) -> std::result::Result<(), String> 
 		"--git-path",
 		"objects",
 	])?;
-	let info = to.join(".git/objects/info");
-	fs::create_dir_all(&info).map_err(|e| e.to_string())?;
-	fs::write(info.join("alternates"), format!("{objects}\n")).map_err(|e| e.to_string())?;
+	let write = |name: &str, text: &[u8]| {
+		Spot::making(to, Path::new(".git").join(name))
+			.and_then(|spot| {
+				spot.clear(to)?;
+				spot.create()?.write_all(text)
+			})
+			.map_err(|e| e.to_string())
+	};
+	write("objects/info/alternates", format!("{objects}\n").as_bytes())?;
+	if excluding {
+		let exclude = text(&[
+			"rev-parse",
+			"--path-format=absolute",
+			"--git-path",
+			"info/exclude",
+		])?;
+		write("info/exclude", &fs::read(exclude).unwrap_or_default())?;
+	}
 	if let Ok(commit) = text(&["rev-parse", "--verify", "HEAD"]) {
 		match text(&["symbolic-ref", "HEAD"]) {
 			Ok(branch) => {
@@ -3421,10 +3748,19 @@ fn build(
 	options.attribute = attribute.map(str::to_owned);
 	options.include = candidate.include();
 	options.display = display;
+	let link = options.out_link.clone();
 	let console = &mut display.console(err);
 	let report = rebuild::perform(&options, console);
 	let ok = report.status() == Status::Success;
 	report.show(console);
+	if candidate.dir.join(RECORD).symlink_metadata().is_err() {
+		// It was discarded, and nobody would find the link, which keeps the
+		// system from being collected.
+		if let Some(link) = link {
+			let _ = fs::remove_file(link);
+		}
+		let _ = fs::remove_dir(&candidate.dir);
+	}
 	let built = report.derivation().zip(report.closure());
 	let built = built.filter(|_| ok);
 	// Whoever publishes another candidate meanwhile is waited for, rather than
@@ -3557,6 +3893,7 @@ fn publish(candidate: &mut Candidate, display: Display, err: &mut dyn Write) -> 
 			);
 		}
 		candidate.recover()?;
+		candidate.check_original()?;
 		let conflicts = candidate.conflicts()?;
 		if !conflicts.is_empty() {
 			return Err(Error::new(
@@ -3699,6 +4036,14 @@ impl Origin {
 	}
 }
 
+/// What the copy did not get of an earlier source.
+pub(crate) struct Substituted {
+	/// Files that the source did not have, and that stay.
+	pub others: Vec<String>,
+	/// Files that Git ignores by now.
+	pub ignored: Vec<String>,
+}
+
 /// What replacing the original did.
 pub(crate) struct Overwritten {
 	pub changed: Vec<Change>,
@@ -3734,63 +4079,104 @@ impl Candidate {
 		Ok(manifest)
 	}
 
+	/// What a restoration cannot put aside, or must not touch, of the files
+	/// that `wanted` has and that were not copied: an error for those that
+	/// cannot be read, and otherwise the files that Git ignores.
+	fn not_copied(&self, wanted: &Manifest) -> Result<BTreeSet<String>> {
+		let root = &self.record.root;
+		let (mut denied, mut ignored) = (Vec::new(), BTreeSet::new());
+		for (name, entry) in wanted {
+			if entry == "d" || self.record.base.contains_key(name) {
+				continue;
+			}
+			if self.is_denied(name) {
+				denied.push(name.clone());
+			} else if self.record.layout == Layout::GitFlake
+				&& link_above(root, name).is_none()
+				&& root
+					.join(name)
+					.symlink_metadata()
+					.is_ok_and(|there| !there.is_dir())
+			{
+				ignored.insert(name.clone());
+			}
+		}
+		if denied.is_empty() {
+			return Ok(ignored);
+		}
+		Err(Error::new(
+			codes::SOURCE_RESTORE,
+			format!(
+				"these files of {} cannot be read, so the versions that are there cannot be kept; nothing was changed",
+				root.display()
+			),
+		)
+		.files(denied)
+		.help("make them readable, then run the command again"))
+	}
+
 	/// Make the staged copy have the files of `wanted`, whose content
 	/// `content` gives by digest. Files that `wanted` does not have stay,
-	/// unless `exact`, and are returned. `modes` has those of files that
-	/// are not the usual ones; a file that is still there keeps its own.
+	/// unless `exact`. `modes` has those of files that are not the usual
+	/// ones; a file that is still there keeps its own.
 	pub(crate) fn substitute(
 		&mut self,
 		wanted: &Manifest,
 		modes: &BTreeMap<String, u32>,
 		content: &dyn Fn(&str) -> std::result::Result<Vec<u8>, String>,
 		exact: bool,
-	) -> Result<Vec<String>> {
+	) -> Result<Substituted> {
+		self.check_copy()?;
 		let source = self.source();
 		let staged = self.manifest(&source, true)?;
-		let clear = |path: &Path| match path.symlink_metadata() {
-			Ok(metadata) if metadata.is_dir() => fs::remove_dir_all(path),
-			Ok(_) => fs::remove_file(path),
-			Err(e) if is_missing(&e) => Ok(()),
-			Err(e) => Err(e),
-		};
-		let mut others = Vec::new();
+		let mut ignored = self.not_copied(wanted)?;
+		let clear = |name: &str| self.clear_copy(name);
+		let mut others: Vec<String> = self
+			.record
+			.unreadable
+			.iter()
+			.filter(|name| !wanted.contains_key(*name))
+			.cloned()
+			.collect();
 		for (name, entry) in &staged {
-			if entry == "d" || wanted.contains_key(name) || is_result(&staged, name) {
+			if entry == "d" {
+				continue;
+			}
+			// A directory in the place of a file, or of a link to another one.
+			let is_replaced = wanted.get(name).is_some_and(|wanted| wanted == "d");
+			if !is_replaced && (wanted.contains_key(name) || is_result(&staged, name)) {
 				continue;
 			}
 			// What is wanted may need its place.
 			let in_the_way = wanted.keys().any(|other| {
 				is_below(other, name) || is_below(name, other) && wanted[other] != "d"
 			});
-			if exact || in_the_way {
-				let path = source.join(name);
-				clear(&path).map_err(during("remove", &path))?;
+			if exact || is_replaced || in_the_way {
+				clear(name)?;
 			} else {
 				others.push(name.clone());
 			}
 		}
+		let mut relinked = Vec::new();
 		for (name, entry) in wanted {
-			if staged.get(name) == Some(entry) {
+			if staged.get(name) == Some(entry) || ignored.contains(name) {
 				continue;
 			}
 			let to = source.join(name);
 			if entry == "d" {
-				fs::create_dir_all(&to).map_err(during("create", &to))?;
+				self.spot(name)
+					.and_then(|spot| spot.create_dir())
+					.map_err(during("create", &to))?;
 				continue;
 			}
-			clear(&to).map_err(during("replace", &to))?;
-			if let Some(parent) = to.parent() {
-				fs::create_dir_all(parent).map_err(during("create", parent))?;
-			}
-			self.record.relinked.remove(name);
+			clear(name)?;
+			let spot = self.spot(name).map_err(during("create", &to))?;
 			if let Some(target) = entry.strip_prefix("l:") {
-				let (_, relinked) = self
+				let (_, link) = self
 					.link(PathBuf::from(target))
-					.and_then(|link| symlink(&link.0, &to).map(|()| link))
+					.and_then(|link| spot.symlink(&link.0).map(|()| link))
 					.map_err(during("write", &to))?;
-				if let Some(relinked) = relinked {
-					self.record.relinked.insert(name.clone(), relinked);
-				}
+				relinked.extend(link.map(|link| (name.clone(), link)));
 				continue;
 			}
 			let (kind, digest) = entry.split_at(2);
@@ -3798,30 +4184,69 @@ impl Candidate {
 			let usual = if kind == "x:" { 0o755 } else { 0o644 };
 			let mode = modes.get(name).copied().unwrap_or(usual);
 			// Nobody else may read a private file while it is written.
-			fs::OpenOptions::new()
-				.write(true)
-				.create_new(true)
-				.mode(0o600)
-				.open(&to)
+			spot.create()
 				.and_then(|mut file| {
 					file.write_all(&bytes)?;
 					file.set_permissions(fs::Permissions::from_mode(mode))
 				})
 				.map_err(during("write", &to))?;
 		}
+		self.record.relinked.extend(relinked);
 		self.track()?;
 		let staged = self.manifest(&source, true)?;
-		if let Some((name, _)) = wanted
-			.iter()
-			.find(|(name, entry)| *entry != "d" && staged.get(*name) != Some(entry))
-		{
+		let clear = |name: &str| self.clear_copy(name);
+		for (name, entry) in wanted {
+			if entry == "d" || ignored.contains(name) || staged.get(name) == Some(entry) {
+				continue;
+			}
+			// A flake does not see what Git ignores, so it would not be used.
+			if self.record.layout == Layout::GitFlake
+				&& !staged.contains_key(name)
+				&& raw(&source.join(name)).is_ok_and(|there| there.as_ref() == Some(entry))
+			{
+				clear(name)?;
+				ignored.insert(name.clone());
+				continue;
+			}
 			return Err(Error::unusable(format!(
 				"the staged copy did not get the recorded version of {name}"
 			)));
 		}
 		// Whoever takes the lock reads the record again.
 		self.save()?;
-		Ok(others)
+		others.sort();
+		Ok(Substituted {
+			others,
+			ignored: ignored.into_iter().collect(),
+		})
+	}
+
+	/// The changes that [`Candidate::overwrite`] would make, or why it would
+	/// refuse. The original is not changed.
+	pub(crate) fn rehearse(&self) -> Result<Vec<Change>> {
+		self.check_edits()?;
+		let changed = self.changes()?;
+		let staged = self.manifest(&self.source(), true)?;
+		self.check_changes(&changed, &staged)?;
+		Ok(changed)
+	}
+
+	/// Refuse to restore a source when the original is not what was copied.
+	fn check_edits(&self) -> Result<()> {
+		self.check_original()?;
+		let conflicts = self.conflicts()?;
+		if conflicts.is_empty() {
+			return Ok(());
+		}
+		Err(Error::new(
+			codes::SOURCE_CHANGED,
+			format!(
+				"{} was edited just now; nothing was written",
+				self.root().display()
+			),
+		)
+		.files(conflicts.into_iter().map(|change| change.path).collect())
+		.help("run the command again"))
 	}
 
 	/// Replace the original's files with those of the staged copy, without a
@@ -3830,26 +4255,16 @@ impl Candidate {
 	pub(crate) fn overwrite(&mut self) -> Result<Overwritten> {
 		self.with_lock(|candidate| {
 			candidate.recover()?;
-			let conflicts = candidate.conflicts()?;
-			if !conflicts.is_empty() {
-				return Err(Error::new(
-					codes::SOURCE_CHANGED,
-					format!(
-						"{} was edited just now; nothing was written",
-						candidate.root().display()
-					),
-				)
-				.files(conflicts.into_iter().map(|change| change.path).collect())
-				.help("run the command again"));
-			}
+			candidate.check_edits()?;
 			let staged = candidate.manifest(&candidate.source(), true)?;
 			let changed = candidate.changes()?;
 			let root = candidate.record.root.clone();
 			let mut aside = Aside::new(&candidate.dir, &root);
 			let written = (|| {
 				for change in &changed {
-					if let Some(entry) = candidate.record.base.get(&change.path) {
-						aside.keep(&change.path, &root.join(&change.path), entry)?;
+					// A directory has no version; the files in it have.
+					if let Some(entry) = file(&candidate.record.base, &change.path) {
+						aside.keep(&change.path, &root.join(&change.path), &entry)?;
 					}
 				}
 				aside.announce()?;
@@ -3875,6 +4290,18 @@ impl Candidate {
 			})
 		})
 	}
+}
+
+/// Remove the candidate in `dir`.
+fn remove_whole(dir: &Path) -> Result<()> {
+	// In one step, so that a part of it is never taken for a candidate.
+	let name = dir.file_name().unwrap_or_default().to_string_lossy();
+	let gone = dir.with_file_name(format!(".discarded-{name}"));
+	fs::rename(dir, &gone).map_err(during("remove", dir))?;
+	fs::remove_dir_all(&gone).map_err(|e| {
+		during("remove", &gone)(e)
+			.help("the candidate is discarded; remove what is left of it there yourself")
+	})
 }
 
 /// Forget that the versions `kept` have to be named, since they were.
@@ -4029,10 +4456,13 @@ fn perform(args: &Arguments, err: &mut dyn Write) -> Result<Done> {
 				Ok((report, summary, false)) => (Some(report), summary, Outcome::Reported),
 				Err(e) => (None, Vec::new(), Outcome::Failed(e)),
 			};
+			let is_there = candidate.dir.is_dir();
+			let done = ended(candidate, outcome);
 			Ok(Done {
 				report,
 				summary,
-				..ended(candidate, outcome)
+				candidate: done.candidate.filter(|_| is_there),
+				..done
 			})
 		}
 		"publish" => {
@@ -4270,13 +4700,32 @@ mod tests {
 
 	use super::*;
 
+	mod links;
+
 	thread_local! {
 		/// After how many steps the work stops, and whether it is killed
 		/// there or meets an error.
 		static STOP: Cell<Option<(usize, bool)>> = const { Cell::new(None) };
 	}
 
+	/// What someone else does after that many moments.
+	type Meanwhile = (usize, Box<dyn FnOnce()>);
+
+	thread_local! {
+		static MEANWHILE: RefCell<Option<Meanwhile>> = const { RefCell::new(None) };
+	}
+
+	fn meanwhile() {
+		let next = MEANWHILE.take();
+		match next {
+			Some((0, act)) => act(),
+			Some((left, act)) => MEANWHILE.set(Some((left - 1, act))),
+			None => {}
+		}
+	}
+
 	pub(super) fn step() -> io::Result<()> {
+		meanwhile();
 		match STOP.get() {
 			None => Ok(()),
 			Some((0, killed)) => {
@@ -4319,6 +4768,11 @@ mod tests {
 	}
 
 	pub(super) fn racing(file: &Path) {
+		meanwhile();
+		// The path can lead through an open directory.
+		let real = file.parent().and_then(|dir| fs::canonicalize(dir).ok());
+		let real = real.map(|dir| dir.join(file.file_name().unwrap_or_default()));
+		let file = real.as_deref().unwrap_or(file);
 		if let Some(check) = RACE.with_borrow(|race| race.check) {
 			check(file);
 		}
@@ -6026,6 +6480,27 @@ mod tests {
 		);
 		assert_eq!(shown, "stashed");
 		assert!(source.join(".git").is_dir());
+
+		// So is the index, and the reflog, of others.
+		candidate.kept.clear();
+		fs::write(source.join("flake.nix"), "indexed").unwrap();
+		git(&source, &["add", "flake.nix"]);
+		candidate.copy_vcs().unwrap();
+		let indexed = candidate.kept.pop().unwrap();
+		let shown = git(indexed.file.parent().unwrap(), &["show", ":flake.nix"]);
+		assert_eq!(shown, "indexed");
+		git(
+			&source,
+			&["commit", "--quiet", "--all", "--message", "mine"],
+		);
+		git(&source, &["reset", "--quiet", "--hard", "HEAD~"]);
+		candidate.copy_vcs().unwrap();
+		let reset = candidate.kept.pop().unwrap();
+		let shown = git(
+			reset.file.parent().unwrap(),
+			&["show", "HEAD@{1}:flake.nix"],
+		);
+		assert_eq!(shown, "indexed");
 
 		// One that cannot be read can have some as well.
 		candidate.kept.clear();

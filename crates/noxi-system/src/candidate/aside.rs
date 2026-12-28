@@ -15,9 +15,10 @@ use std::path::{Path, PathBuf};
 use noxi_events::codes;
 use serde::{Deserialize, Serialize};
 
+use super::inside::{At, Spot, rename, rename_with};
 use super::{
 	Error, KEPT, Kept, Result, copy_entry, copy_file, during, is_below, is_missing, is_regular,
-	raw, remove_empty, rename_with, sync_dir, version, write_json,
+	raw, remove_empty, sync_dir, version, write_json,
 };
 
 /// What the names of the lists start with.
@@ -289,10 +290,14 @@ fn keep_copy(from: &Path, to: &Path, expected: &str) -> io::Result<bool> {
 
 /// Move what is at `from` to `to`, where nothing is. `false` if there is
 /// nothing.
-pub(super) fn move_out(from: &Path, to: &Path) -> io::Result<bool> {
+pub(super) fn move_out<'a, T>(from: &'a T, to: &Path) -> io::Result<bool>
+where
+	T: ?Sized,
+	&'a T: Into<At>,
+{
 	let moved = match rename_with(from, to, libc::RENAME_NOREPLACE) {
 		// Nobody else writes to the directory of `to`.
-		Ok(None) => fs::rename(from, to).map(Some),
+		Ok(None) => rename(from, to).map(Some),
 		moved => moved,
 	};
 	match moved {
@@ -302,7 +307,7 @@ pub(super) fn move_out(from: &Path, to: &Path) -> io::Result<bool> {
 }
 
 /// Put the finished file `new` at `to`, and whatever is there then at `new`.
-pub(super) fn trade(new: &Path, to: &Path) -> io::Result<()> {
+pub(super) fn trade(new: &Path, to: &Spot) -> io::Result<()> {
 	loop {
 		match rename_with(new, to, libc::RENAME_EXCHANGE) {
 			Ok(Some(())) => return Ok(()),
@@ -324,7 +329,7 @@ pub(super) fn trade(new: &Path, to: &Path) -> io::Result<()> {
 		new.file_name().unwrap_or_default().to_string_lossy()
 	));
 	let moved = move_out(to, &old)?;
-	fs::rename(new, to)?;
+	rename(new, to)?;
 	if moved {
 		fs::rename(&old, new)?;
 	}

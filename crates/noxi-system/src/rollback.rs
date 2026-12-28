@@ -253,18 +253,24 @@ pub struct Aftermath {
 }
 
 impl Going<'_> {
-	/// The profile could not be switched. Returns what is wrong besides.
+	/// The profile could not be switched. Returns what is different all the
+	/// same.
 	pub fn abort(mut self) -> Vec<String> {
 		self.watch.cancel();
-		let Some(data) = &mut self.data else {
-			return Vec::new();
-		};
-		match data.back(&self.current_system) {
-			Ok(_) => Vec::new(),
-			Err(e) => vec![format!(
+		let mut notes = Vec::new();
+		if let Some(data) = &mut self.data
+			&& let Err(e) = data.back(&self.current_system)
+		{
+			notes.push(format!(
 				"the data could not be put back: {e}; `noxi system data undo` tries again"
-			)],
+			));
 		}
+		if let Some(restored) = &self.restored {
+			notes.extend(restored.lines());
+			// They are printed next.
+			crate::candidate::told(&restored.kept);
+		}
+		notes
 	}
 
 	/// The activation program is done; `code` is that of its failure, and

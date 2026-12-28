@@ -887,6 +887,68 @@ fn an_edit_after_staging_is_never_overwritten() {
 	assert_eq!(machine.read("etc/nixos/lib.nix"), edited);
 }
 
+#[test]
+fn a_candidate_made_by_a_git_hook_leaves_the_index_alone() {
+	let machine = Machine::new();
+	repository(&machine);
+	machine.write("etc/nixos/packages.nix", "lib: [ ]\n");
+	git(&machine, &["add", "packages.nix"]);
+	let dir = machine.path("etc/nixos/.git");
+	let files = |name: &str| fs::read(dir.join(name)).unwrap();
+	let before = [files("index"), files("HEAD"), files("config")];
+	let flake = machine.path("etc/nixos");
+	let new = machine
+		.finish(
+			machine
+				.command()
+				.env("GIT_DIR", &dir)
+				.env("GIT_INDEX_FILE", dir.join("index"))
+				.env("GIT_PREFIX", "")
+				.env("NOXI_CANDIDATE_DIR", machine.path("candidates"))
+				.args(["system", "candidate", "new", "--json", "--flake"])
+				.arg(format!("{}#host", flake.display())),
+		)
+		.success()
+		.json();
+	assert_eq!([files("index"), files("HEAD"), files("config")], before);
+	assert!(!dir.join("objects/info/alternates").exists());
+	assert_eq!(new["candidate"]["changes"], serde_json::json!([]));
+	let copy = std::path::Path::new(text(&new["candidate"], "source"));
+	assert!(copy.join(".git/index").is_file());
+}
+
+#[test]
+fn a_candidate_that_is_discarded_while_it_is_built_leaves_nothing() {
+	use std::io::BufRead;
+
+	let machine = Machine::new();
+	machine
+		.flake("lib.system { packages = [ (lib.run \"slow\" \"$b sleep 4; echo > $out\" { }) ]; }");
+	let new = candidate(&machine, &["new", "--flake", &machine.reference()]);
+	let new = new.success().json();
+	let id = text(&new["candidate"], "id");
+	let mut build = machine
+		.command()
+		.env("NOXI_CANDIDATE_DIR", machine.path("candidates"))
+		.args(["system", "candidate", "build", id, "--events"])
+		.stdout(std::process::Stdio::null())
+		.stderr(std::process::Stdio::piped())
+		.spawn()
+		.unwrap();
+	let mut lines = std::io::BufReader::new(build.stderr.take().unwrap()).lines();
+	let mut said = String::new();
+	// The builder runs from here on.
+	while !(said.contains("activity-started") && said.contains("slow")) {
+		said = lines.next().expect("the build ended").unwrap();
+	}
+	candidate(&machine, &["discard", id]).success();
+	let rest: Vec<String> = lines.map(Result::unwrap).collect();
+	assert_eq!(build.wait().unwrap().code(), Some(1));
+	let rest = rest.join("\n");
+	assert!(rest.contains("was discarded meanwhile"), "{rest}");
+	assert_eq!(machine.list("candidates"), ["locks"]);
+}
+
 /// `<nixpkgs/nixos>` for a pretend Nixpkgs, whose configuration is found
 /// through `<nixos-config>`.
 fn channel(machine: &Machine, toplevel: &str) {
