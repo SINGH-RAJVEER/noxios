@@ -38,6 +38,9 @@ pub const ROOT: EnvId = 0;
 
 const MAX_DEPTH: u32 = 300;
 
+/// Evaluation steps to find out whether a call is one of `throw`.
+const STOPS: u64 = 1_000;
+
 /// How many elements of a list builtins such as `any` look at.
 const MAX_ELEMENTS: usize = 64;
 
@@ -967,6 +970,38 @@ impl<'a, 'd> Eval<'a, 'd> {
 				_ => None,
 			})
 			.collect()
+	}
+
+	/// Whether a call of builtin `name` with `arguments`, which are all it
+	/// takes, evaluates argument `index` whatever else happens.
+	pub fn certainly_evaluates(&mut self, name: &str, index: usize, arguments: &[ThunkId]) -> bool {
+		match builtins::argument(name, index).0 {
+			builtins::When::Always => true,
+			builtins::When::NonEmpty(list) => arguments.get(list).is_some_and(
+				|list| matches!(self.force(*list), Value::List(Some(items)) if !items.is_empty()),
+			),
+			builtins::When::Unknown => false,
+		}
+	}
+
+	/// Whether evaluating `expr` certainly ends in a `throw` or an `abort`, so
+	/// that nothing after it is evaluated. A `tryEval` may catch it.
+	pub fn stops(&mut self, expr: ast::Expr<'a>, env: EnvId) -> bool {
+		let ast::Expr::Apply(apply) = strip_parens(expr) else {
+			return false;
+		};
+		self.refuel(STOPS);
+		apply.lambda().is_some_and(|function| {
+			matches!(
+				self.eval(function, env),
+				Value::Builtin("throw" | "abort", given) if given.is_empty()
+			)
+		})
+	}
+
+	/// A call that a builtin makes, not evaluated yet.
+	pub fn apply_thunk(&mut self, function: ThunkId, argument: ThunkId) -> ThunkId {
+		self.thunk(Code::Apply(function, argument))
 	}
 
 	/// The result of a builtin called with all its arguments.

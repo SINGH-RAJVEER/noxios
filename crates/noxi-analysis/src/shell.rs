@@ -12,6 +12,8 @@
 //! a shell runs, where the shell expands it, and only when the name is bound
 //! by a `let` and nothing in the file sets a shell variable of that name.
 
+use std::path::Path;
+
 use noxi_eval::syntax::ast::{self, AstNode, UnaryOpKind};
 use rnix::SyntaxKind;
 
@@ -221,6 +223,7 @@ fn passes_on(string: ast::Str<'_>, script: &Script, name: &str) -> bool {
 fn forward(
 	scopes: &Scopes<'_>,
 	supply: &Supply,
+	base: Option<&Path>,
 	string: ast::Str<'_>,
 	script: &Script,
 	out: &mut Vec<Diagnostic>,
@@ -271,10 +274,14 @@ fn forward(
 					"Nix reads it as a function, which cannot be interpolated".to_owned(),
 				))
 			}
-			ast::Expr::PathRel(path) if !path.text().starts_with('.') => Some((
-				"a shell substitution expansion",
-				"Nix reads it as a relative path and copies that file to the store".to_owned(),
-			)),
+			ast::Expr::PathRel(path)
+				if !path.text().starts_with('.') && !is_file(base, path.text()) =>
+			{
+				Some((
+					"a shell substitution expansion",
+					"Nix reads it as a relative path and copies that file to the store".to_owned(),
+				))
+			}
 			ast::Expr::Apply(apply)
 				if matches!(apply.lambda(), Some(ast::Expr::Ident(_)))
 					&& matches!(apply.argument(), Some(ast::Expr::List(_)))
@@ -628,8 +635,18 @@ fn reverse(scopes: &Scopes<'_>, string: ast::Str<'_>, script: &Script, out: &mut
 	}
 }
 
-/// The diagnostics of a parsed file.
-pub fn check(scopes: &Scopes<'_>, supply: &Supply) -> Vec<Diagnostic> {
+/// Whether a relative path in a file of the directory `base` leads to
+/// something. Of one with an interpolation, only the directory is known.
+fn is_file(base: Option<&Path>, path: &str) -> bool {
+	let known = match path.split_once("${") {
+		Some((before, _)) => &before[..before.rfind('/').unwrap_or(0)],
+		None => path,
+	};
+	!known.is_empty() && base.is_some_and(|base| base.join(known).exists())
+}
+
+/// The diagnostics of a parsed file in the directory `base`.
+pub fn check(scopes: &Scopes<'_>, supply: &Supply, base: Option<&Path>) -> Vec<Diagnostic> {
 	let mut out = Vec::new();
 	for node in scopes.tree.expr().descendants() {
 		let Some(string) = node.cast::<ast::Str>() else {
@@ -643,7 +660,7 @@ pub fn check(scopes: &Scopes<'_>, supply: &Supply) -> Vec<Diagnostic> {
 			continue;
 		}
 		let script = Script::new(string);
-		forward(scopes, supply, string, &script, &mut out);
+		forward(scopes, supply, base, string, &script, &mut out);
 		reverse(scopes, string, &script, &mut out);
 	}
 	out
@@ -651,7 +668,7 @@ pub fn check(scopes: &Scopes<'_>, supply: &Supply) -> Vec<Diagnostic> {
 
 /// For a file that does not parse, the interpolations that look like shell
 /// expansions. Only the ones that Nix cannot parse on their own are errors.
-pub fn check_unparsed(src: &str) -> Vec<Diagnostic> {
+pub fn check_unparsed(src: &str, base: Option<&Path>) -> Vec<Diagnostic> {
 	let mut out = Vec::new();
 	let mut offset = 0;
 	// Whether each open string is an indented string.
@@ -671,7 +688,13 @@ pub fn check_unparsed(src: &str) -> Vec<Diagnostic> {
 						.find('}')
 						.map_or(line_end, |e| offset + e + 1);
 					let literal = &src[offset..end];
-					let (severity, consequence) = if crate::db::parses(&format!("\"{literal}\"")) {
+					let is_nix = crate::db::parses(&format!("\"{literal}\""));
+					let inside = literal[2..].trim_end_matches('}');
+					if is_nix && inside.contains('/') && is_file(base, inside) {
+						offset += text.len();
+						continue;
+					}
+					let (severity, consequence) = if is_nix {
 						(
 							Severity::Warning,
 							format!(

@@ -1,6 +1,6 @@
 //! What the abstract evaluator knows about the builtins: how many arguments
-//! each one takes, what kind of value it returns and which arguments it
-//! always evaluates.
+//! each one takes, what kind of value it returns, which arguments it always
+//! evaluates and what these must be.
 
 /// The builtin functions and how many arguments they take. Builtins behind an
 /// experimental feature or a setting (`getFlake`, `currentSystem`) are left
@@ -167,22 +167,141 @@ pub fn result(name: &str) -> Option<Kind> {
 	})
 }
 
-/// Whether a call of `name` with all its arguments evaluates argument `index`.
-pub fn evaluates(name: &str, index: usize) -> bool {
-	match name {
-		"abort" | "attrNames" | "attrValues" | "baseNameOf" | "ceil" | "concatLists" | "dirOf"
-		| "floor" | "fromJSON" | "functionArgs" | "head" | "import" | "isAttrs" | "isBool"
-		| "isFloat" | "isFunction" | "isInt" | "isList" | "isNull" | "isPath" | "isString"
-		| "length" | "listToAttrs" | "readDir" | "readFile" | "stringLength" | "tail" | "throw"
-		| "toJSON" | "toString" | "typeOf" => index == 0,
-		"add" | "sub" | "mul" | "div" | "bitAnd" | "bitOr" | "bitXor" | "compareVersions"
-		| "concatStringsSep" | "elemAt" | "getAttr" | "hasAttr" | "intersectAttrs" | "lessThan"
-		| "removeAttrs" | "seq" | "deepSeq" | "trace" | "warn" => index < 2,
-		"addErrorContext" | "all" | "any" | "catAttrs" | "concatMap" | "elem" | "filter"
-		| "groupBy" | "map" | "mapAttrs" | "partition" | "sort" => index == 1,
-		"foldl'" => index == 2,
-		_ => false,
+/// When a call of a builtin with all its arguments evaluates one of them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum When {
+	Always,
+	/// If the list in this argument has an element.
+	NonEmpty(usize),
+	/// Not in every call, or only to look at how it fails.
+	Unknown,
+}
+
+/// The kinds of values that a builtin takes for an argument.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Accepts {
+	Any,
+	Set,
+	List,
+	/// Also a set with `__functor`.
+	Function,
+	/// Not a set with `__functor`.
+	Lambda,
+	Integer,
+	Number,
+	/// Only a string.
+	Str,
+	/// What can be interpolated: a string, a path, or a set with
+	/// `__toString` or `outPath`.
+	Text,
+	/// The same and `null`, Booleans, numbers and lists.
+	Printable,
+	/// Anything but a function.
+	Json,
+	/// A string or a set.
+	StrOrSet,
+	/// A string, a path or a set.
+	Tree,
+}
+
+impl Accepts {
+	/// What it is, for a message.
+	pub fn describe(self) -> &'static str {
+		match self {
+			Accepts::Any => "any value",
+			Accepts::Set => "a set",
+			Accepts::List => "a list",
+			Accepts::Function | Accepts::Lambda => "a function",
+			Accepts::Integer => "an integer",
+			Accepts::Number => "a number",
+			Accepts::Str => "a string",
+			Accepts::Text => "a string, a path or a set with `outPath` or `__toString`",
+			Accepts::Printable => "a value that can become a string",
+			Accepts::Json => "a value without functions",
+			Accepts::StrOrSet => "a string or a set",
+			Accepts::Tree => "a string, a path or a set",
+		}
 	}
+}
+
+/// When a call of `name` with all its arguments evaluates argument `index`,
+/// and what the argument must be then. Every row was compared with CppNix
+/// 2.35.2 for each kind of value.
+pub fn argument(name: &str, index: usize) -> (When, Accepts) {
+	use Accepts::*;
+	let accepts: &[Accepts] = match name {
+		"abort"
+		| "addDrvOutputDependencies"
+		| "baseNameOf"
+		| "dirOf"
+		| "import"
+		| "pathExists"
+		| "readDir"
+		| "readFile"
+		| "readFileType"
+		| "storePath"
+		| "stringLength"
+		| "throw"
+		| "unsafeDiscardOutputDependency"
+		| "unsafeDiscardStringContext" => &[Text],
+		"add" | "div" | "mul" | "sub" => &[Number, Number],
+		"all" | "any" | "concatMap" | "groupBy" | "partition" | "zipAttrsWith" => &[Function, List],
+		"appendContext" => &[Str, Set],
+		"attrNames" | "attrValues" | "convertHash" | "genericClosure" | "path" => &[Set],
+		"bitAnd" | "bitOr" | "bitXor" => &[Integer, Integer],
+		"break" | "isAttrs" | "isBool" | "isFloat" | "isFunction" | "isInt" | "isList"
+		| "isNull" | "isPath" | "isString" | "toXML" | "typeOf" => &[Any],
+		"catAttrs" => &[Str, List],
+		"ceil" | "floor" => &[Number],
+		"compareVersions" | "hashString" | "match" | "split" | "toFile" => &[Str, Str],
+		"concatLists" | "head" | "length" | "listToAttrs" | "tail" => &[List],
+		"concatStringsSep" => &[Str, List],
+		"deepSeq" | "lessThan" | "seq" | "trace" => &[Any, Any],
+		"elemAt" => &[List, Integer],
+		"fetchGit" => &[Tree],
+		"fetchTarball" | "fetchurl" => &[StrOrSet],
+		"filter" | "map" | "sort" if index == 0 => return (When::NonEmpty(1), Function),
+		"elem" if index == 0 => return (When::NonEmpty(1), Any),
+		"elem" | "filter" | "map" | "sort" => &[Any, List],
+		"findFile" => &[List, Str],
+		"foldl'" => &[Function, Any, List],
+		"fromJSON" | "fromTOML" | "getContext" | "getEnv" | "hasContext" | "parseDrvName"
+		| "placeholder" | "splitVersion" => &[Str],
+		"functionArgs" => &[Lambda],
+		"genList" => &[Function, Integer],
+		"getAttr" | "hasAttr" | "unsafeGetAttrPos" => &[Str, Set],
+		"hashFile" => &[Str, Text],
+		"intersectAttrs" => &[Set, Set],
+		"addErrorContext" | "mapAttrs" | "traceVerbose" if index == 0 => {
+			return (When::Unknown, Any);
+		}
+		"addErrorContext" | "traceVerbose" => &[Any, Any],
+		"mapAttrs" => &[Any, Set],
+		"removeAttrs" => &[Set, List],
+		"replaceStrings" => &[List, List, Str],
+		"substring" => &[Integer, Integer, Text],
+		"toJSON" => &[Json],
+		"toString" => &[Printable],
+		"warn" => &[Str, Any],
+		_ => return (When::Unknown, Any),
+	};
+	match accepts.get(index) {
+		Some(accepts) => (When::Always, *accepts),
+		None => (When::Unknown, Any),
+	}
+}
+
+/// What each element of the list in argument `index` must be, for builtins
+/// that evaluate all of them.
+pub fn elements(name: &str, index: usize) -> Option<Accepts> {
+	Some(match (name, index) {
+		("concatLists", 0) => Accepts::List,
+		("concatStringsSep", 1) => Accepts::Text,
+		("catAttrs" | "zipAttrsWith", 1) | ("listToAttrs", 0) => Accepts::Set,
+		("removeAttrs", 1) | ("replaceStrings", 0) => Accepts::Str,
+		("toString", 0) => Accepts::Printable,
+		_ => return None,
+	})
 }
 
 #[cfg(test)]

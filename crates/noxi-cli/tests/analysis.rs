@@ -721,6 +721,30 @@ fn lint_merges_definitions_as_the_parser_does() {
 	}
 }
 
+/// The checks of all the files that calls lead to read a bounded amount of code
+/// together. What they do not get to is left out.
+#[test]
+fn lint_reads_imported_files_a_bounded_number_of_times() {
+	for (lines, errors) in [(1, 4), (1000, 0)] {
+		let calls = "(f 1) ".repeat(150);
+		let padding = "# padding\n".repeat(lines);
+		let deep = format!("{{ c }}: let f = x: [\n{padding}x ]; in [ c.gone {calls}]\n");
+		let middle = "{ c }: builtins.seq c.missing (import ./g.nix { c = { }; })\n";
+		let main = "[ (import ./a.nix { c = { }; }) (import ./b.nix { c = { }; })
+(import ./c.nix { c = { }; }) (import ./d.nix { c = { }; }) ]\n";
+		let root = project(&[
+			("g.nix", &deep),
+			("a.nix", middle),
+			("b.nix", middle),
+			("c.nix", middle),
+			("d.nix", middle),
+			("main.nix", main),
+		]);
+		let (_, report) = lint_json(root.path(), &["main.nix"]);
+		assert_eq!(report["errors"], errors, "{lines}: {report:#}");
+	}
+}
+
 /// Arguments that the function of another file does not accept, or cannot use.
 #[test]
 fn lint_checks_functions_of_other_files_with_their_arguments() {
@@ -747,6 +771,23 @@ fn lint_checks_functions_of_other_files_with_their_arguments() {
 		(
 			"e.nix",
 			"{ callPackage }: callPackage ({ stdenv }: stdenv) { port = 1; }\n",
+		),
+		// More arguments follow, for what the function returns.
+		(
+			"f.nix",
+			"{ pkgs }: (pkgs.callPackage ./p.nix { prot = 1; }) { a = 1; } { b = 2; }\n",
+		),
+		(
+			"h.nix",
+			"{ pkgs }: (pkgs.callPackage ./p.nix) { prot = 1; } { a = 1; }\n",
+		),
+		(
+			"ok11.nix",
+			"{ pkgs }: pkgs.callPackage ./p.nix { port = 1; } ./g.nix { a = 1; }\n",
+		),
+		(
+			"ok12.nix",
+			"{ pkgs }: ((pkgs.callPackage ./p.nix { }) ./g.nix) { a = 1; }\n",
 		),
 		// Only an attribute of what it returns fails.
 		("ok10.nix", "import ./when.nix { cfg = { }; on = true; }\n"),
@@ -776,6 +817,8 @@ fn lint_checks_functions_of_other_files_with_their_arguments() {
 		("c.nix", "missing-attribute", Some("g.nix:1:14")),
 		("d.nix", "unexpected-argument", None),
 		("e.nix", "unexpected-argument", None),
+		("f.nix", "unexpected-argument", None),
+		("h.nix", "unexpected-argument", None),
 	] {
 		let (status, report) = lint_json(root.path(), &[file]);
 		assert_eq!(status, Some(1), "{file}: {report:#}");
@@ -787,7 +830,7 @@ fn lint_checks_functions_of_other_files_with_their_arguments() {
 			assert!(!output.status.success(), "{file}");
 		}
 	}
-	let quiet: Vec<String> = (1..=10).map(|i| format!("ok{i}.nix")).collect();
+	let quiet: Vec<String> = (1..=12).map(|i| format!("ok{i}.nix")).collect();
 	for file in &quiet {
 		let (_, report) = lint_json(root.path(), &[file]);
 		assert_eq!(codes(&report), [], "{file}: {report:#}");
@@ -802,7 +845,8 @@ fn lint_names_the_fault_of_nested_calls_once() {
 	let found = report["diagnostics"].as_array().unwrap();
 	assert_eq!(found.len(), 1, "{report:#}");
 	let message = found[0]["message"].as_str().unwrap();
-	assert_eq!(message.matches("this call returns").count(), 1, "{message}");
+	let what = "a part of the function fails";
+	assert_eq!(message.matches(what).count(), 1, "{message}");
 	let notes = found[0]["notes"].to_string();
 	assert_eq!(notes.matches("the fault is at").count(), 1, "{notes}");
 	assert!(notes.contains("n.nix:1:20"), "{notes}");
@@ -851,6 +895,40 @@ const GUARDED: &[&str] = &[
 	// The call passes the argument whose default would read the other one.
 	"let x = { }; f = { a, b ? a }: b; in f { a = x.y; b = 1; }",
 	"let x = { }; s = { a = x.y; }; in s ? a",
+	// One text of a condition for two calls of a function, for two `with`
+	// sets, or with another string.
+	"let u = builtins.fromJSON \"false\"; w = builtins.fromJSON \"true\"; cfg = { }; port = cfg.port; mk = strict: { a = if cfg ? port || strict then port else 0; b = if cfg ? port || strict then 0 else port; }; in [ (mk u).a (mk w).b ]",
+	"let u = builtins.fromJSON \"false\"; w = builtins.fromJSON \"true\"; x = null; q = x.y; mk = strict: let t = strict && u != 1; in { a = if x != null || t then q else 0; b = if x != null || t then 0 else q; }; h = y: mk y; in [ (h u).a (h w).b ]",
+	"let a = builtins.fromJSON \"{\\\"ok\\\":false}\"; b = builtins.fromJSON \"{\\\"ok\\\":true}\"; cfg = { }; port = cfg.port; in [ (with a; if cfg ? port || ok then port else 0) (with b; if cfg ? port || ok then 0 else port) ]",
+	"let x = null; k = builtins.fromJSON \"\\\"a b\\\"\"; q = x.y; in [ (if x != null || k == \"ab\" then q else 0) (if x != null || k == \"a b\" then 0 else q) ]",
+	"let x = null; q = x.y; r = map (c: { a = if x != null || c then q else 0; b = if x != null || c then 0 else q; }) (builtins.fromJSON \"[false,true]\"); in [ (builtins.head r).a (builtins.elemAt r 1).b ]",
+	// The condition is on what is around the function that has it.
+	"let cfg = { }; u = builtins.fromJSON \"false\"; g = v: if cfg ? port || u then v else 0; in g cfg.port",
+	"let cfg = { }; u = builtins.fromJSON \"false\"; g = v: if cfg ? port || u then v else 0; in g (let p = cfg.port; in p)",
+	"let u = builtins.fromJSON \"false\"; h = cfg: let g = v: if cfg ? port || u then v else 0; in g cfg.port; in h { }",
+	// Something in the function keeps the fault from being evaluated.
+	"let f = { x }: let __sub = a: b: b; in x.y - 1; in f { x = { }; }",
+	"let f = { x }: let __sub = a: b: 1; in -x.y; in f { x = { }; }",
+	"let u = builtins.fromJSON \"false\"; f = { cfg, strict }: assert strict; cfg.port; in (builtins.tryEval (f { cfg = { }; strict = u; })).success",
+	"let f = x: (throw \"a\") - x.y; in (builtins.tryEval (f { })).success",
+	"let f = x: assert false; x.y; in (builtins.tryEval (f { })).success",
+	// The operator does not evaluate its right operand.
+	"let f = { i ? null, a ? null }: if i != null && a != null && i && !a then 1 else 2; in f { a = true; }",
+	"let f = i: [ (i == null || i) (i != null -> i) (i != null && i) ]; in f null",
+	"let f = i: builtins.isInt i && i > 0 && i < 3; in f \"a\"",
+	// A `throw` before the fault, which `tryEval` catches.
+	"(builtins.tryEval (builtins.getAttr (throw \"a\") \"b\")).success",
+	"(builtins.tryEval ((throw \"a\") < null)).success",
+	"(builtins.tryEval ((throw \"a\") && 1)).success",
+	"(builtins.tryEval (builtins.concatLists [ (throw \"a\") null ])).success",
+	"(builtins.tryEval (builtins.filter (x: x.a) [ (throw \"a\") { } ])).success",
+	// What a builtin does not evaluate for these arguments.
+	"let x = null; in if builtins.isList x then builtins.length x else 0",
+	"builtins.length (map (x: x.ok) [ { } ])",
+	"builtins.attrNames (builtins.mapAttrs (n: { x }: x) { b = { }; })",
+	"builtins.any (x: x.ok) [ { ok = true; } { } ]",
+	"let s = { a.${1} = 1; b = 2; }; in s.b",
+	"let x = null; in if x != null then (with x; a) else 0",
 ];
 
 /// Code that sets attributes in ways the analysis has to follow.
@@ -903,6 +981,167 @@ fn lint_follows_overrides_links_and_parent_directories() {
 		std::os::unix::fs::symlink("../dir/default.nix", root.path().join("sub/link.nix")).unwrap();
 		up(root.path(), "sub/link.nix");
 	}
+}
+
+/// A valid call of each builtin that only looks at its arguments, or at the
+/// files `v.nix` and `d/` of the test.
+const BUILTIN_CALLS: &[&[&str]] = &[
+	&["add", "1", "2"],
+	&["all", "(x: true)", "[ 1 ]"],
+	&["any", "(x: true)", "[ 1 ]"],
+	&["attrNames", "{ a = 1; }"],
+	&["attrValues", "{ a = 1; }"],
+	&["baseNameOf", "\"a/b\""],
+	&["bitAnd", "1", "2"],
+	&["bitOr", "1", "2"],
+	&["bitXor", "1", "2"],
+	&["catAttrs", "\"a\"", "[ { a = 1; } ]"],
+	&["ceil", "1.5"],
+	&["compareVersions", "\"1\"", "\"2\""],
+	&["concatLists", "[ [ 1 ] ]"],
+	&["concatMap", "(x: [ x ])", "[ 1 ]"],
+	&["concatStringsSep", "\",\"", "[ \"a\" ]"],
+	&["deepSeq", "1", "2"],
+	&["dirOf", "\"/a/b\""],
+	&["div", "1", "2"],
+	&["elem", "1", "[ 1 ]"],
+	&["elemAt", "[ 1 2 ]", "1"],
+	&["filter", "(x: true)", "[ 1 ]"],
+	&["filter", "(x: true)", "[ ]"],
+	&["floor", "1.5"],
+	&["foldl'", "(a: b: a)", "0", "[ 1 ]"],
+	&["fromJSON", "\"1\""],
+	&["fromTOML", "\"a = 1\""],
+	&["functionArgs", "({ a }: a)"],
+	&["genList", "(x: x)", "2"],
+	&["getAttr", "\"a\"", "{ a = 1; }"],
+	&["getContext", "\"a\""],
+	&["getEnv", "\"A\""],
+	&["groupBy", "(x: \"a\")", "[ 1 ]"],
+	&["hasAttr", "\"a\"", "{ a = 1; }"],
+	&["hasContext", "\"a\""],
+	&["hashFile", "\"sha256\"", "./v.nix"],
+	&["hashString", "\"sha256\"", "\"a\""],
+	&["head", "[ 1 ]"],
+	&["import", "./v.nix"],
+	&["intersectAttrs", "{ a = 1; }", "{ a = 2; }"],
+	&["isAttrs", "1"],
+	&["length", "[ 1 ]"],
+	&["lessThan", "1", "2"],
+	&["lessThan", "\"a\"", "\"b\""],
+	&["listToAttrs", "[ { name = \"a\"; value = 1; } ]"],
+	&["map", "(x: x)", "[ 1 ]"],
+	&["map", "(x: x)", "[ ]"],
+	&["mapAttrs", "(n: v: v)", "{ a = 1; }"],
+	&["mapAttrs", "(n: v: v)", "{ }"],
+	&["match", "\"a\"", "\"a\""],
+	&["mul", "1", "2"],
+	&["parseDrvName", "\"a-1\""],
+	&["partition", "(x: true)", "[ 1 ]"],
+	&["pathExists", "./v.nix"],
+	&["readDir", "./d"],
+	&["readFile", "./v.nix"],
+	&["readFileType", "./v.nix"],
+	&["removeAttrs", "{ a = 1; }", "[ \"a\" ]"],
+	&["replaceStrings", "[ \"a\" ]", "[ \"b\" ]", "\"a\""],
+	&["replaceStrings", "[ \"a\" ]", "[ \"b\" ]", "\"c\""],
+	&["seq", "1", "2"],
+	&["sort", "(a: b: true)", "[ 1 ]"],
+	&["sort", "(a: b: true)", "[ ]"],
+	&["split", "\"a\"", "\"a\""],
+	&["splitVersion", "\"1.2\""],
+	&["stringLength", "\"a\""],
+	&["sub", "1", "2"],
+	&["substring", "0", "1", "\"ab\""],
+	&["tail", "[ 1 ]"],
+	&["toJSON", "1"],
+	&["toString", "1"],
+	&["toXML", "1"],
+	&["trace", "1", "2"],
+	&["typeOf", "1"],
+	&["unsafeDiscardStringContext", "\"a\""],
+	&["unsafeGetAttrPos", "\"a\"", "{ a = 1; }"],
+	&["zipAttrsWith", "(n: v: v)", "[ { a = 1; } ]"],
+];
+
+/// A value of each kind, some of which can stand for another kind, and lists
+/// with an element of the wrong kind.
+const KINDS: &[&str] = &[
+	"1",
+	"1.5",
+	"true",
+	"null",
+	"\"a\"",
+	"./v.nix",
+	"[ ]",
+	"[ 1 ]",
+	"[ null ]",
+	"[ { } ]",
+	"[ \"a\" ]",
+	"[ [ ] ]",
+	"{ }",
+	"(x: x)",
+	"map",
+	"{ outPath = \"a\"; }",
+	"{ outPath = null; }",
+	"{ outPath = { outPath = ./v.nix; }; }",
+	"{ __toString = _: \"a\"; }",
+	"{ __functor = _: x: x; }",
+];
+
+/// Each argument of each builtin with each kind of value: what is an error
+/// fails in the evaluator.
+#[test]
+fn lint_knows_what_builtins_accept() {
+	let mut calls = Vec::new();
+	for call in BUILTIN_CALLS {
+		calls.push((format!("builtins.{}", call.join(" ")), true));
+		for index in 1..call.len() {
+			for kind in KINDS {
+				let mut call = call.to_vec();
+				call[index] = kind;
+				calls.push((format!("builtins.{}", call.join(" ")), false));
+			}
+		}
+	}
+	let root = project(&[("v.nix", "1\n"), ("d/x", "")]);
+	let names: Vec<String> = (0..calls.len()).map(|i| format!("b{i}.nix")).collect();
+	for (name, (call, _)) in names.iter().zip(&calls) {
+		std::fs::write(root.path().join(name), format!("{call}\n")).unwrap();
+	}
+	let arguments: Vec<&str> = names.iter().map(String::as_str).collect();
+	let (_, report) = lint_json(root.path(), &arguments);
+	let found = report["diagnostics"].as_array().unwrap();
+	let wrong: Vec<&str> = found
+		.iter()
+		.filter(|d| d["severity"] == "error")
+		.map(|d| d["file"].as_str().unwrap())
+		.collect();
+	std::thread::scope(|scope| {
+		for part in 0..8 {
+			let (names, calls, wrong, root) = (&names, &calls, &wrong, root.path());
+			scope.spawn(move || {
+				for (name, (call, valid)) in names.iter().zip(calls).skip(part).step_by(8) {
+					let is_wrong = wrong.contains(&name.as_str());
+					if !is_wrong && !valid {
+						continue;
+					}
+					let output = noxi(root)
+						.args(["eval", "--file", name])
+						.env("NIX_CONFIG", "store = dummy://")
+						.output()
+						.unwrap();
+					assert_eq!(
+						output.status.success(),
+						!is_wrong,
+						"{call}: {}",
+						stderr(&output)
+					);
+				}
+			});
+		}
+	});
+	assert!(wrong.len() > 1000, "only {} are reported", wrong.len());
 }
 
 /// Places for a condition `@C` and a faulty value `@F` that shares bindings,
@@ -1031,6 +1270,17 @@ fn lint_reports_no_errors_on_guarded_code() {
 	}
 	// A test of the same value that is certain leaves nothing to report.
 	assert!(silent >= 9, "only {silent} are silent");
+	// These evaluate in CppNix, which evaluates the `throw` first.
+	for source in [
+		"let f = x: (throw \"a\") + x.y; in (builtins.tryEval (f { })).success",
+		"(builtins.tryEval \"${throw \"a\"}${null}\").success",
+		"(builtins.tryEval { ${throw \"a\"} = 1; ${1} = 2; }).success",
+		"(builtins.tryEval (throw \"a\").${1}).success",
+	] {
+		let root = project(&[("e.nix", source)]);
+		let (status, report) = lint_json(root.path(), &["e.nix"]);
+		assert_eq!(status, Some(0), "{source}: {report:#}");
+	}
 }
 
 #[test]
@@ -1151,6 +1401,74 @@ fn lint_keeps_errors_that_guards_do_not_cover() {
 		("(toString 1).a", "select-non-set"),
 		("builtins.length [ ] + \"a\"", "invalid-operand"),
 		("(builtins.attrNames { a = 1; }) { }", "not-a-function"),
+		// Ways through a function that evaluation certainly takes.
+		(
+			"let g = { x }: { a = \"${x}\"; b = 1; }.a; in g { x = null; }",
+			"invalid-interpolation",
+		),
+		("let g = x: x.y or x.z; in g { }", "missing-attribute"),
+		(
+			"let g = x: with { a = x.y; }; a; in g { }",
+			"missing-attribute",
+		),
+		("let g = x: (v: v) x.y; in g { }", "missing-attribute"),
+		(
+			"let g = x: builtins.head [ x.y ]; in g { }",
+			"missing-attribute",
+		),
+		("let f = x: assert true; x.y; in f { }", "missing-attribute"),
+		// It is one condition: the same call, or the same `with`.
+		(
+			"let u = builtins.fromJSON \"false\"; x = null; q = x.y; mk = strict: { a = if x != null || strict then q else 0; b = if x != null || strict then 0 else q; }; in mk u",
+			"select-non-set",
+		),
+		(
+			"let x = null; q = x.y; in with builtins.fromJSON \"{\\\"ok\\\":true}\"; [ (if x != null || ok then q else 0) (if x != null || ok then 0 else q) ]",
+			"select-non-set",
+		),
+		// The function has a `cfg` of its own.
+		(
+			"let cfg = { }; other = { }; u = builtins.fromJSON \"true\"; g = cfg: v: if cfg ? port || u then v else 0; in g other cfg.port",
+			"missing-attribute",
+		),
+		// Names that a `with` cannot look up, and names that are not strings.
+		("with 1; a", "select-non-set"),
+		("with { a = 1; }; with 1; a", "select-non-set"),
+		("with 1; with { b = 1; }; a", "select-non-set"),
+		("let f = x: with x; a; in f 1", "select-non-set"),
+		("{ ${1} = 1; }", "invalid-attribute-name"),
+		("{ a.${1} = 1; }.a", "invalid-attribute-name"),
+		("{ a = 1; } ? ${null}", "invalid-attribute-name"),
+		("let f = n: { ${n} = 1; }; in f 1", "invalid-attribute-name"),
+		// Comparisons, also with something unknown.
+		("1 < \"a\"", "invalid-operand"),
+		("null < builtins.fromJSON \"1\"", "invalid-operand"),
+		("let f = a: b: a <= b; in f 1 null", "invalid-operand"),
+		("builtins.lessThan ./a \"a\"", "invalid-operand"),
+		// Builtins, by themselves and calling a function.
+		("builtins.head [ ]", "invalid-argument"),
+		("builtins.elemAt [ 1 2 ] 2", "invalid-argument"),
+		("(x: map (x + 1)) 1 [ 1 ]", "invalid-argument"),
+		("removeAttrs [ \"a\" ] { }", "invalid-argument"),
+		(
+			"builtins.concatStringsSep \",\" [ \"a\" 1 ]",
+			"invalid-argument",
+		),
+		("builtins.getAttr \"b\" { a = 1; }", "missing-attribute"),
+		(
+			"builtins.listToAttrs [ { name = \"a\"; } ]",
+			"missing-attribute",
+		),
+		("let f = x: builtins.length x; in f { }", "invalid-argument"),
+		(
+			"builtins.filter (x: x.ok) [ { ok = true; } { } ]",
+			"missing-attribute",
+		),
+		(
+			"builtins.foldl' (a: b: a + b.n) 0 [ { n = 1; } { } ]",
+			"missing-attribute",
+		),
+		("builtins.all ({ ok }: ok) [ { } ]", "missing-argument"),
 	];
 	for (expression, code) in failing {
 		let root = project(&[("e.nix", expression)]);
@@ -1470,6 +1788,34 @@ let flag = "f"; in
 	assert_eq!(codes(&report), expected, "{report:#}");
 }
 
+/// A path that leads to a file is one that the author meant.
+#[test]
+fn relative_paths_that_exist_are_not_shell_code() {
+	let source = "{ perl }: {
+	buildCommand = ''
+		perl -w ${rpm/prog.pl} ${rpm/other.pl}
+	'';
+}
+";
+	let root = project(&[
+		("p.nix", source),
+		(
+			"broken.nix",
+			&source.replace("other.pl}", "other.pl} ${#perl[@]}"),
+		),
+		("rpm/prog.pl", ""),
+	]);
+	let (_, report) = lint_json(root.path(), &["p.nix"]);
+	let found = report["diagnostics"].as_array().unwrap();
+	assert_eq!(found.len(), 1, "{report:#}");
+	assert!(found[0].to_string().contains("rpm/other.pl"), "{report:#}");
+	// The same in a file that does not parse.
+	let (_, report) = lint_json(root.path(), &["broken.nix"]);
+	let text = report.to_string();
+	assert!(text.contains("${rpm/other.pl}` looks like"), "{report:#}");
+	assert!(!text.contains("${rpm/prog.pl}` looks like"), "{report:#}");
+}
+
 /// Code in other languages, arguments that look like assignments, and
 /// variables that only arithmetic, a helper or a service sets.
 #[test]
@@ -1573,7 +1919,7 @@ fn nixpkgs_errors(nixpkgs: &Path, dir: &str) -> Vec<Value> {
 	report["diagnostics"].as_array().unwrap().clone()
 }
 
-const ERROR_CODES: &str = "undefined-variable,not-a-function,select-non-set,missing-attribute,missing-argument,unexpected-argument,invalid-operand,invalid-interpolation,invalid-argument,shell-expansion,escaped-interpolation,parse-error";
+const ERROR_CODES: &str = "invalid-attribute-name,undefined-variable,not-a-function,select-non-set,missing-attribute,missing-argument,unexpected-argument,invalid-operand,invalid-interpolation,invalid-argument,shell-expansion,escaped-interpolation,parse-error";
 
 /// The errors in the pinned Nixpkgs. All are real: the code fails whenever it
 /// is evaluated, which laziness has so far avoided.

@@ -17,18 +17,22 @@
 //! call; a fault that the other file has by itself is not, nor is one that
 //! only a part of what a function of another file returns has.
 
+mod builtin;
+
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
-use noxi_eval::syntax::ast::{self, AstNode, BinOpKind, UnaryOpKind};
+use noxi_eval::syntax::ast::{self, AstNode, BinOpKind, HasEntry, UnaryOpKind};
 
+use self::builtin::Argument;
 use crate::db::{Db, FileId};
 use crate::diag::{Diagnostic, Severity, closest, snippet};
 use crate::eval::{EnvId, Eval, ROOT, SetId, Value, strip_parens};
-use crate::guard::{Envs, Frame, Names, Subject, Subjects};
+use crate::guard::{Envs, Frame, Names, Subject, Subjects, attribute_text};
 use crate::reach::{Body, Level, Reacher};
 use crate::scope::{
-	Resolution, Scopes, call, interpolations, static_attr, top_of_call, whole_call,
+	Resolution, ScopeId, Scopes, interpolations, static_attr, top_of_call, whole_call,
 };
 use crate::supply::{Supplier, Supply};
 use crate::walk::walk;
@@ -45,8 +49,9 @@ const IMPORTS: usize = 2;
 /// How much code, in bytes, the checks of function bodies in one file read.
 const BODIES: usize = 4 << 20;
 
-/// The same for the bodies of functions in other files, which must not use up
-/// what the functions of the file need.
+/// The same for functions in other files, which must not use up what the
+/// functions of the file need. It counts all that is read of other files, also
+/// to find the faults that they have by themselves.
 const IMPORTED_BODIES: usize = 1 << 20;
 
 fn range<'a>(node: &impl AstNode<'a>) -> std::ops::Range<usize> {
@@ -54,9 +59,10 @@ fn range<'a>(node: &impl AstNode<'a>) -> std::ops::Range<usize> {
 	usize::from(r.start())..usize::from(r.end())
 }
 
-/// Whether a value can be interpolated into a string: `Some(false)` only
-/// when it certainly cannot.
-fn coercible(eval: &Eval<'_, '_>, value: &Value<'_>) -> Option<bool> {
+/// Whether a value can become a string: `Some(false)` only when it certainly
+/// cannot. `toString` also takes `null`, Booleans, numbers and lists, which
+/// an interpolation does not.
+fn coercible(eval: &Eval<'_, '_>, value: &Value<'_>, any: bool) -> Option<bool> {
 	match value {
 		Value::Unknown => None,
 		Value::Str(_) | Value::Path(_) => Some(true),
@@ -70,7 +76,26 @@ fn coercible(eval: &Eval<'_, '_>, value: &Value<'_>) -> Option<bool> {
 				None
 			}
 		}
-		_ => Some(false),
+		Value::Lambda(..) | Value::Builtin(..) => Some(false),
+		_ => Some(any),
+	}
+}
+
+/// Whether `<` certainly fails for two values: it compares numbers, strings,
+/// paths and lists, each with their own kind.
+fn incomparable(left: &Value<'_>, right: &Value<'_>) -> bool {
+	let never = |value: &Value<'_>| {
+		matches!(
+			value,
+			Value::Null | Value::Bool(_) | Value::Set(_) | Value::Lambda(..) | Value::Builtin(..)
+		)
+	};
+	if never(left) || never(right) {
+		return true;
+	}
+	match (left.describe(), right.describe()) {
+		(Some(a), Some(b)) => a != b && !(left.is_number() && right.is_number()),
+		_ => false,
 	}
 }
 
@@ -85,12 +110,42 @@ struct Finding<'a> {
 	outside: Subjects,
 	/// The fault itself and where it is, if a call causes it.
 	inner: Option<(String, String)>,
-	/// The code whose evaluation fails, unless only an attribute of it does.
+	/// The code whose evaluation where it is always leads to the fault, unless
+	/// only an attribute of it does.
 	fails: Option<ast::AnyNode<'a>>,
 }
 
 /// What tells one fault of a file from another.
 type Key = (usize, usize, &'static str);
+
+/// The faults that a file has by itself. `None` if its check stopped early.
+type Faults = Option<Rc<HashSet<Key>>>;
+
+/// What the check of a file shares with those of the files that it imports.
+struct Shared<'a> {
+	reacher: Reacher<'a>,
+	/// The faults that imported files have by themselves, looking a number of
+	/// files deep.
+	imported: RefCell<HashMap<(FileId, usize), Faults>>,
+	/// How much more code the checks of functions of other files may read.
+	left: Cell<usize>,
+	/// Whether they left something out because of that.
+	stopped: Cell<bool>,
+}
+
+impl Shared<'_> {
+	/// Whether the checks may read `size` more bytes of other files.
+	fn spend(&self, size: usize) -> bool {
+		match self.left.get().checked_sub(size) {
+			Some(left) => self.left.set(left),
+			None => {
+				self.stopped.set(true);
+				return false;
+			}
+		}
+		true
+	}
+}
 
 struct Checker<'a> {
 	file: FileId,
@@ -99,10 +154,8 @@ struct Checker<'a> {
 	/// How many files deep the faults of an imported file by itself are looked
 	/// for, which tells them from those of a call.
 	depth: usize,
-	/// The faults that imported files have by themselves.
-	imported: HashMap<FileId, Rc<HashSet<Key>>>,
 	names: Rc<Names<'a>>,
-	reacher: Reacher<'a>,
+	shared: Rc<Shared<'a>>,
 	supply: Supply,
 	findings: Vec<Finding<'a>>,
 	envs: Envs,
@@ -118,10 +171,9 @@ struct Checker<'a> {
 	entered: Vec<(FileId, u32)>,
 	/// How many of them may be entered at once.
 	limit: usize,
-	/// How much more code the checks of function bodies may read.
-	bodies: usize,
-	/// The same for functions of other files.
-	imported_bodies: usize,
+	/// How much more code the checks of the functions of the file may read, if
+	/// it is the file asked about.
+	bodies: Option<usize>,
 }
 
 impl<'a> Checker<'a> {
@@ -141,6 +193,20 @@ impl<'a> Checker<'a> {
 		let diagnostic = Diagnostic::new(range(node), Severity::Error, code, message);
 		self.push(diagnostic, node.any(), about);
 		&mut self.findings.last_mut().unwrap().diagnostic
+	}
+
+	/// Whether the checks may read `size` more bytes of functions in `file`.
+	fn spend(&mut self, file: FileId, size: usize) -> bool {
+		match &mut self.bodies {
+			Some(left) if file == self.file => match left.checked_sub(size) {
+				Some(rest) => {
+					*left = rest;
+					true
+				}
+				None => false,
+			},
+			_ => self.shared.spend(size),
+		}
 	}
 
 	fn push(&mut self, diagnostic: Diagnostic, site: ast::AnyNode<'a>, about: Vec<Subject<'a>>) {
@@ -177,6 +243,9 @@ impl<'a> Checker<'a> {
 					snippet(expr.text())
 				),
 			);
+			// `a && b` fails for `b` only if it evaluates it.
+			let finding = self.findings.last_mut();
+			finding.expect("the one just added").fails = Some(expr.any());
 		}
 	}
 
@@ -209,7 +278,10 @@ impl<'a> Checker<'a> {
 							let known: Vec<_> = data.fields.keys().take(12).cloned().collect();
 							let diagnostic = self.error(
 								&attr,
-								vec![Subject::new(base, format!("{suffix}.{name}"))],
+								vec![Subject::new(
+									base,
+									format!("{suffix}.{}", attribute_text(&name)),
+								)],
 								"missing-attribute",
 								format!(
 									"attribute `{name}` is missing from `{}`, whose attributes are all known",
@@ -250,7 +322,7 @@ impl<'a> Checker<'a> {
 						&attr,
 						vec![
 							Subject::new(base, suffix.clone()),
-							Subject::new(base, format!("{suffix}.{name}")),
+							Subject::new(base, format!("{suffix}.{}", attribute_text(&name))),
 						],
 						"select-non-set",
 						format!(
@@ -264,7 +336,7 @@ impl<'a> Checker<'a> {
 			selected.push('.');
 			selected.push_str(attr.text());
 			suffix.push('.');
-			suffix.push_str(attr.text());
+			suffix.push_str(&attribute_text(&name));
 		}
 	}
 
@@ -292,54 +364,12 @@ impl<'a> Checker<'a> {
 				if !matches!(lambda.param(), Some(ast::Param::Pattern(_))) {
 					return;
 				}
-				let lambda = *lambda;
-				let arg = self.value(eval, argument, env);
-				let set = match arg {
-					Value::Set(set) => set,
-					Value::Unknown => return,
-					other => {
-						let kind = other.describe().unwrap_or("not a set");
-						self.error(
-							&argument,
-							vec![Subject::new(argument, "")],
-							"invalid-argument",
-							format!(
-								"the function takes a set of arguments, but `{}` is {kind}",
-								snippet(argument.text())
-							),
-						);
-						return;
-					}
-				};
-				let formals = self.unexpected(eval, apply, lambda, set, None);
-				let data = eval.set(set).clone();
-				let defined = defined_at(eval, lambda);
-				if data.complete {
-					for (name, has_default) in &formals {
-						if *has_default || data.fields.contains_key(name) {
-							continue;
-						}
-						let mut diagnostic = Diagnostic::new(
-							range(&argument),
-							Severity::Error,
-							"missing-argument",
-							format!(
-								"the function is called without its required argument `{name}`"
-							),
-						);
-						if let Some(defined) = &defined {
-							diagnostic = diagnostic.note(defined.clone());
-						}
-						let about = vec![
-							Subject::new(argument, format!(".{name}")),
-							Subject::new(function, ""),
-						];
-						self.push(diagnostic, argument.any(), about);
-					}
-				}
+				let value = self.value(eval, argument, env);
+				let what = format!("`{}`", snippet(argument.text()));
+				self.pattern(eval, *lambda, function, (argument, &what), value);
 			}
 			Value::Unknown => self.call_package(eval, apply, env),
-			Value::Builtin(..) => {}
+			Value::Builtin(name, given) => self.builtin(eval, name, given, apply, env),
 			other => {
 				let kind = other.describe().unwrap_or("not a function");
 				self.error(
@@ -355,19 +385,69 @@ impl<'a> Checker<'a> {
 		}
 	}
 
+	/// Report what is wrong with the `value` that `lambda` gets for its set of
+	/// arguments. `function` and `argument` are what the call has for them, and
+	/// `what` is what messages call the argument.
+	fn pattern(
+		&mut self,
+		eval: &mut Eval<'a, '_>,
+		lambda: ast::Lambda<'a>,
+		function: ast::Expr<'a>,
+		(argument, what): (ast::Expr<'a>, &str),
+		value: Value<'a>,
+	) {
+		let set = match value {
+			Value::Set(set) => set,
+			Value::Unknown => return,
+			other => {
+				let kind = other.describe().unwrap_or("not a set");
+				self.error(
+					&argument,
+					vec![Subject::new(argument, "")],
+					"invalid-argument",
+					format!("the function takes a set of arguments, but {what} is {kind}"),
+				);
+				return;
+			}
+		};
+		let formals = self.unexpected(eval, (function, argument), lambda, set, None);
+		let data = eval.set(set).clone();
+		if !data.complete {
+			return;
+		}
+		let defined = defined_at(eval, lambda);
+		for (name, has_default) in &formals {
+			if *has_default || data.fields.contains_key(name) {
+				continue;
+			}
+			let mut diagnostic = Diagnostic::new(
+				range(&argument),
+				Severity::Error,
+				"missing-argument",
+				format!("the function is called without its required argument `{name}`"),
+			);
+			if let Some(defined) = &defined {
+				diagnostic = diagnostic.note(defined.clone());
+			}
+			let about = vec![
+				Subject::new(argument, format!(".{name}")),
+				Subject::new(function, ""),
+			];
+			self.push(diagnostic, argument.any(), about);
+		}
+	}
+
 	/// Report the arguments in `set` that `lambda` does not accept. Returns
 	/// its formals, and whether each has a default.
 	fn unexpected(
 		&mut self,
 		eval: &mut Eval<'a, '_>,
-		apply: ast::Apply<'a>,
+		(function, argument): (ast::Expr<'a>, ast::Expr<'a>),
 		lambda: ast::Lambda<'a>,
 		set: SetId,
 		reason: Option<&str>,
 	) -> Vec<(String, bool)> {
-		let (Some(function), Some(argument), Some(ast::Param::Pattern(pattern))) =
-			(apply.lambda(), apply.argument(), lambda.param())
-		else {
+		let Some(ast::Param::Pattern(pattern)) = lambda.param() else {
 			return Vec::new();
 		};
 		let formals: Vec<(String, bool)> = pattern
@@ -385,7 +465,7 @@ impl<'a> Checker<'a> {
 			}
 			let here = field
 				.loc
-				.filter(|loc| Some(loc.file) == eval.db.file_of(apply.tree()))
+				.filter(|loc| Some(loc.file) == eval.db.file_of(argument.tree()))
 				.map(|loc| usize::from(loc.range.start())..usize::from(loc.range.end()))
 				.unwrap_or_else(|| range(&argument));
 			let mut diagnostic = Diagnostic::new(
@@ -415,19 +495,29 @@ impl<'a> Checker<'a> {
 	}
 
 	/// `callPackage target { ... }` for a `callPackage` that the analysis does
-	/// not know: whatever it adds, it passes the arguments of the call on.
+	/// not know: whatever it adds, it passes the arguments of the call on. The
+	/// arguments after these go to what the function returns.
 	fn call_package(&mut self, eval: &mut Eval<'a, '_>, apply: ast::Apply<'a>, env: EnvId) {
-		let (Some(ast::Expr::Apply(inner)), Some(argument)) =
-			(apply.lambda().map(strip_parens), apply.argument())
+		let (Some(function), Some(argument)) = (apply.lambda(), apply.argument()) else {
+			return;
+		};
+		let ast::Expr::Apply(inner) = strip_parens(function) else {
+			return;
+		};
+		let (Some(callee), Some(target)) = (inner.lambda().map(strip_parens), inner.argument())
 		else {
 			return;
 		};
-		let (Some(callee), Some(target)) = (inner.lambda(), inner.argument()) else {
-			return;
+		let named = match callee {
+			ast::Expr::Ident(ident) => ident.text() == "callPackage",
+			ast::Expr::Select(select) => select
+				.attrpath()
+				.and_then(|path| path.attrs().last())
+				.and_then(|attr| static_attr(&attr))
+				.is_some_and(|name| name == "callPackage"),
+			_ => false,
 		};
-		if call(apply).0 != Some("callPackage")
-			|| !matches!(self.value(eval, callee, env), Value::Unknown)
-		{
+		if !named || !matches!(self.value(eval, callee, env), Value::Unknown) {
 			return;
 		}
 		let Value::Set(set) = self.value(eval, argument, env) else {
@@ -436,7 +526,7 @@ impl<'a> Checker<'a> {
 		if eval.set(set).fields.is_empty() {
 			return;
 		}
-		let function = match self.value(eval, target, env) {
+		let package = match self.value(eval, target, env) {
 			// Most calls are right, which the first lines of the file show.
 			Value::Path(Some(path))
 				if eval
@@ -446,12 +536,12 @@ impl<'a> Checker<'a> {
 				return;
 			}
 			Value::Path(Some(path)) => eval.import(&path),
-			function => function,
+			package => package,
 		};
-		if let Value::Lambda(lambda, _) = function {
+		if let Value::Lambda(lambda, _) = package {
 			self.unexpected(
 				eval,
-				apply,
+				(function, argument),
 				lambda,
 				set,
 				Some("`callPackage` of Nixpkgs passes every argument of the call on"),
@@ -463,6 +553,15 @@ impl<'a> Checker<'a> {
 		let (Some(lhs), Some(rhs), Some(kind)) = (op.lhs(), op.rhs(), op.operator()) else {
 			return;
 		};
+		// After a `throw` nothing else fails. `&&`, `||` and `->` need the left
+		// operand first, and the others both.
+		let is_lazy = matches!(
+			kind,
+			BinOpKind::And | BinOpKind::Or | BinOpKind::Implication
+		);
+		if eval.stops(lhs, env) || !is_lazy && eval.stops(rhs, env) {
+			return;
+		}
 		match kind {
 			BinOpKind::Add => {
 				let left = self.value(eval, lhs, env);
@@ -474,9 +573,10 @@ impl<'a> Checker<'a> {
 				let invalid = if left.is_number() {
 					!right.is_number()
 				} else if matches!(left, Value::Path(_)) {
-					coercible(eval, &right) == Some(false)
+					coercible(eval, &right, false) == Some(false)
 				} else {
-					coercible(eval, &left) == Some(false) || coercible(eval, &right) == Some(false)
+					coercible(eval, &left, false) == Some(false)
+						|| coercible(eval, &right, false) == Some(false)
 				};
 				if invalid {
 					self.error(
@@ -521,14 +621,122 @@ impl<'a> Checker<'a> {
 				self.operand(eval, lhs, env, "a Boolean", accept, context);
 				self.operand(eval, rhs, env, "a Boolean", accept, context);
 			}
+			BinOpKind::Less | BinOpKind::LessOrEq | BinOpKind::More | BinOpKind::MoreOrEq => {
+				let left = self.value(eval, lhs, env);
+				let right = self.value(eval, rhs, env);
+				let symbol = match kind {
+					BinOpKind::Less => "<",
+					BinOpKind::LessOrEq => "<=",
+					BinOpKind::More => ">",
+					_ => ">=",
+				};
+				self.compared(&op, symbol, (lhs, &left), (rhs, &right));
+			}
 			_ => {}
 		}
 	}
 
+	/// Report the comparison at `node` if it fails for the two values.
+	fn compared(
+		&mut self,
+		node: &impl AstNode<'a>,
+		symbol: &str,
+		(lhs, left): (ast::Expr<'a>, &Value<'a>),
+		(rhs, right): (ast::Expr<'a>, &Value<'a>),
+	) {
+		if !incomparable(left, right) {
+			return;
+		}
+		let kind = |value: &Value<'a>| value.describe().unwrap_or("another value");
+		let mut about = vec![Subject::new(lhs, "")];
+		about.push(Subject::new(rhs, ""));
+		self.error(
+			node,
+			about,
+			"invalid-operand",
+			format!(
+				"`{symbol}` cannot compare {} with {}: `{}` and `{}`",
+				kind(left),
+				kind(right),
+				snippet(lhs.text()),
+				snippet(rhs.text())
+			),
+		);
+	}
+
+	/// The name of an attribute that is written as `${...}`, which must be a
+	/// string, or in a definition may be `null`.
+	fn attribute_name(&mut self, eval: &mut Eval<'a, '_>, name: ast::Expr<'a>, env: EnvId) {
+		let Some(attr) = name.any().parent() else {
+			return;
+		};
+		if !matches!(attr.cast::<ast::Attr>(), Some(ast::Attr::Dynamic(_))) {
+			return;
+		}
+		let Some(path) = attr.parent() else { return };
+		let Some(user) = path.parent() else { return };
+		let is_first = path
+			.cast::<ast::Attrpath>()
+			.and_then(|path| path.attrs().next())
+			.is_some_and(|first| first.id() == attr.id());
+		let is_definition = user.cast::<ast::AttrpathValue>().is_some();
+		let is_read = is_definition
+			|| match user.cast::<ast::Expr>() {
+				// A name after one that does not exist is not read.
+				Some(ast::Expr::Select(select)) => is_first || select.or_token().is_none(),
+				_ => is_first,
+			};
+		if !is_read {
+			return;
+		}
+		// What is evaluated before the name.
+		let mut before = match user.cast::<ast::Expr>() {
+			Some(ast::Expr::Select(select)) => Vec::from_iter(select.expr()),
+			Some(ast::Expr::HasAttr(has)) => Vec::from_iter(has.expr()),
+			_ => Vec::new(),
+		};
+		let set = user.parent().and_then(|set| set.cast::<ast::AttrSet>());
+		let definitions = set.filter(|_| is_definition).into_iter();
+		let paths = definitions
+			.flat_map(|set| set.attrpath_values())
+			.take_while(|binding| binding.id() != user.id())
+			.filter_map(|binding| binding.attrpath())
+			.chain(path.cast::<ast::Attrpath>());
+		before.extend(
+			paths
+				.flat_map(|path| path.attrs())
+				.take_while(|other| other.id() != attr.id())
+				.filter_map(|other| match other {
+					ast::Attr::Dynamic(dynamic) => dynamic.expr(),
+					_ => None,
+				}),
+		);
+		if before.into_iter().any(|expr| eval.stops(expr, env)) {
+			return;
+		}
+		let value = self.value(eval, name, env);
+		let Some(kind) = value.describe() else { return };
+		if matches!(value, Value::Str(_)) || is_definition && matches!(value, Value::Null) {
+			return;
+		}
+		self.error(
+			&name,
+			vec![Subject::new(name, "")],
+			"invalid-attribute-name",
+			format!(
+				"the name of an attribute must be a string, but `{}` is {kind}",
+				snippet(name.text())
+			),
+		);
+	}
+
 	fn interpolations(&mut self, eval: &mut Eval<'a, '_>, node: ast::AnyNode<'a>, env: EnvId) {
 		for expr in interpolations(node) {
+			if eval.stops(expr, env) {
+				return;
+			}
 			let value = self.value(eval, expr, env);
-			if coercible(eval, &value) == Some(false) {
+			if coercible(eval, &value, false) == Some(false) {
 				let kind = value.describe().unwrap_or("this value");
 				self.error(
 					&expr,
@@ -565,7 +773,7 @@ impl<'a> Checker<'a> {
 						closest(&name, data.fields.keys().map(String::as_str)).map(str::to_owned);
 					let diagnostic = self.error(
 						&attr,
-						vec![Subject::new(from, format!(".{name}"))],
+						vec![Subject::new(from, format!(".{}", attribute_text(&name)))],
 						"missing-attribute",
 						format!(
 							"`inherit` reads attribute `{name}`, which is missing from `{}`, whose attributes are all known",
@@ -594,11 +802,14 @@ impl<'a> Checker<'a> {
 	}
 
 	/// A name that only a `with` can supply, when no `with` does.
-	fn ident(&mut self, ident: ast::Ident<'a>) {
+	fn ident(&mut self, eval: &mut Eval<'a, '_>, ident: ast::Ident<'a>, env: EnvId) {
 		let names = self.names.clone();
 		let Some(Resolution::With(scopes)) = names.resolution(&ident) else {
 			return;
 		};
+		if self.not_a_set(eval, ident, scopes, env) {
+			return;
+		}
 		if self.supply.of(ident.text(), scopes) != Supplier::Missing {
 			return;
 		}
@@ -623,6 +834,51 @@ impl<'a> Checker<'a> {
 		);
 	}
 
+	/// Report `ident` if it is looked up in a `with` that has no set. Those
+	/// inside that one must certainly not have the name.
+	fn not_a_set(
+		&mut self,
+		eval: &mut Eval<'a, '_>,
+		ident: ast::Ident<'a>,
+		scopes: &[ScopeId],
+		env: EnvId,
+	) -> bool {
+		for (scope, set) in scopes.iter().zip(eval.with_sets(env)) {
+			eval.refuel(FUEL);
+			let value = eval.force(set);
+			if let Value::Set(set) = value {
+				let set = eval.set(set);
+				if set.complete && !set.fields.contains_key(ident.text()) {
+					continue;
+				}
+				return false;
+			}
+			let Some(kind) = value.describe() else {
+				return false;
+			};
+			let names = self.names.clone();
+			let with = names.scopes.with_node(*scope);
+			let Some(namespace) = with.and_then(|with| with.namespace()) else {
+				return false;
+			};
+			self.error(
+				&ident,
+				vec![
+					Subject::new(ast::Expr::Ident(ident), ""),
+					Subject::new(namespace, ""),
+				],
+				"select-non-set",
+				format!(
+					"`{}` is looked up in `with {}`, which is {kind}",
+					ident.text(),
+					snippet(namespace.text())
+				),
+			);
+			return true;
+		}
+		false
+	}
+
 	fn visit(&mut self, eval: &mut Eval<'a, '_>, node: ast::AnyNode<'a>, env: EnvId) {
 		// The sets are those of every evaluation, not of one call.
 		if self.entered.is_empty() {
@@ -638,9 +894,10 @@ impl<'a> Checker<'a> {
 			return;
 		};
 		self.current = Some(node);
+		self.attribute_name(eval, expr, env);
 		match expr {
 			// Which `with` supplies a name is only known for the file itself.
-			ast::Expr::Ident(ident) if self.here == self.file => self.ident(ident),
+			ast::Expr::Ident(ident) if self.here == self.file => self.ident(eval, ident, env),
 			ast::Expr::Select(select) => self.select(eval, select, env),
 			ast::Expr::Apply(apply) => {
 				self.apply(eval, apply, env);
@@ -734,7 +991,7 @@ impl<'a> Checker<'a> {
 		let mut callee = self.value(eval, function?, env);
 		let arguments: Vec<_> = arguments
 			.into_iter()
-			.map(|argument| (argument, eval.expr_thunk(argument, env)))
+			.map(|argument| (Some(argument), eval.expr_thunk(argument, env)))
 			.collect();
 		let mut rest = arguments.as_slice();
 		// `import ./f.nix { ... }`
@@ -745,6 +1002,23 @@ impl<'a> Checker<'a> {
 			callee = eval.apply(callee, *path);
 			rest = after;
 		}
+		if let Value::Builtin(name, given) = &callee {
+			return self.higher_order(eval, frame, apply, (*name, given), rest);
+		}
+		self.follow(eval, frame, apply, callee, rest, true)
+	}
+
+	/// The same for a call of `callee` with the arguments `rest`. If it is not
+	/// `strict`, evaluating `apply` does not evaluate the call.
+	fn follow(
+		&mut self,
+		eval: &mut Eval<'a, '_>,
+		frame: &Frame<'a>,
+		apply: ast::Apply<'a>,
+		mut callee: Value<'a>,
+		mut rest: &[Argument<'a>],
+		strict: bool,
+	) -> Option<Finding<'a>> {
 		let mut partial = None;
 		while !rest.is_empty()
 			&& let Value::Lambda(lambda, lambda_env) = callee
@@ -760,6 +1034,7 @@ impl<'a> Checker<'a> {
 				break;
 			}
 			let mut body = self
+				.shared
 				.reacher
 				.enter(eval, frame, (lambda, lambda_env), rest)?;
 			let mut known = false;
@@ -768,18 +1043,13 @@ impl<'a> Checker<'a> {
 				known |= !matches!(eval.force(*thunk), Value::Unknown);
 			}
 			let size = usize::from(body.expr.text_range().len());
-			let left = if file == self.file {
-				&mut self.bodies
-			} else {
-				&mut self.imported_bodies
-			};
-			if known && size <= *left {
-				*left -= size;
+			if known && self.spend(file, size) {
 				self.entered.push(function);
 				let found = self.body(eval, &mut body);
 				self.entered.pop();
 				for (finding, always) in found {
-					let finding = at_call(eval, apply, frame, &body, finding, always);
+					let always = always && strict;
+					let finding = at_call(eval, apply, &body, finding, always);
 					if always {
 						return Some(finding);
 					}
@@ -820,7 +1090,7 @@ impl<'a> Checker<'a> {
 			};
 			let always = finding
 				.fails
-				.is_some_and(|node| self.reacher.is_forced(eval, &body.frame, node));
+				.is_some_and(|node| self.shared.reacher.is_forced(eval, &body.frame, node));
 			// An attribute of what a library returns may be meant for other
 			// arguments, and nothing here reads it. Most faults end here, so
 			// this comes before the questions that take longer.
@@ -832,7 +1102,11 @@ impl<'a> Checker<'a> {
 			}
 			// What a condition may prevent is not certain for this call.
 			let subjects = finding.subjects(&body.frame);
-			if self.reacher.reach(eval, &body.frame, site, &subjects).level > Level::Live {
+			let reach = self
+				.shared
+				.reacher
+				.reach(eval, &body.frame, site, &subjects);
+			if reach.level > Level::Live {
 				continue;
 			}
 			out.push((finding, always));
@@ -840,25 +1114,35 @@ impl<'a> Checker<'a> {
 		out
 	}
 
-	/// Whether `file` has a fault for any arguments of its functions.
+	/// Whether `file` has a fault for any arguments of its functions, or has it
+	/// as far as the checks could look.
 	fn is_unconditional(&mut self, eval: &Eval<'a, '_>, file: FileId, key: &Key) -> bool {
 		if file == self.file {
 			return self.unconditional.contains(key);
 		}
-		if let Some(faults) = self.imported.get(&file) {
-			return faults.contains(key);
+		let depth = self.depth - 1;
+		let known = self.shared.imported.borrow().get(&(file, depth)).cloned();
+		let faults = known.unwrap_or_else(|| {
+			let faults = self.faults_of(eval, file, depth);
+			let mut imported = self.shared.imported.borrow_mut();
+			imported.insert((file, depth), faults.clone());
+			faults
+		});
+		faults.is_none_or(|faults| faults.contains(key))
+	}
+
+	/// The faults that another file has by itself, or `None` if there was too
+	/// much to read.
+	fn faults_of(&self, eval: &Eval<'a, '_>, file: FileId, depth: usize) -> Faults {
+		if !self.shared.spend(eval.db.file(file).src.len()) {
+			return None;
 		}
-		let faults = self
-			.reacher
-			.names(eval, file)
-			.map(|names| faults(eval.db, file, names, self.depth - 1).2)
-			.unwrap_or_default()
-			.iter()
-			.map(|finding| self::key(&finding.diagnostic))
-			.collect::<HashSet<_>>();
-		let faults = Rc::new(faults);
-		self.imported.insert(file, faults.clone());
-		faults.contains(key)
+		let names = self.shared.reacher.names(eval, file)?;
+		let stopped = self.shared.stopped.replace(false);
+		let (_, _, found, _) = faults(eval.db, file, names, depth, Some(self.shared.clone()));
+		let complete = !self.shared.stopped.get();
+		self.shared.stopped.set(stopped || !complete);
+		complete.then(|| Rc::new(found.iter().map(|f| self::key(&f.diagnostic)).collect()))
 	}
 }
 
@@ -884,7 +1168,6 @@ fn key(diagnostic: &Diagnostic) -> Key {
 fn at_call<'a>(
 	eval: &Eval<'a, '_>,
 	apply: ast::Apply<'a>,
-	frame: &Frame<'a>,
 	body: &Body<'a>,
 	finding: Finding<'a>,
 	always: bool,
@@ -903,7 +1186,7 @@ fn at_call<'a>(
 	} else {
 		(
 			Severity::Warning,
-			"a part of what this call returns fails when it is evaluated",
+			"with these arguments, a part of the function fails when it is evaluated",
 		)
 	};
 	let mut diagnostic = Diagnostic::new(
@@ -913,7 +1196,7 @@ fn at_call<'a>(
 		format!("{what}: {fault}"),
 	);
 	if finding.inner.is_none() {
-		diagnostic = diagnostic.note(format!("with these arguments, the fault is at {place}"));
+		diagnostic = diagnostic.note(format!("the fault is at {place}"));
 	}
 	diagnostic
 		.notes
@@ -921,7 +1204,7 @@ fn at_call<'a>(
 	let outside = finding.subjects(&body.frame);
 	// Without a name for the value here, a test of an argument may be one of
 	// the value.
-	let about = if outside.iter().any(|(id, _)| *id == frame.id) {
+	let about = if outside.iter().any(|name| name.frame != body.frame.id) {
 		Vec::new()
 	} else {
 		let arguments = whole_call(apply).1;
@@ -940,23 +1223,32 @@ fn at_call<'a>(
 	}
 }
 
-/// The faults of a file, before it is known which code is evaluated.
+/// The faults of a file, before it is known which code is evaluated. `around`
+/// is what the check of the file that imports it has, if there is one.
 fn faults<'a, 'd>(
 	db: &'d Db<'a>,
 	file: FileId,
 	names: Rc<Names<'a>>,
 	depth: usize,
+	around: Option<Rc<Shared<'a>>>,
 ) -> (Checker<'a>, Eval<'a, 'd>, Vec<Finding<'a>>, Frame<'a>) {
 	let supply = Supply::empty(&names.scopes);
-	let reacher = Reacher::default();
-	reacher.add(file, names.clone());
+	let bodies = around.is_none().then_some(BODIES);
+	let shared = around.unwrap_or_else(|| {
+		Rc::new(Shared {
+			reacher: Reacher::default(),
+			imported: RefCell::default(),
+			left: Cell::new(IMPORTED_BODIES),
+			stopped: Cell::new(false),
+		})
+	});
+	shared.reacher.add(file, names.clone());
 	let mut checker = Checker {
 		file,
 		here: file,
 		depth,
-		imported: HashMap::new(),
 		names: names.clone(),
-		reacher,
+		shared,
 		supply,
 		findings: Vec::new(),
 		envs: Envs::default(),
@@ -966,8 +1258,7 @@ fn faults<'a, 'd>(
 		failing: HashSet::new(),
 		entered: Vec::new(),
 		limit: 1,
-		bodies: BODIES,
-		imported_bodies: IMPORTED_BODIES,
+		bodies,
 	};
 	for reference in &names.scopes.refs {
 		if reference.resolution == Resolution::Unbound {
@@ -1004,7 +1295,7 @@ fn faults<'a, 'd>(
 	let mut findings = std::mem::take(&mut checker.findings);
 	checker.unconditional = findings.iter().map(|f| key(&f.diagnostic)).collect();
 	let envs = Rc::new(std::mem::take(&mut checker.envs));
-	let frame = checker.reacher.file(names.clone(), envs);
+	let frame = checker.shared.reacher.file(file, names.clone(), envs);
 	// First the calls that fail by themselves, so that a call of a function
 	// around one of them is not blamed for it.
 	let calls = std::mem::take(&mut checker.calls);
@@ -1030,7 +1321,7 @@ fn faults<'a, 'd>(
 /// in it.
 pub fn check<'a>(db: &Db<'a>, file: FileId, scopes: Scopes<'a>) -> (Vec<Diagnostic>, Checked<'a>) {
 	let names = Rc::new(Names::new(scopes));
-	let (checker, mut eval, findings, frame) = faults(db, file, names.clone(), IMPORTS);
+	let (checker, mut eval, findings, frame) = faults(db, file, names.clone(), IMPORTS, None);
 	let diagnostics = findings
 		.into_iter()
 		.filter_map(|finding| {
@@ -1039,7 +1330,10 @@ pub fn check<'a>(db: &Db<'a>, file: FileId, scopes: Scopes<'a>) -> (Vec<Diagnost
 			let Some(site) = finding.site else {
 				return Some(diagnostic);
 			};
-			let reach = checker.reacher.reach(&mut eval, &frame, site, &subjects);
+			let reach = checker
+				.shared
+				.reacher
+				.reach(&mut eval, &frame, site, &subjects);
 			match reach.level {
 				Level::Live => return Some(diagnostic),
 				Level::Dead => return None,

@@ -3,11 +3,16 @@
 //! A condition tests a value only if its result says something about that very
 //! value: `s ? a` and `s.a != null` test `s.a`, and `s == null` tests `s` with
 //! everything in it. `s.b == 1` and `s ? b` do not test `s.a`.
+//!
+//! A name stands for the binding it refers to, together with the call that
+//! made that binding: `cfg` in a helper function is the `cfg` around the
+//! helper, and the parameter of a function is another value in each call.
 
 use std::collections::HashMap;
 use std::rc::Rc;
 
 use noxi_eval::syntax::ast::{self, AstNode, BinOpKind, HasEntry, UnaryOpKind};
+use rnix::SyntaxKind;
 
 use crate::diag::snippet;
 use crate::eval::{EnvId, strip_parens};
@@ -163,8 +168,13 @@ impl<'a> Names<'a> {
 	}
 
 	/// The names in the body of `with` that attribute `name` of its set may
-	/// supply.
-	pub fn supplied_by(&self, with: ast::With<'a>, name: &str) -> Vec<ast::AnyNode<'a>> {
+	/// supply, or if `certain`, those that no `with` inside it can supply.
+	pub fn supplied_by(
+		&self,
+		with: ast::With<'a>,
+		name: &str,
+		certain: bool,
+	) -> Vec<ast::AnyNode<'a>> {
 		let is = |scope: &ScopeId| {
 			self.scopes
 				.with_node(*scope)
@@ -172,7 +182,10 @@ impl<'a> Names<'a> {
 		};
 		let uses = self.supplied.get(name).map_or(&[][..], Vec::as_slice);
 		uses.iter()
-			.filter(|(withs, _)| withs.iter().any(is))
+			.filter(|(withs, _)| match certain {
+				true => withs.first().is_some_and(is),
+				false => withs.iter().any(is),
+			})
 			.map(|(_, site)| *site)
 			.collect()
 	}
@@ -199,6 +212,15 @@ impl<'a> Names<'a> {
 		(binding.attrpath()?.attrs().count() == 1).then(|| binding.value())?
 	}
 
+	/// The functions around the bindings of `scope`, innermost first. What
+	/// is bound in a function is another value in each call of it.
+	fn functions_around(&self, scope: ScopeId) -> impl Iterator<Item = ast::AnyNode<'a>> + '_ {
+		std::iter::successors(Some(scope), |scope| self.scopes.scopes[*scope].parent)
+			.map(|scope| &self.scopes.scopes[scope])
+			.filter(|scope| scope.kind == ScopeKind::Lambda)
+			.filter_map(|scope| scope.node)
+	}
+
 	/// The bindings of a function's parameter.
 	pub fn parameters(&self, lambda: &ast::Lambda<'a>) -> Vec<DefId> {
 		let mut found: Vec<DefId> = self
@@ -223,6 +245,7 @@ impl Envs {
 				ast::Expr::IfElse(_)
 				| ast::Expr::Assert(_)
 				| ast::Expr::BinOp(_)
+				| ast::Expr::UnaryOp(_)
 				| ast::Expr::Apply(_)
 				| ast::Expr::Select(_),
 			) => true,
@@ -247,7 +270,11 @@ pub struct Frame<'a> {
 	pub names: Rc<Names<'a>>,
 	pub envs: Rc<Envs>,
 	/// The body, or `None` for the whole file.
-	pub root: Option<u32>,
+	pub root: Option<ast::AnyNode<'a>>,
+	/// The functions whose parameters have a value in this frame.
+	pub functions: Rc<[u32]>,
+	/// The id of the frame of the whole file.
+	pub file: u32,
 	/// The arguments of the call, by the parameters they are bound to.
 	pub arguments: Rc<HashMap<DefId, ast::Expr<'a>>>,
 	/// Whether the call passes a formal that has a default, if that is known.
@@ -277,11 +304,77 @@ impl<'a> Subject<'a> {
 	}
 }
 
-/// Names of the values a fault is about, each with the frame it is a name in.
-pub type Subjects = Vec<(u32, String)>;
+/// A name of a value.
+#[derive(Clone, Debug)]
+pub struct Named {
+	/// The frame that has the binding the name starts with.
+	pub frame: u32,
+	/// The name, with that binding in it.
+	text: String,
+}
 
+/// Names of the values a fault is about.
+pub type Subjects = Vec<Named>;
+
+/// A function that a way has not left yet, by its frame and its node.
+pub type Function = (u32, u32);
+
+/// A condition without what only turns it around, so that `c`, `!c` and a
+/// name for either are the same one.
+pub struct Condition {
+	/// Its text, with the bindings that the names in it refer to.
+	pub key: String,
+	/// Its value when the condition that was asked about is true.
+	pub value: bool,
+	/// The functions around those bindings: it is another condition in each
+	/// call of one of them.
+	pub functions: Vec<Function>,
+}
+
+/// Whose value a binding has where it is used.
+enum Owner<'f, 'a> {
+	/// The one it has everywhere, because it is in no function.
+	File,
+	/// The one in this frame.
+	Frame(&'f Frame<'a>),
+	/// One of several, or one of a call that returned.
+	Unknown,
+}
+
+/// `text` without comments, and without spaces where they mean nothing.
 fn squeezed(text: &str) -> String {
-	text.split_whitespace().collect()
+	if !text.contains([' ', '\t', '\n', '\r', '#', '/']) {
+		return text.to_owned();
+	}
+	let is_word =
+		|c: char| c.is_alphanumeric() || matches!(c, '_' | '\'' | '-' | '.' | '/' | '~' | '"');
+	let mut out = String::with_capacity(text.len());
+	let mut space = false;
+	for (kind, token) in rnix::tokenize(text) {
+		if matches!(
+			kind,
+			SyntaxKind::TOKEN_WHITESPACE | SyntaxKind::TOKEN_COMMENT
+		) {
+			space = true;
+			continue;
+		}
+		if space && out.ends_with(is_word) && token.starts_with(is_word) {
+			out.push(' ');
+		}
+		out.push_str(token);
+		space = false;
+	}
+	out
+}
+
+/// An attribute as a part of a name: `a` in `s.a` and `s."a"`.
+pub fn attribute_text(name: &str) -> String {
+	let plain = |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '\'' | '-');
+	if !name.is_empty() && name.chars().all(plain) {
+		name.to_owned()
+	} else {
+		format!("{name:?}")
+	}
 }
 
 /// Whether the value named `test` is the one named `subject`, or a set it is
@@ -388,13 +481,76 @@ pub fn bind<'a>(
 		.collect()
 }
 
-/// What to do with each name of a value: its frame, the name, and whether to
-/// stop.
-type OnName<'f, 'a> = &'f mut dyn FnMut(&Frame<'a>, &str) -> bool;
+/// What to do with each name of a value, which has the frame that owns it.
+/// Returns whether to stop.
+type OnName<'f> = &'f mut dyn FnMut(u32, &str) -> bool;
 
 impl<'a> Frame<'a> {
 	pub fn env(&self, node: &impl AstNode<'a>) -> Option<EnvId> {
 		self.envs.0.get(&node.id()).copied()
+	}
+
+	/// Whether a call of the function around `scope` is the one this frame is
+	/// for.
+	fn is_call_of(&self, function: ast::AnyNode<'a>) -> bool {
+		self.functions.contains(&function.id())
+	}
+
+	/// The frame that has the bindings of `scope`, for code in this one.
+	fn owner(&self, scope: ScopeId) -> Owner<'_, 'a> {
+		let Some(function) = self.names.functions_around(scope).next() else {
+			return Owner::File;
+		};
+		let frames = || {
+			std::iter::successors(Some(self), |frame| frame.caller.as_deref())
+				.filter(|frame| Rc::ptr_eq(&frame.names, &self.names))
+		};
+		let mut calls = frames().filter(|frame| frame.is_call_of(function));
+		if let Some(frame) = calls.next() {
+			// A function that calls itself has several.
+			return match calls.next() {
+				Some(_) => Owner::Unknown,
+				None => Owner::Frame(frame),
+			};
+		}
+		let around = |frame: &&Frame<'a>| {
+			frame
+				.root
+				.is_none_or(|root| root.text_range().contains_range(function.text_range()))
+		};
+		frames().find(around).map_or(Owner::Unknown, Owner::Frame)
+	}
+
+	/// The functions in this frame around `node`, and those around the call
+	/// that the frame is for.
+	pub fn functions_around(&self, node: ast::AnyNode<'a>) -> Vec<Function> {
+		let mut found = Vec::new();
+		let (mut frame, mut node) = (self, node);
+		loop {
+			if Some(node.id()) == frame.root.map(|root| root.id()) {
+				let (Some(call), Some(caller)) = (frame.call, frame.caller.as_deref()) else {
+					return found;
+				};
+				(frame, node) = (caller, call.any());
+				continue;
+			}
+			let Some(parent) = node.parent() else {
+				return found;
+			};
+			if parent.cast::<ast::Lambda>().is_some() {
+				found.push((frame.id, parent.id()));
+			}
+			node = parent;
+		}
+	}
+
+	/// The frame of the call that passes a value for the parameter `def`, and
+	/// that value.
+	fn passed_for(&self, def: DefId) -> Option<(ast::Expr<'a>, &Frame<'a>)> {
+		let Owner::Frame(frame) = self.owner(self.names.scopes.defs[def].scope) else {
+			return None;
+		};
+		Some((*frame.arguments.get(&def)?, frame.caller.as_deref()?))
 	}
 
 	/// The names of `subjects`, here and in the frames of the callers.
@@ -406,7 +562,10 @@ impl<'a> Frame<'a> {
 				&subject.suffix,
 				ALIASES,
 				&mut |frame, name| {
-					out.push((frame.id, name.to_owned()));
+					out.push(Named {
+						frame,
+						text: name.to_owned(),
+					});
 					false
 				},
 			);
@@ -414,23 +573,88 @@ impl<'a> Frame<'a> {
 		out
 	}
 
+	/// Add the binding that `ident` refers to and the frame that owns it to
+	/// `out`, and the functions around it to `functions`. Returns the frame.
+	fn mark(
+		&self,
+		ident: &ast::Ident<'a>,
+		out: &mut String,
+		functions: &mut Vec<Function>,
+	) -> Option<u32> {
+		let (kind, id, scope) = match self.names.resolution(ident)? {
+			Resolution::Lexical(def) => ('#', *def, self.names.scopes.defs[*def].scope),
+			// The innermost `with` stands for those around it too.
+			Resolution::With(withs) => ('~', *withs.first()?, *withs.first()?),
+			_ => return None,
+		};
+		let (owner, mark) = match self.owner(scope) {
+			Owner::File => (self.file, self.file.to_string()),
+			Owner::Frame(frame) => {
+				let around = self.names.functions_around(scope);
+				for function in around.take_while(|function| !frame.is_call_of(*function)) {
+					let inside = frame
+						.root
+						.is_none_or(|root| root.text_range().contains_range(function.text_range()));
+					if !inside {
+						break;
+					}
+					functions.push((frame.id, function.id()));
+				}
+				if let (Some(call), Some(caller)) = (frame.call, frame.caller.as_deref()) {
+					functions.extend(caller.functions_around(call.any()));
+				}
+				(frame.id, frame.id.to_string())
+			}
+			Owner::Unknown => (self.id, "?".to_owned()),
+		};
+		out.push_str(&format!("{kind}{id}@{mark}"));
+		Some(owner)
+	}
+
 	/// An expression as a name: its text, with the bindings that the names in
 	/// it refer to, because the same text can mean something else elsewhere.
-	fn spelled(&self, expr: ast::Expr<'a>) -> String {
+	/// Also the frame that owns it, and the functions around the bindings.
+	fn spelled(&self, expr: ast::Expr<'a>) -> (u32, String, Vec<Function>) {
 		let expr = strip_parens(expr);
-		if let ast::Expr::Ident(ident) = expr
-			&& let Some(Resolution::Lexical(def)) = self.names.resolution(&ident)
-		{
-			return format!("#{def}");
-		}
-		let mut out = squeezed(expr.text());
+		let mut functions = Vec::new();
+		let mut out = match expr {
+			// The binding says more than its name, which `inherit` keeps.
+			ast::Expr::Ident(ident)
+				if matches!(self.names.resolution(&ident), Some(Resolution::Lexical(_))) =>
+			{
+				String::new()
+			}
+			_ => squeezed(expr.text()),
+		};
+		let mut owner = None;
 		for ident in expr
 			.descendants()
 			.filter_map(|node| node.cast::<ast::Ident>())
 		{
-			if let Some(Resolution::Lexical(def)) = self.names.resolution(&ident) {
-				out.push_str(&format!("#{def}"));
-			}
+			let marked = self.mark(&ident, &mut out, &mut functions);
+			owner = owner.or(marked);
+		}
+		(owner.unwrap_or(self.id), out, functions)
+	}
+
+	/// The attributes of a path as a part of a name.
+	fn path_text(&self, path: ast::Attrpath<'a>) -> String {
+		path.attrs()
+			.map(|attr| format!(".{}", self.attr_text(attr)))
+			.collect()
+	}
+
+	fn attr_text(&self, attr: ast::Attr<'a>) -> String {
+		if let Some(name) = static_attr(&attr) {
+			return attribute_text(&name);
+		}
+		let mut out = squeezed(attr.text());
+		for ident in attr
+			.any()
+			.descendants()
+			.filter_map(|node| node.cast::<ast::Ident>())
+		{
+			self.mark(&ident, &mut out, &mut Vec::new());
 		}
 		out
 	}
@@ -439,24 +663,19 @@ impl<'a> Frame<'a> {
 	/// attributes `suffix`, until it returns true: the expression, and what
 	/// the names in it stand for. `port` with `inherit (cfg) port;` is also
 	/// `cfg.port`, and an argument is also what the caller passes.
-	fn each_name(
-		&self,
-		expr: ast::Expr<'a>,
-		suffix: &str,
-		depth: u32,
-		found: OnName<'_, 'a>,
-	) -> bool {
+	fn each_name(&self, expr: ast::Expr<'a>, suffix: &str, depth: u32, found: OnName<'_>) -> bool {
 		let (base, suffix) = match strip_parens(expr) {
 			ast::Expr::Select(select) => match (select.expr(), select.attrpath()) {
 				(Some(base), Some(path)) => {
-					let own = format!(".{}{suffix}", squeezed(path.text()));
+					let own = format!("{}{suffix}", self.path_text(path));
 					return self.each_name(base, &own, depth, found);
 				}
 				_ => return false,
 			},
 			other => (other, suffix),
 		};
-		if found(self, &format!("{}{suffix}", self.spelled(base))) {
+		let (owner, text, _) = self.spelled(base);
+		if found(owner, &format!("{text}{suffix}")) {
 			return true;
 		}
 		match base {
@@ -471,7 +690,7 @@ impl<'a> Frame<'a> {
 		ident: ast::Ident<'a>,
 		suffix: &str,
 		depth: u32,
-		found: OnName<'_, 'a>,
+		found: OnName<'_>,
 	) -> bool {
 		if depth == 0 {
 			return false;
@@ -481,10 +700,8 @@ impl<'a> Frame<'a> {
 		match self.names.resolution(&ident) {
 			Some(Resolution::Lexical(def)) => {
 				let definition = &self.names.scopes.defs[*def];
-				if let Some(argument) = self.arguments.get(def)
-					&& let Some(caller) = &self.caller
-				{
-					return caller.each_name(*argument, suffix, depth, found);
+				if let Some((argument, caller)) = self.passed_for(*def) {
+					return caller.each_name(argument, suffix, depth, found);
 				}
 				if let Some(inherit) = definition.entry.cast::<ast::Inherit>() {
 					if let Some(from) = inherit.from() {
@@ -524,10 +741,8 @@ impl<'a> Frame<'a> {
 				let Some(Resolution::Lexical(def)) = self.names.resolution(&ident) else {
 					return None;
 				};
-				match (self.arguments.get(def), &self.caller) {
-					(Some(argument), Some(caller)) => Some((*argument, caller)),
-					_ => self.names.definition(*def).map(|value| (value, self)),
-				}
+				self.passed_for(*def)
+					.or_else(|| self.names.definition(*def).map(|value| (value, self)))
 			}
 			ast::Expr::Select(select) => {
 				let mut attrs = select.attrpath()?.attrs();
@@ -554,10 +769,8 @@ impl<'a> Frame<'a> {
 		subjects: &Subjects,
 		is: fn(&str, &str) -> bool,
 	) -> bool {
-		self.each_name(expr, suffix, ALIASES, &mut |frame, name| {
-			subjects
-				.iter()
-				.any(|(id, subject)| *id == frame.id && is(name, subject))
+		self.each_name(expr, suffix, ALIASES, &mut |_, name| {
+			subjects.iter().any(|subject| is(name, &subject.text))
 		})
 	}
 
@@ -620,7 +833,7 @@ impl<'a> Frame<'a> {
 		}
 		path.attrs().any(|attr| {
 			suffix.push('.');
-			suffix.push_str(&squeezed(attr.text()));
+			suffix.push_str(&self.attr_text(attr));
 			self.is_named(base, &suffix, subjects, str::eq)
 		})
 	}
@@ -711,10 +924,9 @@ impl<'a> Frame<'a> {
 		}
 	}
 
-	/// A condition without what only turns it around, so that `c`, `!c` and a
-	/// name for either are the same one: its frame and spelling, and whether
-	/// it is `value` when `condition` is true.
-	pub fn canonical(&self, condition: ast::Expr<'a>, mut value: bool) -> (u32, String, bool) {
+	/// What `condition` having `value` says about the condition without what
+	/// only turns it around.
+	pub fn canonical(&self, condition: ast::Expr<'a>, mut value: bool) -> Condition {
 		let mut frame = self;
 		let mut expr = strip_parens(condition);
 		for _ in 0..=2 * ALIASES {
@@ -733,11 +945,32 @@ impl<'a> Frame<'a> {
 			&& let Some(kind @ (BinOpKind::Equal | BinOpKind::NotEqual)) = op.operator()
 			&& let (Some(lhs), Some(rhs)) = (op.lhs(), op.rhs())
 		{
-			let mut sides = [frame.spelled(lhs), frame.spelled(rhs)];
+			let (_, lhs, mut functions) = frame.spelled(lhs);
+			let (_, rhs, more) = frame.spelled(rhs);
+			functions.extend(more);
+			let mut sides = [lhs, rhs];
 			sides.sort_unstable();
-			let equal = value == (kind == BinOpKind::Equal);
-			return (frame.id, sides.join("=="), equal);
+			return frame.condition(
+				sides.join("=="),
+				value == (kind == BinOpKind::Equal),
+				functions,
+			);
 		}
-		(frame.id, frame.spelled(expr), value)
+		let (_, key, functions) = frame.spelled(expr);
+		frame.condition(key, value, functions)
+	}
+
+	fn condition(&self, key: String, value: bool, mut functions: Vec<Function>) -> Condition {
+		functions.sort_unstable();
+		functions.dedup();
+		Condition {
+			// The same binding is another value in a call that is not known.
+			key: match key.contains("@?") {
+				true => format!("{key}@{}", self.id),
+				false => key,
+			},
+			value,
+			functions,
+		}
 	}
 }

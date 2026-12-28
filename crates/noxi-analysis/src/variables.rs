@@ -161,7 +161,19 @@ const SETTERS: &[&str] = &[
 	"addToSearchPath",
 	"addToSearchPathWithCustomDelimiter",
 	"mapOffset",
+	"coproc",
 ];
+
+/// Whether `text` opens a file and stores its descriptor in `name`:
+/// `exec {name}>file`.
+fn stores_descriptor(text: &str, name: &str) -> bool {
+	text.match_indices(name).any(|(at, _)| {
+		text[..at].ends_with('{')
+			&& text[at + name.len()..]
+				.strip_prefix('}')
+				.is_some_and(|rest| rest.starts_with(['<', '>']))
+	})
+}
 
 /// Whether `script` may set `name`, in quoted text and comments as well.
 pub fn may_set(script: &str, name: &str) -> bool {
@@ -176,6 +188,7 @@ pub fn may_set(script: &str, name: &str) -> bool {
 	// `let` and `((...))` take any expression.
 	let calculates = |code: &str| arithmetic(code).iter().any(|(_, found)| *found == name);
 	defaults(&script).any(|(_, found)| found == name)
+		|| stores_descriptor(&script, name)
 		|| script
 			.split("((")
 			.skip(1)
@@ -196,6 +209,11 @@ pub fn may_set(script: &str, name: &str) -> bool {
 						|| *word == "let" && calculates(&rest.join(" "))
 						|| *word == "printf"
 							&& rest.windows(2).any(|pair| pair[0] == "-v" && is(pair[1]))
+						// `wait -p name`, also as `wait -np name`.
+						|| *word == "wait"
+							&& rest.windows(2).any(|pair| {
+								pair[0].starts_with('-') && pair[0].ends_with('p') && is(pair[1])
+							})
 				})
 			})
 }
@@ -252,6 +270,11 @@ mod tests {
 			"printf -v v x",
 			"v[1]=2",
 			"\u{fffc} v",
+			"exec {v}>log",
+			"exec {v}<&-",
+			"wait -n -p v",
+			"wait -np v",
+			"coproc v { x; }",
 		] {
 			assert!(may_set(code, "v"), "{code}");
 		}
@@ -263,6 +286,8 @@ mod tests {
 			"(( v == 1 ))",
 			"make v",
 			"\u{fffc}/bin/x v",
+			"echo a{v} > log",
+			"wait v",
 		] {
 			assert!(!may_set(code, "v"), "{code}");
 		}

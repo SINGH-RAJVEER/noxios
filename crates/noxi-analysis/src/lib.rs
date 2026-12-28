@@ -82,12 +82,12 @@ pub fn diagnostics(db: &Db<'_>, file: db::FileId) -> Vec<Diagnostic> {
 					format!("syntax error: {error}"),
 				));
 			}
-			out.extend(shell::check_unparsed(f.src));
+			out.extend(shell::check_unparsed(f.src, f.base.as_deref()));
 		}
 		Some(tree) => {
 			let (findings, checked) = check::check(db, file, Scopes::new(tree));
 			let scopes = &checked.names.scopes;
-			out.extend(shell::check(scopes, &checked.supply));
+			out.extend(shell::check(scopes, &checked.supply, f.base.as_deref()));
 			out.extend(findings);
 			out.extend(names::lint(scopes, &checked.supply, &f));
 		}
@@ -101,6 +101,14 @@ pub fn diagnostics(db: &Db<'_>, file: db::FileId) -> Vec<Diagnostic> {
 		)
 	});
 	out.dedup_by(|b, a| a.range == b.range && a.code == b.code && a.message == b.message);
+	// Where a name is looked up in something that is not a set, none of the
+	// sets supplies it.
+	let failed: Vec<_> = out
+		.iter()
+		.filter(|d| d.code == "select-non-set")
+		.map(|d| d.range.clone())
+		.collect();
+	out.retain(|d| d.code != "ambiguous-with" || !failed.contains(&d.range));
 	// Other findings about the same text are consequences of the misread
 	// expansion. They decide whether it fails or only misses the point.
 	let shell: Vec<_> = out

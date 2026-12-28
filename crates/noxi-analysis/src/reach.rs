@@ -15,21 +15,33 @@
 //!   tests the value the fault is about (see [`crate::guard`]). It guards the
 //!   place only if every open way has such a condition, and not when the ways
 //!   cover both of its results.
+//! - Two ways cover both results of a condition only if it is one evaluation
+//!   of it. A condition on what is bound in a function has another value in
+//!   each call, so it counts together with the call through which its way
+//!   leaves the function.
 //! - A test in a neighbouring attribute counts only while the code that reads
 //!   the set is unknown. Once a use reads the attribute, the conditions around
 //!   that use decide.
+//! - Where a limit ends the search, the answer is that the analysis stopped.
+//!
+//! "This call fails" needs the opposite: one way that evaluation certainly
+//! takes to the place ([`Reacher::is_forced`]). The same search looks for it,
+//! but drops a way at the first step that is not certain: a condition or an
+//! assertion that is not known to hold, a function or an operator that the
+//! analysis does not know, a part of a value that may not be read, and code
+//! after a `throw`.
 
 use std::cell::{Cell, RefCell};
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;
 
 use noxi_eval::syntax::ast::{self, AstNode, BinOpKind, HasEntry};
 
 use crate::db::FileId;
 use crate::diag::snippet;
-use crate::eval::{EnvId, Eval, Value, short_circuit, strip_parens};
-use crate::guard::{ALIASES, Envs, Frame, Names, Subjects, Test, bind};
+use crate::eval::{EnvId, Eval, ThunkId, Value, short_circuit, strip_parens};
+use crate::guard::{ALIASES, Envs, Frame, Function, Names, Subjects, Test, bind};
 use crate::scope::{DefId, DefKind, ScopeKind, Scopes, call, static_attr, whole_call};
 use crate::walk::walk;
 
@@ -42,11 +54,18 @@ const CALLS: u32 = 8;
 /// How many ways to follow from one place.
 const WAYS: usize = 4096;
 
-/// How many parts of nested values to tell apart.
-const PARTS: usize = 12;
+/// The same for the question whether evaluation certainly gets there.
+const FORCED_WAYS: usize = 256;
 
-/// How many conditions to compare with each other.
-const CONDITIONS: usize = 10;
+/// How many parts of nested values to tell apart.
+const PARTS: usize = 24;
+
+/// How many cases of the conditions on the ways to compare.
+const CASES: usize = 4096;
+
+/// The frames of calls have ids from here on. Those of whole files have the
+/// one of the file.
+const CALL_FRAMES: u32 = 1 << 24;
 
 /// How strongly something keeps code from being evaluated.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -90,9 +109,14 @@ enum Doubt {
 	/// A condition, as [`Frame::canonical`] and [`Frame::quote`] give it, and
 	/// its value on the way.
 	Condition {
-		key: (u32, String),
+		key: String,
 		value: bool,
 		quoted: String,
+		/// The functions it is another condition in each call of, as far as
+		/// the way has not left them.
+		inside: Vec<Function>,
+		/// The calls through which it left others.
+		calls: Vec<String>,
 	},
 	Other {
 		/// What tells it from other doubts.
@@ -105,13 +129,21 @@ impl Doubt {
 	fn is(&self, other: &Doubt) -> bool {
 		match (self, other) {
 			(
-				Doubt::Condition { key, value, .. },
+				Doubt::Condition {
+					key,
+					value,
+					inside,
+					calls,
+					..
+				},
 				Doubt::Condition {
 					key: other,
 					value: result,
+					inside: around,
+					calls: through,
 					..
 				},
-			) => key == other && value == result,
+			) => key == other && value == result && inside == around && calls == through,
 			(Doubt::Other { key, .. }, Doubt::Other { key: other, .. }) => key == other,
 			_ => false,
 		}
@@ -132,6 +164,8 @@ enum Part {
 	Attribute(String),
 	/// What a function returns.
 	Result,
+	/// This element of a list, if they are told apart.
+	Element(usize),
 	/// An element of a list, or a part that is not known.
 	Some,
 }
@@ -153,6 +187,8 @@ struct Step<'a> {
 	part: Part,
 	/// Where it is defined; several if parts are not told apart.
 	entries: Vec<Entry<'a>>,
+	/// The function, for what it returns.
+	function: Option<Function>,
 }
 
 /// A way outwards from the place.
@@ -199,12 +235,66 @@ impl<'a> Way<'a> {
 
 	fn push(&mut self, part: Part, entry: Option<Entry<'a>>) {
 		if self.parts.len() >= PARTS {
+			self.release("deep");
 			self.blur();
+			self.meet(Some(Obstacle::Doubt(Doubt::Other {
+				key: (u32::MAX, 0),
+				note: format!(
+					"the analysis stopped telling the parts of this value apart, which is nested more than {PARTS} levels deep, so something it did not see may keep it from being evaluated"
+				),
+			})));
 		}
 		self.parts.push(Step {
 			part,
 			entries: entry.into_iter().collect(),
+			function: None,
 		});
+	}
+
+	/// Whether a condition on the way depends on the call of a function that
+	/// the way did not leave.
+	fn is_inside(&self, function: Function) -> bool {
+		self.doubts.iter().any(
+			|doubt| matches!(doubt, Doubt::Condition { inside, .. } if inside.contains(&function)),
+		)
+	}
+
+	/// The way leaves `function` through `call`, which the functions in
+	/// `around` are around.
+	fn leave(&mut self, function: Function, call: &str, around: &[Function]) {
+		for doubt in &mut self.doubts {
+			if let Doubt::Condition { inside, calls, .. } = doubt
+				&& let Some(at) = inside.iter().position(|known| *known == function)
+			{
+				inside.remove(at);
+				inside.extend(around);
+				inside.sort_unstable();
+				inside.dedup();
+				calls.push(call.to_owned());
+			}
+		}
+	}
+
+	/// The value at hand goes to code that the analysis does not follow, at
+	/// `place`, which may call the functions in it. Calls that read other
+	/// attributes of a result may be different ones.
+	fn release(&mut self, place: &str) {
+		for at in 0..self.parts.len() {
+			let Some(function) = self.parts[at].function else {
+				continue;
+			};
+			if !self.is_inside(function) {
+				continue;
+			}
+			let mut call = format!("{place}:");
+			for step in &self.parts[..at] {
+				if let Part::Attribute(name) = &step.part {
+					call.push('.');
+					call.push_str(name);
+				}
+			}
+			self.leave(function, &call, &[]);
+		}
 	}
 
 	/// Go on with parts that are no longer told apart.
@@ -214,6 +304,7 @@ impl<'a> Way<'a> {
 			self.parts.push(Step {
 				part: Part::Some,
 				entries,
+				function: None,
 			});
 		}
 	}
@@ -299,16 +390,18 @@ impl<'a> Reacher<'a> {
 	}
 
 	fn frame_id(&self) -> u32 {
-		self.frames.replace(self.frames.get() + 1)
+		CALL_FRAMES + self.frames.replace(self.frames.get() + 1)
 	}
 
 	/// The frame of a whole file.
-	pub fn file(&self, names: Rc<Names<'a>>, envs: Rc<Envs>) -> Frame<'a> {
+	pub fn file(&self, file: FileId, names: Rc<Names<'a>>, envs: Rc<Envs>) -> Frame<'a> {
 		Frame {
-			id: self.frame_id(),
+			id: file,
 			names,
 			envs,
 			root: None,
+			functions: Rc::from([]),
+			file,
 			arguments: Rc::default(),
 			passed: Rc::default(),
 			caller: None,
@@ -327,15 +420,19 @@ impl<'a> Reacher<'a> {
 		eval: &mut Eval<'a, '_>,
 		caller: &Frame<'a>,
 		(mut lambda, mut env): (ast::Lambda<'a>, EnvId),
-		arguments: &[(ast::Expr<'a>, u32)],
+		arguments: &[(Option<ast::Expr<'a>>, u32)],
 	) -> Option<Body<'a>> {
 		let file = eval.db.file_of(lambda.tree())?;
 		let names = self.names(eval, file)?;
 		let mut bound = HashMap::new();
 		let mut passed = HashMap::new();
 		let mut defaults = Vec::new();
+		let mut functions = Vec::new();
 		for (at, (argument, thunk)) in arguments.iter().enumerate() {
-			bound.extend(bind(&names, &lambda, *argument));
+			functions.push(lambda.id());
+			if let Some(argument) = argument {
+				bound.extend(bind(&names, &lambda, *argument));
+			}
 			env = eval.lambda_env(&lambda, env, *thunk);
 			if let Some(ast::Param::Pattern(pattern)) = lambda.param() {
 				eval.refuel(FUEL);
@@ -379,7 +476,9 @@ impl<'a> Reacher<'a> {
 							id: self.frame_id(),
 							names,
 							envs: Rc::default(),
-							root: Some(body.id()),
+							root: Some(body.any()),
+							functions: Rc::from(functions),
+							file,
 							arguments: Rc::new(bound),
 							passed: Rc::new(passed),
 							caller: Some(Rc::new(caller.clone())),
@@ -404,6 +503,19 @@ impl<'a> Reacher<'a> {
 	) -> Reach {
 		Search::new(self, eval, subjects).run(vec![(frame.clone(), site)])
 	}
+
+	/// Whether evaluating the frame's body always evaluates `node`.
+	pub fn is_forced(
+		&self,
+		eval: &mut Eval<'a, '_>,
+		frame: &Frame<'a>,
+		node: ast::AnyNode<'a>,
+	) -> bool {
+		let subjects = Vec::new();
+		let mut search = Search::new(self, eval, &subjects);
+		search.certain = true;
+		search.run(vec![(frame.clone(), node)]).level == Level::Live
+	}
 }
 
 /// One search for the ways to a place.
@@ -413,6 +525,8 @@ struct Search<'s, 'a, 'd> {
 	subjects: &'s Subjects,
 	/// The code to stay in: a search for the uses of an attribute in a set.
 	within: Option<(u32, u32)>,
+	/// Follow only ways that evaluation certainly takes.
+	certain: bool,
 	/// The ways to follow: open ones first, and those with the fewest doubts
 	/// first among them.
 	queue: BTreeMap<(bool, usize, Reverse<usize>), Way<'a>>,
@@ -445,6 +559,7 @@ impl<'s, 'a, 'd> Search<'s, 'a, 'd> {
 			eval,
 			subjects,
 			within: None,
+			certain: false,
 			queue: BTreeMap::new(),
 			serial: 0,
 			followed: HashMap::new(),
@@ -472,13 +587,14 @@ impl<'s, 'a, 'd> Search<'s, 'a, 'd> {
 				closed: None,
 			});
 		}
+		let limit = if self.certain { FORCED_WAYS } else { WAYS };
 		let mut taken = 0;
 		while let Some((_, way)) = self.queue.pop_first() {
 			if way.closed.is_some() && !self.arrived.is_empty() {
 				break;
 			}
 			taken += 1;
-			if taken > WAYS || crate::interrupt::requested() {
+			if taken > limit || crate::interrupt::requested() {
 				self.incomplete |= way.closed.is_none();
 				self.closed.extend(way.closed);
 				break;
@@ -498,10 +614,15 @@ impl<'s, 'a, 'd> Search<'s, 'a, 'd> {
 			return Reach::new(Level::Guarded, vec![note.to_owned()]);
 		}
 		if !self.arrived.is_empty() {
-			if covers_everything(&self.arrived) {
-				return Reach::new(Level::Live, Vec::new());
-			}
-			return Reach::new(Level::Guarded, doubts(&self.arrived));
+			let notes = match covers_everything(&self.arrived) {
+				Some(true) => return Reach::new(Level::Live, Vec::new()),
+				Some(false) => doubts(&self.arrived),
+				None => vec![
+					"the analysis stopped comparing the conditions that lead here, so it cannot tell whether one of them always holds"
+						.to_owned(),
+				],
+			};
+			return Reach::new(Level::Guarded, notes);
 		}
 		if self.closed.is_empty() && self.dead {
 			return Reach::new(Level::Dead, Vec::new());
@@ -527,6 +648,13 @@ impl<'s, 'a, 'd> Search<'s, 'a, 'd> {
 
 	/// The way got to the end of the code.
 	fn arrive(&mut self, mut way: Way<'a>) {
+		if self.certain {
+			// Nothing says that a part of the result is evaluated.
+			if way.parts.is_empty() && way.closed.is_none() {
+				self.arrived.push(Vec::new());
+			}
+			return;
+		}
 		// Inside a set, only the conditions around the uses count.
 		if self.within.is_none() {
 			self.settle(&mut way);
@@ -554,10 +682,13 @@ impl<'s, 'a, 'd> Search<'s, 'a, 'd> {
 	/// it is known to be closed by a test of the value.
 	fn follow(&mut self, mut way: Way<'a>) {
 		loop {
+			if self.certain && way.closed.is_some() {
+				return;
+			}
 			if self.within == Some((way.frame.id, way.node.id())) {
 				return self.arrive(way);
 			}
-			if Some(way.node.id()) == way.frame.root {
+			if Some(way.node.id()) == way.frame.root.map(|root| root.id()) {
 				let (Some(call), Some(caller)) = (way.frame.call, way.frame.caller.clone()) else {
 					return self.arrive(way);
 				};
@@ -584,7 +715,7 @@ impl<'s, 'a, 'd> Search<'s, 'a, 'd> {
 						.is_some_and(|set| set.id() == way.node.id())
 					&& let Some(name) = way.attribute().map(str::to_owned)
 				{
-					let sites = way.frame.names.supplied_by(with, &name);
+					let sites = way.frame.names.supplied_by(with, &name, self.certain);
 					way.parts.pop();
 					if sites.is_empty() {
 						way.close(format!(
@@ -594,7 +725,10 @@ impl<'s, 'a, 'd> Search<'s, 'a, 'd> {
 					}
 					return self.branch(&way, sites);
 				}
-				if !self.outwards(&mut way, expr) {
+				if self.certain && !self.certainly_outwards(&mut way, expr) {
+					return;
+				}
+				if !self.certain && !self.outwards(&mut way, expr) {
 					self.dead = true;
 					return;
 				}
@@ -623,10 +757,34 @@ impl<'s, 'a, 'd> Search<'s, 'a, 'd> {
 			if let Some(entry) = parent.cast::<ast::PatEntry>() {
 				return self.default(way, entry);
 			}
-			if parent.cast::<ast::Interpol>().is_some()
-				|| matches!(parent.cast::<ast::Attr>(), Some(ast::Attr::Dynamic(_)))
-			{
+			let is_name = matches!(parent.cast::<ast::Attr>(), Some(ast::Attr::Dynamic(_)));
+			if parent.cast::<ast::Interpol>().is_some() || is_name {
+				if self.certain && !way.parts.is_empty() {
+					return;
+				}
 				self.settle(&mut way);
+			}
+			// The names after the first one are in the set of the first one.
+			if let Some(path) = parent.cast::<ast::Attrpath>()
+				&& let Some(binding) = parent.parent()
+				&& binding.cast::<ast::AttrpathValue>().is_some()
+			{
+				let id = way.node.id();
+				let around: Vec<_> = path
+					.attrs()
+					.take_while(|attr| attr.id() != id)
+					.map(|attr| static_attr(&attr))
+					.collect();
+				if !around.is_empty() {
+					return self.bound(way, binding, around);
+				}
+			}
+			// Only the first name of a path is evaluated in any case.
+			if self.certain
+				&& let Some(path) = parent.cast::<ast::Attrpath>()
+				&& path.attrs().next().map(|attr| attr.id()) != Some(way.node.id())
+			{
+				return;
 			}
 			way.node = parent;
 		}
@@ -710,6 +868,9 @@ impl<'s, 'a, 'd> Search<'s, 'a, 'd> {
 			// `__overrides` puts its attributes in the place of others.
 			let overridden =
 				inside.is_some_and(|scope| names.bound(scope, "__overrides").is_some());
+			if overridden && self.certain {
+				return;
+			}
 			let entry = (at + 1 == path.len()).then(|| Entry {
 				frame: way.frame.clone(),
 				set: container,
@@ -795,6 +956,9 @@ impl<'s, 'a, 'd> Search<'s, 'a, 'd> {
 		let Some(def) = def else {
 			return self.arrive(way);
 		};
+		if self.certain && way.frame.passed.get(&def) != Some(&false) {
+			return;
+		}
 		if way.frame.passed.get(&def) == Some(&true) {
 			let name = &names.scopes.defs[def].name;
 			way.close(format!(
@@ -814,17 +978,10 @@ impl<'s, 'a, 'd> Search<'s, 'a, 'd> {
 			ast::Expr::Paren(_) | ast::Expr::AttrSet(_) => {}
 			ast::Expr::LetIn(e) if is(e.body()) => {}
 			ast::Expr::With(e) if is(e.body()) => {}
-			ast::Expr::Lambda(_) => way.push(Part::Result, None),
+			ast::Expr::Lambda(lambda) => self.returned(way, lambda),
 			ast::Expr::List(_) => way.push(Part::Some, None),
-			ast::Expr::Apply(_) => {
-				// The function: the call evaluates it and then its result.
-				match way.parts.last().map(|step| &step.part) {
-					Some(Part::Result | Part::Some) => {
-						way.parts.pop();
-					}
-					_ => self.settle(way),
-				}
-			}
+			// The function: the call evaluates it and then its result.
+			ast::Expr::Apply(_) => self.called(way, parent.any()),
 			ast::Expr::IfElse(e) if is(e.body()) => {
 				let obstacle = self.condition(&way.frame, parent, e.condition(), true);
 				return way.meet(obstacle);
@@ -885,6 +1042,199 @@ impl<'s, 'a, 'd> Search<'s, 'a, 'd> {
 			_ => self.settle(way),
 		}
 		true
+	}
+
+	/// The value at hand is the body of `lambda`.
+	fn returned(&mut self, way: &mut Way<'a>, lambda: ast::Lambda<'a>) {
+		way.push(Part::Result, None);
+		if let Some(step) = way.parts.last_mut() {
+			step.function = Some((way.frame.id, lambda.id()));
+		}
+	}
+
+	/// The value at hand is the function that `call` calls.
+	fn called(&mut self, way: &mut Way<'a>, call: ast::AnyNode<'a>) {
+		let place = format!("{}:{}", way.frame.id, call.id());
+		match way.parts.last() {
+			Some(Step {
+				part: Part::Result,
+				function,
+				..
+			}) => {
+				if let Some(function) = *function
+					&& way.is_inside(function)
+				{
+					let around = way.frame.functions_around(call);
+					way.leave(function, &place, &around);
+				}
+				way.parts.pop();
+			}
+			Some(Step {
+				part: Part::Some, ..
+			}) => {
+				way.parts.pop();
+			}
+			_ => {
+				way.release(&place);
+				self.settle(way);
+			}
+		}
+	}
+
+	/// Take the way from `way.node` to the expression `parent` around it, if
+	/// evaluating `parent`, and then the parts of it that the way is about,
+	/// always evaluates the place.
+	fn certainly_outwards(&mut self, way: &mut Way<'a>, parent: ast::Expr<'a>) -> bool {
+		let node = way.node;
+		let is = |expr: Option<ast::Expr<'a>>| expr.is_some_and(|e| e.id() == node.id());
+		let whole = way.parts.is_empty();
+		let env = way.frame.env(&parent);
+		let mut holds = |condition: Option<ast::Expr<'a>>, wanted: bool| {
+			let (Some(condition), Some(env)) = (condition, env) else {
+				return false;
+			};
+			self.eval.refuel(FUEL);
+			self.eval.truth(condition, env) == Some(wanted)
+		};
+		match parent {
+			ast::Expr::Paren(_) | ast::Expr::AttrSet(_) => true,
+			ast::Expr::LetIn(e) => is(e.body()),
+			ast::Expr::With(e) => is(e.body()),
+			ast::Expr::Lambda(lambda) => {
+				self.returned(way, lambda);
+				true
+			}
+			ast::Expr::List(list) => {
+				let Some(at) = list.items().position(|item| item.id() == node.id()) else {
+					return false;
+				};
+				way.push(Part::Element(at), None);
+				true
+			}
+			ast::Expr::Apply(_) => {
+				whole || matches!(way.parts.pop(), Some(step) if step.part == Part::Result)
+			}
+			ast::Expr::IfElse(e) => {
+				is(e.condition())
+					|| is(e.body()) && holds(e.condition(), true)
+					|| is(e.else_body()) && holds(e.condition(), false)
+			}
+			ast::Expr::Assert(e) => is(e.condition()) || is(e.body()) && holds(e.condition(), true),
+			ast::Expr::Select(select) if is(select.expr()) => {
+				// Nothing else is certain of a part that is not known.
+				let known = select.attrpath().is_some_and(|path| {
+					path.attrs()
+						.zip(way.parts.iter().rev())
+						.all(|(attr, step)| match (&step.part, static_attr(&attr)) {
+							(Part::Attribute(own), Some(read)) => *own == read,
+							_ => false,
+						})
+				});
+				if known {
+					self.selected(way, select);
+				}
+				known
+			}
+			ast::Expr::Select(select) if is(select.default_expr()) => {
+				let (Some(base), Some(path), Some(env)) = (select.expr(), select.attrpath(), env)
+				else {
+					return false;
+				};
+				self.eval.refuel(FUEL);
+				self.eval.has_path(base, path, env) == Some(false)
+			}
+			// The name of an attribute.
+			ast::Expr::Select(_) => whole,
+			ast::Expr::HasAttr(has) => {
+				if is(has.expr()) {
+					self.looked_for(way, has);
+				}
+				way.closed.is_none() && way.parts.is_empty()
+			}
+			ast::Expr::BinOp(op) => {
+				let Some(env) = env else { return false };
+				if self.eval.is_rebound(parent, env) {
+					return false;
+				}
+				let after_failure =
+					is(op.rhs()) && op.lhs().is_some_and(|lhs| self.eval.stops(lhs, env));
+				if after_failure {
+					return false;
+				}
+				match op.operator() {
+					Some(kind @ (BinOpKind::And | BinOpKind::Or | BinOpKind::Implication)) => {
+						self.eval.refuel(FUEL);
+						is(op.lhs())
+							|| op.lhs().is_some_and(|lhs| {
+								self.eval.truth(lhs, env) == Some(!short_circuit(kind).0)
+							})
+					}
+					Some(BinOpKind::Update) => {
+						let Some(name) = way.attribute().filter(|_| is(op.lhs())) else {
+							return whole || is(op.rhs());
+						};
+						let Some(rhs) = op.rhs() else { return false };
+						self.eval.refuel(FUEL);
+						match self.eval.eval(rhs, env) {
+							Value::Set(set) => {
+								let set = self.eval.set(set);
+								set.complete && !set.fields.contains_key(name)
+							}
+							_ => false,
+						}
+					}
+					Some(_) => whole,
+					None => false,
+				}
+			}
+			ast::Expr::UnaryOp(_) => {
+				whole && env.is_some_and(|env| !self.eval.is_rebound(parent, env))
+			}
+			ast::Expr::Str(_)
+			| ast::Expr::PathAbs(_)
+			| ast::Expr::PathRel(_)
+			| ast::Expr::PathHome(_) => whole,
+			_ => false,
+		}
+	}
+
+	/// Whether a call of `builtin` with all its arguments always evaluates the
+	/// place in argument `index`, and takes the parts it reads off the way.
+	fn certainly_read(
+		&mut self,
+		way: &mut Way<'a>,
+		builtin: &'static str,
+		index: usize,
+		arguments: &[ThunkId],
+	) -> bool {
+		if way.parts.is_empty() {
+			return self.eval.certainly_evaluates(builtin, index, arguments);
+		}
+		let read = match (builtin, index, &way.parts[way.parts.len() - 1].part) {
+			("seq" | "deepSeq" | "trace" | "traceVerbose" | "warn" | "addErrorContext", 1, _)
+			| ("break", 0, _) => return true,
+			("head", 0, Part::Element(0)) => true,
+			("elemAt", 0, Part::Element(own)) => {
+				self.eval.refuel(FUEL);
+				let at = arguments.get(1).map(|at| self.eval.force(*at));
+				matches!(at, Some(Value::Int(Some(at))) if usize::try_from(at) == Ok(*own))
+			}
+			("getAttr", 1, Part::Attribute(own)) => {
+				self.eval.refuel(FUEL);
+				let name = arguments.first().map(|name| self.eval.force(*name));
+				matches!(name, Some(Value::Str(Some(name))) if *name == **own)
+			}
+			(_, _, Part::Element(_)) => {
+				way.parts.len() == 1 && crate::builtins::elements(builtin, index).is_some()
+			}
+			_ => false,
+		};
+		if read {
+			way.parts.pop();
+		}
+		// The result is the part, except where it is a list or string made of
+		// all of them.
+		read && (way.parts.is_empty() || matches!(builtin, "head" | "elemAt" | "getAttr"))
 	}
 
 	/// The value at hand is the set that `select` reads from.
@@ -963,11 +1313,13 @@ impl<'s, 'a, 'd> Search<'s, 'a, 'd> {
 				frame.quote(condition)
 			)))),
 			(None, true) => {
-				let (id, key, value) = frame.canonical(condition, allowed);
+				let known = frame.canonical(condition, allowed);
 				Some(Obstacle::Doubt(Doubt::Condition {
-					key: (id, key),
-					value,
+					key: known.key,
+					value: known.value,
 					quoted: frame.quote(condition),
+					inside: known.functions,
+					calls: Vec::new(),
 				}))
 			}
 			(None, false) => None,
@@ -1100,15 +1452,17 @@ impl<'s, 'a, 'd> Search<'s, 'a, 'd> {
 		let frame = way.frame.clone();
 		let (function, arguments) = whole_call(apply);
 		let index = arguments.iter().position(|a| a.id() == argument.id());
+		let place = format!("{}:{}", frame.id, apply.id());
 		let (Some(function), Some(index), Some(env)) = (function, index, frame.env(&apply)) else {
+			way.release(&place);
 			self.settle(&mut way);
-			return Some(way);
+			return (!self.certain).then_some(way);
 		};
 		self.eval.refuel(FUEL);
 		let mut callee = self.eval.eval(function, env);
 		let arguments: Vec<_> = arguments
 			.into_iter()
-			.map(|argument| (argument, self.eval.expr_thunk(argument, env)))
+			.map(|argument| (Some(argument), self.eval.expr_thunk(argument, env)))
 			.collect();
 		let mut before = Vec::new();
 		for (_, thunk) in &arguments[..index] {
@@ -1118,12 +1472,13 @@ impl<'s, 'a, 'd> Search<'s, 'a, 'd> {
 		match callee {
 			Value::Lambda(lambda, inner) => {
 				if frame.depth >= CALLS {
+					way.release(&place);
 					self.settle(&mut way);
 					way.meet(Some(Obstacle::Doubt(Doubt::Other {
 						key: (frame.id, apply.id()),
 						note: "the analysis does not follow it through this many calls, so a condition may keep it from being evaluated".to_owned(),
 					})));
-					return Some(way);
+					return (!self.certain).then_some(way);
 				}
 				let key = (frame.id, apply.id(), argument.id());
 				let entered = match self.entered.get(&key) {
@@ -1136,14 +1491,31 @@ impl<'s, 'a, 'd> Search<'s, 'a, 'd> {
 					}
 				};
 				let Some(entered) = entered else {
+					way.release(&place);
 					self.settle(&mut way);
-					return Some(way);
+					return (!self.certain).then_some(way);
 				};
 				self.parameter(way, entered)
 			}
 			Value::Builtin(name, given) => {
 				// The value is that of the call with all its arguments.
 				let arity = crate::builtins::function(name).map_or(1, |(_, n)| n);
+				if self.certain {
+					let mut all = given.to_vec();
+					all.extend(arguments[index..].iter().map(|(_, thunk)| *thunk));
+					all.truncate(arity);
+					let stopped = whole_call(apply)
+						.1
+						.into_iter()
+						.take(index)
+						.any(|argument| self.eval.stops(argument, env));
+					if stopped
+						|| all.len() < arity
+						|| !self.certainly_read(&mut way, name, given.len(), &all)
+					{
+						return None;
+					}
+				}
 				for _ in given.len() + 1..arity {
 					let Some(outer) = way.node.parent().filter(|outer| {
 						outer.cast::<ast::Apply>().is_some_and(|apply| {
@@ -1155,14 +1527,20 @@ impl<'s, 'a, 'd> Search<'s, 'a, 'd> {
 					way.node = outer;
 				}
 				match passed(name, given.len()) {
+					_ if self.certain => {}
 					Passed::On => {}
 					Passed::Read => way.parts.clear(),
 					// What it returns may have parts of the argument in it.
-					Passed::Unknown => way.blur(),
+					Passed::Unknown => {
+						way.release(&place);
+						way.blur();
+					}
 				}
 				Some(way)
 			}
+			_ if self.certain => None,
 			Value::Unknown => {
+				way.release(&place);
 				self.settle(&mut way);
 				let obstacle = self.unknown_callee(&frame, apply, argument, env);
 				if !way.meet(obstacle) {
@@ -1172,6 +1550,7 @@ impl<'s, 'a, 'd> Search<'s, 'a, 'd> {
 				Some(way)
 			}
 			_ => {
+				way.release(&place);
 				self.settle(&mut way);
 				Some(way)
 			}
@@ -1186,7 +1565,7 @@ impl<'s, 'a, 'd> Search<'s, 'a, 'd> {
 		apply: ast::Apply<'a>,
 		(lambda, env): (ast::Lambda<'a>, EnvId),
 		before: &[Value<'a>],
-		arguments: &[(ast::Expr<'a>, u32)],
+		arguments: &[(Option<ast::Expr<'a>>, u32)],
 	) -> Option<Callee<'a>> {
 		let index = before.len();
 		let mut body = self
@@ -1201,6 +1580,7 @@ impl<'s, 'a, 'd> Search<'s, 'a, 'd> {
 		// The arguments before this one, which functions directly around this
 		// one take.
 		let mut bound = (*body.frame.arguments).clone();
+		let mut functions = body.frame.functions.to_vec();
 		let mut inner = lambda;
 		for ((argument, _), function) in arguments[..index].iter().zip(before).rev() {
 			let mut parent = inner.parent();
@@ -1209,13 +1589,17 @@ impl<'s, 'a, 'd> Search<'s, 'a, 'd> {
 			}
 			match (parent.and_then(|p| p.cast::<ast::Lambda>()), function) {
 				(Some(outer), Value::Lambda(called, _)) if outer.id() == called.id() => {
-					bound.extend(bind(&body.frame.names, &outer, *argument));
+					if let Some(argument) = argument {
+						bound.extend(bind(&body.frame.names, &outer, *argument));
+					}
+					functions.push(outer.id());
 					inner = outer;
 				}
 				_ => break,
 			}
 		}
 		body.frame.arguments = Rc::new(bound);
+		body.frame.functions = Rc::from(functions);
 		body.record(self.eval);
 		Some(Callee {
 			lambda,
@@ -1318,41 +1702,68 @@ impl<'s, 'a, 'd> Search<'s, 'a, 'd> {
 }
 
 /// Whether one of the ways is open whatever the conditions on them are. Each
-/// is a list of what must hold.
-fn covers_everything(ways: &[Vec<Doubt>]) -> bool {
-	let mut conditions: Vec<&(u32, String)> = Vec::new();
-	let mut wanted = Vec::new();
+/// is a list of what must hold. `None` if there are too many cases.
+fn covers_everything(ways: &[Vec<Doubt>]) -> Option<bool> {
+	type Known<'d> = (&'d String, &'d Vec<Function>, &'d Vec<String>);
+	let mut conditions: Vec<Known<'_>> = Vec::new();
+	let mut wanted: Vec<Vec<(usize, bool)>> = Vec::new();
 	'ways: for way in ways {
-		let (mut mask, mut values) = (0_u32, 0_u32);
+		let mut needs: Vec<(usize, bool)> = Vec::new();
 		for doubt in way {
-			let Doubt::Condition { key, value, .. } = doubt else {
+			let Doubt::Condition {
+				key,
+				value,
+				inside,
+				calls,
+				..
+			} = doubt
+			else {
 				continue 'ways;
 			};
+			let known = (key, inside, calls);
 			let at = conditions
 				.iter()
-				.position(|known| *known == key)
+				.position(|other| *other == known)
 				.unwrap_or_else(|| {
-					conditions.push(key);
+					conditions.push(known);
 					conditions.len() - 1
 				});
-			if at >= CONDITIONS {
-				return false;
-			}
-			let bit = 1 << at;
-			if mask & bit != 0 && (values & bit != 0) != *value {
+			if needs.contains(&(at, !*value)) {
 				// It needs both results of one condition.
 				continue 'ways;
 			}
-			mask |= bit;
-			values |= if *value { bit } else { 0 };
+			needs.push((at, *value));
 		}
-		wanted.push((mask, values));
+		wanted.push(needs);
 	}
-	!wanted.is_empty()
-		&& (0..1_u32 << conditions.len())
-			.all(|case| wanted.iter().any(|(mask, values)| case & mask == *values))
+	covers_all_cases(wanted, &mut { CASES })
 }
 
+/// Whether one of `ways` is open in each case, looking at `left` cases at
+/// most.
+fn covers_all_cases(ways: Vec<Vec<(usize, bool)>>, left: &mut usize) -> Option<bool> {
+	if ways.iter().any(Vec::is_empty) {
+		return Some(true);
+	}
+	let Some(&(condition, _)) = ways.iter().min_by_key(|way| way.len()).map(|way| &way[0]) else {
+		return Some(false);
+	};
+	*left = left.checked_sub(1)?;
+	for result in [true, false] {
+		let rest = ways
+			.iter()
+			.filter(|way| !way.contains(&(condition, !result)))
+			.map(|way| {
+				let others = way.iter().filter(|(at, _)| *at != condition);
+				others.copied().collect()
+			})
+			.collect();
+		if !covers_all_cases(rest, left)? {
+			return Some(false);
+		}
+	}
+	Some(true)
+}
 /// What the ways depend on, each way by the first of its doubts.
 fn doubts(ways: &[Vec<Doubt>]) -> Vec<String> {
 	let mut conditions: Vec<String> = Vec::new();
@@ -1377,130 +1788,6 @@ fn doubts(ways: &[Vec<Doubt>]) -> Vec<String> {
 		});
 	}
 	notes
-}
-
-impl<'a> Reacher<'a> {
-	/// Whether evaluating the frame's body always evaluates `node`.
-	pub fn is_forced(
-		&self,
-		eval: &mut Eval<'a, '_>,
-		frame: &Frame<'a>,
-		node: ast::AnyNode<'a>,
-	) -> bool {
-		let mut open = vec![node];
-		let mut followed = HashSet::new();
-		while let Some(mut child) = open.pop() {
-			loop {
-				if Some(child.id()) == frame.root {
-					return true;
-				}
-				let Some(parent) = child.parent() else {
-					break;
-				};
-				if let Some(expr) = parent.cast::<ast::Expr>() {
-					if !self.forces(eval, frame, expr, child) {
-						break;
-					}
-				} else if let Some(binding) = parent.cast::<ast::AttrpathValue>() {
-					let def = bound_by(frame, binding);
-					if let Some(def) = def
-						&& followed.insert(def)
-					{
-						open.extend_from_slice(frame.names.uses_of(def));
-					}
-					break;
-				} else if let Some(entry) = parent.cast::<ast::PatEntry>() {
-					let def = frame
-						.passed
-						.iter()
-						.filter(|(_, passed)| !**passed)
-						.map(|(def, _)| *def)
-						.find(|def| frame.names.scopes.defs[*def].entry.id() == entry.id());
-					if let Some(def) = def
-						&& followed.insert(def)
-					{
-						open.extend_from_slice(frame.names.uses_of(def));
-					}
-					break;
-				} else if parent.cast::<ast::Interpol>().is_none() {
-					break;
-				}
-				child = parent;
-			}
-		}
-		false
-	}
-
-	/// Whether evaluating `parent` always evaluates `child`.
-	fn forces(
-		&self,
-		eval: &mut Eval<'a, '_>,
-		frame: &Frame<'a>,
-		parent: ast::Expr<'a>,
-		child: ast::AnyNode<'a>,
-	) -> bool {
-		let is = |expr: Option<ast::Expr<'a>>| expr.is_some_and(|e| e.id() == child.id());
-		let mut truth = |condition: Option<ast::Expr<'a>>| {
-			eval.refuel(FUEL);
-			eval.truth(condition?, frame.env(&parent)?)
-		};
-		match parent {
-			ast::Expr::Paren(_)
-			| ast::Expr::Assert(_)
-			| ast::Expr::Str(_)
-			| ast::Expr::PathAbs(_)
-			| ast::Expr::PathRel(_)
-			| ast::Expr::PathHome(_)
-			| ast::Expr::UnaryOp(_) => true,
-			ast::Expr::LetIn(e) => is(e.body()),
-			ast::Expr::With(e) => is(e.body()),
-			ast::Expr::Select(e) => is(e.expr()),
-			ast::Expr::HasAttr(e) => is(e.expr()),
-			ast::Expr::IfElse(e) => {
-				is(e.condition())
-					|| is(e.body()) && truth(e.condition()) == Some(true)
-					|| is(e.else_body()) && truth(e.condition()) == Some(false)
-			}
-			ast::Expr::BinOp(op) => match op.operator() {
-				Some(kind @ (BinOpKind::And | BinOpKind::Or | BinOpKind::Implication)) => {
-					is(op.lhs()) || truth(op.lhs()) == Some(!short_circuit(kind).0)
-				}
-				Some(_) => true,
-				None => false,
-			},
-			ast::Expr::Apply(apply) => {
-				if is(apply.lambda()) {
-					return true;
-				}
-				let (function, arguments) = whole_call(apply);
-				let index = arguments.iter().position(|a| a.id() == child.id());
-				let (Some(function), Some(index), Some(env)) = (function, index, frame.env(&apply))
-				else {
-					return false;
-				};
-				eval.refuel(FUEL);
-				match eval.eval(function, env) {
-					Value::Builtin(name, given) => {
-						let arity = crate::builtins::function(name).map_or(0, |(_, n)| n);
-						given.is_empty()
-							&& arguments.len() >= arity
-							&& crate::builtins::evaluates(name, index)
-					}
-					_ => false,
-				}
-			}
-			_ => false,
-		}
-	}
-}
-
-/// The `let` binding whose whole value `binding` gives.
-fn bound_by<'a>(frame: &Frame<'a>, binding: ast::AttrpathValue<'a>) -> Option<DefId> {
-	let scope = frame.names.recursive_scope(binding.parent()?)?;
-	let mut attrs = binding.attrpath()?.attrs();
-	let name = static_attr(&attrs.next()?)?;
-	let is_let = frame.names.scopes.scopes[scope].kind == ScopeKind::Let;
-	(is_let && attrs.next().is_none()).then(|| frame.names.bound(scope, &name))?
 }
 
 /// The body of a function with the arguments of one call.
