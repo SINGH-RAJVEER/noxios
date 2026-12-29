@@ -20,7 +20,8 @@ pub const EXTENSION: &str = "tixb";
 const HEADER_LEN: usize = MAGIC.len() + size_of::<u64>();
 
 /// Everything that decides what parsing produces or how it encodes: the
-/// grammars, the collectors, and the types they build.
+/// grammars and the collectors here. The types they build are in
+/// [`lang_ty::ENCODED_SOURCES`].
 const PARSER_SOURCES: &[&str] = &[
 	include_str!("tix_decl.pest"),
 	include_str!("type_expr.pest"),
@@ -31,14 +32,11 @@ const PARSER_SOURCES: &[&str] = &[
 	include_str!("collect_shared.rs"),
 	include_str!("alias_app.rs"),
 	include_str!("compiled.rs"),
-	include_str!("../../ty/src/attrset.rs"),
-	include_str!("../../ty/src/key_op.rs"),
-	include_str!("../../ty/src/primitive.rs"),
 ];
 
 static PARSER_KEY: LazyLock<u64> = LazyLock::new(|| {
 	let mut hasher = FxHasher::default();
-	for source in PARSER_SOURCES {
+	for source in PARSER_SOURCES.iter().chain(lang_ty::ENCODED_SOURCES) {
 		hasher.write(source.as_bytes());
 	}
 	hasher.finish()

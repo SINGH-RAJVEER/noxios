@@ -262,3 +262,12 @@ macro_rules! node_ty {
         })
     }};
 }
+
+/// The sources of the types that a stub cache encodes, so that a cache written
+/// by another version of them is not read. Here because a published crate
+/// cannot include files of another one.
+pub const ENCODED_SOURCES: &[&str] = &[
+	include_str!("attrset.rs"),
+	include_str!("key_op.rs"),
+	include_str!("primitive.rs"),
+];
