@@ -189,6 +189,36 @@ pub struct BinaryCache {
 	disk_cache: Option<Arc<crate::narinfo_disk_cache::DiskCache>>,
 }
 
+/// What the first of `caches` that has `path` says about it, and which one that
+/// is, as `querySubstitutablePathInfos` and `PathSubstitutionGoal` ask them: the
+/// error of a cache is logged once the next is asked. That of the last one is
+/// returned, or logged as well if `fallback` allows to build instead.
+pub fn first_path_info(
+	caches: &[BinaryCache],
+	path: &StorePath,
+	fallback: bool,
+) -> Result<Option<(usize, CachedPath)>> {
+	let mut failed: Option<Error> = None;
+	for (index, cache) in caches.iter().enumerate() {
+		if let Some(error) = failed.take() {
+			log_substitution_error(&error.to_string());
+		}
+		match cache.query_path_info(path) {
+			Ok(Some(cached)) => return Ok(Some((index, cached))),
+			Ok(None) => {}
+			Err(error) => failed = Some(error),
+		}
+	}
+	match failed {
+		Some(error) if !fallback => Err(error),
+		Some(error) => {
+			log_substitution_error(&error.to_string());
+			Ok(None)
+		}
+		None => Ok(None),
+	}
+}
+
 impl BinaryCache {
 	/// Open the cache at a URL, checking that it is for `/nix/store`
 	/// (`BinaryCacheStore::init`).
@@ -2227,18 +2257,22 @@ impl LocalStore {
 	/// order (`PathSubstitutionGoal`). Fails if no cache has a trusted
 	/// copy of `path`.
 	pub fn substitute(&self, caches: &[BinaryCache], path: &StorePath) -> Result<()> {
-		self.substitute_with(caches, path, false)
+		self.substitute_from(caches, 0, path, false)
 	}
 
 	/// Like [`Self::substitute`], but replace the path if it is valid. Its
 	/// references are only substituted if they are not.
 	pub fn substitute_repair(&self, caches: &[BinaryCache], path: &StorePath) -> Result<()> {
-		self.substitute_with(caches, path, true)
+		self.substitute_from(caches, 0, path, true)
 	}
 
-	fn substitute_with(
+	/// [`Self::substitute`], or [`Self::substitute_repair`], when the caches
+	/// before `first`, in priority order, were asked and do not have `path`.
+	/// Its references can still come from them.
+	pub fn substitute_from(
 		&self,
 		caches: &[BinaryCache],
+		first: usize,
 		path: &StorePath,
 		repair: bool,
 	) -> Result<()> {
@@ -2246,7 +2280,7 @@ impl LocalStore {
 		sorted.sort_by_key(|c| c.info.priority);
 		let mut done = BTreeSet::new();
 		let span = noxi_telemetry::diag::span("noxi.substitute");
-		let result = self.substitute_inner(&sorted, path, repair, &mut done);
+		let result = self.substitute_inner(&sorted, first, path, repair, &mut done);
 		span.int("noxi.paths", done.len() as u64);
 		if result.is_err() {
 			span.fail("substitution");
@@ -2257,6 +2291,7 @@ impl LocalStore {
 	fn substitute_inner(
 		&self,
 		caches: &[&BinaryCache],
+		first: usize,
 		path: &StorePath,
 		repair: bool,
 		done: &mut BTreeSet<StorePath>,
@@ -2275,10 +2310,13 @@ impl LocalStore {
 				print(path)
 			)));
 		}
-		let mut last_error = None;
+		let mut last_error: Option<Error> = None;
 		// `substituterFailed`.
 		let mut failed = false;
-		for cache in caches {
+		for cache in caches.iter().skip(first) {
+			if let Some(error) = last_error.take() {
+				log_substitution_error(&error.to_string());
+			}
 			let cached = match cache.query_path_info(path) {
 				Ok(Some(cached)) => cached,
 				Ok(None) => continue,
@@ -2310,7 +2348,7 @@ impl LocalStore {
 			}
 			for reference in &cached.info.references {
 				if reference != path
-					&& let Err(e) = self.substitute_inner(caches, reference, false, done)
+					&& let Err(e) = self.substitute_inner(caches, 0, reference, false, done)
 				{
 					tracing::error!("{e}");
 					let message = format!(

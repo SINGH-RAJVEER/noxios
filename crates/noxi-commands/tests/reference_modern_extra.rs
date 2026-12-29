@@ -700,6 +700,15 @@ struct FailingServer {
 
 impl FailingServer {
 	fn new(status: &'static str) -> Self {
+		Self::start(status, false)
+	}
+
+	/// One whose `nix-cache-info` works, so that it fails for each path.
+	fn opening(status: &'static str) -> Self {
+		Self::start(status, true)
+	}
+
+	fn start(status: &'static str, opens: bool) -> Self {
 		use std::io::{BufRead, BufReader};
 		use std::sync::atomic::Ordering;
 		let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -715,15 +724,23 @@ impl FailingServer {
 				};
 				stream.set_nonblocking(false).unwrap();
 				let mut reader = BufReader::new(stream);
+				let mut info = false;
 				loop {
 					let mut line = String::new();
 					if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
 						break;
 					}
+					info |= line.contains("/nix-cache-info ");
 				}
+				let (status, body) = if opens && info {
+					("200 OK", "StoreDir: /nix/store\n")
+				} else {
+					(status, "oops")
+				};
 				let _ = write!(
 					reader.get_mut(),
-					"HTTP/1.1 {status}\r\nContent-Length: 4\r\nConnection: close\r\n\r\noops"
+					"HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+					body.len()
 				);
 			}
 		});
@@ -790,6 +807,8 @@ fn unreachable_http_substituters_retry_and_warn_like_reference() {
 	let cache = format!("file://{}", cache.display());
 	let error = FailingServer::new("500 Internal Server Error");
 	let missing = FailingServer::new("404 Not Found");
+	let opening = FailingServer::opening("500 Internal Server Error");
+	let late = format!("http://127.0.0.1:{}", opening.port);
 	let refused = "http://127.0.0.1:1".to_owned();
 	let failing = format!("http://127.0.0.1:{}", error.port);
 	let empty = format!("http://127.0.0.1:{}", missing.port);
@@ -807,18 +826,36 @@ fn unreachable_http_substituters_retry_and_warn_like_reference() {
 				rest = &rest[digits..];
 			}
 		}
-		out + rest
+		// With `fallback`, CppNix then leaves the cache alone for a minute.
+		// noxi does not have that yet.
+		(out + rest)
+			.split_inclusive('\n')
+			.filter(|line| !line.starts_with("disabling binary cache "))
+			.collect::<String>()
 	};
-	for substituters in [
+	let ways: [&[&str]; 3] = [
+		&[],
+		&["--dry-run"],
+		&["--dry-run", "--option", "fallback", "true"],
+	];
+	for (substituters, way) in [
 		format!("{refused} {cache}"),
 		refused.clone(),
+		failing.clone(),
+		late.clone(),
+		format!("{late} {cache}"),
+		format!("{late} {empty}"),
+		format!("{empty} {late}"),
 		format!("{failing} {cache}"),
 		format!("{empty} {cache}"),
 		// Caches are tried by priority, 0 unless set, and then in order.
 		format!("{cache} {ranked}"),
 		format!("{ranked} {cache}?priority=10"),
 		format!("{cache}?priority=20 {ranked}"),
-	] {
+	]
+	.iter()
+	.flat_map(|substituters| ways.map(|way| (substituters, way)))
+	{
 		let mut results = Vec::new();
 		for bin in [
 			reference().with_file_name("nix-store"),
@@ -832,13 +869,8 @@ fn unreachable_http_substituters_retry_and_warn_like_reference() {
 				.env("NIX_USER_CONF_FILES", "")
 				.env("NIX_CONFIG", "build-users-group =\n")
 				.args(["--store", &format!("local?root={}", root.path().display())])
-				.args([
-					"--realise",
-					&path,
-					"--option",
-					"substituters",
-					&substituters,
-				])
+				.args(["--realise", &path, "--option", "substituters", substituters])
+				.args(way)
 				.args(["--option", "require-sigs", "false"])
 				.args(["--option", "filetransfer-retry-jitter", "false"])
 				.args(["--option", "filetransfer-retry-attempts", "3"])
@@ -853,6 +885,6 @@ fn unreachable_http_substituters_retry_and_warn_like_reference() {
 				valid,
 			));
 		}
-		assert_eq!(results[1], results[0], "{substituters}");
+		assert_eq!(results[1], results[0], "{substituters} {way:?}");
 	}
 }

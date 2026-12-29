@@ -708,6 +708,7 @@ impl Worker<'_> {
 			substituters,
 			!substituters.is_empty(),
 			self.settings.always_allow_substitutes,
+			self.settings.try_fallback,
 			&targets,
 		)
 		.map_err(|e| Error::Other(e.to_string()))

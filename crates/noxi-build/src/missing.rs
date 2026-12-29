@@ -8,7 +8,7 @@ use bstr::BString;
 use nix_compat::derivation::OutputName;
 use nix_compat::store_path::StorePath;
 use noxi_store::LocalStore;
-use noxi_store::binary_cache::BinaryCache;
+use noxi_store::binary_cache::{BinaryCache, first_path_info};
 
 use crate::error::{BuildError, Result};
 use crate::options::{self, DerivationOptions};
@@ -65,6 +65,7 @@ pub fn query_missing(
 	substituters: &[BinaryCache],
 	use_substitutes: bool,
 	always_allow_substitutes: bool,
+	try_fallback: bool,
 	targets: &[DerivedPath],
 ) -> Result<Missing> {
 	query_missing_with_eval(
@@ -75,6 +76,7 @@ pub fn query_missing(
 		substituters,
 		use_substitutes,
 		always_allow_substitutes,
+		try_fallback,
 		targets,
 	)
 }
@@ -84,6 +86,7 @@ pub(crate) fn query_missing_with_eval(
 	substituters: &[BinaryCache],
 	use_substitutes: bool,
 	always_allow_substitutes: bool,
+	try_fallback: bool,
 	targets: &[DerivedPath],
 ) -> Result<Missing> {
 	let store = stores.build;
@@ -117,19 +120,7 @@ pub(crate) fn query_missing_with_eval(
 				.collect(),
 		);
 	}
-	let substitutable = |path: &StorePath| -> Option<(u64, u64, BTreeSet<StorePath>)> {
-		if !use_substitutes {
-			return None;
-		}
-		substituters.iter().find_map(|cache| {
-			let cached = cache.query_path_info(path).ok().flatten()?;
-			Some((
-				cached.file_size.unwrap_or(0),
-				cached.info.nar_size,
-				cached.info.references,
-			))
-		})
-	};
+	let caches = if use_substitutes { substituters } else { &[] };
 	while let Some(req) = todo.pop() {
 		if !visited.insert(req.clone()) {
 			continue;
@@ -139,11 +130,12 @@ pub(crate) fn query_missing_with_eval(
 				if store.is_valid_path(&path)? {
 					continue;
 				}
-				match substitutable(&path) {
+				match first_path_info(caches, &path, try_fallback)? {
 					None => {
 						res.unknown.insert(path);
 					}
-					Some((download, nar, references)) => {
+					Some((_, cached)) => {
+						let references = cached.info.references;
 						if prefetch_enabled {
 							prefetch(
 								references
@@ -156,8 +148,8 @@ pub(crate) fn query_missing_with_eval(
 							);
 						}
 						res.will_substitute.insert(path);
-						res.download_size += download;
-						res.nar_size += nar;
+						res.download_size += cached.file_size.unwrap_or(0);
+						res.nar_size += cached.info.nar_size;
 						todo.extend(references.into_iter().map(DerivedPath::Opaque));
 					}
 				}
@@ -220,9 +212,13 @@ pub(crate) fn query_missing_with_eval(
 				{
 					unknown_output = false;
 					for name in &unknown_names {
-						let found = substituters.iter().find_map(|cache| {
-							cache.query_realisation(&drv_path, name).ok().flatten()
-						});
+						let mut found = None;
+						for cache in caches {
+							found = cache.query_realisation(&drv_path, name)?;
+							if found.is_some() {
+								break;
+							}
+						}
 						match found {
 							Some(realisation) => {
 								if !store.is_valid_path(&realisation.out_path)? {
@@ -241,14 +237,16 @@ pub(crate) fn query_missing_with_eval(
 					&& use_substitutes
 					&& drv_options.substitutes_allowed(always_allow_substitutes)
 				{
-					let found: Vec<StorePath> = invalid
-						.iter()
-						.filter(|p| substitutable(p).is_some())
-						.cloned()
-						.collect();
-					if found.len() == invalid.len() {
+					let mut all = true;
+					for path in &invalid {
+						if first_path_info(caches, path, try_fallback)?.is_none() {
+							all = false;
+							break;
+						}
+					}
+					if all {
 						must_build = false;
-						todo.extend(found.into_iter().map(DerivedPath::Opaque));
+						todo.extend(invalid.into_iter().map(DerivedPath::Opaque));
 					}
 				}
 				if must_build {

@@ -31,7 +31,7 @@ use nix_compat::store_path::{
 	self, StorePath, downstream_placeholder, hash_placeholder, store_dir,
 };
 pub use noxi_store::BuildMode;
-use noxi_store::binary_cache::BinaryCache;
+use noxi_store::binary_cache::{BinaryCache, first_path_info};
 use noxi_store::build_derivation::{BuildDerivation, FloatingOutput};
 use noxi_store::canonicalise::canonicalise_path_metadata;
 use noxi_store::lock::PathLocks;
@@ -412,26 +412,14 @@ impl<'a> LocalBuilder<'a> {
 		if !self.settings.use_substitutes || self.substituters.is_empty() {
 			return Ok(Ok(false));
 		}
-		let mut available = false;
-		for cache in self.substituters {
-			match cache.query_path_info(path) {
-				Ok(Some(_)) => {
-					available = true;
-					break;
-				}
-				Ok(None) => {}
-				Err(error) if !self.settings.try_fallback => return Err(error.into()),
-				Err(error) => tracing::debug!("cannot query substitute '{}': {error}", print(path)),
-			}
-		}
-		if !available {
+		let Some((first, _)) =
+			first_path_info(self.substituters, path, self.settings.try_fallback)?
+		else {
 			return Ok(Ok(false));
-		}
-		let substituted = if self.repair() {
-			self.store.substitute_repair(self.substituters, path)
-		} else {
-			self.store.substitute(self.substituters, path)
 		};
+		let substituted = self
+			.store
+			.substitute_from(self.substituters, first, path, self.repair());
 		Ok(match substituted {
 			Ok(()) => {
 				if self.repair() {
@@ -444,6 +432,16 @@ impl<'a> LocalBuilder<'a> {
 			Err(noxi_store::Error::NoSubstituters(_)) => Ok(false),
 			Err(error) => Err(error),
 		})
+	}
+
+	fn substitutes_failed(&self, drv_path: &StorePath) -> BuildError {
+		BuildError::failed(
+			FailureStatus::TransientFailure,
+			format!(
+				"some substitutes for the outputs of derivation '{}' failed (usually happens due to networking issues); try '--fallback' to build derivation from source ",
+				print(drv_path)
+			),
+		)
 	}
 
 	/// Whether the derivation's options allow substituting its outputs.
@@ -844,13 +842,7 @@ impl<'a> LocalBuilder<'a> {
 				}
 			}
 			if failed && !self.settings.try_fallback {
-				return Err(BuildError::failed(
-					FailureStatus::TransientFailure,
-					format!(
-						"some substitutes for the outputs of derivation '{}' failed (usually happens due to networking issues); try '--fallback' to build derivation from source ",
-						print(drv_path)
-					),
-				));
+				return Err(self.substitutes_failed(drv_path));
 			}
 		}
 		self.all_valid(outputs)
@@ -1005,16 +997,14 @@ impl<'a> LocalBuilder<'a> {
 	/// realisation with the substituter's signatures, as the worker's
 	/// `registerDrvOutput` does without checking them.
 	fn try_substitute_realisation(&self, drv_path: &StorePath, output: &str) -> Result<bool> {
+		let mut failed = false;
 		for cache in self.substituters {
 			let realisation = match cache.query_realisation(drv_path, output) {
 				Ok(Some(realisation)) => realisation,
 				Ok(None) => continue,
-				Err(error) if !self.settings.try_fallback => return Err(error.into()),
 				Err(error) => {
-					tracing::debug!(
-						"cannot query the realisation of '{}^{output}': {error}",
-						print(drv_path)
-					);
+					crate::backend::log_error(&error.to_string());
+					failed = true;
 					continue;
 				}
 			};
@@ -1026,6 +1016,9 @@ impl<'a> LocalBuilder<'a> {
 			self.store
 				.register_drv_output(drv_path, output, &realisation)?;
 			return Ok(true);
+		}
+		if failed && !self.settings.try_fallback {
+			return Err(self.substitutes_failed(drv_path));
 		}
 		Ok(false)
 	}

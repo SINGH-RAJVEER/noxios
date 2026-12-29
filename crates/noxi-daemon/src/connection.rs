@@ -867,13 +867,21 @@ impl<R: Read + Send, W: Write + Send + 'static> Connection<'_, R, W> {
 				self.start()?;
 				let mut infos = BTreeMap::new();
 				if self.settings.build.use_substitutes {
+					let caches = self
+						.caches
+						.get_or_init(|| self.settings.open_substituters());
 					for path in paths {
-						for cache in self
-							.caches
-							.get_or_init(|| self.settings.open_substituters())
-						{
-							if op == op::QUERY_SUBSTITUTABLE_PATHS && !cache.info().want_mass_query
+						if op != op::QUERY_SUBSTITUTABLE_PATHS {
+							let fallback = self.settings.build.try_fallback;
+							if let Some((_, info)) =
+								noxi_store::binary_cache::first_path_info(caches, &path, fallback)?
 							{
+								infos.insert(path, info);
+							}
+							continue;
+						}
+						for cache in caches {
+							if !cache.info().want_mass_query {
 								continue;
 							}
 							// The cache reports its `query-path-info` activity
@@ -944,6 +952,7 @@ impl<R: Read + Send, W: Write + Send + 'static> Connection<'_, R, W> {
 							caches,
 							self.settings.build.use_substitutes,
 							self.settings.build.always_allow_substitutes,
+							self.settings.build.try_fallback,
 							&targets,
 						)
 						.map_err(Error::from)
@@ -1224,6 +1233,7 @@ impl<R: Read + Send, W: Write + Send + 'static> Connection<'_, R, W> {
 						caches,
 						self.settings.build.use_substitutes,
 						self.settings.build.always_allow_substitutes,
+						self.settings.build.try_fallback,
 						&targets,
 					)
 					.map_err(Error::from)
@@ -1779,6 +1789,7 @@ impl<R: Read + Send, W: Write + Send + 'static> Connection<'_, R, W> {
 				caches,
 				settings.build.use_substitutes,
 				settings.build.always_allow_substitutes,
+				settings.build.try_fallback,
 				&paths,
 			)?
 			.will_build;
