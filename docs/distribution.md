@@ -2,7 +2,7 @@
 
 ## Current package boundary
 
-The Nix package declares `pkg-config` as a native build input and `zstd` as a library build input so `zstd-sys` can discover libzstd inside the build sandbox. Verify the preview package with `nix build .#noxi -L`; its package tests remain enabled.
+The Nix package declares `pkg-config` as a native build input and `zstd` as a library build input so `zstd-sys` can discover libzstd inside the build sandbox. Verify the preview package with `nix build .#noxi -L`; the package build runs the unit tests and `tests/cli.rs` of the `noxi` crate. Its other test files need a static busybox, a fixture store or the reference executables, so they run in the development shell.
 
 The first installable artifact is the `noxi` preview command. The repository flake exposes `packages.x86_64-linux.noxi`, `packages.x86_64-linux.default`, and an app that runs that command. `cargo install noxi` installs the same binary from crates.io, and `cargo install --path crates/noxi-cli --locked` installs it from a checkout. It exposes the supported modern commands directly as `noxi`, including store-backed evaluation and standard flake commands. The modern command interface and flake support are enabled by default. New standalone development projects use [devenv.nix](development-environments.md#standalone-projects). The binary also offers `noxi system`, `noxi snapshot`, and `noxi install` through `noxi-system`. The package is published on crates.io as `noxi`; earlier releases remain available as `noxi-cli`.
 

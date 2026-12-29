@@ -93,7 +93,10 @@ let
 			NOXI_SANDBOX_SHELL = "${pkgs.busybox-sandbox-shell}/bin/busybox";
 		};
 		cargoBuildFlags = flags;
-		cargoTestFlags = flags;
+		# The unit tests and the tests of the command line itself. The other test
+		# files build in fixture stores with a static busybox or compare with the
+		# reference, and run in the development shell.
+		cargoTestFlags = flags ++ [ "--bins" "--test" "cli" ];
 		cargoInstallFlags = flags;
 		postInstall = ''
 			mkdir -p "$out/share/doc/noxi"
