@@ -236,6 +236,50 @@ fn an_edit_as_a_new_file_during_a_pin_stays() {
 	an_edit_during_a_pin_stays(true);
 }
 
+/// The edit keeps an import of a file that is taken back.
+#[test]
+fn an_import_that_an_edit_keeps_is_named() {
+	let fixture = Fixture::new();
+	fixture.package_set("old", "0.5");
+	fixture.lock_with_old("nixpkgs", "old");
+	let command = home(&["pin", "viewer", "--revision", OLD_REVISION]);
+	let path = fixture.path("config/home.nix");
+	let config = fixture.path("config");
+	let before: Vec<_> = fs::read_dir(&config)
+		.unwrap()
+		.map(|entry| entry.unwrap().path())
+		.map(|path| (path.clone(), fs::read(path).unwrap()))
+		.collect();
+	let (_, calls) = traced(&fixture, &[], &command, None);
+	let steps = calls.matches("renameat2(").count();
+	let mut named = 0;
+	for nth in 1..=steps {
+		for entry in fs::read_dir(&config).unwrap() {
+			fs::remove_file(entry.unwrap().path()).unwrap();
+		}
+		for (path, text) in &before {
+			fs::write(path, text).unwrap();
+		}
+		let stop = format!("inject=renameat2:signal=STOP:when={nth}");
+		let (output, _) = traced(&fixture, &[stop], &command, Some(&|| edit(&path, false)));
+		let said = String::from_utf8_lossy(&output.stderr);
+		let text = fs::read_to_string(&path).unwrap();
+		assert!(text.contains(MINE), "{nth}: {said}\n{text}");
+		assert!(!said.contains("by hand"), "{nth}: {said}");
+		let missing = text
+			.split_whitespace()
+			.filter_map(|word| word.strip_prefix("./"))
+			.any(|name| !config.join(name).exists());
+		assert_eq!(
+			said.contains("still imports"),
+			missing,
+			"{nth}: {said}\n{text}"
+		);
+		named += usize::from(missing);
+	}
+	assert!(named > 0, "no step left an import behind");
+}
+
 #[test]
 fn an_edit_of_the_application_declaration_stays() {
 	let fixture = Fixture::new();

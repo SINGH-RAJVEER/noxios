@@ -8,20 +8,22 @@ use noxios_settings_engine::{
 
 /// Applies the reviewed file transaction while holding the configuration's
 /// writer lock, then makes new modules visible to Git-backed Nix flakes.
+/// Returns what the user has to know about the files.
 pub fn apply_managed_migration(
 	config: &noxios_settings_config::Config,
 	changes: &[noxios_settings_engine::dendritic::FileChange],
-) -> Result<()> {
+) -> Result<Vec<String>> {
 	ensure!(
 		config.dendritic_detection,
 		"enable dendritic detection before migrating dendritic modules"
 	);
 	let _guard = crate::vcs::AppliedJournal::acquire(config)?;
 	noxios_settings_engine::dendritic::FileChange::apply_all(changes)?;
+	let mut reporter = crate::LogReporter::new();
 	for change in changes.iter().filter(|change| change.after.is_some()) {
-		crate::engine::git_track(&change.path, &mut crate::SilentReporter);
+		crate::engine::git_track(&change.path, &mut reporter);
 	}
-	Ok(())
+	Ok(reporter.take_files())
 }
 
 impl Engine {

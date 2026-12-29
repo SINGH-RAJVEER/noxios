@@ -1,5 +1,6 @@
 pub mod build;
 pub mod config_migration;
+pub mod declared;
 pub mod dendritic;
 pub mod failure;
 pub mod flakes;

@@ -221,7 +221,7 @@ fn settle(saved: &PersistedState, side: Side, global: &GlobalArgs) -> Result<Exi
 		_ => &[],
 	};
 	let settled = noxios_settings_core::draft::settle(draft, side, files)?;
-	for line in &settled.kept {
+	for line in &settled.filed.clone().lines() {
 		eprintln!("{line}");
 	}
 	let mut state = PersistedState::load().unwrap_or_default();
@@ -306,6 +306,9 @@ async fn recover(
 		if remedies.is_empty() {
 			eprintln!("No recovery actions are available.");
 		}
+		if let Some(reason) = session.undo_refused() {
+			eprintln!("{reason}");
+		}
 		for (index, remedy) in remedies.iter().enumerate() {
 			eprintln!("{}  {}", index + 1, remedy.label());
 			if let Some(detail) = remedy.detail() {
@@ -322,7 +325,7 @@ async fn recover(
 		return Ok(ExitCode::SUCCESS);
 	}
 	let applied = session.apply_remedy(remedy);
-	for line in &session.put_aside {
+	for line in session.put_aside.iter().chain(&session.file_notes) {
 		eprintln!("{line}");
 	}
 	applied.map_err(anyhow::Error::msg)?;
@@ -348,7 +351,8 @@ async fn recover(
 					eprintln!("  {line}");
 				}
 			}
-			noxios_settings_engine::build::BuildEvent::Kept(lines) => {
+			noxios_settings_engine::build::BuildEvent::Kept(lines)
+			| noxios_settings_engine::build::BuildEvent::Files(lines) => {
 				for line in lines {
 					eprintln!("{line}");
 				}

@@ -538,6 +538,49 @@ impl Doc {
 		Ok(count)
 	}
 
+	/// [`Self::remove_items`] for every element, also one beside an expression
+	/// or on several lines. `matches` gets its text.
+	pub(crate) fn remove_elements(
+		&mut self,
+		attr: &str,
+		matches: impl Fn(&str) -> bool,
+	) -> Result<usize> {
+		let Some(list) = self.find_list(attr)? else {
+			return Ok(0);
+		};
+		let mut doomed = self.elements(attr)?;
+		doomed.retain(|(_, text)| matches(text));
+		// Later positions first, so earlier ones stay valid.
+		for ((line, start), text) in doomed.iter().rev() {
+			let (line, start) = (*line, *start);
+			let last = line + text.matches('\n').count();
+			let end = match text.rsplit_once('\n') {
+				Some((_, tail)) => tail.len(),
+				None => start + text.len(),
+			};
+			let before = &self.lines[line][..start];
+			let after = &self.lines[last][end..];
+			if line > list.open.0
+				&& (last < list.close.0)
+				&& before.trim().is_empty()
+				&& code(after).trim().is_empty()
+			{
+				// A comment beside it is about it.
+				self.lines.drain(line..=last);
+				continue;
+			}
+			let rest = match (after.strip_prefix(' '), before.strip_suffix(' ')) {
+				(Some(after), _) if before.is_empty() || before.ends_with([' ', '\t']) => {
+					format!("{before}{after}")
+				}
+				(_, Some(before)) => format!("{before}{after}"),
+				_ => format!("{before}{after}"),
+			};
+			self.lines.splice(line..=last, [rest]);
+		}
+		Ok(doomed.len())
+	}
+
 	/// Deletes the whole `attr = [ ... ];` binding. Only a binding that has
 	/// its lines to itself can go.
 	pub(crate) fn remove_binding(&mut self, attr: &str) -> Result<bool> {

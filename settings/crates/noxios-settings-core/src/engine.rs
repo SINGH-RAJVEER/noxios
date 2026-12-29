@@ -3,7 +3,7 @@
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use anyhow::{Context as _, Result};
+use anyhow::Result;
 use noxios_settings_config::{Config, Target};
 use noxios_settings_engine::{
 	Manifest, PackageMode, SettingsManifest,
@@ -744,7 +744,7 @@ impl Engine {
 		let result =
 			self.expecting(|engine| engine.apply_loaded(op, dendritic, &journal, reporter));
 		for notice in noxios_settings_config::files::notices() {
-			reporter.warn(notice);
+			reporter.file(notice);
 		}
 		result
 	}
@@ -1054,9 +1054,16 @@ impl Engine {
 		let connects = !unused || !removes;
 		if unused && connects {
 			// The list has these already, and two versions would collide.
-			overrides
-				.pins
-				.retain(|name, _| !new.packages.contains(name));
+			overrides.pins.retain(|name, locked| {
+				let listed = new.packages.contains(name);
+				if listed {
+					reporter.warn(format!(
+						"{name} is in the package list again, so its pin to nixpkgs {}, which had no effect, was taken out. Pin it again to keep that version.",
+						locked.rev.get(..7).unwrap_or(&locked.rev)
+					));
+				}
+				!listed
+			});
 			let again: Vec<&str> = overrides
 				.pins
 				.keys()
@@ -1099,16 +1106,17 @@ impl Engine {
 				}
 				let imported = note_import(&main_file, file.path(), &mut told);
 				// Without its import a new pin or priority does nothing.
-				if adds {
-					imported.with_context(|| {
-						format!(
+				match imported {
+					Err(error) if adds && !error.is::<noxios_settings_config::files::Edited>() => {
+						Err(error.context(format!(
 							"{} has to import {}; add that import by hand and run this again",
 							main_file.display(),
 							file.path().display()
-						)
-					})?;
+						)))
+					}
+					Err(error) if adds => Err(error),
+					_ => Ok(()),
 				}
-				Ok(())
 			})?;
 			if new.packages != both.packages {
 				*self.manifest_for_mut(scope) = new.clone();
@@ -1118,7 +1126,22 @@ impl Engine {
 		})();
 		if let Err(error) = written {
 			*self.manifest_for_mut(scope) = old;
-			return Err(edits.undo(error));
+			let error = edits.undo(error);
+			// An edit of the main file keeps the import that was written before
+			// it, and a new module is gone again.
+			return Err(
+				if !file.path().exists()
+					&& noxios_settings_engine::manifest::imports(&main_file, file.path())
+				{
+					error.context(format!(
+						"{} still imports {}, which was taken back, so it does not evaluate until you run this command again or take that import out",
+						main_file.display(),
+						file.path().display()
+					))
+				} else {
+					error
+				},
+			);
 		}
 		*self.manifest_for_mut(scope) = new;
 		for line in told.into_lines() {
@@ -1251,56 +1274,52 @@ pub(crate) fn note_import(
 	Ok(())
 }
 
-/// Runs `git add --intent-to-add` if `path` lives inside a git work tree.
-/// Silent no-op when git isn't installed or the path isn't inside one. Nix
-/// flakes refuse to see files that are present on disk but untracked, so this
-/// keeps a freshly written managed file visible to the rebuild.
+/// Makes a new file visible to flakes that are read through Git. When Git
+/// refuses, the user has to know: the file is not in such a flake.
 pub(crate) fn git_track(path: &Path, reporter: &mut dyn Reporter) {
-	let Some(parent) = path.parent() else {
-		return;
-	};
-	// The staged copy of a repository can share its index.
-	if path
-		.ancestors()
-		.any(|dir| dir.ends_with("source") && dir.with_file_name("candidate.json").is_file())
-	{
-		return;
+	match intend_to_add(path) {
+		Ok(true) => reporter.info(format!("git add -N {}", path.display())),
+		Ok(false) => {}
+		Err(reason) => reporter.file(format!(
+			"{0} could not be added to Git: {reason}. If Git does not know this file yet, commands that read the configuration from the repository do not see it; `git add -N {0}` adds it once Git accepts the repository.",
+			path.display()
+		)),
 	}
-	let inside = Command::new("git")
-		.arg("-C")
-		.arg(parent)
-		.args(["rev-parse", "--is-inside-work-tree"])
-		.stdout(Stdio::piped())
-		.stderr(Stdio::null())
-		.output();
-	let Ok(inside) = inside else {
-		return;
-	};
-	if !inside.status.success() || std::str::from_utf8(&inside.stdout).map(str::trim) != Ok("true")
-	{
-		return;
-	}
+}
 
-	let added = Command::new("git")
-		.arg("-C")
-		.arg(parent)
-		.args(["add", "--intent-to-add", "--"])
-		.arg(path)
-		.stdout(Stdio::null())
-		.stderr(Stdio::piped())
-		.output();
-	let Ok(added) = added else {
-		return;
+/// Whether `path` was added; it is not when it is in no repository.
+fn intend_to_add(path: &Path) -> std::result::Result<bool, String> {
+	// The staged copy of a repository can share its index.
+	let staged =
+		|dir: &Path| dir.ends_with("source") && dir.with_file_name("candidate.json").is_file();
+	let Some(parent) = path.parent().filter(|_| !path.ancestors().any(staged)) else {
+		return Ok(false);
 	};
-	if added.status.success() {
-		reporter.info(format!("git add -N {}", path.display()));
-	} else {
-		reporter.warn(format!(
-			"`git add` failed for {}: {}",
-			path.display(),
-			String::from_utf8_lossy(&added.stderr).trim()
-		));
+	let git = |args: &[&str]| {
+		let output = Command::new("git")
+			.arg("-C")
+			.arg(parent)
+			.args(args)
+			.stdin(Stdio::null())
+			.output()
+			.map_err(|error| format!("cannot run git: {error}"))?;
+		if output.status.success() {
+			return Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned());
+		}
+		let said = String::from_utf8_lossy(&output.stderr);
+		Err(said.split_whitespace().collect::<Vec<_>>().join(" "))
+	};
+	match git(&["rev-parse", "--is-inside-work-tree"]) {
+		Ok(inside) if inside == "true" => {}
+		Ok(_) => return Ok(false),
+		Err(reason) => {
+			let real = parent.canonicalize().unwrap_or_else(|_| parent.into());
+			let refused = real.ancestors().any(crate::vcs::is_git);
+			return if refused { Err(reason) } else { Ok(false) };
+		}
 	}
+	let name = path.to_string_lossy();
+	git(&["add", "--intent-to-add", "--", &name]).map(|_| true)
 }
 
 #[cfg(test)]

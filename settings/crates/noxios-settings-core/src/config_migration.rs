@@ -42,23 +42,34 @@ const SKIPPED: [&str; 6] = [
 	"target",
 ];
 
-fn legacy_pending(config: &Config, target: Target) -> bool {
-	[
+/// The files of an earlier version that still hold what `target` has.
+fn legacy_files(config: &Config, target: Target) -> Vec<PathBuf> {
+	let mut files = vec![
 		config.legacy_managed_file_for(target),
 		config.legacy_settings_file_for(target),
 		config.legacy_flake_manifest_for(target),
 		config.profile_module_for(target),
-	]
-	.iter()
-	.any(|path| path.symlink_metadata().is_ok())
-		|| target == Target::HomeManager
-			&& config.home_integration_file().symlink_metadata().is_ok()
+	];
+	if target == Target::HomeManager {
+		files.push(config.home_integration_file());
+	}
+	files.retain(|path| path.symlink_metadata().is_ok());
+	files
+}
+
+fn legacy_pending(config: &Config, target: Target) -> bool {
+	!legacy_files(config, target).is_empty()
 }
 
 pub(crate) fn ensure_adopted(config: &Config, target: Target) -> Result<()> {
+	let files: Vec<String> = legacy_files(config, target)
+		.iter()
+		.map(|path| path.display().to_string())
+		.collect();
 	ensure!(
-		!legacy_pending(config, target),
-		"finish configuration migration for {} before editing it",
+		files.is_empty(),
+		"the packages and settings that an earlier version kept in {} have to become part of your {} configuration first. Running the command again does that, also when one of the files was edited meanwhile, which keeps the edit; if it does not, `noxi settings config migrate` says why",
+		files.join(", "),
 		target.label()
 	);
 	Ok(())
@@ -500,8 +511,9 @@ fn copy_tree(from: &Path, to: &Path) -> Result<()> {
 }
 
 /// Writes `plan`. Every file is checked against the preview first; a failed
-/// write restores the files already written.
-pub fn apply(config: &Config, plan: &Plan) -> Result<()> {
+/// write restores the files already written. Returns what the user has to know
+/// about the files.
+pub fn apply(config: &Config, plan: &Plan) -> Result<Vec<String>> {
 	ensure!(config.config_migration, DISABLED);
 	if let Some(saved) = PersistedState::load() {
 		saved.ensure_idle("migrating the configuration")?;
@@ -512,10 +524,11 @@ pub fn apply(config: &Config, plan: &Plan) -> Result<()> {
 	let _guard = crate::vcs::AppliedJournal::acquire(config)?;
 	check_imports(config)?;
 	FileChange::apply_all(&plan.changes)?;
+	let mut reporter = crate::LogReporter::new();
 	for change in plan.changes.iter().filter(|change| change.after.is_some()) {
-		crate::engine::git_track(&change.path, &mut crate::SilentReporter);
+		crate::engine::git_track(&change.path, &mut reporter);
 	}
-	Ok(())
+	Ok(reporter.take_files())
 }
 
 impl Verification {

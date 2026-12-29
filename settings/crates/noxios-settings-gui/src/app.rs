@@ -1734,6 +1734,7 @@ pub(crate) mod tests {
 					"20261223-101500-1a2b3c/1/modules/hosts/workstation/hardware/graphics"
 				),
 			];
+			app.session.file_notes = vec!["home.nix belongs to user 1000 now".into()];
 			// The rebuild succeeded, so none of its steps is open.
 			let _cancel = app
 				.session
@@ -1744,8 +1745,8 @@ pub(crate) mod tests {
 			app.update(cx, |app, cx| app.set_page(Page::Build, window, cx));
 			window.render_frame(cx);
 			let place = window.find("put-aside");
-			let short = window.find(("put-aside-file", 0_usize));
-			let long = window.find(("put-aside-file", 1_usize));
+			let short = window.find(("put-aside", 0_usize));
+			let long = window.find(("put-aside", 1_usize));
 			assert!(short.visible() && long.visible());
 			assert!(long.bounds().right() <= window.viewport_size().width);
 			assert!(
@@ -1753,13 +1754,16 @@ pub(crate) mod tests {
 				"a path that is too long for a line continues on the next"
 			);
 			assert!(long.bounds().bottom() <= place.bounds().bottom());
+			let notes = window.find("file-notes");
+			assert!(window.find(("file-notes", 0_usize)).visible());
+			assert!(notes.bounds().top() >= place.bounds().bottom());
 			assert!(
 				window
 					.find(("build-step", StepKind::Prepare as usize))
 					.bounds()
 					.top()
-					>= place.bounds().bottom(),
-				"the steps begin below it"
+					>= notes.bounds().bottom(),
+				"the steps begin below them"
 			);
 		})
 		.expect("window");

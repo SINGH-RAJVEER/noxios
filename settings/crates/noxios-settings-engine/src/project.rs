@@ -59,6 +59,23 @@ impl ProjectFile {
 		}
 	}
 
+	/// Every entry of the list: its line, its text, and the package it names, if
+	/// it is a plain name.
+	fn entries(&self) -> Result<Vec<(usize, String, Option<String>)>> {
+		let Some(list) = self.0.find_list(self.option())? else {
+			return Ok(Vec::new());
+		};
+		Ok(self
+			.0
+			.elements(self.option())?
+			.into_iter()
+			.map(|((line, _), text)| {
+				let attr = named(&text, list.with_pkgs);
+				(line + 1, text, attr)
+			})
+			.collect())
+	}
+
 	/// The packages the list names, without the expressions in it. A file
 	/// without a list names none.
 	///
@@ -66,19 +83,10 @@ impl ProjectFile {
 	///
 	/// Fails when the packages are computed.
 	pub fn listed(&self) -> Result<Vec<Listed>> {
-		let Some(list) = self.0.find_list(self.option())? else {
-			return Ok(Vec::new());
-		};
 		Ok(self
-			.0
-			.entries(&list)
+			.entries()?
 			.into_iter()
-			.filter_map(|entry| {
-				Some(Listed {
-					attr: clean_token(&entry.token, list.with_pkgs)?,
-					line: entry.line + 1,
-				})
-			})
+			.filter_map(|(line, _, attr)| Some(Listed { attr: attr?, line }))
 			.collect())
 	}
 
@@ -88,31 +96,17 @@ impl ProjectFile {
 	///
 	/// Fails when the packages are computed.
 	pub fn unread(&self) -> Result<Vec<Unread>> {
-		let Some(list) = self.0.find_list(self.option())? else {
-			return Ok(Vec::new());
-		};
-		let read: Vec<_> = self
-			.0
-			.entries(&list)
-			.into_iter()
-			.filter(|entry| clean_token(&entry.token, list.with_pkgs).is_some())
-			.map(|entry| (entry.line, entry.range.0))
-			.collect();
 		Ok(self
-			.0
-			.elements(self.option())?
+			.entries()?
 			.into_iter()
-			.filter(|(at, _)| !read.contains(at))
-			.map(|((line, _), text)| {
+			.filter(|(_, _, attr)| attr.is_none())
+			.map(|(line, text, _)| {
 				let first = text.lines().next().unwrap_or_default();
 				let mut shown: String = first.chars().take(60).collect();
 				if shown.len() < text.len() {
 					shown.push_str("...");
 				}
-				Unread {
-					text: shown,
-					line: line + 1,
-				}
+				Unread { text: shown, line }
 			})
 			.collect())
 	}
@@ -151,10 +145,22 @@ impl ProjectFile {
 			.0
 			.find_list(self.option())?
 			.is_some_and(|list| list.with_pkgs);
-		self.0.remove_items(self.option(), |entry| {
-			clean_token(&entry.token, with_pkgs).as_deref() == Some(attr)
+		self.0.remove_elements(self.option(), |text| {
+			named(text, with_pkgs).as_deref() == Some(attr)
 		})
 	}
+}
+
+/// The package that an entry of a list names, also in parentheses.
+fn named(text: &str, with_pkgs: bool) -> Option<String> {
+	let mut text = text.trim();
+	while let Some(inner) = text
+		.strip_prefix('(')
+		.and_then(|text| text.strip_suffix(')'))
+	{
+		text = inner.trim();
+	}
+	clean_token(text, with_pkgs)
 }
 
 #[cfg(test)]
@@ -204,8 +210,13 @@ mod tests {
 			"{ pkgs, own, ... }:\n{\n\tpackages = [\n\t\tpkgs.a\n\t\town.tool # ours\n\t\t(pkgs.b.override {\n\t\t\tx = 1;\n\t\t}) pkgs.c\n\t\t(pkgs.d)\n\t];\n}\n",
 		)
 		.unwrap();
-		let listed: Vec<_> = file.listed().unwrap();
-		assert_eq!(listed.len(), 1, "{listed:?}");
+		let listed: Vec<_> = file
+			.listed()
+			.unwrap()
+			.into_iter()
+			.map(|listed| (listed.attr, listed.line))
+			.collect();
+		assert_eq!(listed, [("a".into(), 4), ("c".into(), 8), ("d".into(), 9)]);
 		let unread: Vec<_> = file
 			.unread()
 			.unwrap()
@@ -214,12 +225,35 @@ mod tests {
 			.collect();
 		assert_eq!(
 			unread,
-			[
-				("own.tool".into(), 5),
-				("(pkgs.b.override {...".into(), 6),
-				("pkgs.c".into(), 8),
-				("(pkgs.d)".into(), 9),
-			]
+			[("own.tool".into(), 5), ("(pkgs.b.override {...".into(), 6),]
+		);
+	}
+
+	#[test]
+	fn names_beside_an_expression_can_be_taken_out() {
+		let raw = "{ pkgs, ... }:\n{\n\tpackages = [ (pkgs.finder) (pkgs.python3.withPackages (p: [ p.x ])) pkgs.viewer ];\n}\n";
+		for (attr, without) in [("viewer", " pkgs.viewer"), ("finder", " (pkgs.finder)")] {
+			assert_eq!(
+				edited(raw, |file| assert_eq!(file.remove(attr).unwrap(), 1)),
+				raw.replace(without, "")
+			);
+		}
+		// An entry that begins on the line of another keeps its rest.
+		let raw = "{ pkgs, ... }:\n{\n\tpackages = with pkgs; [\n\t\ta # the first\n\t\t(b.override {\n\t\t\tx = 1;\n\t\t}) c # both\n\t\t(\n\t\t\td\n\t\t)\n\t];\n}\n";
+		for (attr, now) in [
+			("a", raw.replace("\t\ta # the first\n", "")),
+			("c", raw.replace(" c # both", " # both")),
+			("d", raw.replace("\t\t(\n\t\t\td\n\t\t)\n", "")),
+		] {
+			assert_eq!(
+				edited(raw, |file| assert_eq!(file.remove(attr).unwrap(), 1)),
+				now,
+				"{attr}"
+			);
+		}
+		assert_eq!(
+			edited(raw, |file| assert_eq!(file.remove("b").unwrap(), 0)),
+			raw
 		);
 	}
 

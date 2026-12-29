@@ -255,7 +255,7 @@ fn a_package_that_the_list_does_not_name_plainly_is_found_or_said_to_be_unread()
 	// As an expression, and in a list that is computed.
 	fixture.write("work/app/nix/more.nix", "{ }\n");
 	let plain = "\t\tpkgs.finder # searching\n";
-	let expression = TEXT.replace(plain, "\t\tpkgs.finder\n\t\t(pkgs.orphan)\n");
+	let expression = TEXT.replace(plain, "\t\tpkgs.finder\n\t\t(pkgs.orphan // { })\n");
 	let computed = TEXT
 		.replace(plain, "\t\tpkgs.orphan\n")
 		.replace("\t];\n\tscripts", "\t] ++ [ pkgs.resolver ];\n\tscripts");
@@ -272,13 +272,13 @@ fn a_package_that_the_list_does_not_name_plainly_is_found_or_said_to_be_unread()
 	fixture.write(FILE, &expression);
 	let said = fixture.ok(&["apps", "--project", "list"]);
 	assert!(
-		said.contains("1 entry that Settings does not read, at line 8: (pkgs.orphan)"),
+		said.contains("1 entry that Settings does not read, at line 8: (pkgs.orphan // { })"),
 		"{said}"
 	);
 	let status = fixture.json(&["apps", "--project", "list", "--json"]);
 	assert_eq!(status["unread"][0]["line"], 8, "{status}");
 	let said = fixture.fails(&["apps", "--project", "remove", "orphan", "--yes"]);
-	assert!(said.contains("at line 8: (pkgs.orphan)"), "{said}");
+	assert!(said.contains("at line 8: (pkgs.orphan // { })"), "{said}");
 
 	// What cannot be looked up is not said to be absent.
 	fs::remove_file(fixture.path("engine/noxi")).unwrap();
@@ -325,4 +325,32 @@ fn a_project_that_changes_during_the_check_is_not_overwritten() {
 	let status = fixture.json(&["apps", "--project", &at, "list", "--json"]);
 	assert_eq!(status["listed"][0]["attr"], "finder", "{status}");
 	assert!(status["environment"].is_null(), "{status}");
+}
+
+#[test]
+fn a_name_beside_an_expression_is_listed_removed_and_not_added_twice() {
+	let fixture = project("");
+	let at = fixture.path(DIR).display().to_string();
+	let line = "\t\t(pkgs.finder // { }) pkgs.viewer (pkgs.resolver)\n";
+	let text = TEXT.replace("\t\tpkgs.finder # searching\n", line);
+	assert_ne!(text, TEXT);
+	fixture.write(FILE, &text);
+	let status = fixture.json(&["apps", "--project", &at, "list", "--json"]);
+	let listed: Vec<&str> = status["listed"]
+		.as_array()
+		.unwrap()
+		.iter()
+		.map(|listed| listed["attr"].as_str().unwrap())
+		.collect();
+	assert!(
+		listed.contains(&"viewer") && listed.contains(&"resolver"),
+		"{status}"
+	);
+	let output = fixture.run(&["apps", "--project", &at, "add", "viewer", "--yes"]);
+	let said = String::from_utf8_lossy(&output.stderr);
+	assert!(output.status.success(), "{said}");
+	assert!(said.contains("viewer is already in the list"), "{said}");
+	assert_eq!(read(&fixture, FILE), text);
+	fixture.ok(&["apps", "--project", &at, "remove", "viewer", "--yes"]);
+	assert_eq!(read(&fixture, FILE), text.replace(" pkgs.viewer", ""));
 }

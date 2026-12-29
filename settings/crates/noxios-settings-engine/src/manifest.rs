@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::wiring::attr_name;
 
-mod migration;
+pub(crate) mod migration;
 pub use migration::{
 	Reach, check_legacy_imports, fold_inline_scope, migrate_flake_file, reaches, retire_modules,
 };

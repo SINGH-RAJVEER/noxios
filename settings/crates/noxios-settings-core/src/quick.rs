@@ -300,7 +300,9 @@ pub async fn run(
 	let added = Mutex::new(Vec::new());
 	let work = async {
 		let mut failed = 0_usize;
-		let root = config_root.to_string_lossy().into_owned();
+		let root = noxios_settings_engine::build::flake_dir(&config_root)
+			.to_string_lossy()
+			.into_owned();
 		let locks_inputs = steps.iter().any(|step| {
 			matches!(step, QuickStep::Add { installable, .. } if !installable.starts_with("nixpkgs#"))
 		});

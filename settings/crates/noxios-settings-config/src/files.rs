@@ -220,13 +220,14 @@ pub fn read(path: &Path) -> Result<Option<Vec<u8>>> {
 
 /// Replaces the text of `path`, which held `before` when the caller worked out
 /// `bytes`, or did not exist. A link keeps pointing at the file it names, and a
-/// file that exists keeps its owner, mode, and access lists. Missing
-/// directories are created.
+/// file that exists keeps its owner, mode, and access lists, as far as this user
+/// can give them to it; [`notices`] has what was lost. Missing directories are
+/// created.
 ///
 /// # Errors
 ///
-/// `path` is as it was, or as somebody else changed it meanwhile. A file that
-/// cannot be replaced and keep its owner and access lists is refused.
+/// `path` is as it was, or as somebody else changed it meanwhile. [`check`]
+/// says which files are refused.
 pub fn write(path: &Path, before: Option<&[u8]>, bytes: impl AsRef<[u8]>) -> Result<()> {
 	replace(path, before, bytes.as_ref(), 0o666)
 }
@@ -248,7 +249,7 @@ pub fn write_private(path: &Path, before: Option<&[u8]>, bytes: impl AsRef<[u8]>
 /// `path` is as it was.
 pub fn write_own(path: &Path, bytes: impl AsRef<[u8]>) -> Result<()> {
 	let target = resolved(path);
-	let old = replaceable(&target)?;
+	let old = replaceable(path, &target)?;
 	let dir = parent(&target)?;
 	let created = Created::make(dir)?;
 	let (file, _) = whole(dir, &target, bytes.as_ref(), old.as_ref(), 0o666)?;
@@ -268,6 +269,11 @@ pub fn write_own(path: &Path, bytes: impl AsRef<[u8]>) -> Result<()> {
 /// `path` is as it was, or as somebody else changed it meanwhile.
 pub fn remove(path: &Path, before: &[u8]) -> Result<()> {
 	let dir = parent(path)?;
+	if path.symlink_metadata().is_ok()
+		&& let Some(obstacle) = access::obstacle(path, dir)
+	{
+		bail!("{} {obstacle}", path.display());
+	}
 	sweep(dir);
 	expected(path, &resolved(path), Some(before))?;
 	step("look");
@@ -294,23 +300,37 @@ pub fn remove(path: &Path, before: &[u8]) -> Result<()> {
 	})
 }
 
+/// Somebody edited the file meanwhile, so the change was not made. Making it
+/// again takes the edit into account.
+#[derive(Debug)]
+pub struct Edited(PathBuf);
+
+impl std::fmt::Display for Edited {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		write!(
+			f,
+			"{} changed while this change was made and keeps that edit; run it again",
+			self.0.display()
+		)
+	}
+}
+
+impl std::error::Error for Edited {}
+
 fn changed(path: &Path) -> anyhow::Error {
-	anyhow!(
-		"{} changed while this change was made and keeps that edit; run it again",
-		path.display()
-	)
+	Edited(path.to_path_buf()).into()
 }
 
 fn replace(path: &Path, before: Option<&[u8]>, bytes: &[u8], mode: u32) -> Result<()> {
 	let target = resolved(path);
-	let old = replaceable(&target)?;
+	let old = replaceable(path, &target)?;
 	expected(path, &target, before)?;
 	let dir = parent(&target)?;
 	let created = Created::make(dir)?;
-	let (file, regrouped) = whole(dir, &target, bytes, old.as_ref(), mode)?;
+	let (file, changed) = whole(dir, &target, bytes, old.as_ref(), mode)?;
 	exchange(path, &target, before, file.into_temp_path(), bytes).map_err(|(_, error)| error)?;
-	if let Some(regrouped) = regrouped {
-		notice(regrouped);
+	if let Some(changed) = changed {
+		notice(changed);
 	}
 	created.keep();
 	Ok(())
@@ -654,10 +674,38 @@ fn parent(path: &Path) -> Result<&Path> {
 		.with_context(|| format!("{} has no parent directory", path.display()))
 }
 
-/// What is at `target`, when a new file may take its place. Writing to the
-/// file itself has to be allowed too, so a read-only file stays one.
-fn replaceable(target: &Path) -> Result<Option<File>, Fault> {
-	let refuse = |why: &str| Err(Fault::Refused(anyhow!("{} {why}", target.display())));
+/// Fails when [`write`] would refuse `path` whatever the text is, with what the
+/// user can do about it.
+///
+/// # Errors
+///
+/// `path` is a read-only file, another user's that this one may not write, a
+/// mount point, or one of several hard links, or its directory takes no files.
+pub fn check(path: &Path) -> Result<()> {
+	let target = resolved(path);
+	if replaceable(path, &target)?.is_none() {
+		let dir = parent(&target)?;
+		if dir.is_dir()
+			&& let Some(obstacle) = access::obstacle(&target, dir)
+		{
+			bail!("{} {obstacle}", target.display());
+		}
+	}
+	Ok(())
+}
+
+/// What is at `target`, the file that `path` names, when a new file may take
+/// its place. Writing to the file itself has to be allowed too, so a read-only
+/// file stays one.
+fn replaceable(path: &Path, target: &Path) -> Result<Option<File>, Fault> {
+	let refuse = |why: &str| {
+		let name = if path == target {
+			path.display().to_string()
+		} else {
+			format!("{}, which {} links to,", target.display(), path.display())
+		};
+		Err(Fault::Refused(anyhow!("{name} {why}")))
+	};
 	let metadata = match fs::metadata(target) {
 		Ok(metadata) => metadata,
 		Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
@@ -666,29 +714,40 @@ fn replaceable(target: &Path) -> Result<Option<File>, Fault> {
 	if !metadata.is_file() {
 		return refuse("is not a regular file");
 	}
+	if target
+		.canonicalize()
+		.is_ok_and(|target| target.starts_with("/nix/store"))
+	{
+		return refuse(
+			"is in the Nix store, where nothing can be changed; change what it was made from, or put a file of your own in its place",
+		);
+	}
 	if metadata.nlink() > 1 {
 		return refuse(
 			"has another hard link, and replacing it would separate the two; make the other name a symbolic link to this one, or change the file yourself",
 		);
 	}
-	let file = OpenOptions::new()
-		.read(true)
-		.write(true)
-		.open(target)
-		.map_err(|error| fault(error, "writing", target))?;
-	if access::is_mount(&file) {
-		return refuse(
-			"is a mount point, and a file is replaced by a new one, which a mount does not allow; change the file that is mounted there, or mount its directory instead",
-		);
-	}
 	let dir = parent(target).map_err(Fault::Refused)?;
-	if access::is_closed(dir) {
-		return refuse(&format!(
-			"cannot be replaced, because you may not create files in {}, and a change is written to a new file there first; give yourself write permission on that directory, or make this change as a user who has it",
-			dir.display()
-		));
+	if let Some(obstacle) = access::obstacle(target, dir) {
+		return refuse(&obstacle);
 	}
-	Ok(Some(file))
+	match OpenOptions::new().read(true).write(true).open(target) {
+		Ok(file) => Ok(Some(file)),
+		Err(error) if error.kind() == ErrorKind::ReadOnlyFilesystem => {
+			refuse("is on a read-only file system")
+		}
+		Err(error) if error.kind() == ErrorKind::PermissionDenied => {
+			if metadata.uid() == access::user() {
+				refuse("is read-only; make it writable first, with `chmod u+w`")
+			} else {
+				refuse(&format!(
+					"belongs to user {}, and you may not write it; make this change as that user, or let a group that you are in write it",
+					metadata.uid()
+				))
+			}
+		}
+		Err(error) => Err(fault(error, "writing", target)),
+	}
 }
 
 /// The process id that names carry.
@@ -707,7 +766,7 @@ const fn step(_: &str) {}
 use tests::step;
 
 /// Writes `bytes` to a new file in `dir`, as the replacement of `target`, and
-/// says when it could not keep the group.
+/// says when it could not keep the owner or the group.
 fn whole(
 	dir: &Path,
 	target: &Path,
@@ -728,14 +787,14 @@ fn whole(
 		.map_err(|error| fault(error, "writing in", dir))?;
 	file.write_all(bytes)
 		.map_err(|error| fault(error, "writing", target))?;
-	let regrouped = match old {
+	let changed = match old {
 		Some(old) => access::like(old, file.as_file(), target)?,
 		None => None,
 	};
 	file.as_file()
 		.sync_all()
 		.map_err(|error| fault(error, "writing", target))?;
-	Ok((file, regrouped))
+	Ok((file, changed))
 }
 
 /// Makes the rename itself survive a power failure. The file is whole either
@@ -879,7 +938,7 @@ impl Backup {
 		let target = resolved(path);
 		let beside = parent(&target).map_err(Fault::Refused)?;
 		let moment = moment();
-		let before = match replaceable(&target)? {
+		let before = match replaceable(path, &target)? {
 			None => Before::Missing(missing(beside)),
 			Some(old) => {
 				let bytes = fs::read(&target).map_err(|error| fault(error, "reading", &target))?;
@@ -1572,7 +1631,7 @@ mod tests {
 		// Root may write to a read-only file.
 		if OpenOptions::new().write(true).open(at("one")).is_err() {
 			let said = format!("{:#}", write(&at("one"), Some(b"old"), "new").unwrap_err());
-			assert!(said.contains("ermission denied"), "{said}");
+			assert!(said.contains("chmod u+w"), "{said}");
 			assert_eq!(fs::read_to_string(at("one")).unwrap(), "old");
 			// It cannot change, so a change around it needs no copy.
 			assert!(Backup::take(&at("one")).is_err());
@@ -1582,6 +1641,94 @@ mod tests {
 				.unwrap();
 		}
 		assert_eq!(entries(dir.path()), ["one"]);
+	}
+
+	#[test]
+	fn a_refusal_names_the_file_that_the_user_knows_and_what_to_do() {
+		if access::user() == 0 {
+			return;
+		}
+		let dir = tempfile::tempdir().unwrap();
+		let at = |name: &str| dir.path().join(name);
+		fs::create_dir(at("closed")).unwrap();
+		fs::write(at("closed/real.nix"), "old").unwrap();
+		symlink("closed/real.nix", at("home.nix")).unwrap();
+		assert!(check(&at("home.nix")).is_ok());
+		let mode = |mode| {
+			fs::set_permissions(at("closed"), Permissions::from_mode(mode)).unwrap();
+		};
+		mode(0o555);
+		for said in [
+			check(&at("home.nix")),
+			write(&at("home.nix"), Some(b"old"), "new"),
+		] {
+			let said = format!("{:#}", said.unwrap_err());
+			assert!(
+				said.contains(&at("home.nix").display().to_string()),
+				"{said}"
+			);
+			assert!(
+				said.contains("write permission on that directory"),
+				"{said}"
+			);
+		}
+		// Neither can a new file be made there, nor one be removed.
+		assert!(check(&at("closed/flake.lock")).is_err());
+		assert!(remove(&at("closed/real.nix"), b"old").is_err());
+		mode(0o755);
+		assert_eq!(fs::read(at("closed/real.nix")).unwrap(), b"old");
+		assert!(check(&at("closed/flake.lock")).is_ok());
+
+		let program = fs::read_dir("/nix/store").ok().and_then(|mut store| {
+			store.find_map(|entry| {
+				let path = entry.ok()?.path();
+				(path.is_file() && fs::metadata(&path).ok()?.nlink() == 1).then_some(path)
+			})
+		});
+		if let Some(program) = program {
+			symlink(program, at("stored.nix")).unwrap();
+			let said = format!("{:#}", check(&at("stored.nix")).unwrap_err());
+			assert!(said.contains("in the Nix store"), "{said}");
+			assert!(said.contains("stored.nix"), "{said}");
+		}
+	}
+
+	#[test]
+	fn a_file_of_another_user_becomes_the_one_of_who_changes_it() {
+		let user = access::user();
+		if user == 0 {
+			return;
+		}
+		let dir = tempfile::tempdir().unwrap();
+		let at = |name: &str| dir.path().join(name);
+		let group = fs::metadata(dir.path()).unwrap().gid();
+		for (mode, wanted) in [(0o664, 0o664), (0o4464, 0o664), (0o066, 0o666)] {
+			fs::write(at("old"), "old").unwrap();
+			let old = File::open(at("old")).unwrap();
+			let new = File::create(at("new")).unwrap();
+			fs::set_permissions(at("old"), Permissions::from_mode(mode)).unwrap();
+			let Ok(Some(said)) = access::like_of(user + 1, &old, &new, &at("old")) else {
+				panic!("nothing was said");
+			};
+			assert!(
+				said.contains(&format!("belongs to user {user} now")),
+				"{said}"
+			);
+			assert!(said.contains(&format!("User {}", user + 1)), "{said}");
+			let metadata = new.metadata().unwrap();
+			assert_eq!(metadata.mode() & 0o7777, wanted, "{mode:o}");
+			assert_eq!((metadata.uid(), metadata.gid()), (user, group));
+			fs::remove_file(at("old")).unwrap();
+		}
+	}
+
+	#[test]
+	fn an_edit_is_told_from_other_errors() {
+		let dir = tempfile::tempdir().unwrap();
+		let main = dir.path().join("home.nix");
+		fs::write(&main, "edited").unwrap();
+		let error = write(&main, Some(b"old"), "new").unwrap_err();
+		assert!(error.context("around it").is::<Edited>());
 	}
 
 	#[test]

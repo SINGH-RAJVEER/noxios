@@ -1,8 +1,9 @@
 //! Who may read and write a file that takes the place of another one: the same
 //! users as before, or fewer, and never more.
 
+use std::ffi::CString;
 use std::fs::{File, Metadata, Permissions};
-use std::io::{Error, ErrorKind};
+use std::io::Error;
 use std::os::fd::AsRawFd as _;
 use std::os::unix::ffi::OsStrExt as _;
 use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _, fchown};
@@ -16,36 +17,44 @@ pub(super) const LIST: &std::ffi::CStr = c"system.posix_acl_access";
 
 /// Gives `new` the owner, access lists, and mode of `old`.
 ///
-/// Only root and members of the group of `old` can keep that group. For
-/// everybody else the replacement gets another one, and the rights of both
-/// groups shrink to what everyone had. The text returned says so.
+/// Only root can keep another user's file, and only root and members of its
+/// group can keep that. For everybody else the replacement is their own, and
+/// without the group the rights of both groups shrink to what everyone had.
+/// The text returned says so.
 pub(super) fn like(old: &File, new: &File, target: &Path) -> Result<Option<String>, Fault> {
+	let owner = old
+		.metadata()
+		.map_err(|error| fault(error, "reading", target))?
+		.uid();
+	like_of(owner, old, new, target)
+}
+
+/// [`like`] for a file that belongs to `owner`.
+pub(super) fn like_of(
+	owner: u32,
+	old: &File,
+	new: &File,
+	target: &Path,
+) -> Result<Option<String>, Fault> {
 	let read = |file: &File| -> Result<Metadata, Fault> {
 		file.metadata()
 			.map_err(|error| fault(error, "reading", target))
 	};
 	let (wanted, now) = (read(old)?, read(new)?);
-	let regrouped = if wanted.uid() != now.uid() {
-		fchown(new, Some(wanted.uid()), Some(wanted.gid())).map_err(|error| {
-			Fault::Refused(anyhow::Error::new(error).context(format!(
-				"{} belongs to user {} and group {}, which its replacement could not keep; make this change as that user",
-				target.display(),
-				wanted.uid(),
-				wanted.gid()
-			)))
-		})?;
-		false
-	} else if wanted.gid() != now.gid() {
-		match fchown(new, None, Some(wanted.gid())) {
-			Ok(()) => false,
-			Err(error) if error.kind() == ErrorKind::PermissionDenied => true,
-			Err(error) => return Err(fault(error, "keeping the group of", target)),
-		}
-	} else {
-		false
+	let given = |owner, group| match fchown(new, owner, group) {
+		Ok(()) => Ok(true),
+		// An id that a user namespace does not have cannot be given either.
+		Err(error) if matches!(error.raw_os_error(), Some(libc::EPERM | libc::EINVAL)) => Ok(false),
+		Err(error) => Err(fault(error, "keeping the owner and group of", target)),
 	};
+	let reowned = owner != now.uid() && !given(Some(owner), None)?;
+	let regrouped = wanted.gid() != now.gid() && !given(None, Some(wanted.gid()))?;
 	let keeping = |error| fault(error, "keeping the access lists and attributes of", target);
 	let mut mode = wanted.mode() & 0o7777;
+	if reowned {
+		// It does not run as the new owner, who could read and write it.
+		mode = mode & !0o4000 | 0o600;
+	}
 	let mut list = attribute(old, LIST).map_err(keeping)?;
 	if regrouped {
 		// Members of the old group count as everyone now, and members of the
@@ -66,15 +75,35 @@ pub(super) fn like(old: &File, new: &File, target: &Path) -> Result<Option<Strin
 	notes(old, new).map_err(keeping)?;
 	new.set_permissions(Permissions::from_mode(mode))
 		.map_err(|error| fault(error, "keeping the mode of", target))?;
-	Ok(regrouped.then(|| {
-		format!(
-			"{} belongs to group {} now: only a member of group {} or root can keep that one. So that nobody can do more with it than before, its mode is {mode:04o}; it was {:04o}.",
+	let was = wanted.mode() & 0o7777;
+	let (narrowed, changed) = if mode == was {
+		let same = format!("Its mode is still {mode:04o}.");
+		(same.clone(), same)
+	} else {
+		let change = format!("ts mode is {mode:04o}; it was {was:04o}.");
+		(
+			format!("So that nobody can do more with it than before, i{change}"),
+			format!("I{change}"),
+		)
+	};
+	let mut notes = Vec::new();
+	if reowned {
+		notes.push(format!(
+			"{} belongs to user {} now: only root can keep the file of another user. User {}, who had it before, can do with it what its group and everyone else can. {changed}",
+			target.display(),
+			now.uid(),
+			owner
+		));
+	}
+	if regrouped {
+		notes.push(format!(
+			"{} belongs to group {} now: only a member of group {} or root can keep that one. {narrowed}",
 			target.display(),
 			now.gid(),
-			wanted.gid(),
-			wanted.mode() & 0o7777
-		)
-	}))
+			wanted.gid()
+		));
+	}
+	Ok((!notes.is_empty()).then(|| notes.join(" ")))
 }
 
 /// `mode` for a file whose group changes, and its access list with it. `None`
@@ -197,31 +226,38 @@ fn clear(file: &File, name: &std::ffi::CStr) -> std::io::Result<()> {
 	if none(&error) { Ok(()) } else { Err(error) }
 }
 
-/// Whether something is mounted at the file itself. Nothing can be renamed to
-/// such a name. Kernels before 5.8 do not say, and the rename fails there.
-pub(super) fn is_mount(file: &File) -> bool {
+/// Whether something is mounted at the file itself, and whether it is immutable
+/// or append-only. Nothing can be renamed to such a name. Kernels before 5.8 do
+/// not say that of a mount, and the rename fails there.
+fn attributes(path: &Path) -> (bool, bool) {
+	let Ok(name) = CString::new(path.as_os_str().as_bytes()) else {
+		return (false, false);
+	};
 	// SAFETY: all fields are integers, for which zero is a value.
 	let mut found: libc::statx = unsafe { std::mem::zeroed() };
-	// SAFETY: the descriptor is open, the name ends with a zero byte, and
-	// `found` has room for the result.
+	// SAFETY: the name ends with a zero byte, and `found` has room for the
+	// result.
 	let done = unsafe {
 		libc::statx(
-			file.as_raw_fd(),
-			c"".as_ptr(),
-			libc::AT_EMPTY_PATH,
+			libc::AT_FDCWD,
+			name.as_ptr(),
+			libc::AT_SYMLINK_NOFOLLOW,
 			0,
 			&raw mut found,
 		)
 	};
-	let mount = u64::try_from(libc::STATX_ATTR_MOUNT_ROOT).unwrap_or(0);
-	done == 0 && found.stx_attributes & mount != 0
+	let has = |attribute: libc::c_int| {
+		done == 0 && found.stx_attributes & u64::try_from(attribute).unwrap_or(0) != 0
+	};
+	(
+		has(libc::STATX_ATTR_MOUNT_ROOT),
+		has(libc::STATX_ATTR_IMMUTABLE) || has(libc::STATX_ATTR_APPEND),
+	)
 }
 
-/// Whether this user may not create files in `dir`, which exists.
-pub(super) fn is_closed(dir: &Path) -> bool {
-	let Ok(name) = std::ffi::CString::new(dir.as_os_str().as_bytes()) else {
-		return false;
-	};
+/// Why this user may not create files in `dir`, which exists.
+fn denied(dir: &Path) -> Option<Error> {
+	let name = CString::new(dir.as_os_str().as_bytes()).ok()?;
 	// SAFETY: the name ends with a zero byte.
 	let done = unsafe {
 		libc::faccessat(
@@ -231,5 +267,51 @@ pub(super) fn is_closed(dir: &Path) -> bool {
 			libc::AT_EACCESS,
 		)
 	};
-	done != 0 && Error::last_os_error().raw_os_error() == Some(libc::EACCES)
+	(done != 0).then(Error::last_os_error)
+}
+
+/// The user this process acts as.
+pub(super) fn user() -> u32 {
+	// SAFETY: it has no preconditions.
+	unsafe { libc::geteuid() }
+}
+
+/// Why nothing can take the place of `target` in `dir`, or be taken away from
+/// there, whatever it holds. Says it of `target`, without naming it.
+pub(super) fn obstacle(target: &Path, dir: &Path) -> Option<String> {
+	let (mounted, fixed) = attributes(target);
+	if mounted {
+		return Some("is a mount point, and a file is replaced by a new one, which a mount does not allow; change the file that is mounted there, or mount its directory instead".into());
+	}
+	if fixed {
+		return Some("is immutable or append-only; remove that attribute with chattr first".into());
+	}
+	if let Some(error) = denied(dir) {
+		return Some(match error.raw_os_error() {
+			Some(libc::EROFS) => format!(
+				"cannot be replaced, because {} is on a read-only file system",
+				dir.display()
+			),
+			Some(libc::EPERM) => format!(
+				"cannot be replaced, because {} is immutable; remove that attribute with chattr first",
+				dir.display()
+			),
+			_ => format!(
+				"cannot be replaced, because you may not create files in {}, and a change is written to a new file there first; give yourself write permission on that directory, or make this change as a user who has it",
+				dir.display()
+			),
+		});
+	}
+	if attributes(dir).1 {
+		return Some(format!(
+			"cannot be replaced, because {} is append-only; remove that attribute with chattr first",
+			dir.display()
+		));
+	}
+	let (owner, dir) = (target.symlink_metadata().ok()?.uid(), dir.metadata().ok()?);
+	(dir.mode() & 0o1000 != 0 && user() != 0 && dir.uid() != user() && owner != user()).then(|| {
+		format!(
+			"belongs to user {owner}, and in a directory with the sticky bit only that user or root can replace it; make this change as one of them"
+		)
+	})
 }

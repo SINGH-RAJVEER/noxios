@@ -175,7 +175,7 @@ fn stage(engine: &mut Engine, reporter: &mut dyn Reporter) -> Result<bool> {
 
 /// Drops the copy, and says where versions of files are that were put aside.
 pub fn discard(draft: &noxios_settings_config::Draft) -> Result<()> {
-	for line in draft::discard(draft)? {
+	for line in draft::discard(draft)?.lines() {
 		eprintln!("{line}");
 	}
 	Ok(())
@@ -298,7 +298,7 @@ async fn watch(
 					}
 					Some(BuildEvent::Saved) => result = saved(),
 					Some(BuildEvent::Conflict(files)) => seen.conflict = files,
-					Some(BuildEvent::Kept(lines)) => {
+					Some(BuildEvent::Kept(lines) | BuildEvent::Files(lines)) => {
 						for line in lines {
 							eprintln!("{line}");
 						}
@@ -447,8 +447,10 @@ pub(crate) async fn run_activation(
 	let staged = config.clone();
 	let outcome = watch(config, scope, activation, &mut seen, || {
 		if let Some(draft) = kept.take() {
-			eprintln!("Saved the configuration in {}.", draft.live.display());
-			draft::adopt_journal(&staged, &draft)?;
+			eprintln!("Saved the configuration in {}.", draft.place());
+			if let Err(error) = draft::adopt_journal(&staged, &draft) {
+				eprintln!("Warning: the changes are saved, but the VCS journal was not: {error:#}");
+			}
 			let mut state = PersistedState::load().unwrap_or_default();
 			state.draft = None;
 			state.save()?;

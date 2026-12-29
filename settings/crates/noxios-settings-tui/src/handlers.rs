@@ -215,6 +215,8 @@ fn handle_key_event(app: &mut App, tx: &mpsc::Sender<AppEvent>, ev: CtEvent) {
 							Err(error) => error,
 						};
 						app.clamp_installed_selection();
+					} else if let Some(reason) = app.session.undo_refused() {
+						app.status = reason;
 					}
 				}
 				_ => {}

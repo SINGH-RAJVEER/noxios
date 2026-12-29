@@ -153,7 +153,9 @@ pub async fn run(action: &Action, global: &GlobalArgs) -> Result<ExitCode> {
 				if let Some(saved) = noxios_settings_core::PersistedState::load() {
 					saved.ensure_idle("migrating managed modules")?;
 				}
-				noxios_settings_core::apply_managed_migration(&config, &changes)?;
+				for note in noxios_settings_core::apply_managed_migration(&config, &changes)? {
+					eprintln!("Warning: {note}");
+				}
 			}
 			Ok(ExitCode::SUCCESS)
 		}

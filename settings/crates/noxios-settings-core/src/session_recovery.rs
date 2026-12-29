@@ -74,6 +74,40 @@ impl Session {
 		}
 	}
 
+	/// Why the changes that failed cannot be undone, when they were written to
+	/// the configuration itself.
+	#[must_use]
+	pub fn undo_refused(&self) -> Option<String> {
+		let failed = self.last_failure.as_ref()?;
+		let batch = self.batch.as_ref()?;
+		if self.is_building()
+			|| self.engine.config.draft.is_some()
+			|| failed.activation == crate::Activation::Update
+			|| batch.scope != failed.scope
+			|| batch.files.is_empty()
+			|| batch.can_undo(&self.engine.config)
+		{
+			return None;
+		}
+		let edited: Vec<String> = batch
+			.files
+			.keys()
+			.filter(|path| {
+				noxios_settings_config::files::read(path)
+					.map_or(true, |now| batch.written.get(*path) != Some(&now))
+			})
+			.map(|path| path.display().to_string())
+			.collect();
+		Some(if edited.is_empty() {
+			"The changes that failed cannot be undone here, because the configuration was changed again since.".into()
+		} else {
+			format!(
+				"The changes that failed cannot be undone here, because {} was edited since and keeps that edit. Take them out there yourself.",
+				edited.join(", ")
+			)
+		})
+	}
+
 	/// Refuses a remedy that has to start a rebuild while one runs, or that
 	/// could not be saved.
 	fn ready_to_rebuild(&self) -> Result<(), String> {
@@ -201,6 +235,7 @@ impl Session {
 					edit(overrides, manifest);
 					Ok(())
 				});
+		self.note_files(reporter.take_files());
 		self.log.extend(reporter.into_lines());
 		written.map_err(|error| format!("{error:#}"))
 	}
@@ -260,7 +295,7 @@ impl Session {
 			error
 		})?;
 		// Whatever happens from here on, the user has to find them.
-		self.note_kept(&draft.id, settled.kept);
+		self.note_filed(&draft.id, settled.filed);
 		// The copy may have the configuration's version now.
 		self.engine
 			.reload()

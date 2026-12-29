@@ -135,6 +135,10 @@ pub struct Session {
 	/// stay after the rebuild that follows, until versions of another copy are
 	/// put aside.
 	pub put_aside: Vec<String>,
+	/// What the user has to know about their files besides what was edited in
+	/// them, such as that one has another owner now, a line each. They stay
+	/// until something else is changed.
+	pub file_notes: Vec<String>,
 	/// The edited copy that `put_aside` is about.
 	settled: Option<String>,
 	/// The nixpkgs of the last successful configuration rebuild, which a
@@ -203,6 +207,7 @@ impl Session {
 		self.errors.clear();
 		self.conflict.clear();
 		self.put_aside.clear();
+		self.file_notes.clear();
 		self.settled = None;
 		self.last_good = None;
 		self.history.clear();
@@ -238,6 +243,7 @@ impl Session {
 			errors: Vec::new(),
 			conflict: Vec::new(),
 			put_aside: Vec::new(),
+			file_notes: Vec::new(),
 			settled: None,
 			last_good: None,
 			bisect: None,
@@ -298,14 +304,39 @@ impl Session {
 		}
 		let failed = |error| format!("Could not copy the configuration to edit it: {error:#}");
 		match draft::stage(&self.engine.config).map_err(failed)? {
-			Staging::Draft(draft, kept) => {
-				self.note_kept(&draft.id, kept);
+			Staging::Draft(draft, filed) => {
+				self.note_filed(&draft.id, filed);
 				self.use_draft(Some(draft)).map_err(failed)?;
 				self.log.push(draft::STAGED_NOTE.into());
 			}
-			Staging::Direct(reason) => self.log.push(reason),
+			Staging::Direct(reason) => {
+				self.log.push(reason.clone());
+				self.note_files(vec![reason]);
+			}
 		}
 		Ok(())
+	}
+
+	/// Remembers what happened to files besides their text.
+	pub(crate) fn note_files(&mut self, lines: Vec<String>) {
+		for line in lines {
+			if !self.file_notes.contains(&line) {
+				self.file_notes.push(line);
+			}
+		}
+	}
+
+	/// Forgets those of what was changed before, when something else is.
+	fn forget_file_notes(&mut self) {
+		if self.engine.config.draft.is_none() {
+			self.file_notes.clear();
+		}
+	}
+
+	/// [`Self::note_files`] and [`Self::note_kept`] for the edited copy `id`.
+	pub(crate) fn note_filed(&mut self, id: &str, filed: draft::Filed) {
+		self.note_kept(id, filed.kept);
+		self.note_files(filed.notes);
 	}
 
 	/// Remembers where versions of files are, a line for each, that were put
@@ -363,7 +394,7 @@ impl Session {
 	pub(crate) fn drop_draft(&mut self) -> anyhow::Result<()> {
 		if let Some(draft) = self.engine.config.draft.take() {
 			match draft::discard(&draft) {
-				Ok(kept) => self.note_kept(&draft.id, kept),
+				Ok(filed) => self.note_filed(&draft.id, filed),
 				Err(error) => self.push_log(format!(
 					"Warning: the staged copy was not removed: {error:#}"
 				)),
@@ -507,6 +538,12 @@ impl Session {
 		if !self.context_available() || !self.remedies().contains(&remedy) {
 			return Err("This recovery action is no longer available.".into());
 		}
+		let applied = self.carry_out(remedy);
+		self.note_files(noxios_settings_config::files::notices());
+		applied
+	}
+
+	fn carry_out(&mut self, remedy: Remedy) -> Result<Enqueued, String> {
 		match remedy {
 			Remedy::Allow { scope, changes } => {
 				self.last_failure = None;
@@ -639,6 +676,7 @@ impl Session {
 			};
 
 			let batch = self.take_scope(scope);
+			self.forget_file_notes();
 			if !quick::applies(&self.engine, scope, &batch)
 				&& let Err(error) = self.begin_draft()
 			{
@@ -675,6 +713,7 @@ impl Session {
 				let required = self.engine.activation_for(std::slice::from_ref(&op));
 				let mut reporter = LogReporter::new();
 				let result = self.engine.apply(&op, &mut reporter);
+				self.note_files(reporter.take_files());
 				let draft = self.engine.config.draft.clone();
 				notes.extend(reporter.into_lines().into_iter().map(|line| {
 					draft
@@ -762,6 +801,7 @@ impl Session {
 		for op in batch {
 			let mut reporter = LogReporter::new();
 			let result = self.engine.apply(&op, &mut reporter);
+			self.note_files(reporter.take_files());
 			notes.extend(reporter.into_lines());
 			if let Err(e) = result {
 				let text = format!("{}: {e:#}", op.label());
@@ -860,6 +900,7 @@ impl Session {
 			return None;
 		};
 		let label = sync_label(scope);
+		self.forget_file_notes();
 		self.start_activation(scope, label.clone(), crate::Activation::Configuration);
 		self.sync_pending = self.is_building();
 		Some(label)
@@ -897,6 +938,7 @@ impl Session {
 			self.context_available(),
 			"the configuration changed since it was opened; reopen it before migrating"
 		);
+		self.forget_file_notes();
 		self.begin_draft().map_err(anyhow::Error::msg)?;
 		let mut plan = plan.clone();
 		if let Some(draft) = &self.engine.config.draft {
@@ -906,9 +948,12 @@ impl Session {
 				})?;
 			}
 		}
-		if let Err(error) = crate::config_migration::apply(&self.engine.config, &plan) {
-			self.drop_draft()?;
-			return Err(error);
+		match crate::config_migration::apply(&self.engine.config, &plan) {
+			Ok(notes) => self.note_files(notes),
+			Err(error) => {
+				self.drop_draft()?;
+				return Err(error);
+			}
 		}
 		self.engine.reload()?;
 		let label = format!("Migrate configuration [{}]", scope.tag());
@@ -929,6 +974,7 @@ impl Session {
 		} else {
 			Target::NixosSystem
 		};
+		self.forget_file_notes();
 		self.start_activation(scope, label.clone(), crate::Activation::Update);
 		Some(label)
 	}
@@ -951,6 +997,8 @@ impl Session {
 			self.last_error = Some(error);
 			return;
 		}
+		// Those of whatever wrote files before this.
+		self.note_files(noxios_settings_config::files::notices());
 		let (cancel_tx, cancel_rx) = oneshot::channel();
 		self.log.clear();
 		self.errors.clear();
@@ -1097,7 +1145,16 @@ impl Session {
 				self.note_kept(&id, lines);
 				None
 			}
+			BuildEvent::Files(lines) => {
+				for line in &lines {
+					self.push_log(line.clone());
+				}
+				self.note_files(lines);
+				None
+			}
 			BuildEvent::Finished(result) => {
+				// The rebuild may have put back files itself.
+				self.note_files(noxios_settings_config::files::notices());
 				if self.checking {
 					return Some(self.finish_check(result));
 				}
@@ -1818,7 +1875,11 @@ mod tests {
 		session.on_build_event(BuildEvent::Finished(Err("rebuild failed".into())));
 		let remedy = Remedy::Undo { scope };
 		assert!(session.remedies().contains(&remedy));
+		assert_eq!(session.undo_refused(), None);
 		std::fs::write(&path, b"# external edit").expect("edit manifest");
+		// Known before it is tried, so that no front end offers it in vain.
+		let refused = session.undo_refused().expect("a reason");
+		assert!(refused.contains(&path.display().to_string()), "{refused}");
 		assert!(session.apply_remedy(remedy.clone()).is_err());
 		assert_eq!(std::fs::read(&path).unwrap(), b"# external edit");
 		// Nor is one that cannot be read known to be what the batch wrote.
@@ -1939,6 +2000,37 @@ mod tests {
 			summary,
 			["programs.git.lfs = true", "unset programs.git.enable"]
 		);
+	}
+
+	/// What was said about files is in the log as well, which a rebuild clears.
+	#[test]
+	fn notes_about_files_stay_when_the_rebuild_begins() {
+		for quick in [false, true] {
+			let dir = temp_dir("session-file-notes");
+			let mut config = dir.config();
+			config.quick_install = quick;
+			let main = config.main_file_for(Target::NixosSystem);
+			std::fs::write(&main, "{ pkgs, ... }: {\n}\n").unwrap();
+			// An edit that a process held which is gone.
+			let left = format!(
+				".noxios-settings-swap-{}-1-before-after-configuration.nix~",
+				i32::MAX
+			);
+			std::fs::write(main.with_file_name(left), "edited").unwrap();
+			let mut session = session(config);
+			session.queue.push_back(install("fd", Target::NixosSystem));
+			session.drain().expect("it starts");
+			let [note] = session.file_notes.as_slice() else {
+				panic!("quick {quick}: {:?}", session.file_notes);
+			};
+			assert!(note.contains("An edit of "), "{note}");
+
+			// The next change begins with a clean list.
+			session.build = None;
+			session.queue.push_back(install("jq", Target::NixosSystem));
+			session.drain().expect("it starts");
+			assert!(session.file_notes.is_empty(), "{:?}", session.file_notes);
+		}
 	}
 
 	#[test]

@@ -49,18 +49,31 @@ pub(super) fn draw_build_body(f: &mut Frame, area: Rect, app: &App) {
 		.last_error
 		.as_deref()
 		.filter(|_| !app.session.is_building())
-		.map(|error| wrap(error, "", width))
+		.map(|error| {
+			let mut rows = wrap(error, "", width);
+			if let Some(reason) = app.session.undo_refused() {
+				rows.extend(wrap(&reason, "", width));
+			}
+			rows
+		})
 		.unwrap_or_default();
-	let notes = &app.session.put_aside;
+	let notes = |height| {
+		about_files(
+			&app.session.put_aside,
+			&app.session.file_notes,
+			width,
+			height,
+		)
+	};
 	// Every action has to be on the screen, if need be in one row that is cut
 	// off, and half of the rows are for what the messages say.
-	let messages = (error.len() + put_aside(notes, width, usize::MAX).len()).min(available / 2);
+	let messages = (error.len() + notes(usize::MAX).len()).min(available / 2);
 	let actions = [actions(true), actions(false)]
 		.into_iter()
 		.find(|rows| rows.len() + messages <= available)
 		.unwrap_or_else(|| labels().map(|(_, label)| Line::from(label)).collect());
 	let room = available.saturating_sub(actions.len());
-	let notes = put_aside(notes, width, room / 2);
+	let notes = notes(room / 2);
 	let mut below: Vec<Line> = shortened(error, room.saturating_sub(notes.len()))
 		.into_iter()
 		.map(|row| Line::from(Span::styled(row, t.name_style())))
@@ -77,14 +90,22 @@ pub(super) fn draw_build_body(f: &mut Frame, area: Rect, app: &App) {
 	f.render_widget(Paragraph::new(text), inner);
 }
 
-/// Where the versions of files are that were given up, in at most `height`
-/// rows of `width` columns unless a single one needs more.
-fn put_aside(notes: &[String], width: usize, height: usize) -> Vec<String> {
+/// Where the versions of files are that were given up, and what else the user
+/// has to know about files, in at most `height` rows of `width` columns unless
+/// the first of each need more.
+fn about_files(put_aside: &[String], notes: &[String], width: usize, height: usize) -> Vec<String> {
+	let mut rows = listed(put_aside, width, height, "more beside them");
+	let left = height.saturating_sub(rows.len());
+	rows.extend(listed(notes, width, left, "more notes about files"));
+	rows
+}
+
+fn listed(notes: &[String], width: usize, height: usize, more: &str) -> Vec<String> {
 	let mut rows = Vec::new();
 	for (index, note) in notes.iter().enumerate() {
 		let next = wrap(note, "", width);
 		if index > 0 && rows.len() + next.len() >= height {
-			rows.push(format!("and {} more beside them", notes.len() - index));
+			rows.push(format!("and {} {more}", notes.len() - index));
 			break;
 		}
 		rows.extend(next);
@@ -146,6 +167,17 @@ mod tests {
 		let screen = shown(&app);
 		assert!(screen.contains(&path), "{screen}");
 		assert!(screen.contains("line99"), "{screen}");
+
+		// What else happened to files is there as well, and alone.
+		app.session.file_notes = vec!["home.nix belongs to user 1000 now".into()];
+		assert!(shown(&app).contains("home.nixbelongstouser1000now"));
+		assert!(shown(&app).contains(&path));
+		let put_aside = std::mem::take(&mut app.session.put_aside);
+		app.session.log.clear();
+		assert!(app.visible_tabs().contains(&Tab::Building));
+		assert!(shown(&app).contains("home.nixbelongstouser1000now"));
+		app.session.put_aside = put_aside;
+		app.session.log = (0..100).map(|line| format!("line {line}")).collect();
 
 		// An error names what it put aside last.
 		app.session.put_aside.clear();

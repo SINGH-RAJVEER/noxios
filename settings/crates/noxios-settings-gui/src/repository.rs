@@ -12,7 +12,7 @@ use gpui_kit::{
 };
 use noxios_settings_core::vcs::diff::{self, FileDiff};
 pub use noxios_settings_core::vcs::diff::{Change, Kind as Line};
-use noxios_settings_core::vcs::{Backend, Repository, Review, Vcs, Visibility};
+use noxios_settings_core::vcs::{Backend, Repository, Review, Vcs, Visibility, is_git, is_jj};
 
 use crate::app::SettingsApp;
 
@@ -85,9 +85,9 @@ impl RepositoryControls {
 /// for startup. The first refresh replaces it with the real answer.
 pub fn nearest_backend(config_dir: &Path) -> Option<Backend> {
 	config_dir.ancestors().find_map(|dir| {
-		if dir.join(".jj").is_dir() {
+		if is_jj(dir) {
 			Some(Backend::Jj)
-		} else if dir.join(".git").exists() {
+		} else if is_git(dir) {
 			Some(Backend::Git)
 		} else {
 			None
@@ -551,8 +551,13 @@ mod tests {
 		let root =
 			std::env::temp_dir().join(format!("noxios-settings-backend-{}", std::process::id()));
 		let config = root.join("config");
-		std::fs::create_dir_all(config.join(".jj")).expect("jj marker");
+		std::fs::create_dir_all(config.join(".jj/repo")).expect("jj marker");
 		std::fs::create_dir_all(root.join(".git")).expect("git marker");
+		std::fs::write(root.join(".git/HEAD"), "ref: refs/heads/main\n").expect("git head");
+		// Neither of these is a repository.
+		std::fs::create_dir_all(config.join("inner/.git")).expect("empty git directory");
+		std::fs::create_dir_all(config.join("inner/.jj")).expect("empty jj directory");
+		assert_eq!(nearest_backend(&config.join("inner")), Some(Backend::Jj));
 		assert_eq!(nearest_backend(&config), Some(Backend::Jj));
 		std::fs::remove_dir_all(config.join(".jj")).expect("remove jj marker");
 		assert_eq!(nearest_backend(&config), Some(Backend::Git));

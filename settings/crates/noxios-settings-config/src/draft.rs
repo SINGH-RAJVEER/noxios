@@ -14,6 +14,11 @@ pub struct Draft {
 	pub id: String,
 	/// The configuration directory that was selected.
 	pub live: PathBuf,
+	/// Where that really is, when it is a link or the files in it are links.
+	/// What is built and activated is named by this, since a flake reference
+	/// cannot be a link.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub real: Option<PathBuf>,
 	/// The same directory in the copy.
 	pub staged: PathBuf,
 }
@@ -29,6 +34,10 @@ impl Draft {
 				let live = self.live.canonicalize().map_err(drop)?;
 				path.strip_prefix(live).map(Path::to_path_buf).map_err(drop)
 			})
+			.or_else(|()| {
+				let real = self.real.as_deref().ok_or(())?;
+				path.strip_prefix(real).map(Path::to_path_buf).map_err(drop)
+			})
 			.ok()?;
 		Some(self.staged.join(relative))
 	}
@@ -40,12 +49,39 @@ impl Draft {
 			.map_or_else(|_| path.to_path_buf(), |relative| self.live.join(relative))
 	}
 
+	/// The configuration's directory for a message: the name the user knows,
+	/// and what it really is when that is something else.
+	#[must_use]
+	pub fn place(&self) -> String {
+		let live = self.live.display();
+		match &self.real {
+			Some(real) => format!("{live} ({})", real.display()),
+			None => live.to_string(),
+		}
+	}
+
+	/// `text` with the copy's paths replaced by what they really are in the
+	/// original, for commands.
+	#[must_use]
+	pub fn real_text(&self, text: &str) -> String {
+		self.replaced(text, self.real.as_ref().unwrap_or(&self.live))
+	}
+
 	/// `text` with the copy's paths replaced by the originals', for display.
 	#[must_use]
 	pub fn live_text(&self, text: &str) -> String {
-		text.replace(
-			self.staged.to_string_lossy().as_ref(),
-			self.live.to_string_lossy().as_ref(),
-		)
+		self.replaced(text, &self.live)
+	}
+
+	fn replaced(&self, text: &str, by: &Path) -> String {
+		let by = by.to_string_lossy();
+		// Commands name it without a slash at the end.
+		let staged: PathBuf = self.staged.components().collect();
+		// The state directory can be behind a link as well.
+		match staged.canonicalize() {
+			Ok(real) if real != staged => text.replace(real.to_string_lossy().as_ref(), &by),
+			_ => text.to_owned(),
+		}
+		.replace(staged.to_string_lossy().as_ref(), &by)
 	}
 }

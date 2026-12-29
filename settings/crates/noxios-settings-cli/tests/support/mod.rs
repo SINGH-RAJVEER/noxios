@@ -425,6 +425,13 @@ impl Fixture {
 		said
 	}
 
+	/// Runs a command that must exit with 1, and reads its JSON output.
+	pub fn json_of_failure(&self, args: &[&str]) -> Value {
+		let output = self.run(args);
+		assert_eq!(output.status.code(), Some(1), "{args:?}");
+		serde_json::from_slice(&output.stdout).expect("JSON output")
+	}
+
 	/// Every engine command run so far.
 	pub fn commands(&self) -> String {
 		fs::read_to_string(self.path("commands.log")).unwrap_or_default()

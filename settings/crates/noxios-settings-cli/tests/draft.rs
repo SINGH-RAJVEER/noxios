@@ -50,6 +50,9 @@ fn from_env(name: &str, default: &str) -> PathBuf {
 		.unwrap_or_else(|error| panic!("{}: {error}; set {name}", path.display()))
 }
 
+/// How Git's own tests have it take every repository for someone else's.
+const FOREIGN: [(&str, &str); 1] = [("GIT_TEST_ASSUME_DIFFERENT_OWNER", "1")];
+
 impl Machine {
 	/// A machine with the library and `configuration.nix`.
 	fn new() -> Self {
@@ -222,8 +225,13 @@ impl Machine {
 	}
 
 	fn settings(&self, args: &[&str]) -> Run {
+		self.settings_with(&[], args)
+	}
+
+	fn settings_with(&self, variables: &[(&str, &str)], args: &[&str]) -> Run {
 		let output = self
 			.isolated(env!("CARGO_BIN_EXE_noxios-settings"))
+			.envs(variables.iter().copied())
 			.args(args)
 			.output()
 			.unwrap();
@@ -682,11 +690,16 @@ fn what_a_killed_command_put_aside_is_named_by_the_next_one() {
 /// Runs a test again in a process of its own, with the machine's
 /// environment.
 fn inside(machine: &Machine, name: &str) {
+	inside_with(machine, name, &[]);
+}
+
+fn inside_with(machine: &Machine, name: &str, variables: &[(&str, &str)]) {
 	const CHILD: &str = "NOXIOS_SETTINGS_DRAFT_TEST";
 	let output = machine
 		.isolated(std::env::current_exe().unwrap())
 		.args(["--exact", name, "--nocapture"])
 		.env(CHILD, machine.dir.path())
+		.envs(variables.iter().copied())
 		.output()
 		.unwrap();
 	let text = format!(
@@ -716,6 +729,13 @@ async fn finish(
 #[test]
 fn a_file_that_is_new_does_not_change_what_was_built() {
 	if std::env::var_os("NOXIOS_SETTINGS_DRAFT_TEST").is_none() {
+		let name = "a_file_that_is_new_does_not_change_what_was_built";
+		// A pin writes a file that Git then cannot be told about.
+		let machine = Machine::flake();
+		inside_with(&machine, name, &FOREIGN);
+		assert_eq!(machine.read("activation.log"), "switch\n");
+		let status = machine.git(&["status", "--porcelain"]);
+		assert!(status.contains("??"), "{status}");
 		let machine = Machine::flake();
 		// The system has the path of its own source in it.
 		machine.write(
@@ -723,10 +743,7 @@ fn a_file_that_is_new_does_not_change_what_was_built() {
 			"{ outputs = { self }: { nixosConfigurations.host.config.system.build.toplevel = let lib = import ./lib.nix; in lib.system { packages = [ (lib.package \"self-1.0\" { src = \"${self}\"; }) ]; }; }; }\n",
 		);
 		machine.git(&["commit", "--quiet", "--all", "--message", "self"]);
-		inside(
-			&machine,
-			"a_file_that_is_new_does_not_change_what_was_built",
-		);
+		inside(&machine, name);
 		assert_eq!(machine.read("activation.log"), "switch\n");
 		let status = machine.git(&["status", "--porcelain"]);
 		assert!(status.contains(" A ") && !status.contains("??"), "{status}");
@@ -756,6 +773,12 @@ fn a_file_that_is_new_does_not_change_what_was_built() {
 				"{ended:?}: {:#?}",
 				session.log
 			);
+			let refused = std::env::var_os(FOREIGN[0].0).is_some();
+			let named = session
+				.file_notes
+				.iter()
+				.any(|note| note.contains("could not be added to Git"));
+			assert_eq!(named, refused, "{:?}", session.file_notes);
 		});
 }
 
@@ -887,5 +910,209 @@ fn a_session_keeps_failed_edits_in_the_copy_until_they_are_undone() {
 			assert!(review.lines.iter().any(|line| line.starts_with("Work: ")));
 			let activate = session.progress.step(StepKind::Activate).unwrap();
 			assert_eq!(activate.state, StepState::Succeeded);
+		});
+}
+
+/// `etc/nixos` as a link to where the configuration really is.
+fn behind_a_link(machine: &Machine) -> PathBuf {
+	let real = machine.path("work/nixos");
+	fs::create_dir_all(real.parent().unwrap()).unwrap();
+	fs::rename(machine.path("etc/nixos"), &real).unwrap();
+	std::os::unix::fs::symlink(&real, machine.path("etc/nixos")).unwrap();
+	fs::canonicalize(real).unwrap()
+}
+
+#[test]
+fn a_flake_behind_a_linked_directory_is_changed_where_it_is() {
+	let machine = Machine::flake();
+	let real = behind_a_link(&machine);
+	let link = machine.path("etc/nixos");
+	machine
+		.settings(&["-t", "nixos", "remove", "jq", "--yes"])
+		.code(0)
+		.says(&format!(
+			"{} is a link to {}",
+			link.display(),
+			real.display()
+		));
+	assert!(link.is_symlink());
+	let saved = fs::read_to_string(real.join("configuration.nix")).unwrap();
+	assert!(!saved.contains("jq") && saved.contains("hello"), "{saved}");
+	let sudo = machine.read("sudo.log");
+	assert!(
+		sudo.contains(&format!("--flake path:{}#host", real.display())),
+		"{sudo}"
+	);
+	assert_eq!(machine.read("activation.log"), "switch\n");
+	assert_eq!(machine.candidates(), 0);
+}
+
+#[test]
+fn a_repository_of_another_user_does_not_fail_a_saved_change() {
+	let machine = Machine::flake();
+	machine
+		.settings_with(&FOREIGN, &["commit", "--yes"])
+		.code(1)
+		.says("dubious ownership");
+	machine
+		.settings_with(&FOREIGN, &["-t", "nixos", "remove", "jq", "--yes"])
+		.code(0);
+	assert!(!machine.read("etc/nixos/configuration.nix").contains("jq"));
+	assert_eq!(machine.read("activation.log"), "switch\n");
+	assert_eq!(machine.candidates(), 0);
+	// The change is still there to be committed by who may do so.
+	machine
+		.settings(&["commit", "--dry-run"])
+		.says("Operations in application order");
+}
+
+#[test]
+fn what_cannot_be_saved_is_refused_before_it_is_built() {
+	let machine = Machine::flake();
+	let main = machine.path("etc/nixos/configuration.nix");
+	fs::hard_link(&main, machine.path("twin")).unwrap();
+	// Building it would fail with `crash`.
+	let run = machine
+		.settings(&["-t", "nixos", "remove", "hello", "--yes"])
+		.code(3)
+		.says("another hard link")
+		.says("nothing was built");
+	assert!(!run.text.contains("crash"), "{}", run.text);
+	assert_eq!(machine.read("etc/nixos/configuration.nix"), CONFIGURATION);
+	machine
+		.settings(&["-t", "nixos", "resume", "--discard"])
+		.code(0);
+	// Looking at what it would do needs no permission to save it.
+	machine
+		.settings(&["-t", "nixos", "remove", "jq", "--preview"])
+		.code(0)
+		.says("What this changes:");
+}
+
+#[test]
+fn a_lock_file_that_cannot_be_saved_stops_an_update_before_it_begins() {
+	if fs::metadata("/proc/self").is_ok_and(|own| std::os::unix::fs::MetadataExt::uid(&own) == 0) {
+		return;
+	}
+	let machine = Machine::new();
+	let dep = |text: &str| machine.write("dep/flake.nix", text);
+	dep("{ outputs = _: { }; }\n");
+	let flake = |more: &str| {
+		format!(
+			"{{ inputs.dep.url = \"path:{}\"; {more}outputs = {{ self, ... }}: {{ nixosConfigurations.host.config.system.build.toplevel = import ./system.nix ./configuration.nix; }}; }}\n",
+			machine.path("dep").display()
+		)
+	};
+	machine.write("etc/nixos/flake.nix", &flake(""));
+	machine.settings(&["-t", "nixos", "apply", "--yes"]).code(0);
+	let lock = machine.read("etc/nixos/flake.lock");
+	let sealed = fs::Permissions::from_mode(0o444);
+	fs::set_permissions(machine.path("etc/nixos/flake.lock"), sealed).unwrap();
+	dep("{ outputs = _: { new = 1; }; }\n");
+	let run = machine
+		.settings(&["update", "--yes"])
+		.code(3)
+		.says("the lock file cannot be saved")
+		.says("chmod u+w");
+	assert!(!run.text.contains("flake update"), "{}", run.text);
+	assert_eq!(machine.read("etc/nixos/flake.lock"), lock);
+	machine.settings(&["resume", "--discard"]).code(0);
+
+	// A change that leaves it as it is needs no lock file, and one with a new
+	// input does.
+	machine
+		.settings(&["-t", "nixos", "remove", "jq", "--yes"])
+		.code(0);
+	let input = format!(
+		"inputs.more.url = \"path:{}\"; ",
+		machine.path("dep").display()
+	);
+	machine.write("etc/nixos/flake.nix", &flake(&input));
+	machine
+		.settings(&["-t", "nixos", "apply", "--yes"])
+		.code(3)
+		.says("the lock file cannot be saved");
+	assert_eq!(machine.read("etc/nixos/flake.lock"), lock);
+}
+
+#[test]
+fn of_a_repository_around_a_channel_configuration_only_its_own_files_are_copied() {
+	let machine = Machine::new();
+	let system = machine.path("etc/nixos/system.nix");
+	machine.write(
+		"home/.nix-defexpr/channels/nixpkgs/nixos/default.nix",
+		&format!(
+			"{{ config.system.build.toplevel = import {} <nixos-config>; }}",
+			system.display()
+		),
+	);
+	// Copying this would fail, as it cannot be read.
+	machine.write("etc/private/key", "secret");
+	let private = machine.path("etc/private");
+	let mode = |mode| fs::set_permissions(&private, fs::Permissions::from_mode(mode)).unwrap();
+	mode(0o000);
+	fs::create_dir(machine.path("etc/.git")).unwrap();
+	let run = machine
+		.settings(&["-t", "nixos", "remove", "jq", "--yes"])
+		.code(0);
+	assert!(!run.text.contains("The copy has"), "{}", run.text);
+
+	// A real repository, and a file of it that the configuration names.
+	fs::remove_dir(machine.path("etc/.git")).unwrap();
+	machine.git(&["-C", "..", "init", "--quiet"]);
+	machine.write("etc/shared.nix", "{ }\n");
+	let main = machine.read("etc/nixos/configuration.nix");
+	machine.write(
+		"etc/nixos/configuration.nix",
+		&main.replace("hello\n", "hello\n\t\tjq\n").replacen(
+			"{\n",
+			"{\n\timports = [ ../shared.nix ];\n",
+			1,
+		),
+	);
+	machine
+		.settings(&["-t", "nixos", "remove", "jq", "--yes"])
+		.code(0)
+		.says("The copy has everything in ")
+		.says("shared.nix");
+	mode(0o755);
+	assert!(!machine.read("etc/nixos/configuration.nix").contains("jq"));
+}
+
+/// What the desktop and the TUI show about files, after a change that went
+/// through a copy.
+#[test]
+fn a_session_keeps_what_is_to_be_known_about_files() {
+	if std::env::var_os("NOXIOS_SETTINGS_DRAFT_TEST").is_none() {
+		let machine = Machine::flake();
+		behind_a_link(&machine);
+		inside(&machine, "a_session_keeps_what_is_to_be_known_about_files");
+		return;
+	}
+	tokio::runtime::Builder::new_current_thread()
+		.enable_all()
+		.build()
+		.unwrap()
+		.block_on(async {
+			let (mut session, mut events) = Session::new(Engine::load().unwrap());
+			let remove = |name: &str| Op::Uninstall {
+				name: name.into(),
+				scope: Target::NixosSystem,
+			};
+			assert!(matches!(
+				session.enqueue(remove("jq")),
+				Enqueued::Started(_)
+			));
+			let ended = finish(&mut session, &mut events).await;
+			assert!(matches!(ended, BuildEnded::Succeeded { .. }), "{ended:?}");
+			let [note] = session.file_notes.as_slice() else {
+				panic!("{:?}", session.file_notes);
+			};
+			assert!(note.contains(" is a link to "), "{note}");
+			assert!(session.put_aside.is_empty());
+			session.on_build_event(noxios_settings_engine::build::BuildEvent::Files(vec![
+				"a.nix belongs to user 1 now".into(),
+			]));
+			assert_eq!(session.file_notes.len(), 2);
 		});
 }

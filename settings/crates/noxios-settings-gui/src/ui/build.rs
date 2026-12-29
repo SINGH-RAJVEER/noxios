@@ -65,7 +65,20 @@ pub fn render(app: &mut SettingsApp, cx: &mut Context<SettingsApp>) -> AnyElemen
 			page.child(overview(&app.session.progress, cx))
 		})
 		.when(!app.session.put_aside.is_empty(), |page| {
-			page.child(put_aside(&app.session.put_aside, cx))
+			page.child(about_files(
+				"put-aside",
+				"Versions that were given up",
+				&app.session.put_aside,
+				cx,
+			))
+		})
+		.when(!app.session.file_notes.is_empty(), |page| {
+			page.child(about_files(
+				"file-notes",
+				"About your files",
+				&app.session.file_notes,
+				cx,
+			))
 		})
 		.child(
 			v_flex()
@@ -212,11 +225,17 @@ fn overview(progress: &BuildProgress, cx: &App) -> impl IntoElement {
 		})
 }
 
-/// Where the versions of files are that were given up. The steps show one line
-/// each and are closed once the rebuild succeeded, so this has its own place.
-fn put_aside(notes: &[String], cx: &App) -> impl IntoElement {
+/// Where the versions of files are that were given up, or what else happened to
+/// files. The steps show one line each and are closed once the rebuild
+/// succeeded, so this has its own place.
+fn about_files(
+	id: &'static str,
+	title: &'static str,
+	notes: &[String],
+	cx: &App,
+) -> impl IntoElement {
 	v_flex()
-		.id("put-aside")
+		.id(id)
 		.flex_shrink_0()
 		.max_h(rems(12.))
 		.overflow_y_scroll()
@@ -224,14 +243,10 @@ fn put_aside(notes: &[String], cx: &App) -> impl IntoElement {
 		.pb_4()
 		.gap_1()
 		.text_sm()
-		.child(
-			div()
-				.font_weight(FontWeight::MEDIUM)
-				.child("Versions that were given up"),
-		)
+		.child(div().font_weight(FontWeight::MEDIUM).child(title))
 		.children(notes.iter().enumerate().map(|(index, note)| {
 			div()
-				.id(("put-aside-file", index))
+				.id((id, index))
 				.w_full()
 				.text_color(cx.theme().muted_foreground)
 				.child(note.clone())

@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use directories::BaseDirs;
 use noxios_settings_config::Target;
+use noxios_settings_engine::build::flake_dir;
 use noxios_settings_engine::manifest::FlakeOutput;
 use noxios_settings_engine::wiring::attr_name;
 use noxios_settings_engine::{
@@ -215,7 +216,7 @@ pub fn installable(config_dir: &Path, scope: Target, standalone_home: Option<&st
 			),
 		},
 	};
-	format!("{}#{attr}", config_dir.display())
+	format!("{}#{attr}", flake_dir(config_dir).display())
 }
 
 /// Records new or changed inputs in `flake.lock` as the invoking user, so a
@@ -227,7 +228,7 @@ pub fn lock_command(config_dir: &Path) -> RebuildCommand {
 		vec![
 			"flake".into(),
 			"lock".into(),
-			config_dir.to_string_lossy().into_owned(),
+			flake_dir(config_dir).to_string_lossy().into_owned(),
 		],
 	)
 }
@@ -242,7 +243,7 @@ pub fn update_command(config_dir: &Path) -> RebuildCommand {
 			"flake".into(),
 			"update".into(),
 			"--flake".into(),
-			config_dir.to_string_lossy().into_owned(),
+			flake_dir(config_dir).to_string_lossy().into_owned(),
 		],
 	)
 }
@@ -300,7 +301,7 @@ pub async fn command_for(
 			"--no-link".into(),
 			"--profile".into(),
 			profile_path(scope)?.display().to_string(),
-			format!("{}#{attribute}", config.config_root().display()),
+			format!("{}#{attribute}", flake_dir(&config.config_root()).display()),
 		],
 	))
 }

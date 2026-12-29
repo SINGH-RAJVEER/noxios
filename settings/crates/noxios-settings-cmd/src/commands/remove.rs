@@ -5,6 +5,7 @@ use std::process::ExitCode;
 use anyhow::{Result, bail};
 use clap::Args;
 use noxios_settings_core::{Op, scope_matches};
+use noxios_settings_engine::nix_cli::attr_from_code;
 
 use crate::apply::{ApplyOpts, Plan, execute};
 use crate::cli::GlobalArgs;
@@ -28,6 +29,9 @@ pub async fn run(args: &RemoveArgs, global: &GlobalArgs) -> Result<ExitCode> {
 	let mut summary = Vec::new();
 	let mut problems = Vec::new();
 	for name in &args.packages {
+		// As `install` reads it, which also takes Nix's own spelling.
+		let spelled = attr_from_code(name).filter(|_| !engine.is_recorded(name, scope));
+		let name = spelled.as_ref().unwrap_or(name);
 		if engine.is_recorded(name, scope) {
 			summary.push(format!("remove {name} [{}]", scope.tag()));
 			ops.push(Op::Uninstall {

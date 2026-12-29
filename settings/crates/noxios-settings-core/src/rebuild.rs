@@ -8,8 +8,8 @@ use std::path::{Path, PathBuf};
 use anyhow::Context as _;
 use noxios_settings_config::{CheckLevel, Config, RunOptions, Target};
 use noxios_settings_engine::build::{
-	BuildEvent, engine_program, flake_home_configuration, home_manager_switch_cmd, rebuild,
-	system_host, system_switch_cmd,
+	BuildEvent, engine_program, flake_dir, flake_home_configuration, home_manager_switch_cmd,
+	rebuild, system_host, system_switch_cmd,
 };
 use noxios_settings_engine::nix_log::NixLog;
 use noxios_settings_engine::preflight::{self, CheckDepth, ConfigKind, ConfigRef};
@@ -164,7 +164,7 @@ pub async fn resolve_for(config: &Config, scope: Target) -> anyhow::Result<Rebui
 		if scope == Target::HomeManager {
 			layout.require_home()?;
 		}
-		let root = config.config_root();
+		let root = flake_dir(&config.config_root());
 		let host = noxios_settings_engine::wiring::attr_name(&layout.host);
 		if layout.standalone {
 			anyhow::ensure!(
@@ -257,7 +257,7 @@ fn vm_build(config_dir: &Path, output: &Path) -> RebuildCommand {
 			output.display().to_string(),
 			format!(
 				"{}#nixosConfigurations.{}.config.system.build.vm",
-				config_dir.display(),
+				flake_dir(config_dir).display(),
 				system_host()
 			),
 		],
@@ -741,7 +741,7 @@ async fn run_check(
 					break Check::Cancelled;
 				}
 				Some(BuildEvent::Finished(Err(error))) => break Check::Failed(error),
-				Some(BuildEvent::Preview(_) | BuildEvent::Saved | BuildEvent::Conflict(_) | BuildEvent::Kept(_)) => {}
+				Some(BuildEvent::Preview(_) | BuildEvent::Saved | BuildEvent::Conflict(_) | BuildEvent::Kept(_) | BuildEvent::Files(_)) => {}
 				None => break Check::Failed("the configuration check ended without a verdict".into()),
 			}
 		}
@@ -939,7 +939,7 @@ async fn run_commands(
 					}
 				}
 				event = step_rx.recv() => match event {
-					Some(event @ (BuildEvent::Line(_) | BuildEvent::Nix(_) | BuildEvent::Preview(_) | BuildEvent::Saved | BuildEvent::Conflict(_) | BuildEvent::Kept(_))) => { let _ = tx.send(event).await; }
+					Some(event @ (BuildEvent::Line(_) | BuildEvent::Nix(_) | BuildEvent::Preview(_) | BuildEvent::Saved | BuildEvent::Conflict(_) | BuildEvent::Kept(_) | BuildEvent::Files(_))) => { let _ = tx.send(event).await; }
 					Some(BuildEvent::Finished(Ok(()))) if stop_tx.is_some() => break true,
 					Some(BuildEvent::Finished(Ok(())) | BuildEvent::Cancelled) => {
 						let _ = tx.send(BuildEvent::Cancelled).await;

@@ -348,6 +348,7 @@ impl App {
 			|| self.session.needs_sync()
 			|| self.session.last_error.is_some()
 			|| !self.session.put_aside.is_empty()
+			|| !self.session.file_notes.is_empty()
 		{
 			tabs.push(Tab::Building);
 		}

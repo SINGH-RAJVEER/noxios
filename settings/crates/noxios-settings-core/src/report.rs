@@ -12,6 +12,12 @@ pub trait Reporter {
 	/// Something went wrong that did not abort the operation — the caller
 	/// should expect to fix it by hand.
 	fn warn(&mut self, msg: String);
+
+	/// What the user has to know about a file besides what was edited in it,
+	/// such as that it has another owner now.
+	fn file(&mut self, msg: String) {
+		self.warn(msg);
+	}
 }
 
 /// Discards every note.
@@ -27,6 +33,7 @@ impl Reporter for SilentReporter {
 #[derive(Debug, Default)]
 pub struct LogReporter {
 	lines: Vec<String>,
+	files: Vec<String>,
 }
 
 impl LogReporter {
@@ -38,6 +45,11 @@ impl LogReporter {
 	#[must_use]
 	pub fn lines(&self) -> &[String] {
 		&self.lines
+	}
+
+	/// Takes what was said about files, which is in the lines as well.
+	pub fn take_files(&mut self) -> Vec<String> {
+		std::mem::take(&mut self.files)
 	}
 
 	/// Consumes the reporter and returns everything it buffered.
@@ -60,6 +72,11 @@ impl Reporter for LogReporter {
 
 	fn warn(&mut self, msg: String) {
 		self.lines.push(format!("Warning: {msg}"));
+	}
+
+	fn file(&mut self, msg: String) {
+		self.files.push(msg.clone());
+		self.warn(msg);
 	}
 }
 

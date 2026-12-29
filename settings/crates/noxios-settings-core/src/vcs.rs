@@ -189,7 +189,7 @@ impl Vcs {
 	/// Stops at the nearest repository boundary; JJ wins only at the same root.
 	pub fn detect(&self) -> Result<Option<Repository>> {
 		for parent in self.root.ancestors() {
-			if parent.join(".jj").is_dir() {
+			if is_jj(parent) {
 				let root = text(run(parent, "jj", &["root"])?)?;
 				return Ok(Some(Repository {
 					backend: Backend::Jj,
@@ -197,7 +197,7 @@ impl Vcs {
 					config_root: self.root.clone(),
 				}));
 			}
-			if is_git(&parent.join(".git")) {
+			if is_git(parent) {
 				let root = text(run(parent, "git", &["rev-parse", "--show-toplevel"])?)?;
 				return Ok(Some(Repository {
 					backend: Backend::Git,
@@ -682,12 +682,18 @@ impl Vcs {
 		Ok(JournalLock { _file: file })
 	}
 
+	/// A repository that cannot be read, such as one that Git takes for that of
+	/// another user, does not keep applied changes from being recorded. Then
+	/// they stay pending; reviewing and committing report the reason.
 	fn read_journal(&self) -> Result<Journal> {
-		let boundary = self.commit_boundary()?;
+		let boundary = self.commit_boundary();
 		match fs::read(&self.journal_path) {
 			Ok(bytes) => {
 				let mut journal: Journal = serde_json::from_slice(&bytes)?;
 				ensure!(journal.root == self.root, "journal scope mismatch");
+				let Ok(boundary) = boundary else {
+					return Ok(journal);
+				};
 				if journal.boundary.is_some() && journal.boundary != boundary {
 					// A revision change alone cannot prove inclusion: external partial
 					// commits and branch switches may leave applied operations pending.
@@ -719,7 +725,7 @@ impl Vcs {
 			Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Journal {
 				root: self.root.clone(),
 				entries: Vec::new(),
-				boundary,
+				boundary: boundary.unwrap_or_default(),
 			}),
 			Err(error) => Err(error.into()),
 		}
@@ -844,10 +850,20 @@ impl Vcs {
 	}
 }
 
-/// Whether `path`, a `.git`, makes its directory a repository. Git passes over
-/// a directory that has no `HEAD`.
-fn is_git(path: &Path) -> bool {
-	path.is_file() || path.join("HEAD").symlink_metadata().is_ok()
+/// Whether `dir` is the root of a Git checkout. Git passes over a `.git`
+/// directory that has no `HEAD`, and a `.git` file names the repository of a
+/// worktree or submodule.
+#[must_use]
+pub fn is_git(dir: &Path) -> bool {
+	let git = dir.join(".git");
+	git.join("HEAD").symlink_metadata().is_ok()
+		|| git.is_file() && fs::read(git).is_ok_and(|text| text.starts_with(b"gitdir:"))
+}
+
+/// Whether `dir` is the root of a Jujutsu workspace.
+#[must_use]
+pub fn is_jj(dir: &Path) -> bool {
+	dir.join(".jj/repo").exists()
 }
 
 fn valid_commit_id(value: &str) -> bool {

@@ -13,6 +13,7 @@ use std::path::{Component, Path, PathBuf};
 
 use anyhow::{Context, Result};
 use noxios_settings_config::Target;
+use noxios_settings_engine::declared::Named;
 use noxios_settings_engine::failure::pname;
 use noxios_settings_engine::manifest::Reach;
 use noxios_settings_engine::nix_cli::{eval_impure_json, nix_string, split_attr};
@@ -581,11 +582,13 @@ pub async fn explain(
 		)
 	});
 	let mut declarations = declarations(engine, &names);
+	let read = read_configuration(engine);
+	add_named(engine, &names, &read.named, &mut declarations);
 	let nothing = path.is_empty() && providers.is_empty() && declarations.is_empty();
 	let project = project_declarations(environment, &names, nothing || evaluate.is_some()).await;
 	declarations.extend(project.found);
 	let problems = engine.overrides_problems();
-	let incomplete = project.incomplete
+	let mut incomplete = project.incomplete
 		|| problems.iter().any(|problem| {
 			matches!(
 				problem.fault,
@@ -607,9 +610,21 @@ pub async fn explain(
 		"Shell aliases, functions, and the shell's cached command locations; `type -a` in that shell shows them.".to_owned(),
 		"PATH in other sessions. This is the PATH of the process that ran the check.".to_owned(),
 	]);
+	let mut unread = read.unread;
+	let mut modules = read.modules;
+	let mut failed = false;
+	let command = format!("`noxi settings why {name} --evaluate`");
 	match evaluate {
 		Some(config) => match module_declarations(config, &names).await {
 			Ok(found) => {
+				// What these lists have in the end is known now, but not
+				// those of another host or of the other target.
+				let evaluated = read_evaluated(engine, config);
+				unread.retain(|unread| {
+					!evaluated.unread.contains(unread)
+						|| !is_evaluated(config, unread.place.as_deref())
+				});
+				modules.retain(|module| !evaluated.modules.contains(module));
 				for item in found {
 					let known = declarations.iter().any(|declared| {
 						declared.place == item.place
@@ -621,14 +636,48 @@ pub async fn explain(
 					}
 				}
 			}
-			Err(error) => unknowns.push(format!(
-				"Packages that modules add: evaluating the configuration failed: {}",
-				format!("{error:#}").lines().next().unwrap_or_default()
-			)),
+			Err(error) => {
+				incomplete = true;
+				failed = true;
+				unknowns.push(format!(
+					"Packages that modules add: evaluating the configuration failed: {}",
+					format!("{error:#}").lines().next().unwrap_or_default()
+				));
+			}
 		},
-		None => unknowns.push(
-			"Packages that modules add, such as through `programs.<name>.enable`. Evaluating the configuration finds those in NixOS and Home Manager package lists.".into(),
-		),
+		None => unknowns.push(format!(
+			"Packages that modules add, such as through `programs.<name>.enable`. {command} evaluates the configuration and finds those in NixOS and Home Manager package lists."
+		)),
+	}
+	modules.retain(|module| module.mentions(&names));
+	if !declarations.is_empty() {
+		// That another place names it as well is only worth saying if it does.
+		unread.retain(|unread| unread.mentions(&names));
+	}
+	if !unread.is_empty() || !modules.is_empty() {
+		incomplete = true;
+		let mut lines = noxios_settings_engine::declared::describe(&unread, &names);
+		lines.extend(
+			modules
+				.iter()
+				.map(noxios_settings_engine::declared::Unread::at),
+		);
+		match evaluate {
+			None => lines.push(format!(
+				"{command} evaluates the configuration, which also finds packages in these places."
+			)),
+			Some(config) if !failed => lines.push(format!(
+				"Only {} was evaluated, and these places are not known to belong to it. `--target` evaluates the other target.",
+				config.attr()
+			)),
+			Some(_) => {}
+		}
+		unknowns.splice(0..0, lines.into_iter().map(|line| known(engine, &line)));
+	}
+	if path.is_empty() && providers.is_empty() && declarations.is_empty() {
+		unknowns.push(format!(
+			"Packages with another name than the command that they have. `noxi settings provides {name}` names those that have {name}."
+		));
 	}
 	Explanation {
 		name: name.into(),
@@ -656,7 +705,7 @@ impl Explanation {
 			)
 		} else if self.is_empty() {
 			format!(
-				"{} was not found in any profile, on PATH, or in your configuration",
+				"{} was not found in any profile or on PATH, and your configuration does not name it",
 				self.name
 			)
 		} else {
@@ -723,7 +772,10 @@ impl Explanation {
 						store_name(&provider.package),
 						provider.profile.display()
 					)];
-					lines.push(format!("  to remove: {}", provider.removal()));
+					lines.push(format!(
+						"  to remove: {}",
+						provider.removal(!self.declarations.is_empty())
+					));
 					if !provider.generations.is_empty() {
 						lines.push(format!(
 							"  also kept by older generations {}",
@@ -791,10 +843,16 @@ impl Explanation {
 }
 
 impl Provider {
-	/// How a package leaves this kind of profile.
+	/// How a package leaves this kind of profile. `declared` says whether the
+	/// answer names what in the configuration asks for it.
 	#[must_use]
-	pub fn removal(&self) -> String {
+	pub fn removal(&self, declared: bool) -> String {
 		match self.kind {
+			ProfileKind::System | ProfileKind::NixosUser | ProfileKind::HomeManager
+				if !declared =>
+			{
+				"take it out of your configuration and rebuild; what asks for it there was not found, and \"Not checked\" says where it can be".into()
+			}
 			ProfileKind::System => {
 				"take it out of the NixOS configuration below and rebuild".into()
 			}
@@ -1132,6 +1190,96 @@ async fn project_declarations(
 			}
 		))
 	})
+}
+
+/// Reads what the user's own files name.
+fn read_configuration(engine: &Engine) -> noxios_settings_engine::declared::Declared {
+	let config = &engine.config;
+	let mut roots = vec![
+		config.main_file_for(Target::HomeManager),
+		config.main_file_for(Target::NixosSystem),
+		config.flake_file(),
+	];
+	roots.dedup();
+	noxios_settings_engine::declared::read(&roots)
+}
+
+/// `text` with the configuration's directory as the user named it, also when
+/// that is a link.
+fn known(engine: &Engine, text: &str) -> String {
+	let root = engine.config.config_root();
+	match fs::canonicalize(&root) {
+		Ok(real) if real != root => text.replace(
+			real.to_string_lossy().as_ref(),
+			root.to_string_lossy().as_ref(),
+		),
+		_ => text.to_owned(),
+	}
+}
+
+/// Adds the packages in `named` that `declarations` does not have yet.
+fn add_named(
+	engine: &Engine,
+	names: &BTreeSet<String>,
+	named: &[Named],
+	declarations: &mut Vec<Declaration>,
+) {
+	for item in named {
+		if !names.contains(&last_name(&item.attr)) && !names.contains(&item.attr) {
+			continue;
+		}
+		let known_already = declarations.iter().any(|declared| {
+			let file = declared.file.as_deref();
+			file.and_then(|file| fs::canonicalize(file).ok()).as_ref() == Some(&item.file)
+				&& declared.line.is_none_or(|line| line == item.line)
+		});
+		if known_already {
+			continue;
+		}
+		let file = PathBuf::from(known(engine, &item.file.to_string_lossy()));
+		declarations.push(Declaration {
+			name: item.attr.clone(),
+			place: item.place.clone(),
+			removal: format!("delete it at {}:{} and rebuild", file.display(), item.line),
+			file: Some(file),
+			line: Some(item.line),
+			op: None,
+		});
+	}
+}
+
+/// Of [`read_configuration`], what is known to be in `config`.
+fn read_evaluated(
+	engine: &Engine,
+	config: &ConfigRef,
+) -> noxios_settings_engine::declared::Declared {
+	let (set, target) = match config.kind {
+		ConfigKind::Home => ("homeConfigurations", Target::HomeManager),
+		ConfigKind::Nixos => ("nixosConfigurations", Target::NixosSystem),
+	};
+	noxios_settings_engine::declared::read_output(
+		&engine.config.flake_file(),
+		set,
+		&config.name,
+		&engine.config.main_file_for(target),
+	)
+}
+
+/// Whether evaluating `config` shows what the option `place` in it has.
+fn is_evaluated(config: &ConfigRef, place: Option<&str>) -> bool {
+	let is =
+		|end: &str| place.is_some_and(|place| place == end || place.ends_with(&format!(".{end}")));
+	// `null` is a file that was not read, or a path that is computed.
+	let any = place.is_none() || is("imports") || is("modules");
+	match config.kind {
+		ConfigKind::Home => any || is("home.packages"),
+		ConfigKind::Nixos => {
+			any || is("systemPackages")
+				|| place
+					.is_some_and(|place| place.contains("users.") && place.ends_with(".packages"))
+				|| is("home.packages")
+		}
+	}
 }
 
 /// Packages and flake outputs the user's files declare, managed or by hand.

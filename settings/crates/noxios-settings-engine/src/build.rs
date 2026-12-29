@@ -29,6 +29,9 @@ pub enum BuildEvent {
 	/// Versions of files were put aside, a line for each that says where it
 	/// is now.
 	Kept(Vec<String>),
+	/// What the user has to know about their files besides what was edited in
+	/// them, such as that one has another owner now, a line each.
+	Files(Vec<String>),
 	Finished(Result<(), String>),
 	Cancelled,
 }
@@ -82,10 +85,19 @@ pub fn home_configuration_name() -> String {
 	std::env::var("USER").unwrap_or_else(|_| "user".into())
 }
 
+/// `config_dir` as a flake reference needs it, which cannot be a link. One
+/// that names its kind already stays as it is.
+#[must_use]
+pub fn flake_dir(config_dir: &Path) -> PathBuf {
+	config_dir
+		.canonicalize()
+		.unwrap_or_else(|_| config_dir.to_path_buf())
+}
+
 /// Returns (command, args) for `home-manager switch --flake <config_dir>#<output>`.
 /// Falls back to `nix run nixpkgs#home-manager -- switch` when the binary is absent.
 pub fn home_manager_switch_cmd(config_dir: &Path, output: &str) -> (String, Vec<String>) {
-	let flake_ref = format!("{}#{output}", config_dir.display());
+	let flake_ref = format!("{}#{output}", flake_dir(config_dir).display());
 	if let Some(bin) = find_in_nix_profiles("home-manager") {
 		(
 			bin.to_string_lossy().into_owned(),
@@ -131,7 +143,7 @@ pub async fn flake_home_configuration(config_dir: &Path) -> Option<String> {
 	// As a path, so that files Git does not know yet are seen.
 	let expr = format!(
 		"let homes = (builtins.getFlake {}).homeConfigurations or {{ }}; in builtins.filter (name: builtins.hasAttr name homes) {}",
-		nix_string(&format!("path:{}", config_dir.display())),
+		nix_string(&format!("path:{}", flake_dir(config_dir).display())),
 		nix_strings(home_outputs()),
 	);
 	let output = Command::new(nix)
@@ -151,7 +163,7 @@ pub async fn flake_home_configuration(config_dir: &Path) -> Option<String> {
 pub const NIXOS_HOST: &str = "noxios";
 
 pub fn system_switch_cmd(config_dir: &Path, host: &str) -> (String, Vec<String>) {
-	let flake_ref = format!("path:{}#{host}", config_dir.display());
+	let flake_ref = format!("path:{}#{host}", flake_dir(config_dir).display());
 	(
 		"sudo".into(),
 		vec![

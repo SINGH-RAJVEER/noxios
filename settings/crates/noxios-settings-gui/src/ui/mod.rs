@@ -181,6 +181,7 @@ impl SettingsApp {
 		let app = cx.entity().downgrade();
 		let remedies = self.session.remedies();
 		let error = self.session.last_error.clone().unwrap_or_default();
+		let refused = self.session.undo_refused();
 		window.open_dialog(cx, move |dialog, _, cx| {
 			let muted = cx.theme().muted_foreground;
 			let actions = remedies.iter().cloned().enumerate().map(|(index, remedy)| {
@@ -210,6 +211,11 @@ impl SettingsApp {
 				v_flex()
 					.gap_2()
 					.child(div().child(error.clone()))
+					.children(
+						refused
+							.clone()
+							.map(|text| div().text_sm().text_color(muted).child(text)),
+					)
 					.children(actions),
 			)
 		});

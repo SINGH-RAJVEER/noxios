@@ -136,7 +136,13 @@ pub(super) fn change(
 	let result = (|| {
 		let output = std::process::Command::new(crate::build::engine_program("nix"))
 			.current_dir(root)
-			.args(["run", &format!("path:{}#write-flake", root.display())])
+			.args([
+				"run",
+				&format!(
+					"path:{}#write-flake",
+					crate::build::flake_dir(root).display()
+				),
+			])
 			.output();
 		files::adopt([flake, &lock]);
 		let output = output.context("running flake-file's write-flake app")?;

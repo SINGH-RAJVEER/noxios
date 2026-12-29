@@ -206,7 +206,8 @@ impl PackageReport {
 /// The expression that reports on `attrs` in `config`'s package set.
 ///
 /// Every access is wrapped in `tryEval`, so one refused or removed package
-/// does not hide the rest. Metadata is read even when the output path is
+/// does not hide the rest. A package set that does not evaluate is an error of
+/// its own, and says nothing about a package. Metadata is read even when the output path is
 /// refused, which is what says why.
 #[must_use]
 pub fn report_expr(config: &ConfigRef, attrs: &[String]) -> String {
@@ -236,7 +237,7 @@ pub fn report_expr(config: &ConfigRef, attrs: &[String]) -> String {
 		name = if pkg == null then null else try (pkg.name or null);
 		out_path = out;
 	}};
-in map report [ {list} ]"#,
+in builtins.seq pkgs (map report [ {list} ])"#,
 		cfg = config.expr(),
 		list = list.join(" "),
 	)
@@ -453,6 +454,14 @@ mod tests {
 				"/c#homeConfigurations.\"me@host\".activationPackage"
 			]
 		);
+	}
+
+	/// `try` would turn a package set that fails into one without the package.
+	#[test]
+	fn a_package_set_that_fails_is_not_one_without_the_package() {
+		let expression = report_expr(&nixos(), &["hello".into()]);
+		let (_, body) = expression.rsplit_once("\nin ").expect("a body");
+		assert!(body.starts_with("builtins.seq pkgs "), "{body}");
 	}
 
 	#[test]

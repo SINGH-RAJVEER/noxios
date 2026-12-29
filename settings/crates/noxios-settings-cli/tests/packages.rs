@@ -613,11 +613,11 @@ fn a_pin_change_happens_in_every_file_or_in_none() {
 		),
 		(
 			"{ ... }:\n{\n\timports = [ ./noxios-settings-system-overrides.nix ];\n}\n".into(),
-			"ermission denied",
+			"is read-only",
 		),
 	] {
 		std::fs::write(&main, &text).unwrap();
-		if reason.contains("denied") {
+		if reason.contains("read-only") {
 			let mut permissions = writable.clone();
 			permissions.set_readonly(true);
 			std::fs::set_permissions(&main, permissions).unwrap();
@@ -985,6 +985,43 @@ fn an_overrides_module_that_was_edited_by_hand_is_read_as_it_is() {
 }
 
 #[test]
+fn a_new_file_that_git_refuses_is_named() {
+	let mut fixture = Fixture::new();
+	fixture.package_set("old", "0.5");
+	fixture.lock_with_old("nixpkgs", "old");
+	for args in [&["init", "--quiet"][..], &["add", "--all"]] {
+		let mut git = std::process::Command::new("git");
+		git.arg("-C").arg(fixture.path("config")).args(args);
+		assert!(git.status().unwrap().success());
+	}
+	// How Git's own tests have it take every repository for someone else's.
+	fixture.set("GIT_TEST_ASSUME_DIFFERENT_OWNER", "1");
+	let module = "noxios-settings-home-overrides.nix";
+	let (pinned, text) = said(
+		&fixture,
+		&[
+			"--target",
+			"home-manager",
+			"pin",
+			"viewer",
+			"--revision",
+			OLD_REVISION,
+			"--yes",
+			"--no-rebuild",
+		],
+	);
+	assert!(
+		pinned && fixture.path("config").join(module).exists(),
+		"{text}"
+	);
+	assert!(
+		text.contains(&format!("{module} could not be added to Git"))
+			&& text.contains("dubious ownership"),
+		"{text}"
+	);
+}
+
+#[test]
 fn a_pin_in_a_module_that_nothing_imports_is_not_reported_as_active() {
 	let fixture = Fixture::new();
 	fixture.package_set("old", "0.5");
@@ -1036,6 +1073,23 @@ fn a_pin_in_a_module_that_nothing_imports_is_not_reported_as_active() {
 		fixture.json(&["pins", "--json"])[0]["revision"],
 		OLD_REVISION
 	);
+
+	// One whose package is listed again by hand would collide with the list, so
+	// another pin that makes the module take effect takes it out, and says so.
+	let again = imported
+		.replace(import, "")
+		.replace("viewer", "viewer finder");
+	assert!(again.contains("finder"), "{again}");
+	std::fs::write(&main, &again).unwrap();
+	let (pinned, text) = change(&["pin", "orphan", "--revision", OLD_REVISION]);
+	assert!(
+		pinned && text.contains("finder is in the package list again"),
+		"{text}"
+	);
+	let pins = fixture.json(&["pins", "--json"]);
+	assert_eq!(pins.as_array().unwrap().len(), 1, "{pins}");
+	assert_eq!(pins[0]["package"], "orphan");
+	std::fs::write(&module, &generated).unwrap();
 
 	// A module that something else imports is in use.
 	std::fs::write(&main, imported.replace(import, "./more.nix")).unwrap();
@@ -1163,7 +1217,7 @@ fn names_that_need_quotes_are_written_with_them() {
 		let packages = || evaluated(&fixture, "home.nix", "home.packages");
 		change(&["install", spelled]);
 		assert_eq!(packages(), both, "{list}");
-		change(&["remove", NAME]);
+		change(&["remove", spelled]);
 		assert_eq!(packages(), one, "{list}");
 		change(&["pin", NAME, "--revision", OLD_REVISION]);
 		assert_eq!(fixture.json(&["pins", "--json"])[0]["package"], NAME);
@@ -1316,5 +1370,127 @@ fn a_security_wrapper_is_followed_to_the_program_it_was_built_for() {
 	assert!(
 		text.contains("a wrapper, and what it starts could not be determined"),
 		"{text}"
+	);
+}
+
+#[test]
+fn why_reads_the_forms_of_a_list_and_says_which_parts_it_did_not_read() {
+	let fixture = Fixture::new();
+	let why = |more: &[&str]| {
+		said(
+			&fixture,
+			&[&["--target", "home-manager", "why", "orphan"][..], more].concat(),
+		)
+	};
+	let home = fixture.path("config/home.nix").display().to_string();
+	fixture.write(
+		"config/tools.nix",
+		"{ pkgs, ... }:\n{\n\thome.packages = [ pkgs.orphan ];\n}\n",
+	);
+	let tools = fixture.path("config/tools.nix").display().to_string();
+	for (text, at) in [
+		(
+			"{ pkgs, ... }: { home.packages = [ (pkgs.orphan) ]; }",
+			&home,
+		),
+		(
+			"{ pkgs, ... }: { home.packages = [ (pkgs.orphan.overrideAttrs (_: { })) ]; }",
+			&home,
+		),
+		(
+			"{ pkgs, ... }: { home.packages = builtins.attrValues { inherit (pkgs) orphan; }; }",
+			&home,
+		),
+		(
+			"{ pkgs, ... }: let mine = with pkgs; [ orphan ]; in { home.packages = mine ++ [ pkgs.viewer ]; }",
+			&home,
+		),
+		("{ pkgs, ... }: { imports = [ ./tools.nix ]; }", &tools),
+	] {
+		fixture.write("config/home.nix", text);
+		let (found, said) = why(&[]);
+		assert!(found && said.contains(at.as_str()), "{text}: {said}");
+		assert!(!said.contains("not found"), "{text}: {said}");
+	}
+	// Whatever is computed is named, and nothing is said to be absent.
+	for (text, named) in [
+		(
+			"{ pkgs, ... }: { home.packages = map (name: pkgs.${name}) [ \"orphan\" ]; }",
+			"home.packages",
+		),
+		(
+			"{ pkgs, ... }: { home.packages = import ./list.nix pkgs; }",
+			"home.packages",
+		),
+		(
+			"{ pkgs, ... }: { imports = [ (./. + \"/x.nix\") ]; }",
+			"imports",
+		),
+		(
+			"{ pkgs, ... }: { imports = [ ./absent.nix ]; }",
+			"absent.nix",
+		),
+	] {
+		fixture.write("config/home.nix", text);
+		let (found, said) = why(&[]);
+		assert!(!found, "{text}: {said}");
+		assert!(
+			said.contains("part of your configuration could not be read"),
+			"{text}: {said}"
+		);
+		assert!(said.contains(named), "{text}: {said}");
+		assert!(said.contains("why orphan --evaluate"), "{text}: {said}");
+		assert_eq!(
+			fixture.json_of_failure(&["why", "--json", "orphan"])["incomplete"],
+			true,
+			"{text}"
+		);
+	}
+	// Only a configuration that was read as a whole can miss it.
+	fixture.write(
+		"config/home.nix",
+		"{ pkgs, ... }: { home.packages = [ pkgs.viewer ]; }",
+	);
+	let (found, said) = why(&[]);
+	assert!(
+		!found && said.contains("your configuration does not name it"),
+		"{said}"
+	);
+	assert!(said.contains("noxi settings provides orphan"), "{said}");
+	// Evaluating one target says nothing about what the other one has.
+	fixture.write(
+		"config/flake.nix",
+		&format!(
+			"{{ inputs.nixpkgs.url = \"path:{0}\"; outputs = _: let pkgs = import {0} {{ system = \"{1}\"; }}; made = rec {{ inherit pkgs; config.home.packages = [ pkgs.viewer ]; options.home.packages = {{ value = config.home.packages; definitionsWithLocations = [ ]; }}; }}; in {{ homeConfigurations.tester = made; }}; }}\n",
+			fixture.path("nixpkgs").display(),
+			fixture.system()
+		),
+	);
+	let computed = "{ pkgs, ... }: { imports = [ (./. + \"/x.nix\") ]; }";
+	fixture.write("config/home.nix", computed);
+	let (_, said) = why(&["--evaluate"]);
+	assert!(
+		said.contains("your configuration does not name it"),
+		"{said}"
+	);
+	for text in [computed, "{ programs.orphan.enable = true; }"] {
+		fixture.write("config/configuration.nix", text);
+		let (_, said) = why(&["--evaluate"]);
+		assert!(
+			said.contains("part of your configuration could not be read")
+				&& said.contains("configuration.nix:1")
+				&& said.contains("Only homeConfigurations.tester was evaluated"),
+			"{text}: {said}"
+		);
+	}
+	// An evaluation that fails answers nothing.
+	fixture.write(
+		"config/flake.nix",
+		"{ inputs.nixpkgs.url = \"nixpkgs\"; outputs = _: { homeConfigurations.tester = throw \"broken\"; }; }\n",
+	);
+	let (_, said) = why(&["--evaluate"]);
+	assert!(
+		said.contains("part of your configuration could not be read"),
+		"{said}"
 	);
 }

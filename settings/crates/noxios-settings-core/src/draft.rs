@@ -11,7 +11,7 @@ use std::process::Command;
 
 use anyhow::{Context, Result, bail, ensure};
 use noxios_settings_config::{Config, Draft, RunOptions, Target, files};
-use noxios_settings_engine::build::{BuildEvent, engine_program, rebuild, system_host};
+use noxios_settings_engine::build::{BuildEvent, engine_program, flake_dir, rebuild, system_host};
 use noxios_settings_engine::nix_log::NixLog;
 use noxios_settings_engine::noxi_log::{NoxiLog, errors};
 use noxios_settings_engine::preflight::ConfigKind;
@@ -38,11 +38,35 @@ pub const NOT_AS_BUILT: &str =
 /// Where edits go.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Staging {
-	/// To this copy. The lines say where versions of files are that an
-	/// earlier command put aside and was killed before it could say so.
-	Draft(Draft, Vec<String>),
+	/// To this copy.
+	Draft(Draft, Filed),
 	/// The configuration cannot be edited in a copy, for this reason.
 	Direct(String),
+}
+
+/// What the user has to know about their files besides what was edited in them,
+/// a line each.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Filed {
+	/// Where versions of files are that were put aside.
+	pub kept: Vec<String>,
+	/// Everything else, such as that a file has another owner now.
+	pub notes: Vec<String>,
+}
+
+impl Filed {
+	fn of(outcome: &Value) -> Self {
+		Self {
+			kept: kept(outcome),
+			notes: strings(&outcome["notes"]),
+		}
+	}
+
+	/// All of them.
+	#[must_use]
+	pub fn lines(self) -> Vec<String> {
+		self.kept.into_iter().chain(self.notes).collect()
+	}
 }
 
 fn candidate_args(args: &[&str]) -> Vec<String> {
@@ -114,8 +138,8 @@ fn strings(value: &Value) -> Vec<String> {
 		.collect()
 }
 
-/// A failed outcome in words, with the files it names and where versions of
-/// them were put aside.
+/// A failed outcome in words, with the files it names, where versions of them
+/// were put aside, and what else happened to them.
 fn failure(outcome: &Value) -> String {
 	let mut text = outcome["message"]
 		.as_str()
@@ -125,8 +149,8 @@ fn failure(outcome: &Value) -> String {
 	if !files.is_empty() {
 		text.push_str(&format!(": {}", files.join(", ")));
 	}
-	for kept in kept(outcome) {
-		text.push_str(&format!("; {kept}"));
+	for line in Filed::of(outcome).lines() {
+		text.push_str(&format!("; {line}"));
 	}
 	text
 }
@@ -193,23 +217,62 @@ pub fn stage(config: &Config) -> Result<Staging> {
 	// The directory the main file or the flake really is in.
 	let staged = field("entry")
 		.or_else(|| field("nixos_config").and_then(|file| file.parent().map(Path::to_path_buf)));
+	let staged = staged.context("noxi named no staged copy")?;
+	let source = field("source").context("noxi named no staged copy")?;
+	// The same directory in what was copied, which is no link.
+	let root = field("root");
+	let real = root
+		.as_ref()
+		.zip(staged.strip_prefix(&source).ok())
+		.map(|(root, inside)| root.join(inside).components().collect::<PathBuf>());
 	let draft = Draft {
 		id,
+		real: real.filter(|real| *real != live),
 		live,
-		staged: staged.context("noxi named no staged copy")?,
+		staged,
 	};
-	let source = field("source").context("noxi named no staged copy")?;
+	let mut filed = Filed::of(&report["outcome"]);
 	match uncovered(config, &draft, &source) {
-		None => Ok(Staging::Draft(draft, kept(&report["outcome"]))),
+		None => {
+			filed.notes.extend(linked(&draft));
+			let candidate = &report["candidate"];
+			let own = draft.real.as_ref().unwrap_or(&draft.live);
+			if root.is_some_and(|root| root != *own)
+				&& let Some(copied) = candidate["copied"].as_str()
+			{
+				filed.notes.push(format!("The copy has {copied}."));
+			}
+			Ok(Staging::Draft(draft, filed))
+		}
 		Some(mut reason) => {
-			let mut lines = kept(&report["outcome"]);
-			lines.extend(discard(&draft)?);
+			let mut lines = filed.lines();
+			lines.extend(discard(&draft)?.lines());
 			for line in lines {
 				reason.push_str(&format!(" {line}."));
 			}
 			Ok(Staging::Direct(reason))
 		}
 	}
+}
+
+/// Says that the configuration is in another place than its name says.
+fn linked(draft: &Draft) -> Option<String> {
+	let real = draft.real.as_ref()?;
+	if draft.live.is_symlink() {
+		return Some(format!(
+			"{} is a link to {}, and its files are changed there.",
+			draft.live.display(),
+			real.display()
+		));
+	}
+	let flake = draft.live.join("flake.nix");
+	flake.is_symlink().then(|| {
+		format!(
+			"{} is a link into {}, and the files there are changed.",
+			flake.display(),
+			real.display()
+		)
+	})
 }
 
 /// Why edits to the copy would not stay in it, or would miss a file.
@@ -236,11 +299,11 @@ fn uncovered(config: &Config, draft: &Draft, source: &Path) -> Option<String> {
 	})
 }
 
-/// Gives up the copy and what was edited in it. Returns a line for each
-/// version of a file that was put aside before.
-pub fn discard(draft: &Draft) -> Result<Vec<String>> {
+/// Gives up the copy and what was edited in it. Returns what happened to files
+/// before that and was not said yet.
+pub fn discard(draft: &Draft) -> Result<Filed> {
 	forget_journal(draft);
-	candidate(&["discard", &draft.id]).map(|report| kept(&report["outcome"]))
+	candidate(&["discard", &draft.id]).map(|report| Filed::of(&report["outcome"]))
 }
 
 /// Which version of a file stays when both the copy and the configuration
@@ -276,8 +339,8 @@ pub struct Settled {
 	/// Files that still need a choice: they were not among those named, or
 	/// were edited again since they were reported.
 	pub open: Vec<String>,
-	/// Where the versions that were given up are, a line for each.
-	pub kept: Vec<String>,
+	/// Where the versions that were given up are, and what else happened.
+	pub filed: Filed,
 }
 
 /// Settles `files`, which both the copy and the configuration changed since
@@ -298,7 +361,7 @@ pub fn settle(draft: &Draft, side: Side, files: &[String]) -> Result<Settled> {
 	}
 	Ok(Settled {
 		open,
-		kept: kept(outcome),
+		filed: Filed::of(outcome),
 	})
 }
 
@@ -381,9 +444,9 @@ pub fn ensure(mut config: Config) -> Result<(Config, Vec<String>)> {
 		));
 	}
 	Ok(match stage(&config)? {
-		Staging::Draft(draft, kept) => {
+		Staging::Draft(draft, filed) => {
 			config.draft = Some(draft);
-			let notes = std::iter::once(STAGED_NOTE.into()).chain(kept);
+			let notes = std::iter::once(STAGED_NOTE.into()).chain(filed.lines());
 			(config, notes.collect())
 		}
 		Staging::Direct(reason) => (config, vec![reason]),
@@ -530,17 +593,19 @@ impl Runner<'_> {
 		let ended = self.run(command, stoppable).await;
 		// The error of one that failed names them.
 		if let Ended::Done(report) = &ended {
-			self.kept(kept(&report["outcome"])).await;
-			for note in strings(&report["outcome"]["notes"]) {
-				self.line(note).await;
-			}
+			self.filed(&report["outcome"]).await;
 		}
 		ended
 	}
 
-	async fn kept(&self, lines: Vec<String>) {
-		if !lines.is_empty() {
-			let _ = self.tx.send(BuildEvent::Kept(lines)).await;
+	/// Says what `outcome` did to files besides their text.
+	async fn filed(&self, outcome: &Value) {
+		let Filed { kept, notes } = Filed::of(outcome);
+		if !kept.is_empty() {
+			let _ = self.tx.send(BuildEvent::Kept(kept)).await;
+		}
+		if !notes.is_empty() {
+			let _ = self.tx.send(BuildEvent::Files(notes)).await;
 		}
 	}
 }
@@ -588,7 +653,7 @@ fn step(command: RebuildCommand, draft: &Draft, activation: Activation) -> Resul
 	// know yet, as they were in the copy.
 	let mut activate = command;
 	for arg in &mut activate.args {
-		*arg = draft.live_text(arg);
+		*arg = draft.real_text(arg);
 	}
 	Ok(Step {
 		attribute,
@@ -671,6 +736,23 @@ pub(crate) async fn run(
 	let _ = tx.send(verdict).await;
 }
 
+/// Fails when a changed file of the copy could not be saved, so that nobody
+/// waits for a build that is of no use.
+fn savable(candidate: &Value) -> Result<()> {
+	let blocked: Vec<&str> = candidate["blocked"]
+		.as_array()
+		.into_iter()
+		.flatten()
+		.filter_map(|blocked| blocked["reason"].as_str())
+		.collect();
+	ensure!(
+		blocked.is_empty(),
+		"nothing was built, because the changes cannot be saved: {}",
+		blocked.join("; ")
+	);
+	Ok(())
+}
+
 /// Runs every step of [`run`]. False when it was cancelled.
 async fn perform(
 	config: &Config,
@@ -682,6 +764,7 @@ async fn perform(
 ) -> Result<bool> {
 	// Edits made to the original since it was copied come along.
 	match runner.candidate(&["refresh", &draft.id], true).await {
+		Ended::Done(report) if !config.run.preview => savable(&report["candidate"])?,
 		Ended::Done(_) => {}
 		Ended::Cancelled => return Ok(false),
 		Ended::Failed(report, error) if report.is_null() => bail!(error),
@@ -698,12 +781,34 @@ async fn perform(
 		commands = commands(config, scope, activation) => commands?,
 		_ = &mut *runner.cancel => return Ok(false),
 	};
+	let staged = flake_dir(&draft.staged);
+	let flake = PathBuf::from(format!("path:{}", staged.display()));
 	let lock = draft.staged.join("flake.lock");
+	// The same for the lock file, before anything writes it in the copy.
+	let live_lock = draft
+		.real
+		.as_ref()
+		.unwrap_or(&draft.live)
+		.join("flake.lock");
+	if is_flake(config)
+		&& !config.run.preview
+		&& let Err(error) = files::check(&live_lock)
+	{
+		if activation != Activation::Update {
+			// Building would add what is missing in it.
+			match runner.run(profile::lock_command(&flake), true).await {
+				Ended::Done(_) => {}
+				Ended::Cancelled => return Ok(false),
+				Ended::Failed(_, error) => bail!(error),
+			}
+		}
+		if activation == Activation::Update || files::read(&lock)? != files::read(&live_lock)? {
+			return Err(error.context("nothing was built, because the lock file cannot be saved"));
+		}
+	}
 	let before = std::fs::read(&lock).ok();
 	if activation == Activation::Update {
-		let update =
-			profile::update_command(&PathBuf::from(format!("path:{}", draft.staged.display())));
-		match runner.run(update, true).await {
+		match runner.run(profile::update_command(&flake), true).await {
 			Ended::Done(_) => {}
 			Ended::Cancelled => return Ok(false),
 			Ended::Failed(_, error) => bail!(error),
@@ -840,7 +945,7 @@ async fn perform(
 			// It was killed, maybe with some files replaced. noxi puts those
 			// back when it opens the copy again.
 			match candidate(&["refresh", &draft.id]) {
-				Ok(report) => runner.kept(kept(&report["outcome"])).await,
+				Ok(report) => runner.filed(&report["outcome"]).await,
 				Err(undo) => bail!("{error}; what it had saved was not undone: {undo:#}"),
 			}
 			bail!(error)
@@ -877,11 +982,16 @@ async fn perform(
 	}
 	// Only now, since the index of the repository is part of a `path:` flake
 	// and so of what was built.
+	let mut tracked = crate::LogReporter::new();
 	for path in &added {
-		crate::engine::git_track(path, &mut crate::SilentReporter);
+		crate::engine::git_track(path, &mut tracked);
+	}
+	let refused = tracked.take_files();
+	if !refused.is_empty() {
+		let _ = runner.tx.send(BuildEvent::Files(refused)).await;
 	}
 	match candidate(&["discard", &draft.id]) {
-		Ok(report) => runner.kept(kept(&report["outcome"])).await,
+		Ok(report) => runner.filed(&report["outcome"]).await,
 		Err(error) => {
 			let warning = format!("Warning: the staged copy was not removed: {error:#}");
 			runner.line(warning).await;

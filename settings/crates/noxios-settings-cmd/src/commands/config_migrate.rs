@@ -75,7 +75,9 @@ pub async fn run(options: &Options, global: &GlobalArgs) -> Result<ExitCode> {
 	if options.dry_run || !options.yes {
 		return Ok(ExitCode::SUCCESS);
 	}
-	config_migration::apply(&config, &plan)?;
+	for note in config_migration::apply(&config, &plan)? {
+		eprintln!("Warning: {note}");
+	}
 	if !global.json {
 		println!(
 			"Migrated. Run `noxios-settings apply` or rebuild to activate; nothing has been built yet."
