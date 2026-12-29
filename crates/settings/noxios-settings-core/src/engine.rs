@@ -553,7 +553,8 @@ impl Engine {
 		self.expecting(|engine| engine.save_manifest(scope))
 	}
 
-	fn save_manifest(&self, scope: Target) -> Result<ManagedFile> {
+	/// The file with the package list of `scope`, if it may be changed.
+	fn writable_package_file(&self, scope: Target) -> Result<ManagedFile> {
 		self.ensure_identity()?;
 		anyhow::ensure!(
 			self.config.home_configuration.is_none() || scope == Target::HomeManager,
@@ -562,7 +563,11 @@ impl Engine {
 		if self.require_editable_dendritic(scope)?.is_none() {
 			crate::config_migration::ensure_adopted(&self.config, scope)?;
 		}
-		let managed = crate::configurations::package_file(&self.config, scope)?;
+		crate::configurations::package_file(&self.config, scope)
+	}
+
+	fn save_manifest(&self, scope: Target) -> Result<ManagedFile> {
+		let managed = self.writable_package_file(scope)?;
 		match scope {
 			Target::HomeManager => managed.write_home_manager(self.manifest_for(scope))?,
 			Target::NixosSystem => managed.write_nixos(self.manifest_for(scope))?,
@@ -882,38 +887,20 @@ impl Engine {
 				self.manifest_for_mut(scope).remove(name);
 			}
 			Op::Migrate { names, .. } => {
-				let source = self.config.main_file_for(scope);
-				let removed = remove_from_source(&source, scan_target(scope), names)?;
-				for name in &removed {
-					self.manifest_for_mut(scope).add(name);
-				}
-				// Drop any externals that just moved into the manifest.
-				self.external_packages
-					.retain(|ep| !(scope_matches(ep.scope, scope) && removed.contains(&ep.name)));
+				self.migrate_packages(names, scope, scope, reporter)?;
 			}
 			Op::MigrateAcross { names, from, .. } => {
-				// Wire the destination up before the source loses its lines,
-				// so a host without that target keeps its declaration.
 				let destination = self.config.main_file_for(scope);
-				if ensure_imported(&destination, &self.config.managed_file_for(scope))?
-					== ImportStatus::MainFileMissing
-				{
+				if !destination.exists() {
 					anyhow::bail!(
 						"{} not found; {} is not configured on this machine",
 						destination.display(),
 						scope.title()
 					);
 				}
-				let source = self.config.main_file_for(*from);
-				let removed = remove_from_source(&source, scan_target(*from), names)?;
-				for name in &removed {
-					self.manifest_for_mut(scope).add(name);
-					// The source may have been the other target's own package list.
-					self.manifest_for_mut(*from).remove(name);
-				}
-				self.external_packages
-					.retain(|ep| !(scope_matches(ep.scope, *from) && removed.contains(&ep.name)));
+				self.migrate_packages(names, *from, scope, reporter)?;
 				// The shared tail only tracks the destination's main file.
+				let source = self.config.main_file_for(*from);
 				if source.exists() {
 					git_track(&source, reporter);
 				}
@@ -989,6 +976,67 @@ impl Engine {
 			&self.config.nix_format,
 		)?;
 		Ok(Some((path, backup)))
+	}
+
+	/// Moves the packages that the user declared in the main file of `from`
+	/// into the package list of `scope`. Either both hold the change or
+	/// neither does, and no package is ever in none of them.
+	fn migrate_packages(
+		&mut self,
+		names: &[String],
+		from: Target,
+		scope: Target,
+		reporter: &mut dyn Reporter,
+	) -> Result<()> {
+		let source = self.config.main_file_for(from);
+		let found: Vec<String> = scan(&source, scan_target(from))?
+			.into_iter()
+			.filter(|package| package.migratable && names.contains(&package.name))
+			.map(|package| package.name)
+			.collect();
+		let old = (self.home_manifest.clone(), self.nixos_manifest.clone());
+		let managed = self.writable_package_file(scope)?;
+		for name in &found {
+			self.manifest_for_mut(scope).add(name);
+		}
+		let main_file = self.config.main_file_for(scope);
+		let paths = [
+			source.clone(),
+			managed.path().to_path_buf(),
+			main_file.clone(),
+		];
+		let mut edits = crate::edits::FileEdits::default();
+		let written = (|| -> Result<()> {
+			if managed.path() == source {
+				return edits.step(&paths, || {
+					managed.migrate(self.manifest_for(scope), scan_target(from), &found)
+				});
+			}
+			edits.step(&paths, || {
+				self.save_manifest(scope)?;
+				if managed.is_inline() {
+					Ok(())
+				} else {
+					note_import(&main_file, managed.path(), reporter)
+				}
+			})?;
+			edits.step(&paths, || {
+				remove_from_source(&source, scan_target(from), &found).map(|_| ())
+			})
+		})();
+		if let Err(error) = written {
+			(self.home_manifest, self.nixos_manifest) = old;
+			return Err(edits.undo(error));
+		}
+		if from != scope {
+			// The source may have been the other target's own package list.
+			for name in &found {
+				self.manifest_for_mut(from).remove(name);
+			}
+		}
+		self.external_packages
+			.retain(|ep| !(scope_matches(ep.scope, from) && found.contains(&ep.name)));
+		Ok(())
 	}
 
 	/// Changes `scope`'s overrides module and its package list as one change:
@@ -1686,6 +1734,72 @@ mod tests {
 				.contains("pkgs.fira-code")
 		);
 		assert!(engine.external_packages.is_empty());
+		drop(dir);
+	}
+
+	#[test]
+	fn a_migration_into_a_list_that_cannot_be_written_changes_nothing() {
+		let dir = crate::tests::temp_dir("apply-migrate-unwritable");
+		let config = dir.config();
+		let [home, system] =
+			[Target::HomeManager, Target::NixosSystem].map(|target| config.main_file_for(target));
+		let mut engine =
+			Engine::from_parts(config, Manifest::default(), Manifest::default(), Vec::new());
+		for value in [
+			"with pkgs; [\n    viewer\n    finder\n  ] ++ lib.optionals true [\n    orphan\n  ]",
+			"lib.mkIf true (with pkgs; [\n    viewer\n    finder\n  ])",
+			"(with pkgs; [\n    viewer\n    finder\n  ])",
+		] {
+			let source = format!("{{ lib, pkgs, ... }}:\n{{\n  home.packages = {value};\n}}\n");
+			let other = source.replace("home.packages", "environment.systemPackages");
+			std::fs::write(&home, &source).unwrap();
+			std::fs::write(&system, &other).unwrap();
+			for op in [
+				Op::Migrate {
+					names: vec!["finder".into()],
+					scope: Target::HomeManager,
+				},
+				Op::MigrateAcross {
+					names: vec!["finder".into()],
+					from: Target::HomeManager,
+					scope: Target::NixosSystem,
+				},
+			] {
+				let error = engine.apply(&op, &mut SilentReporter).unwrap_err();
+				assert!(format!("{error:#}").contains("plain list"), "{error:#}");
+				assert_eq!(std::fs::read_to_string(&home).unwrap(), source);
+				assert_eq!(std::fs::read_to_string(&system).unwrap(), other);
+			}
+		}
+		drop(dir);
+	}
+
+	#[test]
+	fn a_migration_moves_a_package_between_lists_of_one_file() {
+		let dir = crate::tests::temp_dir("apply-migrate-within");
+		let config = dir.config();
+		let home = config.main_file_for(Target::HomeManager);
+		std::fs::write(
+			&home,
+			"{ lib, pkgs, ... }:\n{\n  home.packages = with pkgs; [\n    viewer\n  ];\n  home.extraPackages = with pkgs; [\n    finder\n    orphan\n  ];\n}\n",
+		)
+		.unwrap();
+		let mut engine =
+			Engine::from_parts(config, Manifest::default(), Manifest::default(), Vec::new());
+		engine
+			.apply(
+				&Op::Migrate {
+					names: vec!["finder".into()],
+					scope: Target::HomeManager,
+				},
+				&mut SilentReporter,
+			)
+			.unwrap();
+		let written = std::fs::read_to_string(&home).unwrap();
+		assert_eq!(written.matches("finder").count(), 1, "{written}");
+		assert!(engine.is_tracked("finder", Target::HomeManager));
+		assert!(engine.is_tracked("viewer", Target::HomeManager));
+		assert!(written.contains("orphan"), "{written}");
 		drop(dir);
 	}
 

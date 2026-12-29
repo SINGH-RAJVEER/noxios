@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use noxios_settings_config::NixFormat;
+use rnix::{SyntaxKind as Kind, SyntaxNode};
 use serde::{Deserialize, Serialize};
 
 use crate::wiring::attr_name;
@@ -287,6 +288,18 @@ impl ManagedFile {
 
 	pub fn write_nixos(&self, manifest: &Manifest) -> Result<()> {
 		self.write_target(manifest, false)
+	}
+
+	/// Moves `names` from other places of this file, which the user wrote, into
+	/// its package list, which gets `manifest`, in one write. Fails with the
+	/// file as it was if that list cannot be written.
+	pub fn migrate(
+		&self,
+		manifest: &Manifest,
+		target: crate::scan::ScanTarget,
+		names: &[String],
+	) -> Result<()> {
+		crate::inline::migrate_packages(&self.path, target, manifest, names, &self.format)
 	}
 
 	fn write_target(&self, manifest: &Manifest, home: bool) -> Result<()> {
@@ -782,23 +795,22 @@ pub fn ensure_imported(main_file: &Path, managed_file: &Path) -> Result<ImportSt
 	if same {
 		return Ok(ImportStatus::AlreadyImported);
 	}
-	let import_str = import_path(main_file, managed_file)?;
+	let import = import_path(main_file, managed_file)?;
 	let raw = fs::read_to_string(main_file)
 		.with_context(|| format!("reading {}", main_file.display()))?;
-
-	if contains_import(&raw, &import_str) {
+	let named = |raw: &str| own_imports_name(raw, &names_module(main_file, managed_file));
+	if named(&raw) {
 		return Ok(ImportStatus::AlreadyImported);
 	}
-
-	let (new_content, status) = if let Some(updated) = insert_into_imports_list(&raw, &import_str) {
-		(updated, ImportStatus::InsertedIntoList)
-	} else {
-		let updated = create_imports_list(&raw, &import_str)
-			.with_context(|| format!("could not locate body attrset in {}", main_file.display()))?;
-		(updated, ImportStatus::CreatedList)
-	};
-
-	noxios_settings_config::files::write(main_file, Some(raw.as_bytes()), new_content)?;
+	let (updated, status) = add_import(&raw, &import)
+		.with_context(|| format!("cannot add an import to {}", main_file.display()))?;
+	anyhow::ensure!(
+		rnix::Root::parse(&updated).errors().is_empty() && named(&updated),
+		"{} would not import {} after the edit",
+		main_file.display(),
+		managed_file.display()
+	);
+	noxios_settings_config::files::write(main_file, Some(raw.as_bytes()), updated)?;
 	Ok(status)
 }
 
@@ -817,13 +829,18 @@ fn import_path(main_file: &Path, module: &Path) -> Result<String> {
 	)
 }
 
-/// Whether the code of `main_file` names `module`, which need not exist.
+/// Whether the module in `main_file` imports `module`, which need not exist.
 #[must_use]
 pub fn imports(main_file: &Path, module: &Path) -> bool {
-	let Ok(import) = import_path(main_file, module) else {
-		return false;
-	};
-	fs::read_to_string(main_file).is_ok_and(|raw| contains_import(&raw, &import))
+	fs::read_to_string(main_file)
+		.is_ok_and(|raw| own_imports_name(&raw, &names_module(main_file, module)))
+}
+
+/// Whether a literal path in `main_file` is `module`.
+fn names_module(main_file: &Path, module: &Path) -> impl Fn(&SyntaxNode) -> bool {
+	let directory = main_file.parent().unwrap_or(Path::new("")).to_path_buf();
+	let wanted = resolved_path(module);
+	move |node| literal_path(node, &directory).as_ref() == Some(&wanted)
 }
 
 /// Best-effort relative path from `base` to `target`. Falls back to the
@@ -858,198 +875,145 @@ fn pathdiff_relative(target: &Path, base: &Path) -> String {
 	parts.join("/")
 }
 
-fn contains_import(raw: &str, import_str: &str) -> bool {
-	// An import in a comment is none.
-	let raw: String = rnix::Root::parse(raw)
-		.syntax()
-		.descendants_with_tokens()
-		.filter_map(|element| element.into_token())
-		.map(|token| match token.kind() {
-			rnix::SyntaxKind::TOKEN_COMMENT => "\n".to_owned(),
-			_ => token.text().to_owned(),
-		})
-		.collect();
-	// Match the import path as a whole token to avoid prefix collisions
-	// (e.g. `./noxios-settings-home-packages.nix` vs `./noxios-settings-home-packages.nix.bak`).
-	for (idx, _) in raw.match_indices(import_str) {
-		let after = raw[idx + import_str.len()..].chars().next();
-		let token_continues =
-			matches!(after, Some(c) if c.is_alphanumeric() || c == '-' || c == '_' || c == '.');
-		if !token_continues {
-			return true;
+/// Whether the `imports` of the module `raw` itself have a path for which
+/// `wanted` holds. Those of another module in it, such as the one of a Home
+/// Manager user, are not its own, and neither is any other set.
+fn own_imports_name(raw: &str, wanted: &impl Fn(&SyntaxNode) -> bool) -> bool {
+	fn names(
+		node: &SyntaxNode,
+		wanted: &impl Fn(&SyntaxNode) -> bool,
+		followed: &mut Vec<rnix::TextRange>,
+	) -> bool {
+		match node.kind() {
+			Kind::NODE_LAMBDA | Kind::NODE_LET_IN | Kind::NODE_WITH => node
+				.children()
+				.last()
+				.is_some_and(|body| names(&body, wanted, followed)),
+			// A module, so what counts is what that imports.
+			Kind::NODE_ATTR_SET => match own_imports(node) {
+				Some(Imports::Bound(value)) => names(&value, wanted, followed),
+				Some(Imports::Inherited(name)) => names(&name, wanted, followed),
+				None => false,
+			},
+			Kind::NODE_IDENT => let_binding(node).is_some_and(|value| {
+				let range = value.text_range();
+				!followed.contains(&range) && {
+					followed.push(range);
+					names(&value, wanted, followed)
+				}
+			}),
+			_ => wanted(node) || node.children().any(|part| names(&part, wanted, followed)),
 		}
 	}
-	false
+	names(&rnix::Root::parse(raw).syntax(), wanted, &mut Vec::new())
 }
 
-/// Try to insert `import_str` into an existing `imports = [ ... ]` list.
-/// Returns the updated content, or None when no imports list is found.
-fn insert_into_imports_list(raw: &str, import_str: &str) -> Option<String> {
-	let imports_pos = find_imports_keyword(raw)?;
-	let bracket_rel = raw[imports_pos..].find('[')?;
-	let bracket_pos = imports_pos + bracket_rel;
-	let after_bracket = bracket_pos + 1;
-	let rest = &raw[after_bracket..];
+/// What the attribute set of a module has as its `imports`.
+enum Imports {
+	/// The value of `imports = VALUE;`.
+	Bound(SyntaxNode),
+	/// The name in `inherit imports;`.
+	Inherited(SyntaxNode),
+}
 
-	// Detect multi-line vs single-line list.
-	let multiline = rest
-		.chars()
-		.take_while(|c| c.is_whitespace() && *c != '\n')
-		.count()
-		< rest.len()
-		&& rest
-			.chars()
-			.take_while(|c| c.is_whitespace())
-			.any(|c| c == '\n');
-
-	let mut out = String::with_capacity(raw.len() + import_str.len() + 8);
-	out.push_str(&raw[..after_bracket]);
-	if multiline {
-		// Find the indentation used by existing entries; fall back to 4 spaces.
-		let indent = detect_list_indent(rest).unwrap_or_else(|| "    ".to_string());
-		out.push('\n');
-		out.push_str(&indent);
-		out.push_str(import_str);
-		out.push_str(&raw[after_bracket..]);
-	} else {
-		out.push(' ');
-		out.push_str(import_str);
-		// If the original char right after `[` isn't whitespace or `]`, add a space.
-		if let Some(next) = rest.chars().next()
-			&& !next.is_whitespace()
-			&& next != ']'
-		{
-			out.push(' ');
+fn own_imports(module: &SyntaxNode) -> Option<Imports> {
+	module.children().find_map(|entry| match entry.kind() {
+		Kind::NODE_ATTRPATH_VALUE => {
+			let mut parts = entry.children();
+			(unquote(&parts.next()?.to_string()) == "imports")
+				.then(|| parts.next())
+				.flatten()
+				.map(Imports::Bound)
 		}
-		out.push_str(&raw[after_bracket..]);
+		Kind::NODE_INHERIT => entry
+			.children()
+			.find(|name| name.to_string() == "imports")
+			.map(Imports::Inherited),
+		_ => None,
+	})
+}
+
+/// What a `let` around `name` binds it to.
+fn let_binding(name: &SyntaxNode) -> Option<SyntaxNode> {
+	let wanted = name.to_string();
+	name.ancestors()
+		.filter(|above| above.kind() == Kind::NODE_LET_IN)
+		.find_map(|scope| {
+			scope.children().find_map(|entry| {
+				let mut parts = entry.children();
+				(entry.kind() == Kind::NODE_ATTRPATH_VALUE && parts.next()?.to_string() == wanted)
+					.then(|| parts.next())
+					.flatten()
+			})
+		})
+}
+
+/// Adds `import` to the `imports` of the module `raw` itself: at the start of
+/// the list that is there, or in a new one.
+fn add_import(raw: &str, import: &str) -> Result<(String, ImportStatus)> {
+	let parsed = rnix::Root::parse(raw);
+	anyhow::ensure!(parsed.errors().is_empty(), "it is not valid Nix");
+	let mut body = parsed.syntax().children().next();
+	while let Some(node) = &body
+		&& matches!(
+			node.kind(),
+			Kind::NODE_LAMBDA | Kind::NODE_LET_IN | Kind::NODE_WITH | Kind::NODE_PAREN
+		) {
+		body = node.children().last();
 	}
-	Some(out)
+	let body = body
+		.filter(|node| node.kind() == Kind::NODE_ATTR_SET)
+		.context("its module is not an attribute set")?;
+	let mut updated = raw.to_owned();
+	let Some(imports) = own_imports(&body) else {
+		let open = body
+			.children_with_tokens()
+			.find(|part| part.kind() == Kind::TOKEN_L_BRACE)
+			.context("its module has no body")?;
+		updated.insert_str(
+			open.text_range().end().into(),
+			&format!("\n  imports = [ {import} ];\n"),
+		);
+		return Ok((updated, ImportStatus::CreatedList));
+	};
+	let list = match &imports {
+		Imports::Bound(value) => first_list(value),
+		Imports::Inherited(_) => None,
+	}
+	.context("its `imports` are not written as a list")?;
+	let open = usize::from(list.text_range().start()) + 1;
+	let rest = &raw[open..];
+	let blank = &rest[..rest.len() - rest.trim_start().len()];
+	let text = if blank.contains('\n') {
+		let indent = detect_list_indent(rest).unwrap_or_else(|| "    ".to_owned());
+		format!("\n{indent}{import}")
+	} else if blank.is_empty() && !rest.starts_with(']') {
+		format!(" {import} ")
+	} else {
+		format!(" {import}")
+	};
+	updated.insert_str(open, &text);
+	Ok((updated, ImportStatus::InsertedIntoList))
+}
+
+/// The list that `value` is, or one that it always adds with `++`.
+fn first_list(value: &SyntaxNode) -> Option<SyntaxNode> {
+	match value.kind() {
+		Kind::NODE_LIST => Some(value.clone()),
+		Kind::NODE_PAREN | Kind::NODE_WITH | Kind::NODE_LET_IN => {
+			first_list(&value.children().last()?)
+		}
+		Kind::NODE_BIN_OP if crate::scan::concatenates(value) => {
+			value.children().find_map(|side| first_list(&side))
+		}
+		_ => None,
+	}
 }
 
 fn detect_list_indent(after_bracket: &str) -> Option<String> {
-	for line in after_bracket.lines() {
-		if line.trim().is_empty() {
-			continue;
-		}
-		let indent: String = line.chars().take_while(|c| c.is_whitespace()).collect();
-		if !indent.is_empty() {
-			return Some(indent);
-		}
-		return None;
-	}
-	None
-}
-
-/// Locate the `imports` identifier as a key in an attrset (not inside a string
-/// or comment). Naive scan that skips line comments and string literals.
-fn find_imports_keyword(raw: &str) -> Option<usize> {
-	let bytes = raw.as_bytes();
-	let mut i = 0;
-	let mut in_string = false;
-	let mut in_line_comment = false;
-	while i < bytes.len() {
-		let b = bytes[i];
-		if in_line_comment {
-			if b == b'\n' {
-				in_line_comment = false;
-			}
-			i += 1;
-			continue;
-		}
-		if in_string {
-			if b == b'\\' && i + 1 < bytes.len() {
-				i += 2;
-				continue;
-			}
-			if b == b'"' {
-				in_string = false;
-			}
-			i += 1;
-			continue;
-		}
-		if b == b'#' {
-			in_line_comment = true;
-			i += 1;
-			continue;
-		}
-		if b == b'"' {
-			in_string = true;
-			i += 1;
-			continue;
-		}
-		if b == b'i' && raw[i..].starts_with("imports") {
-			let prev_ok = i == 0
-				|| !matches!(
-					bytes[i - 1],
-					b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'_' | b'-'
-				);
-			let after = i + "imports".len();
-			let next_ok = after >= bytes.len()
-				|| !matches!(
-					bytes[after],
-					b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'_' | b'-'
-				);
-			if prev_ok && next_ok {
-				return Some(i);
-			}
-		}
-		i += 1;
-	}
-	None
-}
-
-/// Insert a new `imports = [ <path> ];` line at the top of the outer attrset
-/// body. The outer body is identified as the first `{` that appears on its
-/// own after the function-argument header (`{ ... }:`).
-fn create_imports_list(raw: &str, import_str: &str) -> Option<String> {
-	// Find a `{` that begins the body. Heuristic: the first `{` that comes
-	// after a `:` outside of strings/comments. This skips the args attrset.
-	let bytes = raw.as_bytes();
-	let mut i = 0;
-	let mut in_string = false;
-	let mut in_line_comment = false;
-	let mut seen_colon = false;
-	let mut depth: i32 = 0;
-	while i < bytes.len() {
-		let b = bytes[i];
-		if in_line_comment {
-			if b == b'\n' {
-				in_line_comment = false;
-			}
-			i += 1;
-			continue;
-		}
-		if in_string {
-			if b == b'\\' && i + 1 < bytes.len() {
-				i += 2;
-				continue;
-			}
-			if b == b'"' {
-				in_string = false;
-			}
-			i += 1;
-			continue;
-		}
-		match b {
-			b'#' => in_line_comment = true,
-			b'"' => in_string = true,
-			b'{' => {
-				if seen_colon && depth == 0 {
-					let mut out = String::with_capacity(raw.len() + import_str.len() + 16);
-					out.push_str(&raw[..=i]);
-					out.push_str(&format!("\n  imports = [ {} ];\n", import_str));
-					out.push_str(&raw[i + 1..]);
-					return Some(out);
-				}
-				depth += 1;
-			}
-			b'}' => depth -= 1,
-			b':' if depth == 0 => seen_colon = true,
-			_ => {}
-		}
-		i += 1;
-	}
-	None
+	let line = after_bracket.lines().find(|line| !line.trim().is_empty())?;
+	let indent: String = line.chars().take_while(|c| c.is_whitespace()).collect();
+	(!indent.is_empty()).then_some(indent)
 }
 
 #[cfg(test)]
@@ -1189,22 +1153,28 @@ mod tests {
 	fn inserts_into_multiline_imports() {
 		let raw =
 			"{ pkgs, ... }:\n{\n    imports = [\n        ./a.nix\n        ./b.nix\n    ];\n}\n";
-		let out = insert_into_imports_list(raw, "./noxios-settings-home-packages.nix").unwrap();
+		let out = add_import(raw, "./noxios-settings-home-packages.nix")
+			.unwrap()
+			.0;
 		assert!(out.contains("./noxios-settings-home-packages.nix\n        ./a.nix"));
 	}
 
 	#[test]
 	fn inserts_into_singleline_imports() {
 		let raw = "{ pkgs, ... }:\n{ imports = [ ./a.nix ]; }\n";
-		let out = insert_into_imports_list(raw, "./mgr.nix").unwrap();
+		let out = add_import(raw, "./mgr.nix").unwrap().0;
 		assert!(out.contains("imports = [ ./mgr.nix ./a.nix ];"));
 	}
 
 	#[test]
 	fn inserts_into_empty_imports() {
 		let raw = "{ pkgs, ... }:\n{ imports = []; }\n";
-		let out = insert_into_imports_list(raw, "./mgr.nix").unwrap();
+		let out = add_import(raw, "./mgr.nix").unwrap().0;
 		assert!(out.contains("imports = [ ./mgr.nix];"));
+	}
+
+	fn contains_import(raw: &str, import: &str) -> bool {
+		own_imports_name(raw, &|node: &SyntaxNode| node.to_string() == import)
 	}
 
 	#[test]
@@ -1222,18 +1192,82 @@ mod tests {
 	#[test]
 	fn creates_imports_list_when_missing() {
 		let raw = "{ pkgs, ... }:\n{\n  home.packages = [ pkgs.htop ];\n}\n";
-		let out = create_imports_list(raw, "./mgr.nix").unwrap();
+		let out = add_import(raw, "./mgr.nix").unwrap().0;
 		assert!(out.contains("imports = [ ./mgr.nix ];"));
 		// Ensure original content still present.
 		assert!(out.contains("home.packages"));
 	}
 
 	#[test]
-	fn ignores_imports_word_inside_string() {
-		let raw = "{ pkgs, ... }:\n{ x = \"imports\"; imports = [ ./a.nix ]; }\n";
-		let pos = find_imports_keyword(raw).unwrap();
-		// Should find the second occurrence (the real key), not the one in the string.
-		assert!(raw[pos..].starts_with("imports = ["));
+	fn an_import_joins_the_imports_of_the_module_itself() {
+		for (raw, expected) in [
+			// Neither a set nor a function of a `let` is the module.
+			(
+				"{ pkgs, ... }:\nlet\n  colors = {\n    red = 1;\n  };\n  f = x: { inherit x; };\nin\n{\n  a = 1;\n}\n",
+				"in\n{\n  imports = [ ./mgr.nix ];\n",
+			),
+			(
+				"{ ... }:\nlet\n  script = ''\n    greet() {\n      imports = [ ]\n    }\n  '';\nin\n{\n}\n",
+				"in\n{\n  imports = [ ./mgr.nix ];\n",
+			),
+			(
+				"{ ... }:\n{\n  home-manager.users.me = { imports = [ ./home.nix ]; };\n  a = 1;\n}\n",
+				"{ ... }:\n{\n  imports = [ ./mgr.nix ];\n",
+			),
+			(
+				"{ ... }:\n{\n  /* imports = [ ./old.nix ]; */\n  x = \"imports\";\n  imports = [ ./a.nix ];\n}\n",
+				"  imports = [ ./mgr.nix ./a.nix ];\n",
+			),
+			(
+				"{ lib, ... }: with lib; {\n  imports = [ ./a.nix ] ++ optional true ./b.nix;\n}\n",
+				"  imports = [ ./mgr.nix ./a.nix ] ++",
+			),
+			(
+				"{ lib, ... }: rec {\n  imports = lib.optional true ./b.nix ++ [ ./a.nix ];\n}\n",
+				"./b.nix ++ [ ./mgr.nix ./a.nix ];",
+			),
+		] {
+			assert!(!contains_import(raw, "./mgr.nix"));
+			let (out, _) = add_import(raw, "./mgr.nix").unwrap();
+			assert!(out.contains(expected), "{out}");
+			assert!(contains_import(&out, "./mgr.nix"), "{out}");
+		}
+		for raw in [
+			"{ ... }: { imports = import ./all.nix; }",
+			"{ ... }: let imports = [ ]; in { inherit imports; }",
+			"{ lib, ... }: lib.mkIf true { }",
+			"import ./elsewhere.nix",
+			"{ ... }: {",
+		] {
+			assert!(add_import(raw, "./mgr.nix").is_err(), "{raw}");
+		}
+	}
+
+	#[test]
+	fn only_the_imports_of_the_module_itself_count() {
+		for raw in [
+			"{ ... }: { x = \"./mgr.nix\"; }",
+			"{ ... }: { imports = [ \"./mgr.nix\" ]; }",
+			"{ ... }: { file = ./mgr.nix; }",
+			"{ ... }: let colors = { imports = [ ./mgr.nix ]; }; in { }",
+			"{ ... }: { home-manager.users.me = { imports = [ ./mgr.nix ]; }; }",
+			"{ ... }: { imports = [ { home-manager.users.me.imports = [ ./mgr.nix ]; } ]; }",
+		] {
+			assert!(!contains_import(raw, "./mgr.nix"), "{raw}");
+		}
+		for raw in [
+			"{ lib, ... }: { imports = [ ./a.nix ] ++ lib.optional true ./mgr.nix; }",
+			"{ ... }: let more = [ ./mgr.nix ]; in { imports = [ ./a.nix ] ++ more; }",
+			"{ ... }: let imports = [ ./mgr.nix ]; in { inherit imports; }",
+			"{ ... }: { a = 1; } // { imports = [ (import ./mgr.nix { }) ]; }",
+			"{ ... }: { imports = [ { imports = [ ./mgr.nix ]; } ]; }",
+		] {
+			assert!(contains_import(raw, "./mgr.nix"), "{raw}");
+		}
+		assert!(!contains_import(
+			"let a = b; b = a; in { imports = a; }",
+			"./mgr.nix"
+		));
 	}
 
 	#[test]

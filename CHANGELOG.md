@@ -50,7 +50,7 @@ Publishes 22 crates: the 13 below at their next patch version, `noxi-system` 0.0
 - Opt-in scheduling that holds back local builds on a busy machine (`NOXI_ADAPTIVE_JOBS`).
 - Successful unsandboxed builds no longer fail with signal 9 under load, builders start with default signal actions, and a builder ends when noxi is killed.
 - Failed builds kept with `--keep-failed` can be repeated from a record that the builder cannot write.
-- A binary cache that fails no longer counts as one without the path. Its error is logged when the next cache is asked, and ends the command only if the last one fails and `fallback` is off, as in CppNix. Before, a dry run hid the error, and a build stopped at the first failing cache although a later one had the path.
+- A binary cache that fails no longer counts as one without the path. Its error is logged when the next cache is asked, and ends the command only if the last one fails and `fallback` is off, as in CppNix. What a package refers to is still looked for in every cache. Before, a dry run hid the error, and a build stopped at the first failing cache although a later one had the path.
 
 ## noxi-store 0.0.6 - 2026-12-29
 
@@ -88,6 +88,9 @@ Publishes 22 crates: the 13 below at their next patch version, `noxi-system` 0.0
 ## noxios Settings - Unreleased
 
 - `remove`, `pin` and `migrate` no longer take a word of a script, a string or a comment in a package list for a package, which could delete that line. `list`, `why` and `install` do not count such words either.
+- An import is written into the module's own `imports`, and no longer into the first set or the first word `imports` of the file, such as a set in a `let`, a script or the module of a Home Manager user. `pin` leaves the package list alone when the import cannot be added.
+- `scan`, `install`, `pin` and `migrate` see every list of a value joined with `++`, `lib.optionals`, `lib.mkIf` or `lib.mkMerge`.
+- `migrate` changes nothing when the package list cannot be written. Before, the package was already out of its old place. Its plan names the option that a package leaves.
 - The Settings app is part of the one cargo workspace, in `crates/settings/`.
 - It answers package search from the locked nixpkgs, explains where a package comes from, pins versions, and manages applications of a user, a machine or a project without a system rebuild.
 - Changes are built in a staged copy before they are saved. A file that changed on both sides offers both versions, hand edits are kept, and files stay whole on a full disk or a kill.

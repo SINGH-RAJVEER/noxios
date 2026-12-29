@@ -141,73 +141,127 @@ fn list_entries(raw: &str, target: ScanTarget) -> Vec<ListEntry> {
 		let (Some(path), Some(value)) = (parts.next(), parts.next()) else {
 			continue;
 		};
-		let Some((list, with_pkgs)) = package_list(raw, &path, &value) else {
-			continue;
-		};
 		let Some(source_attr) = extract_trailing_attr_path(&path.to_string()) else {
 			continue;
 		};
-		// `with pkgs;` is a strong signal that this is a package list, even
-		// when the key doesn't match the suffix heuristic (e.g. a
-		// `let myPkgs = with pkgs; [ ... ]` binding).
-		if !matches_target(&source_attr, target) && !(with_pkgs && in_scope(&source_attr, target)) {
-			continue;
+		for (list, with_pkgs) in package_lists(raw, &path, &value) {
+			// `with pkgs;` is a strong signal that this is a package list, even
+			// when the key doesn't match the suffix heuristic (e.g. a
+			// `let myPkgs = with pkgs; [ ... ]` binding).
+			if !matches_target(&source_attr, target)
+				&& !(with_pkgs && in_scope(&source_attr, target))
+			{
+				continue;
+			}
+			end = end.max(list.text_range().end().into());
+			out.extend(
+				crate::inline::list_items(raw, &list)
+					.into_iter()
+					.map(|item| ListEntry {
+						token: item.token,
+						source_attr: source_attr.clone(),
+						line: item.line,
+						own_line: item.own_line,
+						with_pkgs,
+					}),
+			);
 		}
-		end = list.text_range().end().into();
-		out.extend(
-			crate::inline::list_items(raw, &list)
-				.into_iter()
-				.map(|item| ListEntry {
-					token: item.token,
-					source_attr: source_attr.clone(),
-					line: item.line,
-					own_line: item.own_line,
-					with_pkgs,
-				}),
-		);
 	}
 	out
 }
 
-/// The list that `value` is or starts with, and whether `with pkgs;` is around
-/// it. A list that is an argument counts if it opens on the line of its `path`.
-fn package_list(raw: &str, path: &SyntaxNode, value: &SyntaxNode) -> Option<(SyntaxNode, bool)> {
-	let mut node = value.clone();
-	while matches!(
-		node.kind(),
-		Kind::NODE_WITH | Kind::NODE_PAREN | Kind::NODE_BIN_OP
-	) {
-		node = if node.kind() == Kind::NODE_WITH {
-			node.children().last()?
-		} else {
-			node.children().next()?
-		};
+/// Whether `node`, an operation, is `++`.
+pub(crate) fn concatenates(node: &SyntaxNode) -> bool {
+	node.children_with_tokens()
+		.any(|part| part.kind() == Kind::TOKEN_CONCAT)
+}
+
+/// The lists that `value` puts together, and whether `with pkgs;` is around
+/// each. Without any, the first list in it counts if it opens on the line of
+/// its `path`.
+fn package_lists(raw: &str, path: &SyntaxNode, value: &SyntaxNode) -> Vec<(SyntaxNode, bool)> {
+	let mut lists = Vec::new();
+	collect_lists(value, &mut lists);
+	if lists.is_empty() {
+		lists.extend(
+			value
+				.descendants()
+				.find(|node| node.kind() == Kind::NODE_LIST)
+				.filter(|list| {
+					let between =
+						usize::from(path.text_range().end())..list.text_range().start().into();
+					!raw[between].contains('\n')
+				}),
+		);
 	}
-	if node.kind() != Kind::NODE_LIST {
-		node = value
-			.descendants()
-			.find(|node| node.kind() == Kind::NODE_LIST)?;
-		let between = usize::from(path.text_range().end())..node.text_range().start().into();
-		if raw[between].contains('\n') {
-			return None;
+	lists
+		.into_iter()
+		.filter_map(|list| {
+			let around: Vec<SyntaxNode> = list
+				.ancestors()
+				.skip(1)
+				.take_while(|above| above.kind() != Kind::NODE_ATTRPATH_VALUE)
+				.collect();
+			let with_pkgs = around.iter().any(|above| {
+				above.kind() == Kind::NODE_WITH
+					&& above
+						.children()
+						.next()
+						.is_some_and(|namespace| namespace.to_string() == "pkgs")
+			});
+			around
+				.iter()
+				.all(|above| above.kind() != Kind::NODE_ATTR_SET)
+				.then_some((list, with_pkgs))
+		})
+		.collect()
+}
+
+/// Adds every list whose items `value` has, also if only under a condition.
+fn collect_lists(value: &SyntaxNode, lists: &mut Vec<SyntaxNode>) {
+	match value.kind() {
+		Kind::NODE_LIST => lists.push(value.clone()),
+		Kind::NODE_WITH | Kind::NODE_PAREN | Kind::NODE_LET_IN => {
+			if let Some(body) = value.children().last() {
+				collect_lists(&body, lists);
+			}
 		}
+		Kind::NODE_BIN_OP if concatenates(value) => {
+			for side in value.children() {
+				collect_lists(&side, lists);
+			}
+		}
+		Kind::NODE_IF_ELSE => {
+			for branch in value.children().skip(1) {
+				collect_lists(&branch, lists);
+			}
+		}
+		Kind::NODE_APPLY => {
+			let mut function = value.clone();
+			while function.kind() == Kind::NODE_APPLY {
+				let Some(inner) = function.children().next() else {
+					return;
+				};
+				function = inner;
+			}
+			let function = function.to_string();
+			let name = function.rsplit('.').next().unwrap_or_default();
+			let Some(argument) = value.children().last() else {
+				return;
+			};
+			match name {
+				"optionals" | "mkIf" | "mkForce" | "mkDefault" | "mkBefore" | "mkAfter"
+				| "mkOverride" | "mkOrder" => collect_lists(&argument, lists),
+				"mkMerge" | "concatLists" | "flatten" if argument.kind() == Kind::NODE_LIST => {
+					for part in argument.children() {
+						collect_lists(&part, lists);
+					}
+				}
+				_ => {}
+			}
+		}
+		_ => {}
 	}
-	let around = || {
-		node.ancestors()
-			.skip(1)
-			.take_while(|above| above != path && above.kind() != Kind::NODE_ATTRPATH_VALUE)
-	};
-	if around().any(|above| above.kind() == Kind::NODE_ATTR_SET) {
-		return None;
-	}
-	let with_pkgs = around().any(|above| {
-		above.kind() == Kind::NODE_WITH
-			&& above
-				.children()
-				.next()
-				.is_some_and(|namespace| namespace.to_string() == "pkgs")
-	});
-	Some((node, with_pkgs))
 }
 
 /// Splits `inputs.<input>.packages.<system>.<attr>` into the input as written
@@ -363,21 +417,28 @@ pub fn remove_from_source(
 		return Ok(Vec::new());
 	}
 	let raw = fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
-	let externals = parse(&raw, target);
-	let wanted: HashSet<&str> = names.iter().map(String::as_str).collect();
+	let (out, removed) = without_packages(&raw, target, names);
+	if !removed.is_empty() {
+		noxios_settings_config::files::write(path, Some(raw.as_bytes()), out)?;
+	}
+	Ok(removed)
+}
 
+/// `raw` as [`remove_from_source`] leaves it, and the names it removes.
+pub(crate) fn without_packages(
+	raw: &str,
+	target: ScanTarget,
+	names: &[String],
+) -> (String, Vec<String>) {
+	let wanted: HashSet<&str> = names.iter().map(String::as_str).collect();
 	let mut remove_lines: HashSet<usize> = HashSet::new();
 	let mut removed: Vec<String> = Vec::new();
-	for ep in externals {
+	for ep in parse(raw, target) {
 		if ep.migratable && wanted.contains(ep.name.as_str()) {
 			remove_lines.insert(ep.line);
 			removed.push(ep.name);
 		}
 	}
-	if remove_lines.is_empty() {
-		return Ok(Vec::new());
-	}
-
 	let trailing_newline = raw.ends_with('\n');
 	let mut out = String::with_capacity(raw.len());
 	for (idx, line) in raw.lines().enumerate() {
@@ -390,8 +451,7 @@ pub fn remove_from_source(
 	if !trailing_newline && out.ends_with('\n') {
 		out.pop();
 	}
-	noxios_settings_config::files::write(path, Some(raw.as_bytes()), out)?;
-	Ok(removed)
+	(out, removed)
 }
 
 /// Removes the dedicated lines that declare `input`'s `package` in `path`'s
@@ -685,6 +745,17 @@ mod tests {
 		let pkgs = parse(src, ScanTarget::HomeManager);
 		assert_eq!(names(&pkgs), vec!["viewer"]);
 		assert!(pkgs[0].migratable);
+	}
+
+	#[test]
+	fn every_list_of_a_value_is_read_with_its_own_namespace() {
+		let src = "{ lib, pkgs, ... }: {\n  home.packages = with pkgs; [\n    viewer\n  ] ++ lib.optionals true [\n    orphan\n  ] ++ (if a then [\n    left\n  ] else [\n    right\n  ]);\n  home.morePackages = lib.mkIf true (with pkgs; [\n    finder\n  ]);\n  home.lastPackages = lib.mkMerge [\n    [\n      bare\n      pkgs.one\n    ]\n    (with pkgs; [\n      two\n    ])\n  ];\n}\n";
+		let pkgs = parse(src, ScanTarget::HomeManager);
+		assert_eq!(
+			names(&pkgs),
+			vec!["viewer", "orphan", "left", "right", "finder", "one", "two"]
+		);
+		assert!(pkgs.iter().all(|package| package.migratable));
 	}
 
 	#[test]

@@ -294,7 +294,8 @@ pub enum Reach {
 }
 
 /// Whether one of `roots`, or a file they name by a literal path, names
-/// `module`. Paths in comments do not count. What cannot be followed, and any
+/// `module`. Paths in comments do not count. The first root is one that does
+/// not import it, so its name there leaves that open. What cannot be followed, and any
 /// other file in `config` that names the module, leaves it open.
 #[must_use]
 pub fn reaches(roots: &[PathBuf], config: &Path, module: &Path) -> Reach {
@@ -334,7 +335,13 @@ pub fn reaches(roots: &[PathBuf], config: &Path, module: &Path) -> Reach {
 				Kind::NODE_PATH_REL | Kind::NODE_PATH_ABS if !text.contains("${") => {
 					if let Some(path) = literal_path(&node, directory) {
 						if path == wanted {
-							return Reach::Yes;
+							if roots.first().map(|root| resolved(root)).as_ref() != Some(&file) {
+								return Reach::Yes;
+							}
+							open.get_or_insert_with(|| {
+								format!("{} names it outside of its imports", file.display())
+							});
+							continue;
 						}
 						if path.is_dir() || path.extension().is_some_and(|kind| kind == "nix") {
 							queue.push(path);

@@ -593,6 +593,34 @@ fn a_pin_change_happens_in_every_file_or_in_none() {
 	let read = |path: &std::path::Path| std::fs::read_to_string(path).unwrap();
 	let pinned = || fixture.json(&["pins", "--json"]).as_array().unwrap().len();
 
+	// The import joins the module, not a set of its `let` or of a user in it,
+	// and a list that a condition adds is one that declares the package.
+	let listed = "{ lib, pkgs, ... }:\nlet\n\tcolors = {\n\t\tred = 1;\n\t};\nin\n{\n\thome-manager.users.me = { imports = [ ./home.nix ]; };\n\tenvironment.systemPackages = with pkgs; [\n\t\tfinder\n\t\tviewer\n\t];\n}\n";
+	std::fs::write(&main, listed).unwrap();
+	fixture.ok(&pin);
+	let text = read(&main);
+	assert!(
+		text.contains("in\n{\n") && !text.contains("\t\tfinder\n"),
+		"{text}"
+	);
+	let module_starts = text.find("in\n{").unwrap();
+	let import_at = text.find("./noxios-settings-system-overrides.nix").unwrap();
+	assert!(import_at > module_starts, "{text}");
+	assert!(text.contains("me = { imports = [ ./home.nix ]; };") || text.contains("./home.nix"));
+	assert_eq!(pinned(), 1);
+	std::fs::remove_file(&module).unwrap();
+	let chained = listed
+		.replace(
+			"\t\tviewer\n\t];",
+			"\t] ++ lib.optionals true [\n\t\tviewer\n\t];",
+		)
+		.replace("\t\tfinder\n\t] ++", "\t\tviewer\n\t] ++")
+		.replace("true [\n\t\tviewer", "true [\n\t\tfinder");
+	std::fs::write(&main, &chained).unwrap();
+	let said = fixture.fails(&pin);
+	assert!(said.contains("migrate it first"), "{said}");
+	assert_eq!(read(&main), chained);
+
 	// A main file that cannot import the module gets no pin at all.
 	std::fs::write(&main, "import ./elsewhere.nix\n").unwrap();
 	let said = fixture.fails(&pin);

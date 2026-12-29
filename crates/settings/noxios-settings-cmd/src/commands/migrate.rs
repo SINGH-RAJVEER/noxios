@@ -81,7 +81,14 @@ pub async fn run(args: &MigrateArgs, global: &GlobalArgs) -> Result<ExitCode> {
 
 	let summary = names
 		.iter()
-		.map(|name| format!("migrate {name} [{}]", scope.tag()))
+		.map(|name| {
+			let from = in_scope
+				.iter()
+				.find(|ep| &ep.name == name && ep.migratable)
+				.map(|ep| format!(" from {}", ep.source_attr))
+				.unwrap_or_default();
+			format!("migrate {name}{from} [{}]", scope.tag())
+		})
 		.collect();
 	let ops = vec![Op::Migrate { names, scope }];
 	execute(

@@ -1244,6 +1244,23 @@ pub(crate) fn write_packages(
 	save(&doc, &original, path)
 }
 
+/// Takes the lines of `names` out of the file's other lists and brings its
+/// package list to `desired`, in one write.
+pub(crate) fn migrate_packages(
+	path: &Path,
+	target: crate::scan::ScanTarget,
+	desired: &Manifest,
+	names: &[String],
+	style: &NixFormat,
+) -> Result<()> {
+	let original = read_main(path)?;
+	let (source, _) = crate::scan::without_packages(&original.render(), target, names);
+	let mut doc = Doc::parse(&source);
+	let home = target == crate::scan::ScanTarget::HomeManager;
+	edit_packages(&mut doc, home, desired, style)?;
+	save(&doc, &original, path)
+}
+
 pub(crate) fn edit_packages(
 	doc: &mut Doc,
 	home: bool,
