@@ -1519,7 +1519,7 @@ const FOUND_MAKEFILE: &[u8] = br#"noxiFoundMakefile() {
 			*) continue ;;
 		esac
 		for word in ${!phase:-$phase}; do
-			body=$(declare -f -- "${word%%;*}")
+			body=$(declare -f -- "${word%%;*}" 2>/dev/null)
 			case $word$body in *foundMakefile=1*) foundMakefile=1; return 0 ;; esac
 		done
 	done

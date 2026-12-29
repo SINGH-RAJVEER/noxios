@@ -1512,7 +1512,7 @@ impl Ticket {
 		self.waited.get_or_init(|| {
 			noxi_telemetry::diag::timer(
 				"noxi.build.wait.duration",
-				&[("noxi.wait.reason", "memory")],
+				&[("noxi.wait.reason", "local_queue")],
 			)
 		});
 		let started = Instant::now();
