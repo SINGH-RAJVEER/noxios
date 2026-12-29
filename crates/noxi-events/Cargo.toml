@@ -5,7 +5,7 @@ rust-version.workspace = true
 edition = "2024"
 description = "Structured operation events, per-build output streams and rustc-style terminal rendering for noxi"
 license = "GPL-3.0-or-later"
-repository = "https://github.com/SINGH-RAJVEER/nix-rs"
+repository = "https://github.com/SINGH-RAJVEER/noxios"
 
 [dependencies]
 annotate-snippets.workspace = true

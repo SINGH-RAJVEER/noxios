@@ -5,7 +5,9 @@ rust-version.workspace = true
 edition = "2024"
 description = "Preview command-line entry point for the noxi package manager"
 license = "GPL-3.0-or-later"
-repository = "https://github.com/SINGH-RAJVEER/nix-rs"
+repository = "https://github.com/SINGH-RAJVEER/noxios"
+# The integration tests need this repository.
+exclude = ["tests/"]
 
 [[bin]]
 name = "noxi"

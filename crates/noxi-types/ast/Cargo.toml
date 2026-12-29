@@ -3,7 +3,7 @@ name = "noxi-types-ast"
 version = "0.0.1"
 edition = "2021"
 license = "GPL-3.0-or-later"
-repository = "https://github.com/noxide-project/noxi"
+repository = "https://github.com/SINGH-RAJVEER/noxios"
 description = "Lowering and name resolution of noxi's Nix type checker, from tix"
 
 [lib]

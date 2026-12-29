@@ -205,26 +205,6 @@ wu-manber = { git = "https://github.com/tvlfyi/wu-manber.git" }
 xattr = "1.3.1"
 zstd = "0.13.2"
 
-# The strict rules of the Settings crates. They reach only a crate that sets
-# `[lints] workspace = true`, which none does yet; `just settings-lint-strict`
-# applies them.
-[workspace.lints.clippy]
-pedantic = { level = "deny", priority = -1 }
-nursery = { level = "deny", priority = -1 }
-unwrap_used = "deny"
-expect_used = "deny"
-indexing_slicing = "deny"
-arithmetic_side_effects = "deny"
-unreachable = "deny"
-unimplemented = "deny"
-unchecked_time_subtraction = "deny"
-todo = "deny"
-string_slice = "deny"
-panic_in_result_fn = "deny"
-panic = "deny"
-exit = "deny"
-as_conversions = "deny"
-
 # Whole-program optimisation lets the evaluator inline across crates: value,
 # thunk and VM code calls each other in its hottest paths.
 [profile.release]

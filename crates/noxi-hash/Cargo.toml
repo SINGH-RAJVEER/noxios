@@ -5,7 +5,7 @@ rust-version.workspace = true
 edition = "2024"
 description = "Nix hash formats and Nix base32 encoding"
 license = "GPL-3.0-or-later"
-repository = "https://github.com/SINGH-RAJVEER/nix-rs"
+repository = "https://github.com/SINGH-RAJVEER/noxios"
 
 [features]
 async = ["dep:tokio", "dep:tokio-util"]

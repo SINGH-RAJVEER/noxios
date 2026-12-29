@@ -3,7 +3,7 @@ name = "noxi-types-check"
 version = "0.0.1"
 edition = "2021"
 license = "GPL-3.0-or-later"
-repository = "https://github.com/noxide-project/noxi"
+repository = "https://github.com/SINGH-RAJVEER/noxios"
 description = "Type inference of noxi's Nix type checker, from tix"
 
 [lib]

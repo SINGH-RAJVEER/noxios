@@ -5,7 +5,7 @@ rust-version.workspace = true
 edition = "2024"
 description = "Store-aware builtins for the noxi evaluator, derived from Snix's glue crates"
 license = "GPL-3.0-or-later"
-repository = "https://github.com/SINGH-RAJVEER/nix-rs"
+repository = "https://github.com/SINGH-RAJVEER/noxios"
 
 [dependencies]
 noxi-telemetry = { version = "0.0.1", path = "../noxi-telemetry" }

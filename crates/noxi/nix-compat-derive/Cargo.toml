@@ -5,7 +5,7 @@ edition = "2024"
 rust-version.workspace = true
 description = "Procedural macros for noxi Nix protocol serialization, derived from Snix"
 license = "GPL-3.0-or-later"
-repository = "https://github.com/SINGH-RAJVEER/nix-rs"
+repository = "https://github.com/SINGH-RAJVEER/noxios"
 
 [lib]
 name = "nix_compat_derive"
@@ -16,8 +16,9 @@ proc-macro2 = { workspace = true, features = ["proc-macro"] }
 quote = { workspace = true, features = ["proc-macro"] }
 syn = { version = "2.0.76", features = ["full", "extra-traits"] }
 
+# Without a version: noxi-compat depends on this crate, and a versioned
+# requirement back would keep both from being published.
 [dev-dependencies.nix-compat]
-version = "0.0.5"
 package = "noxi-compat"
 path = "../nix-compat"
 default-features = false

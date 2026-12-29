@@ -5,7 +5,7 @@ rust-version.workspace = true
 edition = "2024"
 description = "Nix flake reference parser and formatter"
 license = "GPL-3.0-or-later"
-repository = "https://github.com/SINGH-RAJVEER/nix-rs"
+repository = "https://github.com/SINGH-RAJVEER/noxios"
 
 [dependencies]
 noxi-hash = { path = "../noxi-hash", version = "0.0.3" }

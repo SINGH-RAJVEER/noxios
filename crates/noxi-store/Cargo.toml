@@ -5,7 +5,7 @@ rust-version.workspace = true
 edition = "2024"
 description = "A local Nix store compatible with CppNix's on-disk format"
 license = "GPL-3.0-or-later"
-repository = "https://github.com/SINGH-RAJVEER/nix-rs"
+repository = "https://github.com/SINGH-RAJVEER/noxios"
 publish = ["crates-io"]
 
 [dependencies]

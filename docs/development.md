@@ -15,11 +15,11 @@ Every crate is a member of the one cargo workspace at the repository root, with 
 | `just settings-build` | Builds the Settings CLI and TUI |
 | `just settings-test` | Builds the debug `noxi` and `nix`, then tests the Settings crates |
 | `just settings-lint` | Clippy for the Settings crates |
-| `just settings-lint-strict` | The same with the strict rules of `[workspace.lints]`, which the crates do not pass yet |
+| `just settings-lint-strict` | The same with the strict rules listed in the recipe, which the crates do not pass yet |
 | `just settings-desktop` | Builds the desktop app, `-p noxios-settings-gui --features native` |
 | `just settings-desktop-test` | Tests the desktop app |
 
-`cargo --workspace` ignores the default members. With `--all-features` it also enables the desktop app's graphics stack, so the recipes for noxi add `--exclude 'noxios-settings-*'`. A release build of a Settings executable by hand takes `--profile settings`, as the package does; `--release` applies noxi's fat LTO.
+`cargo --workspace` ignores the default members. With `--all-features` it also enables the desktop app's graphics stack, so the recipes for noxi add `--exclude 'noxios-settings-*'`. A release build of a Settings executable by hand takes `--profile settings`, as the package does; `--release` applies noxi's fat LTO. Development builds of the Settings crates carry full debug information, like the rest of the workspace. Their tests need cargo-nextest: some change the environment of their process, so they fail falsely under plain `cargo test`.
 
 Run `just` to list recipes. `just fmt-check` checks formatting, `just check` type-checks the noxi crates, `just test-fixtures` runs the copied CppNix fixture checks, including every language fixture against the evaluator ([outcome table](verification.md)), and `just test` runs every noxi test suite. Tests run under [cargo-nextest](https://nexte.st); `just test` follows it with `cargo test --doc` because nextest does not run doctests. `just ci` runs formatting, the offline snapshot check, type checking, and the full suite in sequence.
 

@@ -67,7 +67,7 @@ def release_plan(metadata, lookup=registry_versions):
 
 def publish_command(plan):
 	# Cargo stages selected workspace packages together, then publishes in
-	# dependency order. This also supports the proc-macro dev-dependency cycles.
+	# dependency order. A dev-dependency that closes a cycle must have no version.
 	command = ["cargo", "publish", "--registry", "crates-io", "--locked", "--all-features"]
 	for package in plan:
 		command.extend(["--package", f"{package['name']}@{package['version']}"])

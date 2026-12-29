@@ -5,7 +5,7 @@ edition = "2024"
 rust-version.workspace = true
 description = "Nix formats and protocol codecs for noxi, derived from Snix nix-compat"
 license = "GPL-3.0-or-later"
-repository = "https://github.com/SINGH-RAJVEER/nix-rs"
+repository = "https://github.com/SINGH-RAJVEER/noxios"
 
 [lib]
 name = "nix_compat"

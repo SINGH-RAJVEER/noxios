@@ -5,7 +5,9 @@ rust-version.workspace = true
 edition = "2024"
 description = "CppNix-compatible command implementations for noxi"
 license = "GPL-3.0-or-later"
-repository = "https://github.com/SINGH-RAJVEER/nix-rs"
+repository = "https://github.com/SINGH-RAJVEER/noxios"
+# The integration tests need this repository.
+exclude = ["tests/"]
 
 # Named like the CppNix commands they replace, so they are not installed by
 # the preview flake package and never shadow a system Nix.

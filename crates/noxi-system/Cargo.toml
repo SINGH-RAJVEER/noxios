@@ -5,7 +5,9 @@ rust-version.workspace = true
 edition = "2024"
 description = "Native noxi flake update, system rebuild and snapshot operations"
 license = "GPL-3.0-or-later"
-repository = "https://github.com/SINGH-RAJVEER/nix-rs"
+repository = "https://github.com/SINGH-RAJVEER/noxios"
+# The integration tests need this repository.
+exclude = ["tests/"]
 
 [dependencies]
 noxi-telemetry = { version = "0.0.1", path = "../noxi-telemetry" }

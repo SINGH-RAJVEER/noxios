@@ -1143,8 +1143,8 @@ impl CheckCtx<'_> {
 		}
 	}
 
-	/// `~ty` for an annotation. Negation is only on atoms (see CLAUDE.md
-	/// narrowing notes): unions and intersections distribute (De Morgan), and
+	/// `~ty` for an annotation. Negation is only on atoms:
+	/// unions and intersections distribute (De Morgan), and
 	/// an alias that expands to a record, list or function degrades to a
 	/// fresh variable. The parser rejects such negations when written inline.
 	fn negate_annotation(&mut self, ty: TyId) -> TyId {

@@ -5,7 +5,7 @@ rust-version.workspace = true
 edition = "2024"
 description = "A Nix daemon for the noxi engine, speaking CppNix's worker protocol"
 license = "GPL-3.0-or-later"
-repository = "https://github.com/SINGH-RAJVEER/nix-rs"
+repository = "https://github.com/SINGH-RAJVEER/noxios"
 publish = ["crates-io"]
 
 [dependencies]

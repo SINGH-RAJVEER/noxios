@@ -59,13 +59,13 @@ settings-build:
 # Test the Settings crates. The tests of drafts and projects run the debug `noxi` and `nix` of this checkout.
 settings-test:
 	cargo build -p noxi --bin noxi -p noxi-commands --bin nix
-	cargo test {{settings-crates}} --no-fail-fast
+	cargo nextest run {{settings-crates}} --no-fail-fast
 
 # Lint the Settings crates.
 settings-lint:
 	cargo clippy {{settings-crates}} --all-targets
 
-# Lint the Settings crates with the strict rules of [workspace.lints], which they do not pass yet.
+# Lint the Settings crates with strict rules, which they do not pass yet.
 settings-lint-strict:
 	cargo clippy {{settings-crates}} --all-targets -- -D clippy::pedantic -D clippy::nursery -D clippy::unwrap_used -D clippy::expect_used -D clippy::indexing_slicing -D clippy::arithmetic_side_effects -D clippy::unreachable -D clippy::unimplemented -D clippy::unchecked_time_subtraction -D clippy::todo -D clippy::string_slice -D clippy::panic_in_result_fn -D clippy::panic -D clippy::exit -D clippy::as_conversions
 
@@ -75,7 +75,7 @@ settings-desktop:
 
 # Test the desktop application.
 settings-desktop-test:
-	cargo test -p noxios-settings-gui --features native
+	cargo nextest run -p noxios-settings-gui --features native
 
 # Harness tiers (docs/compatibility-results.md). Each writes noxi-compat-result/1 records, the run's provenance and a summary to target/compat-results/TIER.
 compat-results := "uv run --no-project --no-config --no-managed-python --python python3 python scripts/compat-results.py"
