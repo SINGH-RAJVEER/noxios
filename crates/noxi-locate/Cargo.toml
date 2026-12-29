@@ -13,7 +13,7 @@ byteorder = "1.5"
 grep-matcher = "0.1"
 grep-regex = "0.1"
 memchr = "2.8"
-noxi-store = { path = "../noxi-store", version = "0.0.5" }
+noxi-store = { path = "../noxi-store", version = "0.0.6" }
 regex.workspace = true
 regex-syntax = "0.8"
 serde = { workspace = true, features = ["derive"] }

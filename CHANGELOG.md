@@ -4,33 +4,93 @@ Changes to each crate in this workspace, grouped by crate and version, newest fi
 
 Changes that have not reached a version yet go under an `Unreleased` heading for that crate.
 
-## noxi-eval - Unreleased
+## Workspace release of 2026-12-29
 
+Publishes 22 crates: the 13 below at their next patch version, `noxi-system` 0.0.5, which an earlier release prepared and never uploaded, and eight names that are new on crates.io: `noxi` 0.0.5, which replaces `noxi-cli`, and `noxi-analysis`, `noxi-locate`, `noxi-telemetry`, `noxi-types-ast`, `noxi-types-check`, `noxi-types-comment` and `noxi-types-ty` at 0.0.1. Every crate is GPL-3.0-or-later. Older entries that this file still calls *pending publication* were published as part of later versions or are contained in this release.
+
+## noxi 0.0.5 on crates.io - 2026-12-29
+
+- `noxi why` explains a failed evaluation from the expression in your own files, shows an infinite recursion as the cycle of values that need each other, and lists where a string or derivation got or lost its store dependencies, as text or JSON. What an evaluation does not prove is named as not determined.
+- `noxi lint`, `noxi names`, `noxi fix --with` and `noxi lsp`: errors in attribute names, arguments and builtin calls found without evaluation, explanations of what a name refers to, a rewrite of `with` that keeps the meaning, checks of shell code in strings, and a language server that resolves flake inputs from `flake.lock`.
+- `noxi inputs ambient`, `compare`, `duplicates` and `releases`, and `noxi outputs show` and `check`.
+- `noxi store why-alive`, `store reclaim`, `fod check`, `build-diff`, `build-replay` and `offline check`.
+- `noxi build-load` and `noxi builders`: a pool of remote builders with draining, probing and measured costs.
+- `noxi package search` searches the nixpkgs of the nearest `flake.lock`.
+- `noxi telemetry` shows and changes the switches for usage counts and for diagnostics sent to an OpenTelemetry endpoint of your own. Builds name no receiver, so nothing is counted or sent. See [telemetry](docs/telemetry.md).
+- A closed output pipe is reported as an error instead of a panic.
+- `noxi package init DIRECTORY|URL` writes a first `package.nix`: the builder for the source layout, the fetcher and hash for a URL, native libraries it can recognise, and notes on what it could not decide. The approach follows nix-init and nurl (2026-12-23).
+
+## noxi-system 0.0.5 - 2026-12-29
+
+- `noxi system preview` explains every expected local build and joins input, package, service and disk changes in one report. System commands report failures by phase with stable codes, and as events with `--events`.
+- `noxi system candidate` builds configuration changes in a staged copy and saves them only after they build and evaluate again to the same system. It keeps every version of a file it replaces and names where it is.
+- `noxi system` checks the boot partition before a switch, reports units an activation left behind, recovers from interrupted activations with `noxi system recover`, restores the configuration of a generation, and backs up and restores declared service data around a rollback. Data at a declared path is only renamed, never deleted or overwritten.
+- `noxi system deploy --target-host` builds a system, copies it to another machine and switches it there; the machine switches back by itself unless the deployer can reach it again and confirm. The protocol is adapted from deploy-rs (2026-12-23).
+
+## noxi-eval 0.0.6 - 2026-12-29
+
+- Records failures, string contexts and the inputs an evaluation read, for `noxi why` and `noxi inputs`, when asked to.
+- `builtins.unsafeGetAttrPos` returns positions for attributes of sets made by `removeAttrs`, `intersectAttrs` and `listToAttrs`, as CppNix does.
+- Expressions whose operand cannot be reached, such as `true || (a || a)`, no longer crash the compiler, and boolean operands that do not decide the result are checked.
+- Source is compiled from a compact syntax tree, and several paths of the evaluator are faster.
+- Removed the `no_leak` feature, which copied every string and was slower and larger than the reference counting that replaced it.
 - A parenthesis closed by another token, such as `(1 + 2 ]`, and an attribute name such as `${"a"; "b"}` are syntax errors. Both were accepted before. `(a /*`, `(a ^` and `x.${}` report a syntax error instead of a panic, and a comment that never ends is reported as CppNix reports it (2026-12-24).
 - Source text is tokenized from its bytes, without the `String` rnix allocates for each token, which takes a further 3.9% to 6.9% off the instructions of two Nixpkgs evaluations (2026-12-23).
 - Interpolating a path into a path literal no longer copies it into the store, and `unsafeGetAttrPos`, `__curPos` and source positions count columns in bytes, both as CppNix does (2026-12-23).
 
-## noxi-commands - Unreleased
+## noxi-commands 0.0.6 - 2026-12-29
 
+- `--offline` uses expired cached downloads as CppNix does, and does not blame the network for a failed local build.
 - `noxi store expire` lists, and with `--delete` removes, out-links and profile generations older than a given age; `noxi store touch` refreshes the links of a project. The rules follow angrr (2026-12-23).
 - Values aligned to at most a word are allocated without mimalloc's alignment checks, which takes 2.9% to 3.2% off the instructions of two Nixpkgs evaluations (2026-12-23).
 - `noxi env up` and `noxi env task` run the processes and tasks of a devenv project in the foreground, with dependency order, readiness probes, restarts and ordered shutdown (2026-12-23).
 
-## noxi - Unreleased
+## noxi-build 0.0.5 - 2026-12-29
 
-- `noxi package init DIRECTORY|URL` writes a first `package.nix`: the builder for the source layout, the fetcher and hash for a URL, native libraries it can recognise, and notes on what it could not decide. The approach follows nix-init and nurl (2026-12-23).
+- Opt-in scheduling that holds back local builds on a busy machine (`NOXI_ADAPTIVE_JOBS`).
+- Successful unsandboxed builds no longer fail with signal 9 under load, builders start with default signal actions, and a builder ends when noxi is killed.
+- Failed builds kept with `--keep-failed` can be repeated from a record that the builder cannot write.
+- A binary cache that fails no longer counts as one without the path. Its error is logged when the next cache is asked, and ends the command only if the last one fails and `fallback` is off, as in CppNix. Before, a dry run hid the error, and a build stopped at the first failing cache although a later one had the path.
 
-## noxi-types - Unreleased
+## noxi-store 0.0.6 - 2026-12-29
+
+- Garbage collection handles damaged stores as CppNix does and explains why a path is alive.
+- `store reclaim` keeps pinned generations and everything a content-addressed output needs.
+
+## noxi-daemon 0.0.6 - 2026-12-29
+
+- Workers no longer share the interrupt pipes of the daemon, so that it exits at once on a signal with a client connected.
+
+## noxi-telemetry 0.0.1 - 2026-12-29
+
+- New crate: consent, anonymous usage counts, and OpenTelemetry traces, metrics and events for an endpoint of the user's choice.
+
+## noxi-analysis 0.0.1 - 2026-12-29
+
+- New crate behind `noxi lint`, `names`, `fix --with` and `lsp`.
+
+## noxi-types-ast, noxi-types-check, noxi-types-comment and noxi-types-ty 0.0.1 - 2026-12-29
 
 - New crates and `noxi types check` command: infer the types of a Nix file and its imports and report type errors, using the inference copied from tix (2026-12-23).
 
-## noxi-system - Unreleased
-
-- `noxi system deploy --target-host` builds a system, copies it to another machine and switches it there; the machine switches back by itself unless the deployer can reach it again and confirm. The protocol is adapted from deploy-rs (2026-12-23).
-
-## noxi-locate - Unreleased
+## noxi-locate 0.0.1 - 2026-12-29
 
 - New crate and `noxi locate` command: find the package and output that hold a file, from an index of the locked nixpkgs built out of binary cache listings, or from a nix-index database. The database format and search are copied from nix-index (2026-12-23).
+
+## noxi-events 0.0.2 - 2026-12-29
+
+- Stable codes and structured events for system operations.
+
+## noxi-glue 0.0.5, noxi-flake 0.0.5, noxi-compat 0.0.6, noxi-compat-derive 0.0.4, noxi-hash 0.0.4, noxi-flakeref 0.0.4 and noxi-eval-builtin-macros 0.0.5 - 2026-12-29
+
+- `noxi-glue` reports the fetches made during an evaluation. The others follow the versions of the crates they depend on and carry the new license.
+
+## noxios Settings - Unreleased
+
+- `remove`, `pin` and `migrate` no longer take a word of a script, a string or a comment in a package list for a package, which could delete that line. `list`, `why` and `install` do not count such words either.
+- The Settings app is part of the one cargo workspace, in `crates/settings/`.
+- It answers package search from the locked nixpkgs, explains where a package comes from, pins versions, and manages applications of a user, a machine or a project without a system rebuild.
+- Changes are built in a staged copy before they are saved. A file that changed on both sides offers both versions, hand edits are kept, and files stay whole on a full disk or a kill.
 
 ## Repository - Unreleased
 - Every crate, including the noxios Settings workspace, is licensed GPL-3.0-or-later and carries the GPLv3 text in its `LICENSE`. The LGPL `COPYING` files, `NOTICE`, `THIRD_PARTY.md` and the cargo-about configuration are gone; copied CppNix, Nix and devenv files are distributed under GPL-3.0-or-later, and provenance stays in each crate's `PROVENANCE.md`. Published versions keep their existing license metadata (2026-12-22).

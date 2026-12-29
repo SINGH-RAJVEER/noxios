@@ -1,6 +1,6 @@
 [package]
 name = "noxi-flakeref"
-version = "0.0.3"
+version = "0.0.4"
 rust-version.workspace = true
 edition = "2024"
 description = "Nix flake reference parser and formatter"
@@ -8,7 +8,7 @@ license = "GPL-3.0-or-later"
 repository = "https://github.com/SINGH-RAJVEER/noxios"
 
 [dependencies]
-noxi-hash = { path = "../noxi-hash", version = "0.0.3" }
+noxi-hash = { path = "../noxi-hash", version = "0.0.4" }
 thiserror.workspace = true
 url.workspace = true
 serde_json.workspace = true

@@ -1,6 +1,6 @@
 [package]
 name = "noxi-daemon"
-version = "0.0.5"
+version = "0.0.6"
 rust-version.workspace = true
 edition = "2024"
 description = "A Nix daemon for the noxi engine, speaking CppNix's worker protocol"
@@ -11,9 +11,9 @@ publish = ["crates-io"]
 [dependencies]
 noxi-telemetry = { version = "0.0.1", path = "../noxi-telemetry" }
 libc.workspace = true
-nix-compat = { package = "noxi-compat", path = "../noxi/nix-compat", version = "0.0.5" }
-noxi-build = { path = "../noxi-build", version = "0.0.4" }
-noxi-store = { path = "../noxi-store", version = "0.0.5" }
+nix-compat = { package = "noxi-compat", path = "../noxi/nix-compat", version = "0.0.6" }
+noxi-build = { path = "../noxi-build", version = "0.0.5" }
+noxi-store = { path = "../noxi-store", version = "0.0.6" }
 tempfile.workspace = true
 thiserror.workspace = true
 serde_json.workspace = true

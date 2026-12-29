@@ -1,6 +1,6 @@
 [package]
 name = "noxi-events"
-version = "0.0.1"
+version = "0.0.2"
 rust-version.workspace = true
 edition = "2024"
 description = "Structured operation events, per-build output streams and rustc-style terminal rendering for noxi"

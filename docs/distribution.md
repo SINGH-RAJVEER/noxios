@@ -4,7 +4,7 @@
 
 The Nix package declares `pkg-config` as a native build input and `zstd` as a library build input so `zstd-sys` can discover libzstd inside the build sandbox. Verify the preview package with `nix build .#noxi -L`; the package build runs the unit tests and `tests/cli.rs` of the `noxi` crate. Its other test files need a static busybox, a fixture store or the reference executables, so they run in the development shell.
 
-The first installable artifact is the `noxi` preview command. The repository flake exposes `packages.x86_64-linux.noxi`, `packages.x86_64-linux.default`, and an app that runs that command. `cargo install noxi` installs the same binary from crates.io, and `cargo install --path crates/noxi-cli --locked` installs it from a checkout. It exposes the supported modern commands directly as `noxi`, including store-backed evaluation and standard flake commands. The modern command interface and flake support are enabled by default. New standalone development projects use [devenv.nix](development-environments.md#standalone-projects). The binary also offers `noxi system`, `noxi snapshot`, and `noxi install` through `noxi-system`. The package is published on crates.io as `noxi`; earlier releases remain available as `noxi-cli`.
+The first installable artifact is the `noxi` preview command. The repository flake exposes `packages.x86_64-linux.noxi`, `packages.x86_64-linux.default`, and an app that runs that command. `cargo install noxi` installs the same binary from crates.io, from the 0.0.5 release of 2026-12-29 on, and `cargo install --path crates/noxi-cli --locked` installs it from a checkout. It exposes the supported modern commands directly as `noxi`, including store-backed evaluation and standard flake commands. The modern command interface and flake support are enabled by default. New standalone development projects use [devenv.nix](development-environments.md#standalone-projects). The binary also offers `noxi system`, `noxi snapshot`, and `noxi install` through `noxi-system`. The package is published on crates.io as `noxi`; earlier releases remain available as `noxi-cli`.
 
 A NixOS user may add the preview flake package to `environment.systemPackages`, or a Home Manager user may add it to `home.packages`. Both methods install `noxi` alongside CppNix. Neither changes the daemon or the `nix` command. Host replacement remains gated on the replacement checks below. The qualification-only module is for disposable VM tests.
 
@@ -66,24 +66,31 @@ The crates below are intended for publication on crates.io under the SINGH-RAJVE
 
 | Crate | Version | License | Contents |
 |---|---|---|---|
-| [`noxi-eval-builtin-macros`](https://crates.io/crates/noxi-eval-builtin-macros) | 0.0.4 | GPL-3.0-only | Procedural macros for defining builtins, derived from `snix-eval-builtin-macros` |
-| [`noxi-eval`](https://crates.io/crates/noxi-eval) | 0.0.5 | GPL-3.0-only | Nix language evaluator, derived from `snix-eval` |
-| [`noxi`](https://crates.io/crates/noxi) | 0.0.5 | GPL-3.0-only | The `noxi` preview command |
-| [`noxi-hash`](https://crates.io/crates/noxi-hash) | 0.0.3 | GPL-3.0-only | Hash and Nix base32 formats |
-| [`noxi-flakeref`](https://crates.io/crates/noxi-flakeref) | 0.0.3 | GPL-3.0-only | Flake reference parser and formatter |
-| [`noxi-compat`](https://crates.io/crates/noxi-compat) | 0.0.5 | GPL-3.0-only | Nix formats and protocol values |
-| [`noxi-compat-derive`](https://crates.io/crates/noxi-compat-derive) | 0.0.3 | GPL-3.0-only | Wire derive macros |
+| [`noxi-eval-builtin-macros`](https://crates.io/crates/noxi-eval-builtin-macros) | 0.0.5 | GPL-3.0-or-later | Procedural macros for defining builtins, derived from `snix-eval-builtin-macros` |
+| [`noxi-eval`](https://crates.io/crates/noxi-eval) | 0.0.6 | GPL-3.0-or-later | Nix language evaluator, derived from `snix-eval` |
+| [`noxi`](https://crates.io/crates/noxi) | 0.0.5 | GPL-3.0-or-later | The `noxi` preview command |
+| [`noxi-hash`](https://crates.io/crates/noxi-hash) | 0.0.4 | GPL-3.0-or-later | Hash and Nix base32 formats |
+| [`noxi-flakeref`](https://crates.io/crates/noxi-flakeref) | 0.0.4 | GPL-3.0-or-later | Flake reference parser and formatter |
+| [`noxi-compat`](https://crates.io/crates/noxi-compat) | 0.0.6 | GPL-3.0-or-later | Nix formats and protocol values |
+| [`noxi-compat-derive`](https://crates.io/crates/noxi-compat-derive) | 0.0.4 | GPL-3.0-or-later | Wire derive macros |
 | [`noxi-serde`](https://crates.io/crates/noxi-serde) | 0.0.4 | GPL-3.0-only | Bidirectional serde bridge. Removed from the workspace on 2026-12-22; no further releases. |
-| [`noxi-glue`](https://crates.io/crates/noxi-glue) | 0.0.4 | GPL-3.0-only | Read-only store-aware evaluation on Unix |
-| [`noxi-commands`](https://crates.io/crates/noxi-commands) | 0.0.5 | GPL-3.0-only | CppNix-compatible legacy and modern command implementations |
-| [`noxi-store`](https://crates.io/crates/noxi-store) | 0.0.5 | GPL-3.0-only | Experimental local store and cache substitution |
-| [`noxi-build`](https://crates.io/crates/noxi-build) | 0.0.4 | GPL-3.0-only | Experimental local sandboxed derivation builder |
-| [`noxi-daemon`](https://crates.io/crates/noxi-daemon) | 0.0.5 | GPL-3.0-only | Nix worker protocol daemon |
-| [`noxi-flake`](https://crates.io/crates/noxi-flake) | 0.0.4 | GPL-3.0-only | Flake graph and operations |
-| [`noxi-system`](https://crates.io/crates/noxi-system) | 0.0.5 | GPL-3.0-only | Native `noxi flake`, `noxi system`, `noxi snapshot` and `noxi install` operations |
-| [`noxi-events`](https://crates.io/crates/noxi-events) | 0.0.1 | GPL-3.0-only | Structured operation events and rustc-style terminal rendering |
+| [`noxi-glue`](https://crates.io/crates/noxi-glue) | 0.0.5 | GPL-3.0-or-later | Read-only store-aware evaluation on Unix |
+| [`noxi-commands`](https://crates.io/crates/noxi-commands) | 0.0.6 | GPL-3.0-or-later | CppNix-compatible legacy and modern command implementations |
+| [`noxi-store`](https://crates.io/crates/noxi-store) | 0.0.6 | GPL-3.0-or-later | Experimental local store and cache substitution |
+| [`noxi-build`](https://crates.io/crates/noxi-build) | 0.0.5 | GPL-3.0-or-later | Experimental local sandboxed derivation builder |
+| [`noxi-daemon`](https://crates.io/crates/noxi-daemon) | 0.0.6 | GPL-3.0-or-later | Nix worker protocol daemon |
+| [`noxi-flake`](https://crates.io/crates/noxi-flake) | 0.0.5 | GPL-3.0-or-later | Flake graph and operations |
+| [`noxi-system`](https://crates.io/crates/noxi-system) | 0.0.5 | GPL-3.0-or-later | Native `noxi flake`, `noxi system`, `noxi snapshot` and `noxi install` operations |
+| [`noxi-events`](https://crates.io/crates/noxi-events) | 0.0.2 | GPL-3.0-or-later | Structured operation events and rustc-style terminal rendering |
+| [`noxi-analysis`](https://crates.io/crates/noxi-analysis) | 0.0.1 | GPL-3.0-or-later | Static analysis of Nix files behind `noxi lint` and `noxi lsp` |
+| [`noxi-locate`](https://crates.io/crates/noxi-locate) | 0.0.1 | GPL-3.0-or-later | File index of the packages of a package set |
+| [`noxi-telemetry`](https://crates.io/crates/noxi-telemetry) | 0.0.1 | GPL-3.0-or-later | Consent, usage counts and OpenTelemetry export for noxi and Settings |
+| [`noxi-types-ast`](https://crates.io/crates/noxi-types-ast) | 0.0.1 | GPL-3.0-or-later | Syntax trees for the type checker |
+| [`noxi-types-check`](https://crates.io/crates/noxi-types-check) | 0.0.1 | GPL-3.0-or-later | Type inference behind `noxi types check` |
+| [`noxi-types-comment`](https://crates.io/crates/noxi-types-comment) | 0.0.1 | GPL-3.0-or-later | Type annotations in comments |
+| [`noxi-types-ty`](https://crates.io/crates/noxi-types-ty) | 0.0.1 | GPL-3.0-or-later | Types of the type checker |
 
-The table shows the license each published version declares. Every crate is GPL-3.0-or-later from its next release; see [licensing](licensing.md). Published versions are permanent: a version can be yanked but its source stays public. Record each release in [CHANGELOG.md](../CHANGELOG.md), bump changed crates and versioned path dependencies, package and verify the archives, then publish the selected packages in dependency order. Reuse an unchanged dependency's existing registry release rather than attempting to upload the same version again. These are preview crates: their APIs are not stable, and publication does not close the drop-in release gate.
+The table shows the versions of the 2026-12-29 release and their license. Earlier published versions declare GPL-3.0-only; see [licensing](licensing.md). Published versions are permanent: a version can be yanked but its source stays public. Record each release in [CHANGELOG.md](../CHANGELOG.md), bump changed crates and versioned path dependencies, package and verify the archives, then publish the selected packages in dependency order. Reuse an unchanged dependency's existing registry release rather than attempting to upload the same version again. These are preview crates: their APIs are not stable, and publication does not close the drop-in release gate.
 
 Each bump of an existing crate must increment its patch version by exactly one, or `0.0.1`. Keep its major and minor versions unchanged and do not skip patch numbers. New crates use their selected initial version. Leave unchanged crates at their existing releases, and raise a consumer's dependency minimum when it needs functionality introduced by a new patch. Historical release versions remain unchanged.
 
@@ -198,6 +205,14 @@ This update releases pure flake evaluation of NixOS systems and the evaluator, f
 
 `noxi-eval-builtin-macros` tests against `noxi-eval`, which depends on it. That test dependency must stay path-only: Cargo packages the macros first and strips a path-only dev-dependency, while a versioned one must already resolve on crates.io, which fails whenever both crates move in the same release.
 
+
+## Version update, 2026-12-29
+
+This update releases the work on [Nix's pain points](../NIX-PAIN-POINTS.md), telemetry and the single workspace. Thirteen crates whose source or requirements changed since their published version move up one patch: `noxi-events` to 0.0.2, `noxi-compat-derive`, `noxi-flakeref` and `noxi-hash` to 0.0.4, `noxi-build`, `noxi-eval-builtin-macros`, `noxi-flake` and `noxi-glue` to 0.0.5, and `noxi-commands`, `noxi-compat`, `noxi-daemon`, `noxi-eval` and `noxi-store` to 0.0.6. `noxi-system` stays at 0.0.5, which was never published. Eight names are new on crates.io: `noxi`, which replaces `noxi-cli` and starts at 0.0.5, and `noxi-analysis`, `noxi-locate`, `noxi-telemetry`, `noxi-types-ast`, `noxi-types-check`, `noxi-types-comment` and `noxi-types-ty` at 0.0.1. The release plan lists all 22.
+
+crates.io accepts five new names at once and then one every ten minutes, so the first upload of this release can stop with "too many new crates". Versions already there are skipped, so running the job again continues where it stopped. The published `noxi-cli` stays as it is and gets no further releases.
+
+The `noxios-settings-*` crates are in the same workspace but are applications and are not published.
 
 ## Flake output interface
 
