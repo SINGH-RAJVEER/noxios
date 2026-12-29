@@ -1427,6 +1427,10 @@ fn why_reads_the_forms_of_a_list_and_says_which_parts_it_did_not_read() {
 			"imports",
 		),
 		(
+			"{ pkgs, ... }: { home.packages = [ (pkgs.writeShellScriptBin \"x\" \"${pkgs.orphan}/bin/orphan\") ]; }",
+			"which has the name you asked for",
+		),
+		(
 			"{ pkgs, ... }: { imports = [ ./absent.nix ]; }",
 			"absent.nix",
 		),

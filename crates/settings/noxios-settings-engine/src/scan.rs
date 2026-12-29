@@ -7,6 +7,7 @@ use std::fs;
 use std::path::Path;
 
 use anyhow::{Context, Result};
+use rnix::{SyntaxKind as Kind, SyntaxNode};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ScanTarget {
@@ -115,8 +116,8 @@ pub(crate) fn parse_flake_packages(raw: &str, target: ScanTarget) -> Vec<Externa
 		.collect()
 }
 
-/// One whitespace-free token inside a package list, before deciding what
-/// kind of package it names.
+/// One whitespace-free item of a package list, before deciding what kind of
+/// package it names.
 struct ListEntry {
 	token: String,
 	source_attr: String,
@@ -127,66 +128,86 @@ struct ListEntry {
 }
 
 fn list_entries(raw: &str, target: ScanTarget) -> Vec<ListEntry> {
-	let lines: Vec<&str> = raw.lines().collect();
 	let mut out = Vec::new();
-
-	let mut i = 0;
-	while i < lines.len() {
-		let stripped = strip_comment(lines[i]);
-		let Some(open) = detect_package_list_open(stripped, target) else {
-			i += 1;
+	// Where the last list ended: what is bound inside of it is not one.
+	let mut end = 0;
+	for binding in rnix::Root::parse(raw).syntax().descendants() {
+		if binding.kind() != Kind::NODE_ATTRPATH_VALUE
+			|| usize::from(binding.text_range().start()) < end
+		{
+			continue;
+		}
+		let mut parts = binding.children();
+		let (Some(path), Some(value)) = (parts.next(), parts.next()) else {
 			continue;
 		};
-
-		// Capture entries that appear on the same line as the opener,
-		// between `[` and the (optional) matching `]`.
-		for token in same_line_entries(stripped) {
-			out.push(ListEntry {
-				token,
-				source_attr: open.source_attr.clone(),
-				line: i,
-				own_line: false,
-				with_pkgs: open.with_pkgs,
-			});
-		}
-
-		let mut depth = bracket_delta(stripped);
-		if depth <= 0 {
-			// Whole list closed on this line; nothing more to do.
-			i += 1;
+		let Some((list, with_pkgs)) = package_list(raw, &path, &value) else {
+			continue;
+		};
+		let Some(source_attr) = extract_trailing_attr_path(&path.to_string()) else {
+			continue;
+		};
+		// `with pkgs;` is a strong signal that this is a package list, even
+		// when the key doesn't match the suffix heuristic (e.g. a
+		// `let myPkgs = with pkgs; [ ... ]` binding).
+		if !matches_target(&source_attr, target) && !(with_pkgs && in_scope(&source_attr, target)) {
 			continue;
 		}
-
-		let outer_depth = depth;
-		let mut j = i + 1;
-		while j < lines.len() && depth > 0 {
-			let content = strip_comment(lines[j]);
-			let delta = bracket_delta(content);
-			if depth + delta <= 0 {
-				break;
-			}
-			// Only treat lines at the outermost depth, with no bracket change,
-			// as candidate package entries. Lines that open/close nested
-			// structures are skipped.
-			if depth == outer_depth
-				&& delta == 0
-				&& let Some(token) = extract_entry(content)
-			{
-				out.push(ListEntry {
-					token,
-					source_attr: open.source_attr.clone(),
-					line: j,
-					own_line: true,
-					with_pkgs: open.with_pkgs,
-				});
-			}
-			depth += delta;
-			j += 1;
-		}
-		i = j + 1;
+		end = list.text_range().end().into();
+		out.extend(
+			crate::inline::list_items(raw, &list)
+				.into_iter()
+				.map(|item| ListEntry {
+					token: item.token,
+					source_attr: source_attr.clone(),
+					line: item.line,
+					own_line: item.own_line,
+					with_pkgs,
+				}),
+		);
 	}
-
 	out
+}
+
+/// The list that `value` is or starts with, and whether `with pkgs;` is around
+/// it. A list that is an argument counts if it opens on the line of its `path`.
+fn package_list(raw: &str, path: &SyntaxNode, value: &SyntaxNode) -> Option<(SyntaxNode, bool)> {
+	let mut node = value.clone();
+	while matches!(
+		node.kind(),
+		Kind::NODE_WITH | Kind::NODE_PAREN | Kind::NODE_BIN_OP
+	) {
+		node = if node.kind() == Kind::NODE_WITH {
+			node.children().last()?
+		} else {
+			node.children().next()?
+		};
+	}
+	if node.kind() != Kind::NODE_LIST {
+		node = value
+			.descendants()
+			.find(|node| node.kind() == Kind::NODE_LIST)?;
+		let between = usize::from(path.text_range().end())..node.text_range().start().into();
+		if raw[between].contains('\n') {
+			return None;
+		}
+	}
+	let around = || {
+		node.ancestors()
+			.skip(1)
+			.take_while(|above| above != path && above.kind() != Kind::NODE_ATTRPATH_VALUE)
+	};
+	if around().any(|above| above.kind() == Kind::NODE_ATTR_SET) {
+		return None;
+	}
+	let with_pkgs = around().any(|above| {
+		above.kind() == Kind::NODE_WITH
+			&& above
+				.children()
+				.next()
+				.is_some_and(|namespace| namespace.to_string() == "pkgs")
+	});
+	Some((node, with_pkgs))
 }
 
 /// Splits `inputs.<input>.packages.<system>.<attr>` into the input as written
@@ -221,62 +242,7 @@ fn take_attr(s: &str) -> Option<(&str, &str)> {
 	(end > 0).then(|| s.split_at(end))
 }
 
-#[derive(Debug, Clone)]
-struct OpenInfo {
-	with_pkgs: bool,
-	source_attr: String,
-}
-
-/// If `line` opens a package list, returns metadata about the opener.
-/// Recognises:
-///   * `<key> = [...]` where the last segment of `<key>` looks package-like
-///     (`Packages`, `packages`, `Portals`, `portals`, `Themes`, `themes`)
-///   * `<key> = with pkgs; [...]` — the `with pkgs;` makes any list a pkg list
-fn detect_package_list_open(line: &str, target: ScanTarget) -> Option<OpenInfo> {
-	let trimmed = line.trim_start();
-	if !trimmed.contains('[') {
-		return None;
-	}
-	let with_pkgs = trimmed.contains("with pkgs;");
-
-	let eq_pos = trimmed.find('=')?;
-	// Reject `==`, `=>` and `:=`-ish tokens.
-	let bytes = trimmed.as_bytes();
-	if bytes.get(eq_pos + 1) == Some(&b'=') || bytes.get(eq_pos + 1) == Some(&b'>') {
-		return None;
-	}
-	// The attribute path is the longest trailing run of ident chars / dots
-	// before `=`. Anything before that (a `{` opening an attrset, `let`
-	// bindings, etc.) is ignored.
-	let lhs = extract_trailing_attr_path(&trimmed[..eq_pos])?;
-
-	let key_like = matches_target(&lhs, target);
-	if !key_like && !with_pkgs {
-		return None;
-	}
-	if !key_like && with_pkgs {
-		// `with pkgs;` is a strong signal that this is a package list, even
-		// when the LHS key doesn't match our suffix heuristic (e.g. a
-		// `let myPkgs = with pkgs; [ ... ]` binding). Still respect the target
-		// scope: for HM we only want `home.*` keys, for NixOS we exclude them.
-		let lhs_in_target_scope = match target {
-			ScanTarget::HomeManager => lhs.starts_with("home.") || lhs == "packages",
-			ScanTarget::Nixos => !lhs.starts_with("home."),
-		};
-		if !lhs_in_target_scope {
-			return None;
-		}
-	}
-
-	Some(OpenInfo {
-		with_pkgs,
-		source_attr: lhs,
-	})
-}
-
-/// Returns the attribute path that immediately precedes `=`, ignoring any
-/// surrounding structure like `{ ` or `let `. Returns `None` if no valid
-/// attribute path is found.
+/// The plain names at the end of an attribute path. `None` if there are none.
 fn extract_trailing_attr_path(s: &str) -> Option<String> {
 	let chars: Vec<char> = s.trim_end().chars().collect();
 	let end = chars.len();
@@ -316,43 +282,15 @@ fn matches_target(lhs: &str, target: ScanTarget) -> bool {
 	if last_lower.contains("exclude") || last_lower.contains("disable") {
 		return false;
 	}
+	in_scope(lhs, target)
+}
+
+/// Home Manager has the `home.*` keys, NixOS all others.
+fn in_scope(lhs: &str, target: ScanTarget) -> bool {
 	match target {
 		ScanTarget::HomeManager => lhs.starts_with("home.") || lhs == "packages",
 		ScanTarget::Nixos => !lhs.starts_with("home."),
 	}
-}
-
-/// Pulls entries from text between `[` (on this line) and the next `]` or end
-/// of line. Used for inline one-liner lists.
-fn same_line_entries(line: &str) -> Vec<String> {
-	let Some(open_pos) = line.find('[') else {
-		return Vec::new();
-	};
-	let after_open = &line[open_pos + 1..];
-	let inside = match after_open.find(']') {
-		Some(p) => &after_open[..p],
-		None => after_open,
-	};
-	inside
-		.split_whitespace()
-		.map(|t| t.trim_matches(|c: char| matches!(c, ';' | ',')))
-		.filter(|t| !t.is_empty())
-		.map(str::to_string)
-		.collect()
-}
-
-/// Extracts a single package entry from `line` — must be one token with no
-/// surrounding whitespace-separated junk.
-fn extract_entry(line: &str) -> Option<String> {
-	let trimmed = line.trim();
-	if trimmed.is_empty() {
-		return None;
-	}
-	if trimmed.contains(char::is_whitespace) {
-		return None;
-	}
-	let trimmed = trimmed.trim_matches(|c: char| matches!(c, ';' | ','));
-	(!trimmed.is_empty()).then(|| trimmed.to_string())
 }
 
 /// Validates and normalises one package token. Returns the manifest-style
@@ -406,35 +344,6 @@ pub(crate) fn is_nix_ident(s: &str) -> bool {
 		return false;
 	}
 	chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == '\'')
-}
-
-fn strip_comment(line: &str) -> &str {
-	match line.find('#') {
-		Some(p) => &line[..p],
-		None => line,
-	}
-}
-
-fn bracket_delta(line: &str) -> i32 {
-	let mut d: i32 = 0;
-	let mut in_string = false;
-	let mut prev_backslash = false;
-	for c in line.chars() {
-		if prev_backslash {
-			prev_backslash = false;
-			continue;
-		}
-		match c {
-			'\\' if in_string => {
-				prev_backslash = true;
-			}
-			'"' => in_string = !in_string,
-			'[' if !in_string => d += 1,
-			']' if !in_string => d -= 1,
-			_ => {}
-		}
-	}
-	d
 }
 
 /// Rewrites `path` removing every line that the scanner currently associates
@@ -768,6 +677,14 @@ mod tests {
 "#;
 		let pkgs = parse(src, ScanTarget::Nixos);
 		assert_eq!(names(&pkgs), vec!["git"]);
+	}
+
+	#[test]
+	fn words_of_scripts_and_comments_are_no_packages() {
+		let src = "{ pkgs, ... }: {\n  home.packages = with pkgs; [\n    (writeText \"a\" ''\n      orphan\n      start)\n    '')\n    /* not needed :(\n    finder\n    */\n    viewer\n  ];\n}\n";
+		let pkgs = parse(src, ScanTarget::HomeManager);
+		assert_eq!(names(&pkgs), vec!["viewer"]);
+		assert!(pkgs[0].migratable);
 	}
 
 	#[test]

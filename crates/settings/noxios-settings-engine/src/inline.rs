@@ -356,57 +356,17 @@ impl Doc {
 		Ok(Some((binding, list, with_pkgs)))
 	}
 
-	/// The items at the top level of `list`. Items inside nested
-	/// expressions are skipped, as are tokens on lines that hold anything
-	/// but plain items.
+	/// The items of `list` that have no whitespace in them, such as
+	/// `pkgs.fd`. Longer expressions are left out.
 	pub(crate) fn entries(&self, list: &List) -> Vec<Entry> {
-		let mut out = Vec::new();
-		let (open_line, open_col) = list.open;
-		let (close_line, close_col) = list.close;
-		let mut depth = 0i32;
-		for (index, line) in self
-			.lines
-			.iter()
-			.enumerate()
-			.take(close_line + 1)
-			.skip(open_line)
-		{
-			let code = code(line);
-			let start = if index == open_line { open_col + 1 } else { 0 };
-			let end = if index == close_line {
-				close_col
-			} else {
-				code.len()
-			};
-			let region = &code[start.min(end)..end];
-			let delta = nesting(region);
-			if depth == 0 && delta == 0 && !region.trim().is_empty() {
-				let tokens = tokens(region, start);
-				let own_line = tokens.len() == 1 && index != open_line && index != close_line;
-				// A quote is fine in `pkgs.a."3d"`, not in a string.
-				let plain = !region.contains(['(', '[', '\''])
-					&& tokens.iter().all(|(token, _)| {
-						!token.contains('"') || crate::scan::clean_token(token, true).is_some()
-					});
-				if own_line || plain {
-					for (token, range) in tokens {
-						let comment = own_line
-							.then(|| line[code.len()..].strip_prefix('#'))
-							.flatten()
-							.map(|comment| comment.trim().to_string());
-						out.push(Entry {
-							line: index,
-							token,
-							comment,
-							own_line,
-							range,
-						});
-					}
-				}
-			}
-			depth += delta;
-		}
-		out
+		let source = self.render();
+		rnix::Root::parse(&source)
+			.syntax()
+			.descendants()
+			.filter(|node| node.kind() == Kind::NODE_LIST)
+			.find(|node| position(&source, node.text_range().start().into()) == list.open)
+			.map(|node| list_items(&source, &node))
+			.unwrap_or_default()
 	}
 
 	/// The line indentation for a new item in `list`.
@@ -430,8 +390,8 @@ impl Doc {
 		let line = self.lines[line_index].clone();
 		let inside = &line[open + 1..close];
 		anyhow::ensure!(
-			!inside.contains(['(', '[', '{', '"', '\'']),
-			"the list on line {} holds expressions noxios-settings cannot split; put its items on separate lines",
+			!inside.contains(['(', '[', '{', '"', '\'']) && !inside.contains("/*"),
+			"the list on line {} holds expressions or comments noxios-settings cannot split; put its items on separate lines",
 			line_index + 1
 		);
 		let base = indent_of(&line).to_string();
@@ -675,30 +635,42 @@ impl Doc {
 	}
 
 	/// Lines that hold a whole binding of the module's outer attribute set,
-	/// such as `programs.git.enable = true;`.
+	/// such as `programs.git.enable = true;`, and no other code.
 	pub(crate) fn top_level_lines(&self) -> Vec<usize> {
-		let Ok((open, close)) = self.body() else {
+		let Ok((open, _)) = self.body() else {
 			return Vec::new();
 		};
-		let depths = self.line_depths();
-		(open.0 + 1..close.0)
-			.filter(|&index| {
-				depths[index] == (1, 0) && depths.get(index + 1).is_none_or(|next| *next == (1, 0))
+		let source = self.render();
+		let lines = without_blocks(&source);
+		let root = rnix::Root::parse(&source).syntax();
+		let body = root
+			.descendants()
+			.filter(|node| node.kind() == Kind::NODE_ATTR_SET)
+			.find(|node| position(&source, node.text_range().start().into()) == open);
+		body.into_iter()
+			.flat_map(|body| body.children())
+			.filter(|node| node.kind() == Kind::NODE_ATTRPATH_VALUE)
+			.filter_map(|node| {
+				let (line, start) = position(&source, node.text_range().start().into());
+				let (last, end) = position(&source, node.text_range().end().into());
+				(line == last && is_alone(&lines[line], start, end)).then_some(line)
 			})
 			.collect()
 	}
 
-	/// Replaces `line`'s code, keeping its indentation and trailing comment.
+	/// Replaces `line`'s code, keeping its indentation and the comments around
+	/// it.
 	pub(crate) fn replace_code(&mut self, line: usize, text: &str) {
 		let old = &self.lines[line];
-		let indent = indent_of(old).to_string();
-		let comment = old[code(old).len()..].to_string();
-		let comment = if comment.is_empty() {
-			comment
+		let plain = &without_blocks(&self.render())[line];
+		let before = &old[..indent_of(plain).len()];
+		let comment = old[code(plain).trim_end().len()..].trim();
+		let space = if comment.is_empty() || text.is_empty() {
+			""
 		} else {
-			format!(" {comment}")
+			" "
 		};
-		self.lines[line] = format!("{indent}{text}{comment}");
+		self.lines[line] = format!("{before}{text}{space}{comment}");
 	}
 
 	/// Makes sure the module's argument set names every one of `names`,
@@ -854,46 +826,67 @@ fn indent_of(line: &str) -> &str {
 	&line[..line.len() - line.trim_start().len()]
 }
 
-/// The net change in bracket, brace and parenthesis depth over `text`.
-fn nesting(text: &str) -> i32 {
-	let mut depth = 0;
-	let mut in_string = false;
-	let mut escaped = false;
-	for ch in text.chars() {
-		if escaped {
-			escaped = false;
-			continue;
-		}
-		match ch {
-			'\\' if in_string => escaped = true,
-			'"' => in_string = !in_string,
-			'[' | '(' | '{' if !in_string => depth += 1,
-			']' | ')' | '}' if !in_string => depth -= 1,
-			_ => {}
+/// The lines of `source` with its `/* */` comments as spaces, so that every
+/// column stays where it is.
+fn without_blocks(source: &str) -> Vec<String> {
+	let mut lines: Vec<String> = source.split('\n').map(str::to_string).collect();
+	if !source.contains("/*") {
+		return lines;
+	}
+	let blocks = rnix::Root::parse(source)
+		.syntax()
+		.descendants_with_tokens()
+		.filter_map(|element| element.into_token())
+		.filter(|token| token.kind() == Kind::TOKEN_COMMENT && token.text().starts_with("/*"))
+		.map(|token| token.text_range())
+		.collect::<Vec<_>>();
+	for block in blocks {
+		let (first, from) = position(source, block.start().into());
+		let (last, to) = position(source, block.end().into());
+		for (index, line) in lines.iter_mut().enumerate().take(last + 1).skip(first) {
+			let from = if index == first { from } else { 0 };
+			let to = if index == last { to } else { line.len() };
+			line.replace_range(from..to, &" ".repeat(to - from));
 		}
 	}
-	depth
+	lines
 }
 
-/// Whitespace-separated tokens of `region`, with byte ranges offset by
-/// `base`.
-fn tokens(region: &str, base: usize) -> Vec<(String, (usize, usize))> {
-	let mut out = Vec::new();
-	let mut start = None;
-	for (index, ch) in region
-		.char_indices()
-		.chain(std::iter::once((region.len(), ' ')))
-	{
-		match (ch.is_whitespace(), start) {
-			(true, Some(from)) => {
-				out.push((region[from..index].to_string(), (base + from, base + index)));
-				start = None;
+/// Whether `line` has no code but the bytes from `start` to `end`.
+fn is_alone(line: &str, start: usize, end: usize) -> bool {
+	let after = line[end..].trim_start();
+	line[..start].trim().is_empty() && (after.is_empty() || after.starts_with('#'))
+}
+
+/// The items of the list `list` of `source` that have no whitespace in them.
+/// They come from the syntax tree, so no word of a string or a comment counts.
+pub(crate) fn list_items(source: &str, list: &SyntaxNode) -> Vec<Entry> {
+	let lines: Vec<&str> = source.split('\n').collect();
+	let plain = without_blocks(source);
+	let open = position(source, list.text_range().start().into()).0;
+	let close = position(source, list.text_range().end().into()).0;
+	list.children()
+		.filter_map(|item| {
+			let token = item.to_string();
+			if token.contains(char::is_whitespace) {
+				return None;
 			}
-			(false, None) => start = Some(index),
-			_ => {}
-		}
-	}
-	out
+			let (line, start) = position(source, item.text_range().start().into());
+			let end = start + token.len();
+			let alone = line != open && line != close && is_alone(&plain[line], start, end);
+			Some(Entry {
+				line,
+				token,
+				comment: alone
+					.then(|| plain[line][end..].trim_start().strip_prefix('#'))
+					.flatten()
+					.map(|comment| comment.trim().to_string()),
+				// A block comment beside it stays when the item goes.
+				own_line: alone && plain[line] == lines[line],
+				range: (start, end),
+			})
+		})
+		.collect()
 }
 
 fn word_at(chars: &[(Pos, char)], index: usize) -> Option<&'static str> {
@@ -1511,10 +1504,16 @@ pub(crate) fn load_settings(doc: &Doc) -> SettingsManifest {
 }
 
 fn setting_lines(doc: &Doc) -> Vec<(OptionPath, SettingValue, usize)> {
+	let lines = without_blocks(&doc.render());
 	doc.top_level_lines()
 		.into_iter()
 		.filter_map(|index| {
-			let (path, value) = crate::settings::parse_line(code(&doc.lines[index]).trim())?;
+			let text = code(&lines[index]).trim();
+			// A comment inside the binding would be lost by an edit.
+			if !doc.lines[index].contains(text) {
+				return None;
+			}
+			let (path, value) = crate::settings::parse_line(text)?;
 			Some((path, value, index))
 		})
 		.collect()
@@ -1547,8 +1546,13 @@ pub(crate) fn edit_settings(doc: &mut Doc, desired: &SettingsManifest) -> Result
 		}
 	}
 	doomed.sort_unstable_by(|a, b| b.cmp(a));
+	let plain = without_blocks(&doc.render());
 	for line in doomed {
-		doc.lines.remove(line);
+		if plain[line] == doc.lines[line] {
+			doc.lines.remove(line);
+		} else {
+			doc.replace_code(line, "");
+		}
 	}
 	for (path, value) in &desired.values {
 		if !current.iter().any(|(found, _, _)| found == path) {
@@ -1689,6 +1693,55 @@ mod tests {
 			.remove_items("home.packages", |entry| entry.token == "pkgs.fd")
 			.unwrap();
 		assert!(inline.render().contains("[ pkgs.bat ];"));
+	}
+
+	#[test]
+	fn block_comments_hold_no_items_and_are_kept() {
+		let source = "{ pkgs, ... }: {\n  home.packages = with pkgs; [\n    /* viewer is the best :( */\n    viewer\n    bat /* cat\n    finder */ fd\n    jq /* json */ # query\n    /* not needed any more\n    orphan\n    */\n  ];\n  /*\n  programs.git.enable = true;\n  */\n  programs.fish.enable = true; /* shell */\n}\n";
+		let mut doc = Doc::parse(source);
+		let tokens = |doc: &Doc| {
+			let list = doc.find_list("home.packages").unwrap().unwrap();
+			doc.entries(&list)
+				.into_iter()
+				.map(|entry| entry.token)
+				.collect::<Vec<_>>()
+		};
+		assert_eq!(tokens(&doc), ["viewer", "bat", "fd", "jq"]);
+		assert_eq!(setting_lines(&doc).len(), 1);
+		doc.remove_items("home.packages", |entry| {
+			["viewer", "bat", "jq"].contains(&entry.token.as_str())
+		})
+		.unwrap();
+		doc.add_item("home.packages", "orphan", None).unwrap();
+		assert_eq!(tokens(&doc), ["fd", "orphan"]);
+		edit_settings(&mut doc, &SettingsManifest::default()).unwrap();
+		assert_eq!(setting_lines(&doc).len(), 0);
+		let text = doc.render();
+		for comment in [
+			"/* viewer is the best :( */",
+			"/* cat\n    finder */ fd",
+			"/* json */ # query",
+			"/* not needed any more\n    orphan\n    */",
+			"/*\n  programs.git.enable = true;\n  */",
+			"/* shell */",
+		] {
+			assert!(text.contains(comment), "{comment} is not in\n{text}");
+		}
+		assert!(rnix::Root::parse(&text).errors().is_empty(), "{text}");
+	}
+
+	#[test]
+	fn words_of_a_script_are_neither_items_nor_settings() {
+		let source = "{ pkgs, ... }: {\n  home.packages = with pkgs; [\n    (writeShellScriptBin \"x\" ''\n      case \"$1\" in\n      start)\n      finder\n      ;;\n      esac\n    '')\n    viewer\n  ];\n  xdg.configFile.a.text = ''\n    programs.git.enable = true;\n  '';\n}\n";
+		let mut doc = Doc::parse(source);
+		let list = doc.find_list("home.packages").unwrap().unwrap();
+		let entries = doc.entries(&list);
+		assert_eq!(entries.len(), 1);
+		assert_eq!(entries[0].token, "viewer");
+		assert!(setting_lines(&doc).is_empty());
+		let removed = doc.remove_items("home.packages", |_| true).unwrap();
+		assert_eq!(removed, 1);
+		assert_eq!(doc.render(), source.replace("    viewer\n", ""));
 	}
 
 	#[test]

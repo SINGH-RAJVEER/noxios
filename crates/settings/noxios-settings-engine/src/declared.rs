@@ -403,6 +403,38 @@ impl Reader {
 		}
 	}
 
+	/// `node` is part of a package that was named, such as its script or its
+	/// changes. It is unread if it can bring in other packages.
+	fn aside(&mut self, node: &SyntaxNode, context: &Context<'_>) {
+		let brings = node.descendants().any(|part| {
+			let is_name = part.kind() == Kind::NODE_IDENT
+				&& part.parent().is_some_and(|above| {
+					!matches!(
+						above.kind(),
+						Kind::NODE_ATTRPATH
+							| Kind::NODE_IDENT_PARAM
+							| Kind::NODE_PAT_ENTRY
+							| Kind::NODE_PAT_BIND
+							| Kind::NODE_INHERIT
+					)
+				});
+			let name = part.to_string();
+			is_name
+				&& (name == "pkgs"
+					|| match bound(&part, &name) {
+						Bound::To(_) | Bound::From(_) => true,
+						Bound::Argument => false,
+						Bound::No => {
+							!matches!(name.as_str(), "true" | "false" | "null" | "builtins")
+								&& !scopes_of(&part).is_empty()
+						}
+					})
+		});
+		if brings {
+			self.unread(node, context);
+		}
+	}
+
 	/// `programs.NAME.enable` and the like, whose module usually adds a
 	/// package of that name.
 	fn enabled(&mut self, path: &[String], value: &SyntaxNode, context: &Context<'_>) {
@@ -595,6 +627,7 @@ impl Reader {
 			("hiPrio" | "lowPrio" | "getBin" | "getDev" | "getLib", Role::Package, 1)
 			| ("setPrio", Role::Package, 2) => self.expression(&last, role, scopes, context),
 			("override" | "overrideAttrs" | "overrideDerivation", Role::Package, 1) => {
+				self.aside(&last, context);
 				let base = function.children().next();
 				match (base, selected) {
 					(Some(base), Some((_, path))) if path.len() == 1 => {
@@ -614,7 +647,10 @@ impl Reader {
 			}
 			("writeShellScriptBin" | "writeScriptBin", Role::Package, 2) => {
 				match literal(&arguments[1]) {
-					Some(name) => self.name(node, name, context),
+					Some(name) => {
+						self.name(node, name, context);
+						self.aside(&last, context);
+					}
 					None => self.unread(node, context),
 				}
 			}
@@ -1054,6 +1090,31 @@ mod tests {
 					"{value}"
 				);
 			}
+		}
+	}
+
+	#[test]
+	fn packages_inside_a_named_package_are_unread() {
+		for value in [
+			"[ (pkgs.writeShellScriptBin \"x\" \"${pkgs.orphan}/bin/orphan\") ]",
+			"with pkgs; [ (writeShellScriptBin \"x\" ''${orphan}/bin/orphan'') ]",
+			"[ (pkgs.x.override { a = pkgs.orphan; }) ]",
+			"with pkgs; [ (x.overrideAttrs (old: { buildInputs = old.buildInputs ++ [ orphan ]; })) ]",
+		] {
+			let dir = tempfile::tempdir().unwrap();
+			let home = dir.path().join("home.nix");
+			fs::write(
+				&home,
+				format!("{{ pkgs, ... }}: {{ home.packages = {value}; }}"),
+			)
+			.unwrap();
+			let found = read(&[home]);
+			assert_eq!(found.named.len(), 1, "{value}");
+			let orphan = BTreeSet::from(["orphan".to_owned()]);
+			assert!(
+				found.unread.iter().any(|unread| unread.mentions(&orphan)),
+				"{value}"
+			);
 		}
 	}
 
