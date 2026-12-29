@@ -3,8 +3,6 @@
 //! See [`NixString`] for more information about the internals of string values
 
 use bstr::{BStr, BString, ByteSlice, Chars};
-#[cfg(feature = "no_leak")]
-use rustc_hash::FxHashSet;
 use rustc_hash::FxHasher;
 use std::alloc::dealloc;
 use std::alloc::{Layout, alloc, handle_alloc_error};
@@ -62,7 +60,6 @@ const COUNTED_FLAG: usize = 1 << (usize::BITS - 1);
 /// allocations: every allocation records its own ownership mode in its length word,
 /// so strings created under either mode stay valid regardless of when the setting
 /// was first read. Interned strings are never counted and stay immortal.
-#[cfg(not(feature = "no_leak"))]
 fn string_reclaim_enabled() -> bool {
 	// 0: unread, 1: disabled, 2: enabled
 	static MODE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
@@ -75,12 +72,6 @@ fn string_reclaim_enabled() -> bool {
 			enabled
 		}
 	}
-}
-
-/// With `no_leak`, every string is uniquely owned already.
-#[cfg(feature = "no_leak")]
-fn string_reclaim_enabled() -> bool {
-	false
 }
 
 #[allow(clippy::zst_offset)]
@@ -365,9 +356,6 @@ struct InternerInner {
 	/// Whether each string gets an allocation of its own all the same: see
 	/// [`NixString::share_short`].
 	separate: bool,
-	#[cfg(feature = "no_leak")]
-	#[allow(clippy::disallowed_types)] // Not using the default hasher
-	interned_strings: FxHashSet<NonNull<c_void>>,
 }
 
 unsafe impl Send for InternerInner {}
@@ -399,8 +387,6 @@ impl InternerInner {
 				// SAFETY: Table entries point to initialized, permanently allocated strings.
 				hash(unsafe { NixStringInner::data_slice(*entry) })
 			});
-		#[cfg(feature = "no_leak")]
-		self.interned_strings.insert(string.0);
 		if self.separate {
 			return NixString::new_inner(contents, None);
 		}
@@ -424,11 +410,6 @@ impl Interner {
 
 	fn order(&self, s: &[u8]) -> Option<u32> {
 		self.0.borrow().order(s)
-	}
-
-	#[cfg(feature = "no_leak")]
-	pub fn is_interned_string(&self, string: &NixString) -> bool {
-		self.0.borrow().interned_strings.contains(&string.0)
 	}
 }
 
@@ -455,7 +436,6 @@ unsafe impl Send for NixString {}
 unsafe impl Sync for NixString {}
 
 impl Drop for NixString {
-	#[cfg(not(feature = "no_leak"))]
 	fn drop(&mut self) {
 		// SAFETY: every NixString points at a fully initialized allocation
 		if unsafe { NixStringInner::is_counted(self.0) } {
@@ -478,24 +458,11 @@ impl Drop for NixString {
 			}
 		}
 	}
-
-	#[cfg(feature = "no_leak")]
-	fn drop(&mut self) {
-		if INTERNER.with(|i| i.is_interned_string(self)) {
-			return;
-		}
-
-		// SAFETY: There's no way to construct a NixString that doesn't leave the allocation correct
-		// according to the rules of dealloc
-		unsafe {
-			NixStringInner::dealloc(self.0);
-		}
-	}
 }
 
 impl Clone for NixString {
 	fn clone(&self) -> Self {
-		if cfg!(feature = "no_leak") || self.has_context() {
+		if self.has_context() {
 			// SAFETY: There's no way to construct a NixString that doesn't leave the allocation correct
 			// according to the rules of clone
 			unsafe { Self(NixStringInner::clone(self.0)) }
@@ -719,13 +686,7 @@ impl NixString {
 			"BUG: initialized with empty context"
 		);
 
-		if !cfg!(feature = "no_leak") /* It's only safe to intern if we leak strings, since there's
-                                       * nothing yet preventing interned strings from getting freed
-                                       * (and then used by other copies) otherwise
-                                       */
-            && contents.len() <= INTERN_THRESHOLD
-            && context.is_none()
-		{
+		if contents.len() <= INTERN_THRESHOLD && context.is_none() {
 			return INTERNER.with(|i| i.intern(contents));
 		}
 
@@ -747,7 +708,7 @@ impl NixString {
 	/// Allocate a string with an explicit ownership mode. `counted` allocations are
 	/// reference counted and reclaimed; uncounted ones keep the historical behaviour.
 	fn new_allocation(contents: &[u8], context: Option<Box<NixContext>>, counted: bool) -> Self {
-		#[cfg(all(feature = "eval-diagnostics", not(feature = "no_leak")))]
+		#[cfg(feature = "eval-diagnostics")]
 		if context.is_none() {
 			crate::perf_counters::allocation(
 				"string_allocated_without_context",
@@ -1003,7 +964,7 @@ impl NixString {
 		} else {
 			None
 		};
-		#[cfg(all(feature = "eval-diagnostics", not(feature = "no_leak")))]
+		#[cfg(feature = "eval-diagnostics")]
 		if context.is_some() {
 			crate::perf_counters::allocation(
 				"string_cleared_context",
@@ -1117,7 +1078,6 @@ mod tests {
 		assert_eq!(std::mem::size_of::<NixString>(), 8);
 	}
 
-	#[cfg(not(feature = "no_leak"))]
 	#[test]
 	fn interning_preserves_entries_across_table_growth() {
 		let mut interner = InternerInner::default();
@@ -1134,17 +1094,14 @@ mod tests {
 		}
 	}
 
-	#[cfg(not(feature = "no_leak"))]
 	fn refcount(s: &NixString) -> usize {
 		unsafe { NixStringInner::refcount(s.0) }.load(Ordering::Relaxed)
 	}
 
-	#[cfg(not(feature = "no_leak"))]
 	fn plain_context() -> Box<NixContext> {
 		Box::new(NixContextElement::Plain("/nix/store/x".into()).into())
 	}
 
-	#[cfg(not(feature = "no_leak"))]
 	#[test]
 	fn counted_strings_share_and_release_storage() {
 		let bytes = b"a string longer than the interning threshold";
@@ -1158,7 +1115,6 @@ mod tests {
 		assert_eq!(s.as_bytes(), bytes);
 	}
 
-	#[cfg(not(feature = "no_leak"))]
 	#[test]
 	fn interned_strings_are_never_counted() {
 		let mut interner = InternerInner::default();
@@ -1167,7 +1123,6 @@ mod tests {
 		assert_eq!(s.clone().0, s.0);
 	}
 
-	#[cfg(not(feature = "no_leak"))]
 	#[test]
 	fn counted_context_strings_clone_deeply() {
 		let s = NixString::new_allocation(b"with context", Some(plain_context()), true);
@@ -1178,7 +1133,6 @@ mod tests {
 		assert_eq!(copy, s);
 	}
 
-	#[cfg(not(feature = "no_leak"))]
 	#[test]
 	fn counted_strings_stay_reclaimable_after_losing_context() {
 		let mut s = NixString::new_allocation(b"with context", Some(plain_context()), true);

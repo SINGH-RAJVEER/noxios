@@ -5,7 +5,7 @@ edition = "2024"
 rust-version.workspace = true
 description = "Nix language parser, compiler and bytecode evaluator for noxi, derived from snix-eval"
 license = "GPL-3.0-or-later"
-repository = "https://github.com/SINGH-RAJVEER/nix-rs"
+repository = "https://github.com/SINGH-RAJVEER/noxios"
 
 [lib]
 name = "noxi_eval"
@@ -68,11 +68,6 @@ impure = []
 
 # Enables Arbitrary impls for internal types (required to run tests)
 arbitrary = ["proptest", "test-strategy"]
-
-# Don't leak strings (enable this if you care about peak memory usage of eval)
-#
-# This is intended as a stop-gap until we have a garbage collector
-no_leak = []
 
 [package.metadata.docs.rs]
 all-features = true
