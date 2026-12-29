@@ -547,17 +547,21 @@ pub(super) fn publish(
 		}
 		// A program that had a file open can have written to it after it was
 		// replaced. When nobody has it open any longer, that is over.
+		let mut open = Vec::new();
 		for file in &files {
 			if !released(&file.staged) {
-				eprintln!(
-					"warning: another program still has the replaced {} open to write it, so it stays as {} until the next command",
-					file.name,
-					super::plain(&quoted(&file.staged))
-				);
+				open.push(file);
 			}
 			if !file.is(&file.staged, &file.before)? {
 				return Err(changed(&file.target));
 			}
+		}
+		for file in open {
+			eprintln!(
+				"warning: another program still has the replaced {} open to write it, so it stays as {} until the next command",
+				file.name,
+				super::plain(&quoted(&file.staged))
+			);
 		}
 		Ok(())
 	});
