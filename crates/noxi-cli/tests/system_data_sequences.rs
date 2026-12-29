@@ -138,7 +138,9 @@ struct World {
 	/// The units that were down after the last step.
 	down: BTreeSet<String>,
 	/// How many lines there were before the last restoration, and whether it
-	/// was interrupted: services ran in the middle of it then.
+	/// was interrupted: services ran in the middle of it then, and what they
+	/// wrote belongs to the data that was replaced. One that was refused
+	/// changes nothing about it.
 	begun: (usize, bool),
 }
 
@@ -736,7 +738,7 @@ impl World {
 			args.push("--any-version");
 		}
 		let backup = self.content(&id, only.as_deref());
-		self.begun = (self.count(), false);
+		let begun = (self.count(), false);
 		let last = self.done();
 		let (run, killed) = self.noxi(&args, true);
 		self.after(Some(&run), killed, aside);
@@ -746,12 +748,15 @@ impl World {
 			.map(|(file, text)| (*file, text.clone()))
 			.collect();
 		if run.code == Some(0) || run.err.contains("is in place") {
+			self.begun = begun;
 			self.goes_on_from(&backup, "restored");
 			self.before = Some(mine);
 		} else if self.interrupted() {
+			self.begun = begun;
 			self.open = Some((mine, backup));
 		} else if killed && self.done() != last {
 			// It was all done but for saying so.
+			self.begun = begun;
 			self.before = Some(mine);
 		} else if !killed {
 			self.check(
@@ -792,7 +797,7 @@ impl World {
 		if self.random.one_in(5) {
 			self.machine.write("fails", "");
 		}
-		self.begun = (self.count(), false);
+		let begun = (self.count(), false);
 		let last = self.done();
 		let (run, killed) = self.noxi(&args, true);
 		let _ = fs::remove_file(self.machine.path("fails"));
@@ -805,10 +810,13 @@ impl World {
 			.map(|(file, text)| (*file, text.clone()))
 			.collect();
 		if self.interrupted() {
+			self.begun = begun;
 			self.open = Some((mine, taken));
 		} else if killed && self.done() != last {
+			self.begun = begun;
 			self.before = Some(mine);
 		} else if run.err.contains("is in place") {
+			self.begun = begun;
 			self.goes_on_from(&taken, "rolled back");
 			self.before = Some(mine);
 		} else if run.err.contains("put back") || run.err.contains("as it was") {
