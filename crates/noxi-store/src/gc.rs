@@ -697,6 +697,7 @@ impl LocalStore {
 		options: &GcOptions,
 		log: &mut dyn FnMut(&str),
 	) -> Result<GcResults> {
+		let _span = noxi_telemetry::diag::span("noxi.gc");
 		let mut results = GcResults::default();
 		self.collect_garbage_into(options, &mut results, log)?;
 		Ok(results)

@@ -5,7 +5,9 @@
 # `rust-overlay` may be a flake input or a plain store path string: the
 # qualification guest evaluates this file from a copied source tree and must
 # reach the same derivation as the host.
-{ pkgs, rust-overlay, replacement ? false }:
+# `telemetryRecipient` is the base URL usage counts are sent to; without one
+# nothing is ever counted or sent.
+{ pkgs, rust-overlay, replacement ? false, telemetryRecipient ? null }:
 let
 	lib = pkgs.lib;
 	rustPkgs = pkgs.extend (import rust-overlay);
@@ -91,6 +93,8 @@ let
 		# /bin/sh; noxi reads the same setting at build time.
 		env = lib.optionalAttrs replacement {
 			NOXI_SANDBOX_SHELL = "${pkgs.busybox-sandbox-shell}/bin/busybox";
+		} // lib.optionalAttrs (telemetryRecipient != null) {
+			NOXI_TELEMETRY_RECIPIENT = telemetryRecipient;
 		};
 		cargoBuildFlags = flags;
 		# The unit tests and the tests of the command line itself. The other test

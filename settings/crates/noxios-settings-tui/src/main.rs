@@ -22,6 +22,9 @@ struct Args {
 }
 
 fn main() -> ExitCode {
+	if noxios_settings_core::telemetry::run_sender_if_asked() {
+		return ExitCode::SUCCESS;
+	}
 	let args = Args::parse();
 	tracing_subscriber::fmt()
 		.with_env_filter(

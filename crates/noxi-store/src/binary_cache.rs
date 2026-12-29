@@ -1321,6 +1321,22 @@ impl BinaryCache {
 	/// answers in memory and, as `Store::queryPathInfo` does, in the narinfo
 	/// disk cache.
 	pub fn query_path_info(&self, path: &StorePath) -> Result<Option<CachedPath>> {
+		let started = std::time::Instant::now();
+		let result = self.query_path_info_cached(path);
+		let labels = [(
+			"noxi.cache.result",
+			match &result {
+				Ok(Some(_)) => "hit",
+				Ok(None) => "miss",
+				Err(_) => "error",
+			},
+		)];
+		noxi_telemetry::diag::count("noxi.cache.queries", &labels, 1);
+		noxi_telemetry::diag::observe("noxi.cache.query.duration", &labels, started.elapsed());
+		result
+	}
+
+	fn query_path_info_cached(&self, path: &StorePath) -> Result<Option<CachedPath>> {
 		let memory = matches!(self.transport, Transport::Http(..));
 		if !memory && self.disk_cache.is_none() {
 			return self.query_path_info_uncached(path);
@@ -2229,7 +2245,13 @@ impl LocalStore {
 		let mut sorted: Vec<&BinaryCache> = caches.iter().collect();
 		sorted.sort_by_key(|c| c.info.priority);
 		let mut done = BTreeSet::new();
-		self.substitute_inner(&sorted, path, repair, &mut done)
+		let span = noxi_telemetry::diag::span("noxi.substitute");
+		let result = self.substitute_inner(&sorted, path, repair, &mut done);
+		span.int("noxi.paths", done.len() as u64);
+		if result.is_err() {
+			span.fail("substitution");
+		}
+		result
 	}
 
 	fn substitute_inner(

@@ -34,6 +34,9 @@
 				pkgs = nixpkgs.legacyPackages.${system};
 				inherit rust-overlay;
 			};
+			telemetryServer = system: import ./nix/telemetry-server.nix {
+				pkgs = nixpkgs.legacyPackages.${system};
+			};
 			replacement = import ./tests/qualification/replacement/test.nix {
 				inherit self rust-overlay noxi-previous;
 				inherit (qualification.inputs) nixpkgs home-manager nix-reference;
@@ -78,11 +81,14 @@
 				};
 			};
 			nixosModules.qualification = import ./nix/qualification-module.nix;
+			# The receiver of noxi usage counts, behind a proxy without logs.
+			nixosModules.telemetry-server = import ./nix/telemetry-server-module.nix;
 			# Uses noxi as the engine and installs the built-in settings interfaces.
 			nixosModules.noxios = noxios.module;
 			packages = forAllSystems (system: {
 				default = preview system;
 				noxi = preview system;
+				telemetry-server = (telemetryServer system).package;
 				# Built against the qualification row's Nixpkgs.
 				noxi-replacement = replacement.candidate;
 				# The NixOS minimal installation ISO with noxi as `nix.package`.
@@ -123,6 +129,7 @@
 				{
 					noxi = self.packages.${system}.default;
 					replacement = package;
+					telemetry-server = (telemetryServer system).check;
 					# The reference's executable names, the daemon units, and the
 					# evaluator answering from the packaged binaries.
 					replacement-layout = pkgs.runCommand "noxi-replacement-layout" { } ''

@@ -1,0 +1,12 @@
+{
+	"name": "noxi-telemetry-server",
+	"version": "0.0.1",
+	"private": true,
+	"type": "module",
+	"license": "GPL-3.0-or-later",
+	"scripts": {
+		"start": "bun src/main.ts",
+		"report": "bun src/report.ts",
+		"test": "bun test"
+	}
+}

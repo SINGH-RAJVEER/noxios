@@ -26,6 +26,7 @@ members = [
 	"crates/noxi-locate",
 	"crates/noxi-events",
 	"crates/noxi-test-support",
+	"crates/noxi-telemetry",
 ]
 
 [workspace.package]
@@ -49,9 +50,6 @@ aws-credential-types = "1.2.14"
 axum = "0.8.8"
 axum-extra = "0.12.5"
 axum-range = "1.0.0"
-axum-tracing-opentelemetry = { version = "0.33.1", features = [
-	"tracing_level_info",
-] }
 bigtable_rs = "0.4.0"
 bitflags = "2.6.0"
 blake3 = "1.5.4"
@@ -89,12 +87,6 @@ mockall = "0.15.0"
 nix = "0.27.1"
 nom = "8.0"
 object_store = "0.14.0"
-opentelemetry = "0.31.0"
-opentelemetry-http = "0.31.0"
-opentelemetry-instrumentation-tower = "0.17.0"
-opentelemetry-otlp = "0.31.0"
-opentelemetry-semantic-conventions = "0.31.0"
-opentelemetry_sdk = "0.31.0"
 os_str_bytes = "6.6"
 parking_lot = "0.12.3"
 path-clean = "0.1"
@@ -111,7 +103,6 @@ regex-automata = { version = "0.4.18", default-features = false, features = ["nf
 regex = "1.10.6"
 reqwest = { version = "0.13.1", default-features = true }
 reqwest-middleware = { version = "0.5.0", default-features = false }
-reqwest-tracing = { version = "0.7.0", default-features = false }
 rnix = "0.14.0"
 # keep in sync with rnix
 rowan = "0.16"
@@ -147,15 +138,11 @@ tonic-health = { version = "0.14.5", default-features = false }
 tonic-reflection = "0.14.5"
 tonic-prost = "0.14.5"
 tonic-prost-build = "0.14.5"
-tonic-tracing-opentelemetry = { version = "0.32.2", features = [
-	"tracing_level_info",
-] }
 tower = "0.4.13"
 tower-http = "0.6.2"
 tracing = "0.1.40"
 tracing-chrome = "0.7.2"
 tracing-indicatif = "0.3.7"
-tracing-opentelemetry = "0.32.1"
 tracing-subscriber = "0.3.18"
 tracing-test = "0.2.5"
 # https://github.com/NixOS/nixpkgs/pull/428369, tracy from nixpkgs can't open more recent traces

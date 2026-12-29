@@ -393,6 +393,8 @@ impl DaemonStore {
 	/// Run `f` on the connection, opening it first if needed. A failure
 	/// other than the daemon's own error closes it.
 	fn with_conn<T>(&self, f: impl FnOnce(&mut Connection) -> Result<T>) -> noxi_store::Result<T> {
+		let _span =
+			noxi_telemetry::diag::span_of("noxi.daemon.call", noxi_telemetry::diag::Kind::Client);
 		let mut slot = self.conn.borrow_mut();
 		if slot.is_none() {
 			*slot = Some(self.open()?);

@@ -49,6 +49,7 @@ path = "src/bin/nix-env.rs"
 eval-allocation-diagnostics = []
 
 [dependencies]
+noxi-telemetry = { version = "0.0.1", path = "../noxi-telemetry" }
 bytes.workspace = true
 bstr.workspace = true
 # `no_thp` stops mimalloc from madvising its arenas MADV_HUGEPAGE. On hosts whose

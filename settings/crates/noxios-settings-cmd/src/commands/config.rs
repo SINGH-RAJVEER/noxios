@@ -11,6 +11,7 @@ use clap::Subcommand;
 use noxios_settings_config::{
 	Config, IndentStyle, InputMode, NixFormat, THEMES, TabLabels, Target, settings_path,
 };
+use noxios_settings_core::telemetry::{self, Category};
 use serde_json::json;
 
 use crate::cli::GlobalArgs;
@@ -18,7 +19,7 @@ use crate::commands::target_name;
 use crate::render;
 
 /// Every key `get`/`set` understands, in the order `show` prints them.
-const KEYS: [&str; 22] = [
+const KEYS: [&str; 24] = [
 	"channel",
 	"target",
 	"theme",
@@ -32,9 +33,11 @@ const KEYS: [&str; 22] = [
 	"nix-blank-lines",
 	"config-migration",
 	"preflight-eval",
-	"telemetry-enabled",
-	"telemetry-app-starts",
-	"telemetry-activation-outcomes",
+	"telemetry-basic",
+	"telemetry-commands",
+	"telemetry-activations",
+	"telemetry-diagnostics",
+	"telemetry-diagnostics-names",
 	"config-dir",
 	"home-manager-main-file",
 	"nixos-main-file",
@@ -192,9 +195,11 @@ fn show(global: &GlobalArgs) -> Result<ExitCode> {
 				"nix-blank-lines": config.nix_format.max_blank_lines,
 				"config-migration": config.config_migration,
 				"preflight-eval": config.preflight_eval,
-				"telemetry-enabled": config.telemetry.enabled,
-				"telemetry-app-starts": config.telemetry.app_starts,
-				"telemetry-activation-outcomes": config.telemetry.activation_outcomes,
+				"telemetry-basic": read(&config, "telemetry-basic"),
+				"telemetry-commands": read(&config, "telemetry-commands"),
+				"telemetry-activations": read(&config, "telemetry-activations"),
+				"telemetry-diagnostics": read(&config, "telemetry-diagnostics"),
+				"telemetry-diagnostics-names": read(&config, "telemetry-diagnostics-names"),
 				"config-dir": config.config_dir,
 				"home-manager-main-file": config.home_manager_main_file,
 				"nixos-main-file": config.nixos_main_file,
@@ -230,18 +235,12 @@ fn get(key: &str, global: &GlobalArgs) -> Result<ExitCode> {
 
 fn set(key: &str, value: &str) -> Result<ExitCode> {
 	let mut config = Config::load_or_default()?;
-	use noxios_settings_core::telemetry::{self, TelemetryCategory};
-	let category = match key {
-		"telemetry-app-starts" => Some(TelemetryCategory::AppStarts),
-		"telemetry-activation-outcomes" => Some(TelemetryCategory::ActivationOutcomes),
-		_ => None,
-	};
-	if key == "telemetry-enabled" || category.is_some() {
+	if let Some(category) = telemetry_category(key) {
 		let enabled = parse_telemetry(value)?;
-		match category {
-			Some(category) => config.set_telemetry_category(category, enabled)?,
-			None => telemetry::set_enabled(&mut config, enabled)?,
+		if enabled {
+			println!("{}", category.disclosure());
 		}
+		telemetry::set(category, enabled)?;
 		println!("{key} = {enabled}");
 		return Ok(ExitCode::SUCCESS);
 	}
@@ -351,9 +350,9 @@ fn read(config: &Config, key: &str) -> Option<String> {
 		"nix-blank-lines" => config.nix_format.max_blank_lines.to_string(),
 		"config-migration" => config.config_migration.to_string(),
 		"preflight-eval" => config.preflight_eval.to_string(),
-		"telemetry-enabled" => config.telemetry.enabled.to_string(),
-		"telemetry-app-starts" => config.telemetry.app_starts.to_string(),
-		"telemetry-activation-outcomes" => config.telemetry.activation_outcomes.to_string(),
+		_ if telemetry_category(key).is_some() => telemetry::consent()
+			.get(telemetry_category(key)?)
+			.to_string(),
 		"config-dir" => path_value(config.config_dir.as_ref()),
 		"home-manager-main-file" => path_value(config.home_manager_main_file.as_ref()),
 		"nixos-main-file" => path_value(config.nixos_main_file.as_ref()),
@@ -492,6 +491,10 @@ fn parse_path(value: &str) -> Option<PathBuf> {
 	} else {
 		Some(PathBuf::from(value))
 	}
+}
+
+fn telemetry_category(key: &str) -> Option<Category> {
+	Category::from_key(key.strip_prefix("telemetry-")?)
 }
 
 fn parse_telemetry(value: &str) -> Result<bool> {

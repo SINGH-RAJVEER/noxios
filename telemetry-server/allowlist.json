@@ -1,0 +1,39 @@
+{
+	"scope": "noxi",
+	"resource": {
+		"service.name": ["noxi"],
+		"service.namespace": ["noxios"],
+		"os.type": ["linux", "darwin", "other"],
+		"host.arch": ["amd64", "arm64", "other"]
+	},
+	"attributes": {
+		"noxi.release": { "pattern": "^[0-9]{1,4}\\.[0-9]{1,4}\\.[0-9]{1,4}$" },
+		"noxi.interface": ["noxi", "cli", "tui", "gui"],
+		"noxi.command": { "pattern": "^(?=.{1,48}$)[a-z][a-z0-9_-]*( [a-z0-9][a-z0-9_-]*){0,3}$" },
+		"noxi.outcome": ["success", "failure", "usage_error", "interrupted", "handed_off", "not_applied"],
+		"noxi.duration_bucket": ["lt_1s", "lt_10s", "lt_1m", "lt_10m", "ge_10m"],
+		"noxi.system.action": ["build", "test", "boot", "switch", "dry_activate", "rollback"],
+		"noxi.system.phase": ["resolve", "update", "evaluate", "build", "prepare-activation", "activate", "verify"],
+		"error.type": { "pattern": "^([A-Z]{1,2}[0-9]{4}|_OTHER)$" },
+		"noxios.settings.target": ["nixos", "home_manager"],
+		"noxios.settings.activation": ["configuration", "packages", "update"]
+	},
+	"metrics": {
+		"noxi.starts": {
+			"required": ["noxi.release", "noxi.interface"],
+			"optional": []
+		},
+		"noxi.cli.commands": {
+			"required": ["noxi.release", "noxi.command", "noxi.outcome", "noxi.duration_bucket"],
+			"optional": []
+		},
+		"noxi.system.operations": {
+			"required": ["noxi.release", "noxi.system.action", "noxi.outcome", "noxi.duration_bucket"],
+			"optional": ["noxi.system.phase", "error.type"]
+		},
+		"noxios.settings.activations": {
+			"required": ["noxi.release", "noxi.interface", "noxios.settings.target", "noxios.settings.activation", "noxi.outcome", "noxi.duration_bucket"],
+			"optional": []
+		}
+	}
+}

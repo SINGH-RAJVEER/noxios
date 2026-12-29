@@ -386,6 +386,8 @@ impl SshMaster {
 	/// `startCommand`: run `command` on the host. The result is its standard
 	/// input and output.
 	pub fn start_command(&self, command: &[OsString]) -> Result<(UnixStream, Process)> {
+		let _span =
+			noxi_telemetry::diag::span_of("noxi.ssh.connect", noxi_telemetry::diag::Kind::Client);
 		let socket = match self.use_master() {
 			true => Some(self.start_master()?),
 			false => None,

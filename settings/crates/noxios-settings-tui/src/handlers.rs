@@ -50,7 +50,7 @@ fn handle_key_event(app: &mut App, tx: &mpsc::Sender<AppEvent>, ev: CtEvent) {
 		if key.code == KeyCode::Char('s') && key.modifiers.contains(KeyModifiers::CONTROL) {
 			app.mode = Mode::SettingsSelect;
 			app.settings_page = SettingsPage::Telemetry;
-			app.settings_cursor = usize::from(app.session.engine.config.telemetry.enabled);
+			app.settings_cursor = 0;
 			return;
 		}
 		crate::repository::handle_key(app, tx, key);
@@ -351,14 +351,16 @@ fn settings_option_count(app: &App, page: SettingsPage) -> usize {
 		SettingsPage::Target => TARGETS.len(),
 		SettingsPage::Channel => CHANNELS.len(),
 		SettingsPage::NixIndent => NIX_INDENTS.len(),
-		SettingsPage::Telemetry => 5,
+		// Every switch, then the pending report.
+		SettingsPage::Telemetry => TELEMETRY_PREVIEW_ROW + 1,
 		SettingsPage::TelemetryPreview => noxios_settings_core::telemetry::preview()
-			.unwrap_or_default()
 			.lines()
 			.count()
 			.max(1),
 	}
 }
+
+const TELEMETRY_PREVIEW_ROW: usize = noxios_settings_core::telemetry::Category::ALL.len();
 
 fn select_setting(app: &mut App, tx: &mpsc::Sender<AppEvent>) {
 	if app.settings_page == SettingsPage::Main {
@@ -393,7 +395,6 @@ fn select_setting(app: &mut App, tx: &mpsc::Sender<AppEvent>) {
 				.iter()
 				.position(|choice| choice.selected(&app.session.engine.config))
 				.unwrap_or(0),
-			SettingsPage::Telemetry => usize::from(app.session.engine.config.telemetry.enabled),
 			SettingsPage::NixIndent => {
 				let format = app.session.engine.config.nix_format;
 				NIX_INDENTS
@@ -404,7 +405,8 @@ fn select_setting(app: &mut App, tx: &mpsc::Sender<AppEvent>) {
 					})
 					.unwrap_or(0)
 			}
-			SettingsPage::TelemetryPreview
+			SettingsPage::Telemetry
+			| SettingsPage::TelemetryPreview
 			| SettingsPage::Shortcuts
 			| SettingsPage::Experimental
 			| SettingsPage::Migration => 0,
@@ -443,33 +445,28 @@ fn select_setting(app: &mut App, tx: &mpsc::Sender<AppEvent>) {
 	}
 	if app.settings_page == SettingsPage::TelemetryPreview {
 		app.settings_page = SettingsPage::Telemetry;
-		app.settings_cursor = 4;
+		app.settings_cursor = TELEMETRY_PREVIEW_ROW;
 		return;
 	}
 	if app.settings_page == SettingsPage::Telemetry {
-		if app.settings_cursor == 4 {
+		if app.settings_cursor == TELEMETRY_PREVIEW_ROW {
 			app.settings_page = SettingsPage::TelemetryPreview;
 			app.settings_cursor = 0;
-			app.status = "Synthetic example. Nothing collected or sent. Esc returns.".into();
+			app.status = "What the next send would carry. Esc returns.".into();
 			return;
 		}
-		use noxios_settings_core::telemetry::{self, TelemetryCategory};
-		let category = match app.settings_cursor {
-			2 => Some(TelemetryCategory::AppStarts),
-			3 => Some(TelemetryCategory::ActivationOutcomes),
-			_ => None,
-		};
-		let saved = app.session.engine.config.telemetry;
-		let enabled = category.map_or(app.settings_cursor == 1, |category| {
-			!category.enabled(saved)
-		});
-		app.status = match app.session.set_telemetry_preference(category, enabled) {
-			Ok(()) => format!(
-				"Usage data: {}.",
-				telemetry::status_label(app.session.engine.config.telemetry)
-			),
-			Err(error) => format!("Saving telemetry preference failed: {error}"),
-		};
+		use noxios_settings_core::telemetry::{self, Category};
+		if let Some(&category) = Category::ALL.get(app.settings_cursor) {
+			let enabled = !app.session.consent.get(category);
+			app.status = match app.session.set_telemetry(category, enabled) {
+				Ok(()) => format!(
+					"{}: {}.",
+					category.label(),
+					telemetry::status_label(category)
+				),
+				Err(error) => format!("Saving telemetry preference failed: {error}"),
+			};
+		}
 		return;
 	}
 
@@ -593,7 +590,7 @@ fn close_settings_page(app: &mut App) {
 	}
 	if app.settings_page == SettingsPage::TelemetryPreview {
 		app.settings_page = SettingsPage::Telemetry;
-		app.settings_cursor = 4;
+		app.settings_cursor = TELEMETRY_PREVIEW_ROW;
 		return;
 	}
 	if app.repository.busy && app.settings_page == SettingsPage::Telemetry {
@@ -845,7 +842,7 @@ mod tests {
 			press_with_modifiers(&mut app, KeyCode::Char('s'), KeyModifiers::CONTROL);
 			assert_eq!(app.settings_page, SettingsPage::Telemetry);
 			assert_eq!(app.mode, Mode::SettingsSelect);
-			assert!(!app.session.engine.config.telemetry.enabled);
+			assert_eq!(app.settings_cursor, 0);
 			press(&mut app, KeyCode::Esc);
 			assert_eq!(app.mode, Mode::Browsing);
 		}

@@ -291,6 +291,10 @@ impl Hooks {
 		key: &(String, StorePath),
 		cancelled: &dyn Fn() -> bool,
 	) -> Result<Turn<'_>> {
+		let _timer = noxi_telemetry::diag::timer(
+			"noxi.build.wait.duration",
+			&[("noxi.wait.reason", "builder_slot")],
+		);
 		let mut order = self.order();
 		loop {
 			if let Some(Some(turn)) = order.slot_waiters.get(key) {

@@ -283,6 +283,8 @@ pub fn download(
 	options: &Options,
 	warn: &mut dyn FnMut(&str),
 ) -> Result<Box<dyn Read + Send>> {
+	// Until the response starts; the body is read by the caller.
+	let _span = noxi_telemetry::diag::span_of("noxi.download", noxi_telemetry::diag::Kind::Client);
 	if !url.contains(':') {
 		return Err(Error::Other(format!("URL '{url}' doesn't have a scheme")));
 	}

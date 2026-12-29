@@ -8,6 +8,7 @@ license = "GPL-3.0-or-later"
 repository = "https://github.com/SINGH-RAJVEER/nix-rs"
 
 [dependencies]
+noxi-telemetry = { version = "0.0.1", path = "../noxi-telemetry" }
 nix-compat = { package = "noxi-compat", path = "../noxi/nix-compat", version = "0.0.5" }
 noxi-build = { path = "../noxi-build", version = "0.0.4" }
 noxi-commands = { path = "../noxi-commands", version = "0.0.5" }

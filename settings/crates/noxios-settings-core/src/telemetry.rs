@@ -1,107 +1,90 @@
-//! Optional usage counters. Construction is inert; only explicit front-end startup arms collection.
+//! Usage counts and local diagnostics, shared with `noxi` through
+//! `noxi-telemetry`: one set of switches covers both.
 
-#[cfg(feature = "telemetry-receiver")]
-pub mod receiver;
-mod schema;
+use std::time::Instant;
 
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use noxios_settings_config::Target;
 
-use anyhow::{Result, ensure};
-use noxios_settings_config::{Config, TelemetrySettings, TelemetryStatus};
-use tokio::runtime::Handle;
-use tokio::sync::{mpsc, oneshot};
-use tokio::task::JoinHandle;
+pub use noxi_telemetry::consent::{load as consent, set};
+pub use noxi_telemetry::usage::{
+	RECIPIENT, acknowledge, notice, run_sender_if_asked, status as status_label,
+};
+pub use noxi_telemetry::{Category, Consent};
 
-pub use noxios_settings_config::TelemetryCategory;
-pub use schema::*;
+use noxi_telemetry::{diag, usage};
 
-/// Shared by every interface and install method. Changes require fresh consent.
-/// There is deliberately no runtime endpoint override in the application.
-pub const RECIPIENT: Option<&str> = None;
-pub const DISCLOSURE: &str = "Optional counts of app starts and completed rebuild/profile outcomes, grouped by release, interface, OS and CPU architecture. Includes target, outcome and coarse duration. No IDs, search text, package names, paths, configuration values or logs. The receiver sees the connection IP but stores only daily totals for 90 days. No retries or offline history.";
+/// Everything a front end shows about the diagnostics export.
+#[must_use]
+pub fn diagnostics_status() -> String {
+	diag::status()
+}
 
-type ConsentSource = Arc<dyn Fn() -> Option<TelemetrySettings> + Send + Sync>;
-
-pub fn status(settings: TelemetrySettings) -> TelemetryStatus {
-	let status = settings.status();
-	if status == TelemetryStatus::Enabled && RECIPIENT.is_none() {
-		TelemetryStatus::ReceiverNotConfigured
-	} else {
-		status
+/// Hand the one-time notice to `show`, if it is due, and remember that it was
+/// shown. Nothing is counted before this.
+pub fn announce(show: impl FnOnce(String)) {
+	if let Some(notice) = notice() {
+		show(notice);
+		acknowledge();
 	}
 }
 
-pub fn status_label(settings: TelemetrySettings) -> &'static str {
-	match status(settings) {
-		TelemetryStatus::Enabled => "Enabled",
-		TelemetryStatus::Disabled => "Off",
-		TelemetryStatus::ConsentRequired => "Off: consent needs updating",
-		TelemetryStatus::DisabledByEnvironment => "Off: NOXIOS_SETTINGS_NO_TELEMETRY=1",
-		TelemetryStatus::DisabledByDoNotTrack => "Off: DO_NOT_TRACK=1",
-		TelemetryStatus::DevelopmentBuild => "Off: development build",
-		TelemetryStatus::ContinuousIntegration => "Off: CI environment",
-		TelemetryStatus::VirtualMachine => "Off: VM development",
-		TelemetryStatus::ReceiverNotConfigured => "Off: receiver not configured",
+/// Choose where diagnostics go; `None` is the OpenTelemetry default.
+///
+/// # Errors
+/// If the choice cannot be saved.
+pub fn set_endpoint(endpoint: Option<String>) -> std::io::Result<Consent> {
+	noxi_telemetry::consent::update(|consent| consent.endpoint = endpoint)
+}
+
+/// The front end that is running.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Interface {
+	Cli,
+	Tui,
+	Gui,
+}
+
+impl Interface {
+	const fn name(self) -> &'static str {
+		match self {
+			Self::Cli => "cli",
+			Self::Tui => "tui",
+			Self::Gui => "gui",
+		}
 	}
 }
 
-/// Consent cannot be granted for an undisclosed recipient.
-pub fn set_enabled(config: &mut Config, enabled: bool) -> Result<()> {
-	ensure!(
-		!enabled || RECIPIENT.is_some(),
-		"telemetry receiver is not configured; collection remains off"
-	);
-	config.set_telemetry_enabled(enabled)
+/// How a rebuild or profile update ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Outcome {
+	Succeeded,
+	Failed,
+	Cancelled,
 }
 
-#[derive(Clone, Default)]
+impl Outcome {
+	const fn name(self) -> &'static str {
+		match self {
+			Self::Succeeded => "success",
+			Self::Failed => "failure",
+			Self::Cancelled => "interrupted",
+		}
+	}
+}
+
+/// Inert by default. Only a front end that was started counts anything.
+#[derive(Debug, Clone, Copy, Default)]
 pub struct Telemetry {
-	inner: Option<Arc<Inner>>,
+	interface: Option<Interface>,
 }
 
-impl std::fmt::Debug for Telemetry {
-	fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-		formatter.debug_struct("Telemetry").finish_non_exhaustive()
-	}
-}
-
-struct Inner {
-	interface: Interface,
-	runtime: Handle,
-	source: ConsentSource,
-	destination: Option<Destination>,
-	running: Mutex<Option<Running>>,
-}
-
-#[derive(Clone)]
-struct Destination {
-	url: String,
-	https_only: bool,
-}
-
-struct Running {
-	settings: TelemetrySettings,
-	tx: mpsc::Sender<Message>,
-	task: JoinHandle<()>,
-}
-impl Drop for Running {
-	fn drop(&mut self) {
-		self.task.abort();
-	}
-}
-
-enum Message {
-	Observe(Observation),
-	Shutdown(oneshot::Sender<()>),
-}
-
-/// Consumed on completion, so duplicate terminal events cannot report an attempt twice.
+/// Consumed on completion, so an attempt cannot be reported twice.
 pub struct ActivationAttempt {
-	tx: mpsc::Sender<Message>,
+	interface: Interface,
+	target: &'static str,
+	activation: &'static str,
 	started: Instant,
-	scope: Scope,
-	activation: ActivationKind,
+	span: diag::Span,
 }
 
 impl std::fmt::Debug for ActivationAttempt {
@@ -114,234 +97,76 @@ impl std::fmt::Debug for ActivationAttempt {
 
 impl ActivationAttempt {
 	pub fn finish(self, outcome: Outcome) {
-		let _ = self
-			.tx
-			.try_send(Message::Observe(Observation::ActivationFinished {
-				target: self.scope,
-				activation: self.activation,
-				outcome,
-				duration: self.started.elapsed().into(),
-			}));
+		self.span.str("noxi.outcome", outcome.name());
+		if outcome == Outcome::Failed {
+			self.span.fail(outcome.name());
+		}
+		usage::record(usage::Event::activation(
+			self.interface.name(),
+			self.target,
+			self.activation,
+			outcome.name(),
+			self.started.elapsed(),
+		));
 	}
 }
 
 impl Telemetry {
-	pub fn new(interface: Interface, runtime: Handle) -> Self {
+	#[must_use]
+	pub fn new(interface: Interface) -> Self {
+		usage::set_release(env!("CARGO_PKG_VERSION"));
+		diag::init("noxios-settings");
 		Self {
-			inner: Some(Arc::new(Inner {
-				interface,
-				runtime,
-				source: Arc::new(|| {
-					let consent = Config::load_or_default().ok()?.telemetry;
-					(consent.status() == TelemetryStatus::Enabled).then_some(consent)
-				}),
-				destination: RECIPIENT.map(|url| Destination {
-					url: url.into(),
-					https_only: true,
-				}),
-				running: Mutex::new(None),
-			})),
+			interface: Some(interface),
 		}
 	}
 
-	/// Start counting only after successful front-end initialization or eligible CLI dispatch.
-	pub fn started(&self) {
-		self.refresh();
-		if let Some(inner) = &self.inner
-			&& let Ok(running) = inner.running.lock()
-			&& let Some(run) = running.as_ref()
-			&& run.settings.app_starts
-		{
-			let _ = run
-				.tx
-				.try_send(Message::Observe(Observation::AppStarted {}));
+	/// Count a start, after the front end showed any notice that was due.
+	pub fn started(self) {
+		if let Some(interface) = self.interface {
+			usage::record(usage::Event::start(interface.name()));
 		}
 	}
 
-	/// Call after a successfully persisted consent change. Does not invent a start observation.
-	pub fn refresh(&self) {
-		let Some(inner) = &self.inner else {
-			return;
-		};
-		let Ok(mut running) = inner.running.lock() else {
-			return;
-		};
-		let Some(destination) = inner.destination.clone() else {
-			running.take();
-			return;
-		};
-		let Some(settings) = (inner.source)() else {
-			running.take();
-			return;
-		};
-		if running
-			.as_ref()
-			.is_some_and(|run| run.settings == settings && !run.tx.is_closed())
-		{
-			return;
-		}
-		running.take();
-		let (tx, rx) = mpsc::channel(64);
-		let task = inner.runtime.spawn(worker(
-			inner.interface,
-			inner.source.clone(),
-			destination,
-			settings,
-			rx,
-		));
-		*running = Some(Running { settings, tx, task });
-	}
-
-	/// Stop before attempting to persist an opt-out, including when persistence later fails.
-	pub fn disable(&self) {
-		if let Some(inner) = &self.inner
-			&& let Ok(mut running) = inner.running.lock()
-		{
-			running.take();
-		}
-	}
-
+	#[must_use]
 	pub fn begin_activation(
-		&self,
-		scope: noxios_settings_config::Target,
+		self,
+		scope: Target,
 		activation: crate::Activation,
 	) -> Option<ActivationAttempt> {
-		let inner = self.inner.as_ref()?;
-		let running = inner.running.lock().ok()?;
-		let run = running.as_ref()?;
-		if !run.settings.activation_outcomes
-			|| (inner.source)() != Some(run.settings)
-			|| run.tx.is_closed()
-		{
-			return None;
-		}
+		let interface = self.interface?;
+		let target = match scope {
+			Target::HomeManager => "home_manager",
+			Target::NixosSystem => "nixos",
+		};
+		let activation = match activation {
+			crate::Activation::Configuration => "configuration",
+			crate::Activation::Packages => "packages",
+			crate::Activation::Update => "update",
+		};
+		let span = diag::detached("noxios.settings.activation");
+		span.str("noxios.settings.target", target);
+		span.str("noxios.settings.activation", activation);
 		Some(ActivationAttempt {
-			tx: run.tx.clone(),
+			interface,
+			target,
+			activation,
 			started: Instant::now(),
-			scope: scope.into(),
-			activation: activation.into(),
+			span,
 		})
 	}
 
-	/// At most 100 ms for the final report. Cancellation and errors discard it.
-	pub async fn shutdown(&self) {
-		let run = self
-			.inner
-			.as_ref()
-			.and_then(|inner| inner.running.lock().ok()?.take());
-		if let Some(run) = run {
-			let (done, wait) = oneshot::channel();
-			if run.tx.try_send(Message::Shutdown(done)).is_ok() {
-				let _ = tokio::time::timeout(Duration::from_millis(100), wait).await;
-			}
+	/// Send local diagnostics, if they are on. Call once, when the front end
+	/// exits.
+	pub fn shutdown(self) {
+		if self.interface.is_some() {
+			diag::finish();
 		}
 	}
 }
 
-fn aggregate(counters: &mut Vec<Counter>, observation: Observation) {
-	if let Some(counter) = counters
-		.iter_mut()
-		.find(|counter| counter.observation == observation)
-	{
-		counter.count = counter.count.saturating_add(1).min(MAX_COUNT);
-	} else if counters.len() < MAX_GROUPS {
-		counters.push(Counter {
-			observation,
-			count: 1,
-		});
-	}
+/// Exactly what the next send would carry, or why there is nothing to show.
+#[must_use]
+pub fn preview() -> String {
+	usage::pending().unwrap_or_else(|| "Nothing is waiting to be sent.".to_owned())
 }
-
-async fn worker(
-	interface: Interface,
-	source: ConsentSource,
-	destination: Destination,
-	settings: TelemetrySettings,
-	mut rx: mpsc::Receiver<Message>,
-) {
-	let mut report = Report::current(interface);
-	let mut last_send: Option<Instant> = None;
-	let mut tick = tokio::time::interval(Duration::from_secs(1));
-	tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-	loop {
-		if source() != Some(settings) {
-			return;
-		}
-		let (flush, shutdown) = tokio::select! {
-			message = rx.recv() => match message {
-				Some(Message::Observe(observation)) => {
-					if source() != Some(settings) { return; }
-					aggregate(&mut report.counters, observation);
-					(false, None)
-				}
-				Some(Message::Shutdown(done)) => (true, Some(done)),
-				None => return,
-			},
-			_ = tick.tick() => (true, None),
-		};
-		// CLI reports only at completion; interactive reports respect a one-minute cadence.
-		let eligible = last_send.is_none_or(|last| last.elapsed() >= Duration::from_secs(60));
-		if flush
-			&& eligible
-			&& !report.counters.is_empty()
-			&& (interface != Interface::Cli || shutdown.is_some())
-		{
-			if source() != Some(settings) {
-				return;
-			}
-			last_send = Some(Instant::now());
-			let payload = std::mem::replace(&mut report, Report::current(interface));
-			let send = transmit(&destination, &payload);
-			tokio::pin!(send);
-			loop {
-				tokio::select! {
-					_ = &mut send => break,
-					_ = tick.tick() => if source() != Some(settings) { return; },
-				}
-			}
-		}
-		if let Some(done) = shutdown {
-			let _ = done.send(());
-			return;
-		}
-	}
-}
-
-/// The TLS setup every HTTP client of this crate uses.
-pub(crate) fn tls_config() -> rustls::ClientConfig {
-	let roots = rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-	rustls::ClientConfig::builder_with_provider(
-		rustls::crypto::aws_lc_rs::default_provider().into(),
-	)
-	.with_safe_default_protocol_versions()
-	.expect("AWS-LC supports the default TLS versions")
-	.with_root_certificates(roots)
-	.with_no_client_auth()
-}
-
-fn http_client(https_only: bool) -> reqwest::Result<reqwest::Client> {
-	reqwest::Client::builder()
-		.use_preconfigured_tls(tls_config())
-		.https_only(https_only)
-		.redirect(reqwest::redirect::Policy::none())
-		.referer(false)
-		.retry(reqwest::retry::never())
-		.user_agent("noxios-settings-telemetry/1")
-		.pool_max_idle_per_host(0)
-		.connect_timeout(Duration::from_secs(1))
-		.timeout(Duration::from_secs(2))
-		.build()
-}
-
-async fn transmit(destination: &Destination, report: &Report) {
-	if report.validate().is_err() {
-		return;
-	}
-	let Ok(client) = http_client(destination.https_only) else {
-		return;
-	};
-	let _ = client.post(&destination.url).json(report).send().await;
-}
-
-#[cfg(test)]
-mod tests;

@@ -9,6 +9,7 @@ repository = "https://github.com/SINGH-RAJVEER/nix-rs"
 publish = ["crates-io"]
 
 [dependencies]
+noxi-telemetry = { version = "0.0.1", path = "../noxi-telemetry" }
 bstr.workspace = true
 bzip2 = "0.6"
 tar = "0.4"

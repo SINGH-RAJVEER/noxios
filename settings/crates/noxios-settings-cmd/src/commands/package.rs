@@ -293,7 +293,7 @@ async fn pin(args: &PinArgs, global: &GlobalArgs) -> Result<ExitCode> {
 			ops: vec![op],
 		},
 		&args.apply,
-		&global.telemetry,
+		global.telemetry,
 	)
 	.await
 }
@@ -325,7 +325,7 @@ async fn unpin(args: &UnpinArgs, global: &GlobalArgs) -> Result<ExitCode> {
 			ops,
 		},
 		&args.apply,
-		&global.telemetry,
+		global.telemetry,
 	)
 	.await
 }

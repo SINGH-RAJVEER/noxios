@@ -77,7 +77,7 @@ pub async fn execute(
 	engine: &mut Engine,
 	plan: Plan,
 	opts: &ApplyOpts,
-	telemetry: &Telemetry,
+	telemetry: Telemetry,
 ) -> Result<ExitCode> {
 	execute_with(engine, plan, opts, None, telemetry).await
 }
@@ -88,7 +88,7 @@ pub async fn execute_with(
 	plan: Plan,
 	opts: &ApplyOpts,
 	activation: Option<Activation>,
-	telemetry: &Telemetry,
+	telemetry: Telemetry,
 ) -> Result<ExitCode> {
 	// The same rule the GUI and TUI follow, decided before anything is written.
 	let quick_install = activation.is_none()
@@ -429,7 +429,7 @@ pub(crate) async fn run_activation(
 	scope: Target,
 	label: &str,
 	activation: Activation,
-	telemetry: &Telemetry,
+	telemetry: Telemetry,
 ) -> Result<ExitCode> {
 	if let Some(saved) = PersistedState::load() {
 		saved.ensure_context(&engine.config)?;

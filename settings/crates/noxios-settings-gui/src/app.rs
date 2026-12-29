@@ -1418,14 +1418,15 @@ impl SettingsApp {
 
 	pub fn set_telemetry(
 		&mut self,
-		category: Option<noxios_settings_core::telemetry::TelemetryCategory>,
+		category: noxios_settings_core::telemetry::Category,
 		enabled: bool,
 		cx: &mut Context<Self>,
 	) {
-		let status = match self.session.set_telemetry_preference(category, enabled) {
+		let status = match self.session.set_telemetry(category, enabled) {
 			Ok(()) => format!(
-				"Usage data: {}.",
-				noxios_settings_core::telemetry::status_label(self.session.engine.config.telemetry)
+				"{}: {}.",
+				category.label(),
+				noxios_settings_core::telemetry::status_label(category)
 			),
 			Err(error) => format!("Saving telemetry preference failed: {error}"),
 		};
@@ -1433,18 +1434,10 @@ impl SettingsApp {
 	}
 
 	pub fn copy_telemetry_preview(&mut self, cx: &mut Context<Self>) {
-		match noxios_settings_core::telemetry::preview() {
-			Ok(example) => {
-				cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(example));
-				self.set_status(
-					"Synthetic example copied. Nothing was collected or sent.",
-					cx,
-				);
-			}
-			Err(error) => {
-				self.set_status(format!("Creating telemetry example failed: {error}"), cx)
-			}
-		}
+		cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(
+			noxios_settings_core::telemetry::preview(),
+		));
+		self.set_status("Pending report copied. Nothing was sent.", cx);
 	}
 
 	/// Uses the typed directory; an empty field returns to the default.
@@ -1956,21 +1949,25 @@ pub(crate) mod tests {
 							.scroll_to_item(crate::ui::settings::PRIVACY_SECTION)
 					});
 					window.render_frame(cx);
-					for id in ["telemetry-off", "telemetry-on", "telemetry-preview"] {
-						assert!(
-							window.find(id).visible(),
-							"Privacy controls must be visible after scrolling"
-						);
-					}
-					assert!(!app.read(cx).session.engine.config.telemetry.enabled);
+					assert!(
+						window.find("telemetry-basic").visible(),
+						"Privacy controls must be visible after scrolling"
+					);
+					// The section is taller than the window.
+					app.update(cx, |app, _| {
+						app.keyboard
+							.settings_scroll
+							.scroll_to_item(crate::ui::settings::TERMINAL_SECTION)
+					});
+					window.render_frame(cx);
+					assert!(window.find("telemetry-preview").visible());
 					window.click("telemetry-preview", cx);
-					let example = cx
-						.read_from_clipboard()
-						.and_then(|item| item.text())
-						.expect("example report");
-					let report: noxios_settings_core::telemetry::Report =
-						serde_json::from_str(&example).expect("report JSON");
-					report.validate().expect("strict example schema");
+					assert!(
+						cx.read_from_clipboard()
+							.and_then(|item| item.text())
+							.is_some(),
+						"pending report"
+					);
 				}
 				if page == Page::Build {
 					assert!(

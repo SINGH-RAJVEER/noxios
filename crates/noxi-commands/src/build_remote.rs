@@ -970,6 +970,8 @@ impl Hook {
 		}
 		drop(upload_lock);
 
+		let _span =
+			noxi_telemetry::diag::span_of("noxi.remote.build", noxi_telemetry::diag::Kind::Client);
 		let drv = store.read_build_derivation(drv_path)?;
 		let content_addressed = drv.is_fixed() || drv.has_floating_outputs() || drv.is_impure();
 		let result = if peer.trusted()?.unwrap_or(true) || content_addressed {
@@ -1106,6 +1108,10 @@ impl Hook {
 		substitute: bool,
 		(here, there): &(Name, Name),
 	) -> Result<(), Failure> {
+		let _span = noxi_telemetry::diag::span_of(
+			"noxi.remote.copy_in",
+			noxi_telemetry::diag::Kind::Client,
+		);
 		let valid = peer.valid_paths(paths, substitute)?;
 		let missing: BTreeSet<StorePath> = paths.difference(&valid).cloned().collect();
 		let store = self.store.store();
@@ -1125,6 +1131,10 @@ impl Hook {
 		paths: &BTreeSet<StorePath>,
 		(here, there): &(Name, Name),
 	) -> Result<(), Failure> {
+		let _span = noxi_telemetry::diag::span_of(
+			"noxi.remote.copy_out",
+			noxi_telemetry::diag::Kind::Client,
+		);
 		let store = self.store.store();
 		copy_paths(
 			paths,

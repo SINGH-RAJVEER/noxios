@@ -1585,6 +1585,8 @@ impl LocalStore {
 		mut repair: Option<&mut RepairPath<'_>>,
 		log: &mut dyn FnMut(VerbosityLevel, &str),
 	) -> Result<bool> {
+		let span = noxi_telemetry::diag::span("noxi.store.verify");
+		span.flag("noxi.store.check_contents", check_contents);
 		log(VerbosityLevel::Info, "reading the Nix store...");
 		let gc_lock = self.open_gc_lock()?;
 		if !lock_file(&gc_lock, LockType::Read, false)? {

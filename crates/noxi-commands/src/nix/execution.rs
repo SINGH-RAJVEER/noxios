@@ -324,6 +324,7 @@ pub(super) fn exec_store(parsed: &Parsed, mut child: Command) -> Result<ExitCode
 	}
 	// `run.cc` stops the logger before handing the terminal over.
 	nix_compat::log::logger::stop();
+	noxi_telemetry::process::hand_off();
 	let program = child.get_program().to_string_lossy().into_owned();
 	Err(Failure::Error(format!(
 		"unable to execute '{program}': {}",

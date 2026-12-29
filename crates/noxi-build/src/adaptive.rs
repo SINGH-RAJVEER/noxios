@@ -1232,6 +1232,7 @@ impl Gate {
 		Ticket {
 			gate: self.clone(),
 			number,
+			waited: Default::default(),
 		}
 	}
 
@@ -1464,6 +1465,8 @@ impl State {
 pub(crate) struct Ticket {
 	gate: Arc<Gate>,
 	number: u64,
+	/// Measures from the first wait until the place is given up.
+	waited: std::cell::OnceCell<noxi_telemetry::diag::Timer>,
 }
 
 impl Ticket {
@@ -1506,6 +1509,12 @@ impl Ticket {
 	/// Wait until the build could start, for at most `patience`. It keeps its
 	/// place; [`Ticket::poll`] decides once no machine took it.
 	pub(crate) fn wait(&self, patience: Duration, cancelled: &dyn Fn() -> bool) -> BuildResult<()> {
+		self.waited.get_or_init(|| {
+			noxi_telemetry::diag::timer(
+				"noxi.build.wait.duration",
+				&[("noxi.wait.reason", "memory")],
+			)
+		});
 		let started = Instant::now();
 		self.queue(&mut locked(&self.gate.state));
 		loop {
@@ -1581,6 +1590,7 @@ impl Admission {
 		Ticket {
 			gate: self.gate.clone(),
 			number: self.number,
+			waited: Default::default(),
 		}
 	}
 

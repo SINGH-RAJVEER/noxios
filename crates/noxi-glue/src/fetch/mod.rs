@@ -452,6 +452,8 @@ pub(crate) fn get_cached(
 /// `Input::getAccessor`: fetch, mark the result final and check it
 /// against what was asked for.
 pub(crate) fn get_accessor(store: &EvaluatorStore, input: &Input) -> Result<(Mount, Input)> {
+	let span = noxi_telemetry::diag::span("noxi.fetch");
+	span.str("noxi.fetch.scheme", scheme_label(input.scheme));
 	noxi_eval::ambient::begins("fetch", || input.get_source_path());
 	let mut found = false;
 	let result = (|| {
@@ -472,9 +474,27 @@ pub(crate) fn get_accessor(store: &EvaluatorStore, input: &Input) -> Result<(Mou
 			.map(|(mount, _)| mount.root.as_path())
 			.map_err(|error: &Error| error.to_string()),
 	});
+	if result.is_err() {
+		span.fail("fetch");
+	}
 	result.map_err(|error: Error| {
 		error.trace(format!("while fetching the input '{}'", input.display()))
 	})
+}
+
+fn scheme_label(scheme: Option<Scheme>) -> &'static str {
+	match scheme {
+		Some(Scheme::File) => "file",
+		Some(Scheme::Git) => "git",
+		Some(Scheme::GitHub) => "github",
+		Some(Scheme::GitLab) => "gitlab",
+		Some(Scheme::Mercurial) => "mercurial",
+		Some(Scheme::Indirect) => "indirect",
+		Some(Scheme::Path) => "path",
+		Some(Scheme::SourceHut) => "sourcehut",
+		Some(Scheme::Tarball) => "tarball",
+		None => "other",
+	}
 }
 
 /// Whether the address of `input` is a place on this host.

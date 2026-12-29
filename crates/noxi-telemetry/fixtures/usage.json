@@ -1,0 +1,103 @@
+{
+	"resourceMetrics": [
+		{
+			"resource": {
+				"attributes": [
+					{ "key": "service.name", "value": { "stringValue": "noxi" } },
+					{ "key": "service.namespace", "value": { "stringValue": "noxios" } },
+					{ "key": "os.type", "value": { "stringValue": "linux" } },
+					{ "key": "host.arch", "value": { "stringValue": "amd64" } }
+				]
+			},
+			"scopeMetrics": [
+				{
+					"scope": { "name": "noxi", "version": "0.0.1" },
+					"metrics": [
+						{
+							"name": "noxi.cli.commands",
+							"sum": {
+								"dataPoints": [
+									{
+										"attributes": [
+											{ "key": "noxi.command", "value": { "stringValue": "flake lock" } },
+											{ "key": "noxi.duration_bucket", "value": { "stringValue": "lt_1s" } },
+											{ "key": "noxi.outcome", "value": { "stringValue": "success" } },
+											{ "key": "noxi.release", "value": { "stringValue": "0.0.0" } }
+										],
+										"startTimeUnixNano": "8640000000000000",
+										"timeUnixNano": "8726400000000000",
+										"asInt": "1"
+									}
+								],
+								"aggregationTemporality": 1,
+								"isMonotonic": true
+							}
+						},
+						{
+							"name": "noxi.starts",
+							"sum": {
+								"dataPoints": [
+									{
+										"attributes": [
+											{ "key": "noxi.interface", "value": { "stringValue": "noxi" } },
+											{ "key": "noxi.release", "value": { "stringValue": "0.0.0" } }
+										],
+										"startTimeUnixNano": "8640000000000000",
+										"timeUnixNano": "8726400000000000",
+										"asInt": "2"
+									}
+								],
+								"aggregationTemporality": 1,
+								"isMonotonic": true
+							}
+						},
+						{
+							"name": "noxi.system.operations",
+							"sum": {
+								"dataPoints": [
+									{
+										"attributes": [
+											{ "key": "error.type", "value": { "stringValue": "R0001" } },
+											{ "key": "noxi.duration_bucket", "value": { "stringValue": "lt_10s" } },
+											{ "key": "noxi.outcome", "value": { "stringValue": "failure" } },
+											{ "key": "noxi.release", "value": { "stringValue": "0.0.0" } },
+											{ "key": "noxi.system.action", "value": { "stringValue": "switch" } },
+											{ "key": "noxi.system.phase", "value": { "stringValue": "resolve" } }
+										],
+										"startTimeUnixNano": "8640000000000000",
+										"timeUnixNano": "8726400000000000",
+										"asInt": "1"
+									}
+								],
+								"aggregationTemporality": 1,
+								"isMonotonic": true
+							}
+						},
+						{
+							"name": "noxios.settings.activations",
+							"sum": {
+								"dataPoints": [
+									{
+										"attributes": [
+											{ "key": "noxi.duration_bucket", "value": { "stringValue": "lt_1m" } },
+											{ "key": "noxi.interface", "value": { "stringValue": "tui" } },
+											{ "key": "noxi.outcome", "value": { "stringValue": "success" } },
+											{ "key": "noxi.release", "value": { "stringValue": "0.0.0" } },
+											{ "key": "noxios.settings.activation", "value": { "stringValue": "packages" } },
+											{ "key": "noxios.settings.target", "value": { "stringValue": "nixos" } }
+										],
+										"startTimeUnixNano": "8640000000000000",
+										"timeUnixNano": "8726400000000000",
+										"asInt": "1"
+									}
+								],
+								"aggregationTemporality": 1,
+								"isMonotonic": true
+							}
+						}
+					]
+				}
+			]
+		}
+	]
+}

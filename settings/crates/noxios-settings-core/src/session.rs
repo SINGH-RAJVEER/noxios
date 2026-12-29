@@ -109,6 +109,8 @@ pub struct Session {
 	/// mutation of the user's configuration.
 	pub engine: Engine,
 	pub telemetry: Telemetry,
+	/// The saved telemetry switches, as last read or written here.
+	pub consent: telemetry::Consent,
 	/// Ops waiting for their turn, oldest first.
 	pub queue: VecDeque<Op>,
 	/// Output of the current or most recent rebuild, plus engine notes.
@@ -173,20 +175,13 @@ pub struct Session {
 }
 
 impl Session {
-	pub fn set_telemetry_preference(
+	/// Save one telemetry switch. It applies to `noxi` as well.
+	pub fn set_telemetry(
 		&mut self,
-		category: Option<crate::telemetry::TelemetryCategory>,
+		category: telemetry::Category,
 		enabled: bool,
-	) -> anyhow::Result<()> {
-		if !enabled {
-			self.telemetry.disable();
-		}
-		let config = &mut self.engine.config;
-		match category {
-			Some(category) => config.set_telemetry_category(category, enabled)?,
-			None => crate::telemetry::set_enabled(config, enabled)?,
-		}
-		self.telemetry.refresh();
+	) -> std::io::Result<()> {
+		self.consent = telemetry::set(category, enabled)?;
 		Ok(())
 	}
 
@@ -234,6 +229,7 @@ impl Session {
 		let session = Self {
 			engine,
 			telemetry: Telemetry::default(),
+			consent: telemetry::consent(),
 			queue: VecDeque::new(),
 			log: Vec::new(),
 			progress: BuildProgress::default(),

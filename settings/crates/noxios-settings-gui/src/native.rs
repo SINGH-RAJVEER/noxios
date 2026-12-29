@@ -18,7 +18,7 @@ use gpui_kit::{
 use noxios_settings_config::{Config, Target};
 use noxios_settings_core::rebuild::{ASKPASS_ENV, ASKPASS_LIBRARY_PATH_ENV};
 use noxios_settings_core::search::SourceChoice;
-use noxios_settings_core::telemetry::{Interface, Telemetry};
+use noxios_settings_core::telemetry::{self, Interface, Telemetry};
 use noxios_settings_core::{Engine, Escalation, Session};
 use tracing_subscriber::EnvFilter;
 
@@ -126,11 +126,12 @@ fn run(args: Args) -> Result<()> {
 	});
 	let engine = Engine::for_interface(config)?;
 	let helper = std::env::current_exe().context("locating the noxios-settings executable")?;
-	let telemetry = Telemetry::new(Interface::Gui, handle.clone());
-	let window_telemetry = telemetry.clone();
+	let mut announced = false;
+	telemetry::announce(|_| announced = true);
+	let telemetry = Telemetry::new(Interface::Gui);
 	let (session, build_rx) = Session::new(engine);
 	let session = session
-		.with_telemetry(telemetry.clone())
+		.with_telemetry(telemetry)
 		.with_runtime(handle.clone())
 		.with_escalation(Escalation::Askpass(helper));
 
@@ -152,12 +153,16 @@ fn run(args: Args) -> Result<()> {
 						..WindowOptions::default()
 					},
 					|window, cx| {
-						// Restore may start an activation while constructing the first window.
-						window_telemetry.refresh();
 						let view = cx.new(|cx| {
 							let mut app = SettingsApp::new(session, build_rx, handle, window, cx);
 							app.source_choice = choice;
 							app.prepare_catalog(cx);
+							if announced {
+								app.set_status(
+									"noxi counts that it was started; turn that off in Settings under Privacy.",
+									cx,
+								);
+							}
 							app
 						});
 						cx.new(|cx| Root::new(view, window, cx))
@@ -168,13 +173,13 @@ fn run(args: Args) -> Result<()> {
 					eprintln!("noxios-settings-gui: opening the window failed: {error:#}");
 					std::process::exit(1);
 				} else {
-					window_telemetry.started();
+					telemetry.started();
 				}
 			})
 			.detach();
 		});
 
-	runtime.block_on(telemetry.shutdown());
+	telemetry.shutdown();
 	drop(runtime);
 	Ok(())
 }

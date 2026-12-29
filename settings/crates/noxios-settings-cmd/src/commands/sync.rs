@@ -51,7 +51,7 @@ pub async fn run(args: &SyncArgs, global: &GlobalArgs) -> Result<ExitCode> {
 			target,
 			&sync_label(target),
 			Activation::Configuration,
-			&global.telemetry,
+			global.telemetry,
 		)
 		.await?;
 		if code != ExitCode::SUCCESS {

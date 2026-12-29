@@ -7,7 +7,7 @@ use anyhow::Result;
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use noxios_settings_config::{Config, Target};
 use noxios_settings_core::Engine;
-use noxios_settings_core::telemetry::{Interface, Telemetry};
+use noxios_settings_core::telemetry::{self, Interface, Telemetry};
 
 use crate::commands;
 
@@ -193,7 +193,7 @@ pub enum Command {
 		action: commands::config::Action,
 	},
 
-	/// Inspect optional telemetry without collecting or sending data.
+	/// See and change what is counted and exported.
 	Telemetry {
 		#[command(subcommand)]
 		action: commands::telemetry::Action,
@@ -239,11 +239,14 @@ impl Cli {
 		) {
 			Telemetry::default()
 		} else {
-			let telemetry = Telemetry::new(Interface::Cli, tokio::runtime::Handle::current());
+			if std::io::IsTerminal::is_terminal(&std::io::stderr()) {
+				telemetry::announce(|notice| eprintln!("{notice}\n"));
+			}
+			let telemetry = Telemetry::new(Interface::Cli);
 			telemetry.started();
 			telemetry
 		};
-		self.global.telemetry = telemetry.clone();
+		self.global.telemetry = telemetry;
 		let result = match self.command {
 			// The `noxios-settings` entry point turns a bare invocation into `--help`, so
 			// only a direct `run_from` caller reaches this: say what the
@@ -287,7 +290,7 @@ impl Cli {
 				Ok(ExitCode::SUCCESS)
 			}
 		};
-		telemetry.shutdown().await;
+		telemetry.shutdown();
 		result
 	}
 }

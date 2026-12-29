@@ -1,4 +1,6 @@
-{ pkgs, rust-overlay, desktop ? false }:
+# `telemetryRecipient` is the base URL usage counts are sent to; without one
+# nothing is ever counted or sent.
+{ pkgs, rust-overlay, desktop ? false, telemetryRecipient ? null }:
 let
 	inherit (pkgs) lib;
 	rustPkgs = pkgs.extend (import rust-overlay);
@@ -21,9 +23,11 @@ in
 rustPlatform.buildRustPackage {
 	pname = if desktop then "noxios-settings-desktop" else "noxios-settings-console";
 	inherit (workspace.package) version;
+	# The settings workspace depends on the telemetry crate beside it.
 	src = lib.fileset.toSource {
-		root = ../../settings;
+		root = ../..;
 		fileset = lib.fileset.unions [
+			../../crates/noxi-telemetry
 			../../settings/assets
 			../../settings/crates
 			../../settings/Cargo.toml
@@ -31,7 +35,12 @@ rustPlatform.buildRustPackage {
 			../../settings/LICENSE
 		];
 	};
+	cargoRoot = "settings";
+	buildAndTestSubdir = "settings";
 	cargoLock.lockFile = ../../settings/Cargo.lock;
+	env = lib.optionalAttrs (telemetryRecipient != null) {
+		NOXI_TELEMETRY_RECIPIENT = telemetryRecipient;
+	};
 	cargoBuildFlags = flags;
 	cargoInstallFlags = flags;
 	nativeBuildInputs = lib.optionals desktop (with pkgs; [ makeWrapper pkg-config desktop-file-utils ]);
@@ -40,12 +49,12 @@ rustPlatform.buildRustPackage {
 	# need a Nix daemon, a writable worktree, or a graphical test context.
 	doCheck = false;
 	postInstall = ''
-		install -Dm644 LICENSE "$out/share/licenses/noxios-settings/LICENSE"
+		install -Dm644 settings/LICENSE "$out/share/licenses/noxios-settings/LICENSE"
 	'' + lib.optionalString desktop ''
 		wrapProgram "$out/bin/noxios-settings-gui" \
 			--prefix LD_LIBRARY_PATH : ${lib.makeLibraryPath guiLibraries}
-		install -Dm644 assets/noxios-settings.svg "$out/share/icons/hicolor/scalable/apps/noxios-settings.svg"
-		install -Dm644 assets/noxios-settings.desktop.in "$out/share/applications/noxios-settings.desktop"
+		install -Dm644 settings/assets/noxios-settings.svg "$out/share/icons/hicolor/scalable/apps/noxios-settings.svg"
+		install -Dm644 settings/assets/noxios-settings.desktop.in "$out/share/applications/noxios-settings.desktop"
 		substituteInPlace "$out/share/applications/noxios-settings.desktop" \
 			--replace-fail '@NOXIOS_SETTINGS_EXEC@' 'noxios-settings-gui'
 		desktop-file-validate "$out/share/applications/noxios-settings.desktop"

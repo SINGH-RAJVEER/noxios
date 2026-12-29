@@ -1567,7 +1567,22 @@ impl LocalBuilder<'_> {
 		outputs: &BTreeMap<String, KnownOutput>,
 		events: &mut dyn FnMut(BuildEvent<'_>),
 	) -> Result<BTreeMap<String, StorePath>> {
+		let started = std::time::Instant::now();
+		let span = noxi_telemetry::diag::span("noxi.build");
+		span.artifact("noxi.derivation.name", drv_path.name().as_ref());
 		let result = self.build_unrecorded(drv_path, build_drv, outputs, events);
+		let outcome = match &result {
+			Ok(_) => "success",
+			Err(BuildError::Cancelled) => "cancelled",
+			Err(_) => "failure",
+		};
+		span.str("noxi.build.outcome", outcome);
+		if result.is_err() {
+			span.fail(outcome);
+		}
+		let labels = [("noxi.build.outcome", outcome)];
+		noxi_telemetry::diag::count("noxi.builds", &labels, 1);
+		noxi_telemetry::diag::observe("noxi.build.duration", &labels, started.elapsed());
 		if noxi_store::trace::recording() {
 			self.record_build(drv_path, build_drv, result.as_ref().ok())?;
 		}
@@ -1886,6 +1901,10 @@ impl LocalBuilder<'_> {
 
 	/// `waitForAWhile`: until the next `build-poll-interval`.
 	fn wait_for_a_while(&self) -> Result<()> {
+		let _timer = noxi_telemetry::diag::timer(
+			"noxi.build.wait.duration",
+			&[("noxi.wait.reason", "lock_or_slot")],
+		);
 		let deadline = std::time::Instant::now() + self.poll_interval();
 		while std::time::Instant::now() < deadline {
 			self.check_cancelled()?;

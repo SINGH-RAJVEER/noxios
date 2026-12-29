@@ -555,16 +555,22 @@ async fn event_loop(
 	engine: Engine,
 	choice: SourceChoice,
 ) -> Result<()> {
-	let telemetry = noxios_settings_core::telemetry::Telemetry::new(
-		noxios_settings_core::telemetry::Interface::Tui,
-		tokio::runtime::Handle::current(),
-	);
+	use noxios_settings_core::telemetry::{self, Interface, Telemetry};
+	let mut announced = false;
+	telemetry::announce(|_| announced = true);
+	let telemetry = Telemetry::new(Interface::Tui);
 	telemetry.started();
 	let (session, mut build_rx) = Session::new(engine);
-	let session = session.with_telemetry(telemetry.clone());
+	let session = session.with_telemetry(telemetry);
 	let mut app = App::from_session(session);
 	let (tx, mut rx) = mpsc::channel::<AppEvent>(128);
 	state::restore(&mut app);
+	if announced {
+		app.mode = Mode::SettingsSelect;
+		app.settings_page = SettingsPage::Telemetry;
+		app.settings_cursor = 0;
+		app.status = "noxi counts that it was started; turn that off here. Esc closes.".into();
+	}
 	app.source_choice = choice;
 	prepare_package_catalog(&mut app, tx.clone());
 	let mut term_events = EventStream::new();
@@ -624,7 +630,7 @@ async fn event_loop(
 		handle.abort();
 	}
 	app.nixos.abort();
-	telemetry.shutdown().await;
+	telemetry.shutdown();
 	Ok(())
 }
 

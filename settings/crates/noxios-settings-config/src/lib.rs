@@ -1,7 +1,6 @@
 mod draft;
 pub mod files;
 mod settings;
-mod telemetry;
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -11,9 +10,6 @@ use directories::BaseDirs;
 use serde::{Deserialize, Serialize};
 
 pub use draft::Draft;
-pub use telemetry::{
-	TELEMETRY_CONSENT_VERSION, TelemetryCategory, TelemetrySettings, TelemetryStatus,
-};
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
 #[serde(rename_all = "kebab-case")]
@@ -249,9 +245,10 @@ pub struct Config {
 	/// Desktop keyboard overrides. Missing actions use their defaults; empty lists disable them.
 	#[serde(default)]
 	pub gui_shortcuts: BTreeMap<String, Vec<String>>,
-	/// Optional usage collection. Only explicit consent changes may persist this field.
-	#[serde(default)]
-	pub telemetry: TelemetrySettings,
+	/// What an earlier release recorded about usage data. It is only kept, so
+	/// that an opt-out made there is still found; see `noxi-telemetry`.
+	#[serde(default, rename = "telemetry", skip_serializing_if = "Option::is_none")]
+	pub legacy_telemetry: Option<serde_json::Value>,
 	/// Formatting for the Nix files noxios-settings manages.
 	#[serde(default)]
 	pub nix_format: NixFormat,
@@ -331,7 +328,7 @@ impl Default for Config {
 			run: RunOptions::default(),
 			draft: None,
 			gui_shortcuts: BTreeMap::new(),
-			telemetry: TelemetrySettings::default(),
+			legacy_telemetry: None,
 			nix_format: NixFormat::default(),
 			recent_searches: Vec::new(),
 			config_dir: None,
@@ -537,29 +534,9 @@ impl Config {
 		settings::load(&settings_path()?)
 	}
 
-	/// Saves ordinary preferences while preserving the latest saved consent.
+	/// Saves the preferences.
 	pub fn save(&self) -> Result<()> {
 		settings::save(&settings_path()?, self)
-	}
-
-	/// Persists an explicit consent change without saving other in-memory preferences.
-	/// A failed disable still leaves this instance opted out.
-	pub fn set_telemetry_enabled(&mut self, enabled: bool) -> Result<()> {
-		if !enabled {
-			self.telemetry.enabled = false;
-		}
-		self.telemetry = settings::set_telemetry_enabled(&settings_path()?, enabled)?;
-		Ok(())
-	}
-	pub fn set_telemetry_category(
-		&mut self,
-		category: TelemetryCategory,
-		enabled: bool,
-	) -> Result<()> {
-		self.telemetry = settings::update_telemetry(&settings_path()?, |settings| {
-			settings.with_category(category, enabled)
-		})?;
-		Ok(())
 	}
 }
 
@@ -616,7 +593,6 @@ mod tests {
 		assert_eq!(cfg.theme, "default");
 		assert_eq!(cfg.input_mode, InputMode::Vim);
 		assert!(cfg.recent_searches.is_empty());
-		assert_eq!(cfg.telemetry, TelemetrySettings::default());
 		assert!(cfg.home_manager_main_file.is_none());
 		assert!(cfg.nixos_main_file.is_none());
 	}
@@ -647,7 +623,6 @@ mod tests {
 		assert!(cfg.close_button);
 		assert!(cfg.dendritic_detection);
 		assert!(cfg.gui_shortcuts.is_empty());
-		assert_eq!(cfg.telemetry, TelemetrySettings::default());
 		assert!(cfg.recent_searches.is_empty());
 		assert!(cfg.home_manager_main_file.is_none());
 		assert!(cfg.nixos_main_file.is_none());

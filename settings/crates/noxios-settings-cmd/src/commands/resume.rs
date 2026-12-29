@@ -140,7 +140,7 @@ pub async fn run(args: &ResumeArgs, global: &GlobalArgs) -> Result<ExitCode> {
 				in_progress.scope,
 				&in_progress.label,
 				in_progress.activation,
-				&global.telemetry,
+				global.telemetry,
 			)
 			.await?;
 			clear_in_progress()?;
@@ -186,7 +186,7 @@ pub async fn run(args: &ResumeArgs, global: &GlobalArgs) -> Result<ExitCode> {
 				summary,
 			},
 			&args.apply,
-			&global.telemetry,
+			global.telemetry,
 		)
 		.await?;
 		if last != ExitCode::SUCCESS {
@@ -299,7 +299,7 @@ async fn recover(
 	let (mut session, mut events) = noxios_settings_core::Session::new(engine);
 	session = session
 		.with_escalation(noxios_settings_core::rebuild::Escalation::Terminal)
-		.with_telemetry(global.telemetry.clone());
+		.with_telemetry(global.telemetry);
 	session.restore();
 	let remedies = session.remedies();
 	if index == 0 {

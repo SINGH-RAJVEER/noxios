@@ -22,7 +22,7 @@ noxi settings install ripgrep --dry-run
 noxi settings list
 ```
 
-The live images pin a store path so that package search can use the bundled source. The packaged commands point evaluation, search, flake locking, and profile operations at noxi's Nix-compatible binaries. System activation calls `noxi system switch`. The build view streams plain diagnostics. Usage reporting has no configured destination.
+The live images pin a store path so that package search can use the bundled source. The packaged commands point evaluation, search, flake locking, and profile operations at noxi's Nix-compatible binaries. System activation calls `noxi system switch`. The build view streams plain diagnostics. Usage counts and diagnostics have their switches under Privacy (desktop) and Telemetry (terminal UI); see [telemetry.md](telemetry.md).
 
 ## Packages
 

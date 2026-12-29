@@ -12,6 +12,7 @@ name = "noxi"
 path = "src/main.rs"
 
 [dependencies]
+noxi-telemetry = { version = "0.0.1", path = "../noxi-telemetry" }
 serde_json.workspace = true
 comment_parser = { package = "noxi-types-comment", version = "0.0.1", path = "../noxi-types/comment" }
 lang_ast = { package = "noxi-types-ast", version = "0.0.1", path = "../noxi-types/ast" }

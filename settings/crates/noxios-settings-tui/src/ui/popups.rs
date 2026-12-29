@@ -78,12 +78,15 @@ fn settings_content(app: &App) -> (&'static str, Vec<String>, usize) {
 				),
 				format!(
 					"  {:<13} {}  >",
-					"Usage data",
-					if app.session.engine.config.telemetry.enabled {
-						"On"
-					} else {
-						"Off"
-					}
+					"Telemetry",
+					format_args!(
+						"{} of {} on",
+						noxios_settings_core::telemetry::Category::ALL
+							.into_iter()
+							.filter(|category| app.session.consent.get(*category))
+							.count(),
+						noxios_settings_core::telemetry::Category::ALL.len()
+					)
 				),
 				format!(
 					"  {:<13} {}  >",
@@ -161,33 +164,33 @@ fn settings_content(app: &App) -> (&'static str, Vec<String>, usize) {
 			selected,
 		),
 		SettingsPage::Telemetry => {
-			use noxios_settings_core::telemetry;
-			let consent = app.session.engine.config.telemetry;
-			let mut labels = vec![
-				option_label("Off (all usage data)", !consent.enabled),
-				option_label(
-					if telemetry::RECIPIENT.is_some() {
-						"On"
-					} else {
-						"On unavailable: receiver not configured"
-					},
-					consent.enabled,
-				),
-				option_label("App starts", consent.app_starts),
-				option_label("Rebuild outcomes", consent.activation_outcomes),
-				"  View synthetic example report".into(),
-				String::new(),
-			];
-			labels.extend(wrap(telemetry::DISCLOSURE, 68));
+			use noxios_settings_core::telemetry::{self, Category};
+			let mut labels: Vec<String> = Category::ALL
+				.into_iter()
+				.map(|category| option_label(category.label(), app.session.consent.get(category)))
+				.collect();
+			labels.push("  View the pending report".into());
+			labels.push(String::new());
+			if let Some(&category) = Category::ALL.get(selected) {
+				labels.extend(wrap(category.disclosure(), 68));
+				labels.extend(wrap(
+					&format!("Status: {}.", telemetry::status_label(category)),
+					68,
+				));
+			}
 			labels.extend(wrap(
 				&format!(
-					"Status: {}. Recipient: {}.",
-					telemetry::status_label(consent),
-					telemetry::RECIPIENT.unwrap_or("not configured")
+					"Recipient: {}. Diagnostics endpoint: {}.",
+					telemetry::RECIPIENT.unwrap_or("none; nothing is sent"),
+					app.session
+						.consent
+						.endpoint
+						.as_deref()
+						.unwrap_or("OpenTelemetry default")
 				),
 				68,
 			));
-			(" Usage data ", labels, selected)
+			(" Telemetry ", labels, selected)
 		}
 		SettingsPage::Experimental => {
 			let mut labels = vec![
@@ -239,9 +242,8 @@ fn settings_content(app: &App) -> (&'static str, Vec<String>, usize) {
 			)
 		}
 		SettingsPage::TelemetryPreview => (
-			" Synthetic example, nothing sent ",
+			" Pending report ",
 			noxios_settings_core::telemetry::preview()
-				.unwrap_or_default()
 				.lines()
 				.map(str::to_owned)
 				.collect(),

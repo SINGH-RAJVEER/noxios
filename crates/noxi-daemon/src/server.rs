@@ -346,13 +346,22 @@ pub fn serve_listeners(listeners: Vec<UnixListener>, settings: &DaemonSettings) 
 					libc::_exit(1);
 				}
 			}
+			noxi_telemetry::diag::init_forked("noxi-daemon");
+			let span = noxi_telemetry::diag::span_of(
+				"noxi.daemon.connection",
+				noxi_telemetry::diag::Kind::Server,
+			);
+			span.flag("noxi.client.trusted", trust == Trust::Trusted);
 			let code = match handle_connection(stream, settings, trust) {
 				Ok(()) => 0,
 				Err(e) => {
+					span.fail("connection");
 					log_error(&format!("unexpected Nix daemon error: {e}"));
 					1
 				}
 			};
+			drop(span);
+			noxi_telemetry::diag::finish();
 			// SAFETY: leave the forked child without unwinding into the
 			// parent's state.
 			unsafe { libc::_exit(code) };

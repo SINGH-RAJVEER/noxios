@@ -15,7 +15,7 @@ use noxios_settings_config::{
 	DEFAULT_CHANNEL, IndentStyle, InputMode, NixFormat, THEMES, TabLabels, Target,
 	config_dir_from_env, default_config_dir,
 };
-use noxios_settings_core::telemetry;
+use noxios_settings_core::telemetry::{self, Category};
 
 use super::{muted, page_header};
 use crate::app::SettingsApp;
@@ -304,78 +304,64 @@ fn window_section(app: &SettingsApp, cx: &mut Context<SettingsApp>) -> AnyElemen
 }
 
 fn privacy_section(app: &SettingsApp, cx: &mut Context<SettingsApp>) -> AnyElement {
-	let saved = app.session.engine.config.telemetry;
-	let buttons = ButtonGroup::new("telemetry-choice")
-		.outline()
-		.small()
-		.children([false, true].map(|enabled| {
-			Button::new(if enabled {
-				"telemetry-on"
-			} else {
-				"telemetry-off"
-			})
-			.label(if enabled { "On" } else { "Off" })
-			.selected(enabled == saved.enabled)
-			.disabled(enabled && telemetry::RECIPIENT.is_none())
-		}))
-		.on_click(cx.listener(|this, clicked: &Vec<usize>, _, cx| {
-			if let Some(index) = clicked.first() {
-				this.set_telemetry(None, *index == 1, cx);
-			}
-		}));
-	let control = v_flex()
+	let consent = &app.session.consent;
+	let switches = Category::ALL.map(|category| {
+		let id = match category {
+			Category::Basic => "telemetry-basic",
+			Category::Commands => "telemetry-commands",
+			Category::Activations => "telemetry-activations",
+			Category::Diagnostics => "telemetry-diagnostics",
+			Category::Names => "telemetry-diagnostics-names",
+		};
+		setting(
+			category.label(),
+			category.disclosure(),
+			Switch::new(id)
+				.checked(consent.get(category))
+				.on_click(cx.listener(move |this, checked: &bool, _, cx| {
+					this.set_telemetry(category, *checked, cx);
+				})),
+			cx,
+		)
+	});
+	let report = v_flex()
+		.items_start()
 		.gap_2()
 		.child(
-			h_flex().items_center().gap_3().child(buttons).child(
-				Button::new("telemetry-preview")
-					.small()
-					.ghost()
-					.label("Copy example report")
-					.on_click(cx.listener(|this, _, _, cx| {
-						this.copy_telemetry_preview(cx);
-					})),
-			),
+			Button::new("telemetry-preview")
+				.small()
+				.ghost()
+				.label("Copy pending report")
+				.on_click(cx.listener(|this, _, _, cx| {
+					this.copy_telemetry_preview(cx);
+				})),
 		)
 		.child(muted(
 			format!(
-				"{} · Recipient: {}",
-				telemetry::status_label(saved),
-				telemetry::RECIPIENT.unwrap_or("not configured; enabling is unavailable")
+				"Recipient: {}. Diagnostics endpoint: {}.",
+				telemetry::RECIPIENT.unwrap_or("none; nothing is sent"),
+				consent
+					.endpoint
+					.as_deref()
+					.unwrap_or("OpenTelemetry default")
 			),
 			cx,
 		));
 
-	section("Privacy", "Shared with the terminal UI.", false, cx)
-		.child(setting("Usage data", telemetry::DISCLOSURE, control, cx))
-		.children(
-			[
-				(
-					telemetry::TelemetryCategory::AppStarts,
-					"telemetry-app-starts",
-					"App starts",
-					"Counts launches by release, interface and platform.",
-				),
-				(
-					telemetry::TelemetryCategory::ActivationOutcomes,
-					"telemetry-activation-outcomes",
-					"Rebuild outcomes",
-					"Counts completed rebuilds and profile updates with their outcome and coarse duration.",
-				),
-			]
-			.map(|(category, id, label, description)| {
-				setting(
-					label,
-					description,
-					Switch::new(id)
-						.checked(category.enabled(saved))
-						.on_click(cx.listener(move |this, checked: &bool, _, cx| {
-							this.set_telemetry(Some(category), *checked, cx);
-						})),
-					cx,
-				)
-			}),
-		)
-		.into_any_element()
+	section(
+		"Privacy",
+		"Shared with noxi and the terminal UI.",
+		false,
+		cx,
+	)
+	.children(switches)
+	.child(setting(
+		"What would be sent",
+		"The exact next report, before it leaves this machine.",
+		report,
+		cx,
+	))
+	.into_any_element()
 }
 
 /// Features still settling in, shared with the terminal UI and `noxios-settings`.

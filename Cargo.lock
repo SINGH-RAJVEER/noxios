@@ -1837,6 +1837,7 @@ dependencies = [
  "noxi-flakeref",
  "noxi-locate",
  "noxi-system",
+ "noxi-telemetry",
  "noxi-test-support",
  "noxi-types-ast",
  "noxi-types-check",
@@ -1870,6 +1871,7 @@ dependencies = [
  "lzma-rust2",
  "noxi-compat",
  "noxi-store",
+ "noxi-telemetry",
  "noxi-test-support",
  "serde_json",
  "sha2",
@@ -1898,6 +1900,7 @@ dependencies = [
  "noxi-flakeref",
  "noxi-glue",
  "noxi-store",
+ "noxi-telemetry",
  "noxi-test-support",
  "regex",
  "rnix 0.14.0",
@@ -1994,6 +1997,7 @@ dependencies = [
  "noxi-build",
  "noxi-compat",
  "noxi-store",
+ "noxi-telemetry",
  "noxi-test-support",
  "serde_json",
  "tempfile",
@@ -2108,6 +2112,7 @@ dependencies = [
  "noxi-eval",
  "noxi-flakeref",
  "noxi-store",
+ "noxi-telemetry",
  "noxi-test-support",
  "serde_json",
  "sha1",
@@ -2176,6 +2181,7 @@ dependencies = [
  "memchr",
  "ml-dsa",
  "noxi-compat",
+ "noxi-telemetry",
  "noxi-test-support",
  "path-clean",
  "pkg-config",
@@ -2205,6 +2211,7 @@ dependencies = [
  "noxi-flakeref",
  "noxi-glue",
  "noxi-store",
+ "noxi-telemetry",
  "noxi-test-support",
  "rnix 0.14.0",
  "serde",
@@ -2212,6 +2219,17 @@ dependencies = [
  "sha2",
  "tempfile",
  "thiserror",
+]
+
+[[package]]
+name = "noxi-telemetry"
+version = "0.0.1"
+dependencies = [
+ "libc",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "ureq",
 ]
 
 [[package]]

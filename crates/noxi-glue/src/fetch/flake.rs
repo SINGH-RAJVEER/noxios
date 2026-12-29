@@ -938,6 +938,7 @@ pub async fn lock_flake(
 	reference: &str,
 	options: &LockOptions,
 ) -> Result<LockedFlake, ErrorKind> {
+	let _span = noxi_telemetry::diag::span("noxi.flake.lock");
 	let settings = store.fetch_settings();
 	let original = parse_reference(store, reference)?;
 	if store.pure_eval()

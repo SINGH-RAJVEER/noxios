@@ -50,7 +50,7 @@ pub async fn run(args: &ApplyArgs, global: &GlobalArgs) -> Result<ExitCode> {
 		plan,
 		&args.apply,
 		Some(activation),
-		&global.telemetry,
+		global.telemetry,
 	)
 	.await
 }

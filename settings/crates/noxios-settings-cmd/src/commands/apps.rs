@@ -231,7 +231,7 @@ pub async fn run(
 					ops: vec![op],
 				},
 				apply,
-				&global.telemetry,
+				global.telemetry,
 			)
 			.await
 		}

@@ -1012,6 +1012,19 @@ pub(crate) fn evaluate_with_builtins(
 	cwd: &Path,
 	builtins: impl FnOnce(noxi_eval::SourceCode) -> Vec<(&'static str, Value)>,
 ) -> Result<Evaluated, ExitCode> {
+	let span = noxi_telemetry::diag::span("noxi.eval");
+	let result = evaluate_traced(options, cwd, builtins);
+	if result.is_err() {
+		span.fail("evaluation");
+	}
+	result
+}
+
+fn evaluate_traced(
+	options: &Options,
+	cwd: &Path,
+	builtins: impl FnOnce(noxi_eval::SourceCode) -> Vec<(&'static str, Value)>,
+) -> Result<Evaluated, ExitCode> {
 	// A syntax error in an expression given on the command line is reported
 	// for that expression alone, as CppNix parses it, not for the generated
 	// code around it.

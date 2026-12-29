@@ -25,6 +25,9 @@ pub fn run_from(
 	program: &'static str,
 	args: impl IntoIterator<Item = std::ffi::OsString>,
 ) -> ExitCode {
+	if noxios_settings_core::telemetry::run_sender_if_asked() {
+		return ExitCode::SUCCESS;
+	}
 	let _ = PROGRAM.set(program);
 	let command = Cli::command().name(program).bin_name(program);
 	let cli = match Cli::from_arg_matches(&command.get_matches_from(args)) {

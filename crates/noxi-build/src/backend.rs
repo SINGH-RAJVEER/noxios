@@ -799,6 +799,8 @@ impl Worker<'_> {
 		paths: &[DerivedPath],
 		mode: BuildMode,
 	) -> Result<std::result::Result<noxi_store::ImpureOutputs, FailedRequests>> {
+		let span = noxi_telemetry::diag::span("noxi.realise");
+		span.int("noxi.plan.requests", paths.len() as u64);
 		let substituters = self.substituters;
 		let builder = self.builder().with_mode(mode);
 		let will_build = if paths

@@ -53,7 +53,7 @@ pub async fn run(args: &UpdateArgs, global: &GlobalArgs) -> Result<ExitCode> {
 		scope,
 		UPDATE_LABEL,
 		Activation::Update,
-		&global.telemetry,
+		global.telemetry,
 	)
 	.await
 }

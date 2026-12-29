@@ -30,6 +30,9 @@ in
 		pkgs.ninja
 		pkgs.pkg-config
 
+		# The usage count receiver in telemetry-server/.
+		pkgs.bun
+
 		# Repository workflows, fixture scripts and release inspection.
 		pkgs.bash
 		pkgs.coreutils

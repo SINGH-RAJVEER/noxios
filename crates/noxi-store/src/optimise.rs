@@ -31,6 +31,7 @@ impl Drop for MakeReadOnly {
 
 impl LocalStore {
 	pub fn optimise(&self) -> Result<OptimiseStats> {
+		let _span = noxi_telemetry::diag::span("noxi.store.optimise");
 		if self.config().read_only {
 			return Err(crate::Error::Other(
 				"cannot optimise a read-only store".into(),

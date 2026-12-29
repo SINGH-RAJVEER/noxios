@@ -100,16 +100,21 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
 	// hook ends, and the accept loop returns at once.
 	noxi_build::interrupt::install();
 	if stdio {
+		noxi_telemetry::diag::init("noxi-daemon");
 		let store = settings.open_store()?;
-		process_monitored_connection(
+		let result = process_monitored_connection(
 			std::io::stdin(),
 			std::io::stdout(),
 			libc::STDIN_FILENO,
 			&store,
 			&settings,
 			force_trust.unwrap_or(Trust::Trusted),
-		)?;
+		);
+		noxi_telemetry::diag::finish();
+		result?;
 	} else {
+		// This process only forks workers, each of which records for itself.
+		noxi_telemetry::process::abandon();
 		let listeners = server::listeners(&socket)?;
 		// `daemonLoop` serves from the root directory.
 		std::env::set_current_dir("/")?;

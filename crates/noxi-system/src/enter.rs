@@ -325,6 +325,7 @@ pub fn enter(options: &Options, err: &mut dyn Write, styling: &Styling) -> ExitC
 	}
 	activate(options);
 	let argv = options.argv();
+	noxi_telemetry::process::hand_off();
 	let error = chrooted(&options.root, &argv[0])
 		.args(&argv[1..])
 		.env_remove("TMPDIR")

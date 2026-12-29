@@ -14,5 +14,8 @@ mod theme;
 mod ui;
 
 fn main() -> std::process::ExitCode {
+	if noxios_settings_core::telemetry::run_sender_if_asked() {
+		return std::process::ExitCode::SUCCESS;
+	}
 	native::main()
 }

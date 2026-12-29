@@ -1310,6 +1310,7 @@ fn conclude(
 	json: bool,
 ) -> ExitCode {
 	let failed = report.outcome.status != Status::Success;
+	record(report);
 	report.show(console);
 	let written = if json {
 		writeln!(out, "{}", report.json())
@@ -1328,6 +1329,50 @@ fn conclude(
 		ExitCode::FAILURE
 	} else {
 		ExitCode::SUCCESS
+	}
+}
+
+/// Count the operation, and note its failure in diagnostics.
+fn record(report: &Report) {
+	let action = match report.action {
+		Action::Build => "build",
+		Action::Test => "test",
+		Action::Boot => "boot",
+		Action::Switch => "switch",
+		Action::DryActivate => "dry_activate",
+		Action::Rollback => "rollback",
+	};
+	let outcome = match report.outcome.status {
+		Status::Success => "success",
+		Status::Failed => "failure",
+		Status::NotApplied => "not_applied",
+	};
+	let phase = report
+		.outcome
+		.phase
+		.filter(|_| report.outcome.status != Status::Success);
+	let code = report
+		.code
+		.or_else(|| phase.map(|phase| phase_code(report.action, phase)));
+	let phase = phase.map(Phase::as_str);
+	noxi_telemetry::usage::record(noxi_telemetry::usage::Event::system(
+		action,
+		outcome,
+		phase,
+		code,
+		report.started.elapsed(),
+	));
+	noxi_telemetry::diag::count(
+		"noxi.system.operations",
+		&[("noxi.system.action", action), ("noxi.outcome", outcome)],
+		1,
+	);
+	if let Some(code) = code {
+		noxi_telemetry::diag::event(
+			"noxi.diagnostic",
+			true,
+			&[("error.type", code), ("noxi.system.action", action)],
+		);
 	}
 }
 
@@ -1489,6 +1534,7 @@ pub(crate) fn resolve(source: &SourceChoice, hostname: Option<&str>) -> Result<R
 /// Run one `noxi system ACTION`.
 pub fn rebuild(options: RebuildOptions, out: &mut dyn Write, err: &mut dyn Write) -> ExitCode {
 	let console = &mut options.display.console(err);
+	let _span = noxi_telemetry::diag::span("noxi.system.operation");
 	let report = perform(&options, console);
 	conclude(&report, out, console, options.json)
 }
@@ -2422,6 +2468,7 @@ pub(crate) fn set_profile(options: &RebuildOptions, closure: &Path) -> Result<()
 
 /// Run `noxi system rollback`.
 pub fn rollback(request: RollbackRequest, out: &mut dyn Write, err: &mut dyn Write) -> ExitCode {
+	let _span = noxi_telemetry::diag::span("noxi.system.operation");
 	let console = &mut request.display.console(err);
 	let report = perform_rollback(&request, false, console);
 	conclude(&report, out, console, request.json)

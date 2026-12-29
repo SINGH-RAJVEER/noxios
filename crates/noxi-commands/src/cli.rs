@@ -53,6 +53,7 @@ pub fn show_man_page(name: &str) -> Failure {
 	let mut manpath = man_dir.into_os_string();
 	manpath.push(":");
 	nix_compat::log::logger::stop();
+	noxi_telemetry::process::hand_off();
 	let error = std::process::Command::new("man")
 		.arg(name)
 		.env("MANPATH", manpath)
@@ -142,6 +143,16 @@ fn main_with_mode(
 	command: fn(Settings, Vec<String>) -> Result<ExitCode, Failure>,
 	native: bool,
 ) -> ExitCode {
+	noxi_telemetry::usage::set_release(env!("CARGO_PKG_VERSION"));
+	if noxi_telemetry::usage::run_sender_if_asked() {
+		return ExitCode::SUCCESS;
+	}
+	// noxi's helper processes and the daemon are not commands of the user's.
+	match std::env::args().nth(1).as_deref() {
+		Some("daemon") => {}
+		Some(arg) if arg.starts_with("__") => noxi_telemetry::diag::init("noxi"),
+		_ => noxi_telemetry::process::begin(default_name, native),
+	}
 	#[cfg(feature = "eval-allocation-diagnostics")]
 	let _allocation_diagnostics = crate::allocation_diagnostics::ReportGuard::new();
 	noxi_build::interrupt::install();
@@ -176,6 +187,12 @@ fn main_with_mode(
 				}
 				result => result,
 			};
+			let outcome = match &result {
+				Ok(code) => noxi_telemetry::process::outcome_of(*code),
+				Err(_) if noxi_build::interrupt::interrupted() => "interrupted",
+				Err(Failure::Usage(_)) => "usage_error",
+				Err(_) => "failure",
+			};
 			let code = match result {
 				Ok(code) => code,
 				Err(Failure::Usage(message)) => {
@@ -194,12 +211,17 @@ fn main_with_mode(
 			};
 			// The progress bar clears its line and shows the cursor.
 			nix_compat::log::logger::stop();
+			noxi_telemetry::process::finish(outcome);
+			// A helper process has no command, only what it recorded.
+			noxi_telemetry::diag::finish();
 			code
 		})
 		.expect("start the command thread")
 		.join();
 	// A panicking command leaves the bar running; restore the terminal.
 	nix_compat::log::logger::stop();
+	// Still open only if the command panicked.
+	noxi_telemetry::process::finish("failure");
 	code.unwrap_or(ExitCode::FAILURE)
 }
 

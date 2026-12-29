@@ -5,7 +5,7 @@ use std::path::Path;
 
 use anyhow::{Context, Result};
 
-use crate::{Config, TelemetrySettings};
+use crate::Config;
 
 pub(crate) fn load(path: &Path) -> Result<Config> {
 	parse(path, crate::files::read(path)?.as_deref())
@@ -14,10 +14,7 @@ pub(crate) fn load(path: &Path) -> Result<Config> {
 /// What `raw`, the text of `path`, sets. No file is a fresh install.
 fn parse(path: &Path, raw: Option<&[u8]>) -> Result<Config> {
 	let Some(raw) = raw else {
-		return Ok(Config {
-			telemetry: TelemetrySettings::fresh_install(),
-			..Config::default()
-		});
+		return Ok(Config::default());
 	};
 	serde_json::from_slice(raw).with_context(|| format!("parsing {}", path.display()))
 }
@@ -27,30 +24,9 @@ pub(crate) fn save(path: &Path, config: &Config) -> Result<()> {
 	let _lock = lock(&path)?;
 	let raw = crate::files::read(&path)?;
 	let mut saved = config.clone();
-	// A theme/search save from a stale instance must never change consent.
-	saved.telemetry = if raw.is_none() && config.telemetry.revision != 0 {
-		TelemetrySettings::default()
-	} else {
-		parse(&path, raw.as_deref())?.telemetry
-	};
+	// A save from a stale instance never changes or drops what is on disk.
+	saved.legacy_telemetry = parse(&path, raw.as_deref())?.legacy_telemetry;
 	write(&path, raw.as_deref(), &saved)
-}
-
-pub(crate) fn set_telemetry_enabled(path: &Path, enabled: bool) -> Result<TelemetrySettings> {
-	update_telemetry(path, |settings| settings.changed(enabled))
-}
-
-pub(crate) fn update_telemetry(
-	path: &Path,
-	change: impl FnOnce(TelemetrySettings) -> Result<TelemetrySettings>,
-) -> Result<TelemetrySettings> {
-	let path = write_path(path)?;
-	let _lock = lock(&path)?;
-	let raw = crate::files::read(&path)?;
-	let mut saved = parse(&path, raw.as_deref())?;
-	saved.telemetry = change(saved.telemetry)?;
-	write(&path, raw.as_deref(), &saved)?;
-	Ok(saved.telemetry)
 }
 
 fn lock(path: &Path) -> Result<File> {
@@ -93,130 +69,50 @@ mod tests {
 	use super::*;
 
 	#[test]
-	fn fresh_defaults_and_legacy_opt_out_are_distinct() {
+	fn an_earlier_usage_data_entry_outlives_a_stale_save() {
 		let directory = tempfile::tempdir().expect("test directory");
 		let path = directory.path().join("settings.json");
-		let fresh = load(&path).expect("fresh settings").telemetry;
-		assert!(fresh.enabled && fresh.app_starts);
-		assert!(!fresh.activation_outcomes);
-		save(&path, &Config::default()).expect("save fresh defaults");
-		assert_eq!(load(&path).expect("saved settings").telemetry, fresh);
-
-		for raw in [
-			r#"{"channel":"stable","target":"nixos-system"}"#,
-			r#"{"channel":"stable","target":"nixos-system","telemetry":{"enabled":false,"consent_version":4,"revision":2}}"#,
-		] {
-			fs::write(&path, raw).expect("legacy settings");
-			let legacy = load(&path).expect("read legacy settings").telemetry;
-			assert!(!legacy.enabled);
-			let changed = update_telemetry(&path, |settings| {
-				settings.with_category(crate::TelemetryCategory::ActivationOutcomes, true)
-			})
-			.expect("save category");
-			assert!(!changed.enabled);
-			assert!(changed.activation_outcomes);
-			let enabled = set_telemetry_enabled(&path, true).expect("enable master");
-			assert!(enabled.enabled && enabled.activation_outcomes);
-			let disabled = set_telemetry_enabled(&path, false).expect("disable master");
-			assert!(!disabled.enabled && disabled.activation_outcomes);
-		}
-	}
-
-	#[test]
-	fn ordinary_saves_cannot_enable_collection_or_restore_deleted_consent() {
-		let directory = tempfile::tempdir().expect("test directory");
-		let path = directory.path().join("settings.json");
-		let config = Config {
-			telemetry: TelemetrySettings::default()
-				.changed(true)
-				.expect("local consent"),
-			..Config::default()
-		};
-		save(&path, &config).expect("save defaults");
+		save(&path, &Config::default()).expect("fresh save");
+		assert!(load(&path).expect("load").legacy_telemetry.is_none());
+		fs::write(
+			&path,
+			r#"{"channel":"stable","target":"nixos-system","telemetry":{"enabled":false,"revision":2}}"#,
+		)
+		.expect("legacy settings");
+		save(&path, &Config::default()).expect("stale save");
 		assert_eq!(
-			load(&path).expect("load").telemetry,
-			TelemetrySettings::default()
+			load(&path).expect("load").legacy_telemetry,
+			Some(serde_json::json!({"enabled": false, "revision": 2}))
 		);
-		set_telemetry_enabled(&path, true).expect("enable");
-		let stale = load(&path).expect("enabled snapshot");
-		fs::remove_file(&path).expect("delete settings");
-		save(&path, &stale).expect("save stale snapshot");
-		assert!(!load(&path).expect("load").telemetry.enabled);
 	}
 
 	#[test]
-	fn a_stale_preference_save_preserves_opt_out_and_its_revision() {
+	fn invalid_settings_are_never_replaced_by_a_save() {
 		let directory = tempfile::tempdir().expect("test directory");
 		let path = directory.path().join("settings.json");
-		set_telemetry_enabled(&path, true).expect("enable");
-		let mut stale = load(&path).expect("enabled snapshot");
-		let disabled = set_telemetry_enabled(&path, false).expect("disable");
-		stale.theme = "nord".into();
-		save(&path, &stale).expect("save stale theme");
-		let saved = load(&path).expect("load");
-		assert_eq!(saved.theme, "nord");
-		assert_eq!(saved.telemetry, disabled);
-		assert!(!saved.telemetry.enabled);
+		fs::write(&path, "{broken").expect("invalid settings");
+		assert!(load(&path).is_err());
+		assert!(save(&path, &Config::default()).is_err());
+		assert_eq!(
+			fs::read_to_string(&path).expect("unchanged settings"),
+			"{broken"
+		);
 	}
 
 	#[test]
-	fn explicit_consent_changes_preserve_other_saved_preferences() {
-		let directory = tempfile::tempdir().expect("test directory");
-		let path = directory.path().join("settings.json");
-		let preferences = Config {
-			theme: "dracula".into(),
-			..Config::default()
-		};
-		save(&path, &preferences).expect("save preferences");
-		let consent = set_telemetry_enabled(&path, true).expect("enable");
-		let saved = load(&path).expect("load");
-		assert_eq!(saved.theme, "dracula");
-		assert_eq!(saved.telemetry, consent);
-		assert_eq!(consent.revision, 1);
-	}
-
-	#[test]
-	fn invalid_settings_are_never_replaced_by_a_save_or_consent_change() {
-		let directory = tempfile::tempdir().expect("test directory");
-		let path = directory.path().join("settings.json");
-		for raw in [
-			"{broken",
-			r#"{"channel":"stable","target":"nixos-system","telemetry":{"enabled":"yes"}}"#,
-		] {
-			fs::write(&path, raw).expect("invalid settings");
-			assert!(load(&path).is_err());
-			assert!(save(&path, &Config::default()).is_err());
-			assert!(set_telemetry_enabled(&path, true).is_err());
-			assert_eq!(fs::read_to_string(&path).expect("unchanged settings"), raw);
-		}
-	}
-
-	#[test]
-	fn a_failed_consent_write_keeps_saved_consent_unchanged() {
-		let directory = tempfile::tempdir().expect("test directory");
-		let path = directory.path().join("settings.json");
-		set_telemetry_enabled(&path, false).expect("initial opt-out");
-		fs::remove_file(path.with_extension("lock")).expect("remove unlocked file");
-		fs::create_dir(path.with_extension("lock")).expect("block writes");
-		assert!(set_telemetry_enabled(&path, true).is_err());
-		assert!(!load(&path).expect("load").telemetry.enabled);
-	}
-
-	#[test]
-	fn concurrent_updates_serialize_read_modify_write_and_keep_json_complete() {
+	fn concurrent_saves_keep_json_complete() {
 		let directory = tempfile::tempdir().expect("test directory");
 		let path = directory.path().join("settings.json");
 		save(&path, &Config::default()).expect("initial settings");
 		let barrier = Arc::new(Barrier::new(5));
 		std::thread::scope(|scope| {
-			for worker in 0..4 {
+			for _ in 0..4 {
 				let path = &path;
 				let barrier = Arc::clone(&barrier);
 				scope.spawn(move || {
 					barrier.wait();
-					for iteration in 0..12 {
-						set_telemetry_enabled(path, (worker + iteration) % 2 == 0)
-							.expect("concurrent consent");
+					for _ in 0..12 {
+						save(path, &Config::default()).expect("concurrent save");
 					}
 				});
 			}
@@ -225,10 +121,6 @@ mod tests {
 				load(&path).expect("readers always see complete JSON");
 			}
 		});
-		let consent = set_telemetry_enabled(&path, false).expect("final opt out");
-		assert_eq!(consent.revision, 49);
-		assert!(!consent.enabled);
-		assert_eq!(load(&path).expect("load").telemetry, consent);
 	}
 
 	#[cfg(unix)]
@@ -241,17 +133,11 @@ mod tests {
 		save(&destination, &Config::default()).expect("initial settings");
 		let path = directory.path().join("settings.json");
 		symlink(&destination, &path).expect("settings link");
-		set_telemetry_enabled(&path, true).expect("enable through link");
+		save(&path, &Config::default()).expect("save through link");
 		assert!(
 			fs::symlink_metadata(&path)
 				.expect("link metadata")
 				.is_symlink()
-		);
-		assert!(
-			load(&destination)
-				.expect("target settings")
-				.telemetry
-				.enabled
 		);
 		assert_eq!(
 			fs::metadata(&destination)

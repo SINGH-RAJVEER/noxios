@@ -1,0 +1,18 @@
+[package]
+name = "noxi-telemetry"
+version = "0.0.1"
+edition = "2024"
+rust-version = "1.95.0"
+description = "Consent, anonymous usage counts and OpenTelemetry export for noxi and noxios Settings"
+license = "GPL-3.0-or-later"
+repository = "https://github.com/SINGH-RAJVEER/nix-rs"
+
+# Also built by the Settings workspace, so nothing is inherited from a workspace.
+[dependencies]
+libc = "0.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+ureq = "3"
+
+[dev-dependencies]
+tempfile = "3"

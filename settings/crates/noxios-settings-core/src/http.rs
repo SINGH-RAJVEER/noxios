@@ -9,9 +9,21 @@ use anyhow::{Context, Result};
 /// not an answer worth holding in memory.
 const MAX_BODY_BYTES: usize = 64 * 1024 * 1024;
 
+/// The TLS setup every HTTP client of this crate uses.
+fn tls_config() -> rustls::ClientConfig {
+	let roots = rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+	rustls::ClientConfig::builder_with_provider(
+		rustls::crypto::aws_lc_rs::default_provider().into(),
+	)
+	.with_safe_default_protocol_versions()
+	.expect("AWS-LC supports the default TLS versions")
+	.with_root_certificates(roots)
+	.with_no_client_auth()
+}
+
 pub(crate) fn client() -> Result<reqwest::Client> {
 	reqwest::Client::builder()
-		.use_preconfigured_tls(crate::telemetry::tls_config())
+		.use_preconfigured_tls(tls_config())
 		.user_agent("noxios-settings")
 		.referer(false)
 		.connect_timeout(Duration::from_secs(10))

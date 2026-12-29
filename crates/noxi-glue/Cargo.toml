@@ -8,6 +8,7 @@ license = "GPL-3.0-or-later"
 repository = "https://github.com/SINGH-RAJVEER/nix-rs"
 
 [dependencies]
+noxi-telemetry = { version = "0.0.1", path = "../noxi-telemetry" }
 bstr.workspace = true
 bytes.workspace = true
 data-encoding.workspace = true

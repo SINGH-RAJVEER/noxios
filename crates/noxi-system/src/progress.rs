@@ -577,6 +577,8 @@ pub struct Console<'a> {
 	area: Option<String>,
 	phase: Option<&'static str>,
 	phase_started: Instant,
+	/// The diagnostics span of the phase that is running.
+	phase_span: Option<noxi_telemetry::diag::Span>,
 }
 
 impl<'a> Console<'a> {
@@ -603,6 +605,7 @@ impl<'a> Console<'a> {
 			area: None,
 			phase: None,
 			phase_started: Instant::now(),
+			phase_span: None,
 		}
 	}
 
@@ -710,6 +713,15 @@ impl<'a> Console<'a> {
 		self.drain();
 		self.phase = (!finished).then_some(phase);
 		self.phase_started = Instant::now();
+		if finished {
+			self.phase_span = None;
+		} else if noxi_telemetry::diag::enabled() {
+			// The old phase ends before the new one starts.
+			self.phase_span = None;
+			self.phase_span = Some(noxi_telemetry::diag::span(&format!(
+				"noxi.system.phase.{phase}"
+			)));
+		}
 		match self.format {
 			Format::Text => {
 				self.summarize_substitutions();

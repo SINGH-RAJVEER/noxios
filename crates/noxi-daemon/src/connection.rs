@@ -94,6 +94,50 @@ pub mod op {
 	pub const ADD_BUILD_LOG: u64 = 45;
 }
 
+/// The span of a worker operation.
+fn op_name(op: u64) -> &'static str {
+	match op {
+		op::IS_VALID_PATH => "noxi.daemon.is_valid_path",
+		op::ADD_TO_STORE => "noxi.daemon.add_to_store",
+		op::ADD_TEXT_TO_STORE => "noxi.daemon.add_text_to_store",
+		op::BUILD_PATHS => "noxi.daemon.build_paths",
+		op::ADD_INDIRECT_ROOT => "noxi.daemon.add_indirect_root",
+		op::BUILD_PATHS_WITH_RESULTS => "noxi.daemon.build_paths_with_results",
+		op::ADD_PERM_ROOT => "noxi.daemon.add_perm_root",
+		op::QUERY_REFERRERS => "noxi.daemon.query_referrers",
+		op::ENSURE_PATH => "noxi.daemon.ensure_path",
+		op::ADD_TEMP_ROOT => "noxi.daemon.add_temp_root",
+		op::SYNC_WITH_GC => "noxi.daemon.sync_with_gc",
+		op::FIND_ROOTS => "noxi.daemon.find_roots",
+		op::QUERY_DERIVER => "noxi.daemon.query_deriver",
+		op::SET_OPTIONS => "noxi.daemon.set_options",
+		op::COLLECT_GARBAGE => "noxi.daemon.collect_garbage",
+		op::QUERY_DERIVATION_OUTPUTS => "noxi.daemon.query_derivation_outputs",
+		op::QUERY_ALL_VALID_PATHS => "noxi.daemon.query_all_valid_paths",
+		op::QUERY_PATH_INFO => "noxi.daemon.query_path_info",
+		op::QUERY_DERIVATION_OUTPUT_NAMES => "noxi.daemon.query_derivation_output_names",
+		op::QUERY_PATH_FROM_HASH_PART => "noxi.daemon.query_path_from_hash_part",
+		op::QUERY_VALID_PATHS => "noxi.daemon.query_valid_paths",
+		op::QUERY_SUBSTITUTABLE_PATH_INFO => "noxi.daemon.query_substitutable_path_info",
+		op::QUERY_SUBSTITUTABLE_PATH_INFOS => "noxi.daemon.query_substitutable_path_infos",
+		op::QUERY_SUBSTITUTABLE_PATHS => "noxi.daemon.query_substitutable_paths",
+		op::QUERY_VALID_DERIVERS => "noxi.daemon.query_valid_derivers",
+		op::OPTIMISE_STORE => "noxi.daemon.optimise_store",
+		op::VERIFY_STORE => "noxi.daemon.verify_store",
+		op::BUILD_DERIVATION => "noxi.daemon.build_derivation",
+		op::ADD_SIGNATURES => "noxi.daemon.add_signatures",
+		op::NAR_FROM_PATH => "noxi.daemon.nar_from_path",
+		op::ADD_TO_STORE_NAR => "noxi.daemon.add_to_store_nar",
+		op::QUERY_MISSING => "noxi.daemon.query_missing",
+		op::QUERY_DERIVATION_OUTPUT_MAP => "noxi.daemon.query_derivation_output_map",
+		op::REGISTER_DRV_OUTPUT => "noxi.daemon.register_drv_output",
+		op::QUERY_REALISATION => "noxi.daemon.query_realisation",
+		op::ADD_MULTIPLE_TO_STORE => "noxi.daemon.add_multiple_to_store",
+		op::ADD_BUILD_LOG => "noxi.daemon.add_build_log",
+		_ => "noxi.daemon.other",
+	}
+}
+
 /// Sent by a noxi client as the first obsolete number of `CollectGarbage` to
 /// set [`GcOptions::follow_keep`]. Other clients send 0, and other daemons
 /// ignore it.
@@ -720,6 +764,7 @@ impl<R: Read + Send, W: Write + Send + 'static> Connection<'_, R, W> {
 	}
 
 	fn perform_op(&mut self, op: u64) -> Result<()> {
+		let _span = noxi_telemetry::diag::span_of(op_name(op), noxi_telemetry::diag::Kind::Server);
 		match op {
 			op::REGISTER_DRV_OUTPUT | op::QUERY_REALISATION => {
 				self.start()?;
