@@ -11,7 +11,7 @@ use std::sync::OnceLock;
 use noxi_eval::Value;
 use noxi_eval::explain::{
 	ContextReport, Cycle, Dependency, Failure as Explanation, Hop, Link, Location, Operand, Origin,
-	Recording, Source, Step, StepKind,
+	Others, Recording, Source, Step, StepKind,
 };
 use serde_json::json;
 
@@ -652,6 +652,10 @@ fn write_operands(out: &mut String, operands: &[Operand], direct: bool) {
 	);
 	for operand in operands {
 		let _ = write!(out, "  `{}`", operand.expression);
+		if let Some(call) = &operand.passed_to {
+			let end = if operand.through.is_empty() { "" } else { "," };
+			let _ = write!(out, ", passed to `{call}`{end}");
+		}
 		for (index, location) in operand.through.iter().enumerate() {
 			let attribute = location
 				.attribute
@@ -687,6 +691,19 @@ fn write_operands(out: &mut String, operands: &[Operand], direct: bool) {
 	}
 }
 
+/// The values the failing expression used, and what it computed of others.
+fn write_used(out: &mut String, failure: &Explanation, direct: bool) {
+	write_operands(out, &failure.operands, direct);
+	if let Some(last) = &failure.computed_last {
+		let _ = writeln!(
+			out,
+			"\nThe value the failing operation computed last, which need not be the one at fault:\n  `{}`  {}",
+			last.expression,
+			at(last)
+		);
+	}
+}
+
 fn failure_text(failure: &Explanation, full: bool) -> String {
 	let mut out = String::new();
 	let _ = writeln!(out, "error: {}", failure.message);
@@ -707,21 +724,48 @@ fn failure_text(failure: &Explanation, full: bool) -> String {
 			}
 		}
 		for known in &failure.candidates {
+			let other = match &known.alias_of {
+				Some(option) => format!(", another name of `{option}`,"),
+				None => String::new(),
+			};
 			let _ = writeln!(
 				out,
-				"\nDefinitions of `{}` in your files (it is not known if the message is about any of these):",
+				"\nDefinitions of `{}`{other} in your files (it is not known if the message is about any of these):",
 				known.option
 			);
 			for definition in &known.definitions {
 				let _ = writeln!(out, "  {}", at(definition));
 				excerpt(out, definition, "  ");
 			}
+			if let Some(call) = &known.renamed_at {
+				let _ = writeln!(out, "  It is made another name at {}.", at(call));
+			}
+		}
+		if let Some(option) = &failure.without_value {
+			if !option.definitions.is_empty() {
+				let _ = writeln!(
+					out,
+					"\nDefinitions of `{}` in your files, which gave it no value:",
+					option.option
+				);
+				for definition in &option.definitions {
+					let _ = writeln!(out, "  {}", at(definition));
+					excerpt(out, definition, "  ");
+				}
+			}
+			if !option.declarations.is_empty() {
+				let _ = writeln!(out, "\n`{}` is declared at:", option.option);
+				for declaration in &option.declarations {
+					let _ = writeln!(out, "  {}", at(declaration));
+					excerpt(out, declaration, "  ");
+				}
+			}
 		}
 	};
 	let direct = failure.cause.as_ref().is_some_and(|cause| cause.direct);
 	if !direct {
 		definitions(&mut out);
-		write_operands(&mut out, &failure.operands, direct);
+		write_used(&mut out, failure, direct);
 	}
 	if let Some(cause) = &failure.cause {
 		let binding = match &cause.binding {
@@ -754,7 +798,7 @@ fn failure_text(failure: &Explanation, full: bool) -> String {
 	}
 	if direct {
 		definitions(&mut out);
-		write_operands(&mut out, &failure.operands, direct);
+		write_used(&mut out, failure, direct);
 	}
 	if failure.cause.is_none()
 		&& let Some(raised) = &failure.raised_at
@@ -811,33 +855,62 @@ fn location(location: Option<&Location>) -> String {
 	)
 }
 
+/// Say how many other operations can be meant, all of which `did` the same.
+fn write_others(out: &mut String, others: Others, what: &str, did: &str, indent: &str) {
+	if others.other_places > 0 || others.more_places {
+		let _ = writeln!(
+			out,
+			"{indent}{}{} {did}, and this is one of them",
+			if others.more_places { "at least " } else { "" },
+			count(others.other_places, what)
+		);
+	}
+}
+
 fn write_source(out: &mut String, source: &Source, indent: &str) {
-	let _ = match source {
+	let same = ("other operation", "produced the same text");
+	let (others, (what, did)) = match source {
 		Source::Derivation {
 			name,
 			location: written,
-		} => writeln!(
-			out,
-			"{indent}from the derivation `{name}`, named {}",
-			location(written.as_ref())
-		),
-		Source::Path { location: written } => writeln!(
-			out,
-			"{indent}from a path copied to the store {}",
-			location(written.as_ref())
-		),
+			others,
+		} => {
+			let _ = writeln!(
+				out,
+				"{indent}from the derivation `{name}`, named {}",
+				location(written.as_ref())
+			);
+			(*others, ("other place", "named the same derivation"))
+		}
+		Source::Path {
+			location: written,
+			others,
+		} => {
+			let _ = writeln!(
+				out,
+				"{indent}from a path copied to the store {}",
+				location(written.as_ref())
+			);
+			(*others, same)
+		}
 		Source::Builtin {
 			name,
 			location: written,
-		} => writeln!(
-			out,
-			"{indent}added by `builtins.{name}` {}",
-			location(written.as_ref())
-		),
+			others,
+		} => {
+			let _ = writeln!(
+				out,
+				"{indent}added by `builtins.{name}` {}",
+				location(written.as_ref())
+			);
+			(*others, same)
+		}
 		Source::Unknown { reason } => {
-			writeln!(out, "{indent}origin not determined: {reason}")
+			let _ = writeln!(out, "{indent}origin not determined: {reason}");
+			return;
 		}
 	};
+	write_others(out, others, what, did, &format!("{indent}  "));
 }
 
 fn write_hop(out: &mut String, hop: &Hop) {
@@ -873,14 +946,22 @@ fn write_hop(out: &mut String, hop: &Hop) {
 			count(hop.other_parts, "other part")
 		);
 	}
-	if hop.other_places > 0 {
+	if hop.unchanged {
 		let _ = writeln!(
 			out,
-			"      {}{} produced the same text, and this is one of them",
-			if hop.more_places { "at least " } else { "" },
-			count(hop.other_places, "other place")
+			"      the text is the same without this, so it need not have passed through it"
 		);
 	}
+	write_others(
+		out,
+		Others {
+			other_places: hop.other_places,
+			more_places: hop.more_places,
+		},
+		"other operation",
+		"produced the same text",
+		"      ",
+	);
 }
 
 fn dependency_name(kind: &str, path: &str, output: Option<&String>) -> String {
@@ -907,6 +988,16 @@ fn write_dependency(out: &mut String, dependency: &Dependency) {
 	);
 	for hop in &dependency.through {
 		write_hop(out, hop);
+	}
+	if dependency.omitted > 0 {
+		let _ = writeln!(
+			out,
+			"    through {}, not listed here",
+			count(dependency.omitted, "more operation")
+		);
+	}
+	if dependency.incomplete {
+		let _ = writeln!(out, "    through operations that are not recorded");
 	}
 	write_source(out, &dependency.source, "    ");
 }

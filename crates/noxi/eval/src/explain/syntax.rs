@@ -164,6 +164,19 @@ pub(super) fn binding_around<'t>(
 		.last()
 }
 
+/// The selection whose attribute name `node` is, or whose set if there are
+/// several names after it. The evaluator waits for the value of `a.b` in
+/// `a.b.c` at the position of `a`.
+pub(super) fn selection_around(node: ast::AnyNode<'_>) -> Option<ast::Select<'_>> {
+	let parent = node.parent()?;
+	if parent.kind() == rnix::SyntaxKind::NODE_ATTRPATH {
+		return parent.parent()?.cast::<ast::Select>();
+	}
+	let select = parent.cast::<ast::Select>()?;
+	let is_set = select.expr().is_some_and(|set| set.id() == node.id());
+	(is_set && select.attrpath()?.attrs().count() > 1).then_some(select)
+}
+
 /// What the evaluator's position stands for: the whole operation for that of
 /// its operator, and the whole selection for that of an attribute's name.
 pub(super) enum Meant {
@@ -176,13 +189,8 @@ pub(super) fn meant(source: &SourceCode, span: Span) -> Meant {
 	let file = source.get_file(span);
 	let found = with_tree(source, span, |tree, range| {
 		let mut node = expression_at(tree, &range)?.any();
-		if let Some(path) = node
-			.parent()
-			.filter(|parent| parent.kind() == rnix::SyntaxKind::NODE_ATTRPATH)
-			&& let Some(select) = path.parent()
-			&& select.cast::<ast::Select>().is_some()
-		{
-			node = select;
+		if let Some(select) = selection_around(node) {
+			node = select.any();
 		}
 		// The position of a sum is that of its right operand, which is what
 		// is meant unless that needs no computation.
@@ -417,6 +425,84 @@ pub(super) fn is_same_code(source: &SourceCode, whole: Span, part: Span) -> bool
 		}
 	})
 	.unwrap_or(false)
+}
+
+/// Whether the value of the expression at `part` is that of the one at `whole`
+/// around it whenever it is computed: the body of a `let`, `with` or `assert`,
+/// or a branch of an `if`.
+pub(super) fn is_result_of(source: &SourceCode, whole: Span, part: Span) -> bool {
+	let file = source.get_file(whole);
+	let whole = (whole.low() - file.span.low()) as u32..(whole.high() - file.span.low()) as u32;
+	with_tree(source, part, |tree, at| {
+		let mut node = expression_at(tree, &at)?.any();
+		loop {
+			if super::origins::range(node) == whole {
+				return Some(true);
+			}
+			let parent = node.parent()?;
+			let is = |expr: Option<ast::Expr<'_>>| expr.is_some_and(|expr| expr.id() == node.id());
+			let result = if let Some(scope) = parent.cast::<ast::LetIn>() {
+				is(scope.body())
+			} else if let Some(scope) = parent.cast::<ast::With>() {
+				is(scope.body())
+			} else if let Some(scope) = parent.cast::<ast::Assert>() {
+				is(scope.body())
+			} else if let Some(branch) = parent.cast::<ast::IfElse>() {
+				is(branch.body()) || is(branch.else_body())
+			} else {
+				parent.cast::<ast::Paren>().is_some()
+			};
+			if !result {
+				return None;
+			}
+			node = parent;
+		}
+	})
+	.unwrap_or(false)
+}
+
+/// Whether `part` is in an argument of the call at `span`.
+pub(super) fn in_argument(source: &SourceCode, span: Span, part: Span) -> bool {
+	let span = source.original_span(span);
+	let part = source.original_span(part);
+	let base = source.get_file(span).span.low();
+	with_tree(source, span, |tree, range| {
+		let mut expr = expression_at(tree, &range)?;
+		while let ast::Expr::Paren(paren) = expr {
+			expr = paren.expr()?;
+		}
+		let mut function = None;
+		while let ast::Expr::Apply(call) = expr {
+			expr = call.lambda()?;
+			function = Some(u32::from(expr.any().text_range().end()));
+		}
+		Some(span.contains(part) && (part.low() - base) as u32 >= function?)
+	})
+	.unwrap_or(false)
+}
+
+/// The expression that gives the value computed at `span`: what a function
+/// there returns, since a builtin such as `map` calls it at its own position.
+pub(super) fn given_back(source: &SourceCode, span: Span) -> Span {
+	let span = source.original_span(span);
+	let file = source.get_file(span);
+	with_tree(source, span, |tree, range| {
+		let mut expr = expression_at(tree, &range)?;
+		// The position of an operator is not that of an expression.
+		let at = expr.any().text_range();
+		if (at.start().into(), at.end().into()) != (range.start, range.end) {
+			return None;
+		}
+		while let ast::Expr::Lambda(function) = expr {
+			expr = function.body()?;
+		}
+		let at = expr.any().text_range();
+		Some(
+			file.span
+				.subspan(u32::from(at.start()).into(), u32::from(at.end()).into()),
+		)
+	})
+	.unwrap_or(span)
 }
 
 /// The place of the expression at `span`.

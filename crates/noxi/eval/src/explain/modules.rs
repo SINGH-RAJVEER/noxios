@@ -37,6 +37,9 @@ pub(super) struct Definition {
 	/// default of the option, so that this can take effect instead.
 	pub(super) guarded: bool,
 	pub(super) root: Root,
+	/// Whether this is the definition of the whole list, for an element of it
+	/// that the source does not tell.
+	pub(super) whole: bool,
 }
 
 /// What the modules in a file say about an option.
@@ -85,6 +88,8 @@ struct Walk<'a> {
 	/// How many conditions and low priorities are around the current expression.
 	guards: usize,
 	depth: usize,
+	/// The binding that is being read.
+	binding: Range<u32>,
 	out: Definitions,
 	/// The functions that are modules, with the path of the option each is a
 	/// submodule of.
@@ -96,8 +101,8 @@ fn range(node: ast::AnyNode<'_>) -> Range<u32> {
 	range.start().into()..range.end().into()
 }
 
-/// The name and arguments of a call.
-fn call(apply: ast::Apply<'_>) -> Option<(String, Vec<ast::Expr<'_>>)> {
+/// The function and arguments of a call.
+fn applied(apply: ast::Apply<'_>) -> Option<(ast::Expr<'_>, Vec<ast::Expr<'_>>)> {
 	let mut arguments = vec![];
 	let mut function = ast::Expr::Apply(apply);
 	loop {
@@ -107,16 +112,207 @@ fn call(apply: ast::Apply<'_>) -> Option<(String, Vec<ast::Expr<'_>>)> {
 				apply.lambda()?
 			}
 			ast::Expr::Paren(paren) => paren.expr()?,
-			ast::Expr::Ident(name) => {
+			_ => {
 				arguments.reverse();
-				return Some((name.text().to_owned(), arguments));
+				return Some((function, arguments));
 			}
-			ast::Expr::Select(select) => {
-				arguments.reverse();
-				return Some((static_name(select.attrpath()?.attrs().last()?)?, arguments));
-			}
-			_ => return None,
 		};
+	}
+}
+
+/// The last name of the function that is called, whichever one that is.
+fn called_name(function: ast::Expr<'_>) -> Option<String> {
+	match function {
+		ast::Expr::Ident(name) => Some(name.text().to_owned()),
+		ast::Expr::Select(select) => static_name(select.attrpath()?.attrs().last()?),
+		_ => None,
+	}
+}
+
+/// The name and arguments of a call of a function of the Nixpkgs library.
+/// Another function with such a name can do anything.
+fn call(apply: ast::Apply<'_>) -> Option<(String, Vec<ast::Expr<'_>>)> {
+	let (function, arguments) = applied(apply)?;
+	is_from_library(function, 0).then_some((called_name(function)?, arguments))
+}
+
+/// The parts of the library that have functions it has itself as well.
+const LIBRARY_PARTS: &[&str] = &["modules", "lists", "attrsets"];
+
+/// Whether `function` is one of the library, as far as names tell.
+fn is_from_library(function: ast::Expr<'_>, depth: usize) -> bool {
+	if depth > MAX_DEPTH || settle(function, depth).is_some() {
+		// It is written in this file.
+		return false;
+	}
+	match function {
+		ast::Expr::Paren(paren) => paren
+			.expr()
+			.is_some_and(|expr| is_from_library(expr, depth + 1)),
+		ast::Expr::Select(select) => {
+			let Some(path) = select.attrpath() else {
+				return false;
+			};
+			let names: Vec<Option<String>> = path.attrs().map(static_name).collect();
+			let Some((_, before)) = names.split_last() else {
+				return false;
+			};
+			is_library(select.expr(), before, depth + 1)
+		}
+		ast::Expr::Ident(name) => match binding_of(name.any(), name.text()) {
+			Bound::To(expr) => is_from_library(expr, depth + 1),
+			Bound::From(set) => is_library(Some(set), &[], depth + 1),
+			Bound::Unknown => false,
+			// From a `with`, or a name that is not bound at all.
+			Bound::Not => {
+				let mut namespaces = vec![];
+				let mut node = Some(name.any());
+				while let Some(current) = node {
+					let parent = current.parent();
+					if let Some(scope) = parent.and_then(|parent| parent.cast::<ast::With>())
+						&& scope.body().is_some_and(|body| body.id() == current.id())
+					{
+						namespaces.push(scope.namespace());
+					}
+					node = parent;
+				}
+				namespaces.is_empty()
+					|| namespaces
+						.into_iter()
+						.any(|namespace| is_library(namespace, &[], depth + 1))
+			}
+		},
+		_ => false,
+	}
+}
+
+/// Whether the attribute `path` of `set` is the library, by its name.
+fn is_library(set: Option<ast::Expr<'_>>, path: &[Option<String>], depth: usize) -> bool {
+	if depth > MAX_DEPTH {
+		return false;
+	}
+	let mut path = path;
+	while let [before @ .., Some(last)] = path
+		&& LIBRARY_PARTS.contains(&last.as_str())
+	{
+		path = before;
+	}
+	if let Some(last) = path.last() {
+		return last.as_deref() == Some("lib");
+	}
+	match set {
+		Some(ast::Expr::Paren(paren)) => is_library(paren.expr(), &[], depth + 1),
+		Some(ast::Expr::Select(select)) => {
+			let Some(path) = select.attrpath() else {
+				return false;
+			};
+			let names: Vec<Option<String>> = path.attrs().map(static_name).collect();
+			is_library(select.expr(), &names, depth + 1)
+		}
+		Some(ast::Expr::Ident(name)) => {
+			// `lib = a // b;` can have functions of its own.
+			let extended = matches!(
+				settle(ast::Expr::Ident(name), depth),
+				Some(ast::Expr::BinOp(_) | ast::Expr::AttrSet(_))
+			);
+			!extended
+				&& (name.text() == "lib"
+					|| match binding_of(name.any(), name.text()) {
+						Bound::To(expr) => is_library(Some(expr), &[], depth + 1),
+						_ => false,
+					})
+		}
+		_ => false,
+	}
+}
+
+/// What a name is bound to by the scopes around it.
+enum Bound<'t> {
+	To(ast::Expr<'t>),
+	/// The attribute of this set with the same name.
+	From(ast::Expr<'t>),
+	/// A parameter, or bound in more than one place.
+	Unknown,
+	Not,
+}
+
+/// What `name` is bound to where it is used at `node`.
+fn binding_of<'t>(node: ast::AnyNode<'t>, name: &str) -> Bound<'t> {
+	let mut child = node;
+	while let Some(parent) = child.parent() {
+		let own = child
+			.cast::<ast::Inherit>()
+			.is_some_and(|inherit| inherit.from().is_none());
+		let entries: Vec<ast::Entry<'t>> = if own {
+			vec![]
+		} else if let Some(scope) = parent.cast::<ast::LetIn>() {
+			scope.entries().collect()
+		} else if let Some(scope) = parent.cast::<ast::AttrSet>()
+			&& scope.rec_token().is_some()
+		{
+			scope.entries().collect()
+		} else {
+			vec![]
+		};
+		let mut found = vec![];
+		for entry in entries {
+			match entry {
+				ast::Entry::AttrpathValue(binding) => {
+					let mut names = binding
+						.attrpath()
+						.into_iter()
+						.flat_map(|path| path.attrs())
+						.map(static_name);
+					if names.next().flatten().as_deref() == Some(name) {
+						found.push(match binding.value() {
+							Some(value) if names.next().is_none() => Bound::To(value),
+							_ => Bound::Unknown,
+						});
+					}
+				}
+				ast::Entry::Inherit(inherit) => {
+					if inherit
+						.attrs()
+						.any(|attr| static_name(attr).as_deref() == Some(name))
+					{
+						found.push(match inherit.from() {
+							Some(from) => from.expr().map_or(Bound::Unknown, Bound::From),
+							None => binding_of(parent, name),
+						});
+					}
+				}
+			}
+		}
+		if let Some(only) = found.pop() {
+			return if found.is_empty() {
+				only
+			} else {
+				Bound::Unknown
+			};
+		}
+		if let Some(lambda) = parent.cast::<ast::Lambda>()
+			&& lambda.param().is_none_or(|param| takes(param, name))
+		{
+			return Bound::Unknown;
+		}
+		child = parent;
+	}
+	Bound::Not
+}
+
+/// Whether a function with the parameter `param` binds `name`.
+fn takes(param: ast::Param<'_>, name: &str) -> bool {
+	match param {
+		ast::Param::IdentParam(param) => param.text() == name,
+		ast::Param::Pattern(pattern) => {
+			pattern
+				.pat_entries()
+				.any(|entry| entry.ident().is_some_and(|ident| ident.text() == name))
+				|| pattern
+					.pat_bind()
+					.and_then(|bind| bind.ident())
+					.is_some_and(|ident| ident.text() == name)
+		}
 	}
 }
 
@@ -144,26 +340,24 @@ fn bound<'t>(node: ast::AnyNode<'t>, name: &str) -> Option<ast::Expr<'t>> {
 		{
 			return found;
 		}
-		if let Some(lambda) = parent.cast::<ast::Lambda>() {
-			let binds = match lambda.param()? {
-				ast::Param::IdentParam(param) => param.text() == name,
-				ast::Param::Pattern(pattern) => {
-					pattern
-						.pat_entries()
-						.any(|entry| entry.ident().is_some_and(|ident| ident.text() == name))
-						|| pattern
-							.pat_bind()
-							.and_then(|bind| bind.ident())
-							.is_some_and(|ident| ident.text() == name)
-				}
-			};
-			if binds {
-				return None;
-			}
+		if let Some(lambda) = parent.cast::<ast::Lambda>()
+			&& takes(lambda.param()?, name)
+		{
+			return None;
 		}
 		child = parent;
 	}
 	None
+}
+
+/// The number of the element that a component of an option path names, as
+/// messages about one element of a list do.
+fn element_of(name: &str) -> Option<usize> {
+	let (_, entry) = name
+		.strip_prefix("[definition ")?
+		.strip_suffix(']')?
+		.split_once("-entry ")?;
+	entry.parse().ok().filter(|entry| *entry > 0)
 }
 
 /// The value of the entry `name`: `None` if there is none, and `Some(None)`
@@ -262,8 +456,83 @@ impl Walk<'_> {
 			return self.opaque();
 		}
 		self.depth += 1;
-		self.read(expr, path, module);
+		match self
+			.option
+			.get(path.len())
+			.and_then(|name| element_of(name))
+		{
+			Some(number) => self.element(expr, path, number),
+			None => self.read(expr, path, module),
+		}
 		self.depth -= 1;
+	}
+
+	/// Read the element `number` of the list `expr`, which defines the option
+	/// at `path`.
+	fn element(&mut self, expr: ast::Expr<'_>, path: &[String], number: usize) {
+		if self.depth > MAX_DEPTH {
+			return self.not_told();
+		}
+		self.depth += 1;
+		let sides = |walk: &mut Self, sides: [Option<ast::Expr<'_>>; 2]| {
+			walk.guards += 1;
+			for side in sides.into_iter().flatten() {
+				walk.element(side, path, number);
+			}
+			walk.guards -= 1;
+		};
+		match settle(expr, 0) {
+			Some(ast::Expr::List(list)) => {
+				if let Some(item) = list.items().nth(number - 1) {
+					let mut full = path.to_vec();
+					full.push(self.option[path.len()].clone());
+					if full.len() == self.option.len() {
+						self.out.found.push(Definition {
+							range: range(item.any()),
+							value: written(item, 0),
+							guarded: self.guards > 0 || can_yield(Some(item), 0),
+							root: self.root,
+							whole: false,
+						});
+					} else {
+						self.content(item, &full, false);
+					}
+				}
+			}
+			Some(ast::Expr::LetIn(scope)) => sides(self, [scope.body(), None]),
+			Some(ast::Expr::With(scope)) => sides(self, [scope.body(), None]),
+			Some(ast::Expr::Assert(scope)) => sides(self, [scope.body(), None]),
+			Some(ast::Expr::IfElse(branch)) => sides(self, [branch.body(), branch.else_body()]),
+			Some(ast::Expr::Apply(apply)) => match call(apply) {
+				Some((name, arguments)) if name == "mkMerge" && arguments.len() == 1 => {
+					self.elements(arguments[0], &mut |walk, item| {
+						walk.element(item, path, number)
+					});
+				}
+				Some((name, arguments))
+					if WRAPPERS.contains(&(name.as_str(), arguments.len()))
+						|| name == "optionals" && arguments.len() == 2 =>
+				{
+					sides(self, [arguments.last().copied(), None]);
+				}
+				_ => self.not_told(),
+			},
+			_ => self.not_told(),
+		}
+		self.depth -= 1;
+	}
+
+	/// Note the definition being read as one that can have the element that is
+	/// looked for.
+	fn not_told(&mut self) {
+		self.opaque();
+		self.out.found.push(Definition {
+			range: self.binding.clone(),
+			value: None,
+			guarded: true,
+			root: self.root,
+			whole: true,
+		});
 	}
 
 	fn read(&mut self, expr: ast::Expr<'_>, path: &[String], module: bool) {
@@ -470,6 +739,7 @@ impl Walk<'_> {
 					.filter(|_| length == self.option.len())
 					.and_then(|value| written(value, 0)),
 				root: self.root,
+				whole: false,
 			});
 			return;
 		}
@@ -478,10 +748,12 @@ impl Walk<'_> {
 			.into_iter()
 			.map(|name| name.unwrap_or_else(|| "*".to_owned()));
 		let full: Vec<String> = path.iter().cloned().chain(names).collect();
+		let outer = std::mem::replace(&mut self.binding, range);
 		match value {
 			Some(value) => self.content(value, &full, false),
 			None => self.opaque(),
 		}
+		self.binding = outer;
 	}
 }
 
@@ -603,6 +875,7 @@ fn walk<'a>(tree: &Tree<'_>, option: &'a [String]) -> Walk<'a> {
 		root: Root::File,
 		guards: 0,
 		depth: 0,
+		binding: 0..0,
 		out: Definitions::default(),
 		functions: vec![],
 	};
@@ -697,6 +970,61 @@ pub(super) fn declarations(code: &str, option: &[String]) -> Vec<Range<u32>> {
 	found
 }
 
+/// Whether `code` can make one option another name of a second one.
+pub(super) fn can_rename(code: &str) -> bool {
+	["mkRenamedOptionModule", "mkAliasOptionModule"]
+		.iter()
+		.any(|name| code.contains(name))
+}
+
+/// The options that a call in `code` makes other names of `option`, or of a
+/// set it is in, with the position of the call. Only paths that are written
+/// there as lists of strings are read.
+pub(super) fn renamed(file: &codemap::File, option: &[String]) -> Vec<(Vec<String>, Range<u32>)> {
+	fn path(expr: Option<ast::Expr<'_>>) -> Option<Vec<String>> {
+		let ast::Expr::List(list) = settle(expr?, 0)? else {
+			return None;
+		};
+		list.items()
+			.map(|item| match syntax::literal(item)? {
+				Literal::Text(name) => Some(name),
+				_ => None,
+			})
+			.collect()
+	}
+	syntax::with_file(file, |tree| {
+		let mut found = vec![];
+		for node in tree.expr().descendants() {
+			let Some((function, arguments)) = node.cast::<ast::Apply>().and_then(applied) else {
+				continue;
+			};
+			let (from, to) = match (called_name(function).as_deref(), arguments.as_slice()) {
+				(
+					Some("mkRenamedOptionModule" | "mkAliasOptionModule" | "mkAliasOptionModuleMD"),
+					[from, to],
+				) => (path(Some(*from)), path(Some(*to))),
+				(Some("mkRenamedOptionModuleWith"), [arguments]) => {
+					let ast::Expr::AttrSet(set) = *arguments else {
+						continue;
+					};
+					let value = |name| path(entry_value(set, set.any(), name).flatten());
+					(value("from"), value("to"))
+				}
+				_ => continue,
+			};
+			let (Some(mut from), Some(to)) = (from, to) else {
+				continue;
+			};
+			if let Some(rest) = option.strip_prefix(to.as_slice()) {
+				from.extend_from_slice(rest);
+				found.push((from, range(node)));
+			}
+		}
+		Some(found)
+	})
+	.unwrap_or_default()
+}
+
 /// The option that the function at `function` is a submodule of. Empty for
 /// one that is a module by itself, and `None` for one that is not known to
 /// be a module.
@@ -775,6 +1103,38 @@ mod tests {
 			("{ imports = map f [ { a.b = 1; } ]; }", &[], true),
 			("{ x = f { a.b = 1; }; }", &[], false),
 			("{ x.imports = [ { a.b = 1; } ]; }", &[], false),
+			// Functions with the names of those of the library.
+			(
+				"let mkForce = x: 2; in { a.b = 1; a = mkForce { b = 1; }; }",
+				&["a.b = 1;"],
+				true,
+			),
+			("{ own, ... }: { a = own.mkForce { b = 1; }; }", &[], true),
+			(
+				"{ own, ... }: with own; { a = mkIf c { b = 1; }; }",
+				&[],
+				true,
+			),
+			(
+				"{ lib, ... }: with lib; { a = mkIf c { b = 1; }; }",
+				&["b = 1;"],
+				false,
+			),
+			(
+				"{ lib, ... }: let inherit (lib.modules) mkIf; in { a = mkIf c { b = 1; }; }",
+				&["b = 1;"],
+				false,
+			),
+			(
+				"{ pkgs, ... }: let l = pkgs.lib; f = l.mkIf; in { a = f c { b = 1; }; }",
+				&[],
+				true,
+			),
+			(
+				"{ pkgs, ... }: let l = pkgs.lib; in { a = l.mkIf c { b = 1; }; }",
+				&["b = 1;"],
+				false,
+			),
 			(
 				"evalModules { modules = [ { a.b = 1; } ]; }",
 				&["a.b = 1;"],
@@ -789,6 +1149,75 @@ mod tests {
 			assert_eq!(texts, *expected, "{code}");
 			assert_eq!(unread, *opaque, "{code}");
 		}
+	}
+
+	/// The elements of lists that a message names by their numbers.
+	#[test]
+	fn finds_an_element_of_a_list() {
+		let element = "a.\"[definition 2-entry 2]\"";
+		for (code, option, expected) in [
+			("{ a = [ 1 \"x\" ]; }", element, vec!["\"x\""]),
+			(
+				"{ lib, ... }: { a = lib.mkIf c [ 1 \"x\" ]; }",
+				element,
+				vec!["\"x\""],
+			),
+			(
+				"{ lib, ... }: { a = lib.mkMerge [ [ 3 ] [ 1 \"x\" ] ]; }",
+				element,
+				vec!["\"x\""],
+			),
+			(
+				"{ a = if c then [ 1 2 ] else [ 3 4 ]; }",
+				element,
+				vec!["2", "4"],
+			),
+			// A shorter list has no such element.
+			("{ a = [ 1 ]; }", element, vec![]),
+			// Which side has the element depends on the length of the other.
+			(
+				"{ a = b ++ [ 1 \"x\" ]; }",
+				element,
+				vec!["a = b ++ [ 1 \"x\" ];"],
+			),
+			(
+				"{ a = [ { b = 1; } { b = 2; } ]; }",
+				"a.\"[definition 1-entry 2]\".b",
+				vec!["b = 2;"],
+			),
+		] {
+			assert_eq!(found(code, option).0, expected, "{code}");
+		}
+	}
+
+	/// The names that another option was given.
+	#[test]
+	fn finds_renamed_options() {
+		let mut files = codemap::CodeMap::new();
+		let mut names = |code: &str| {
+			let file = files.add_file("module.nix".into(), code.into());
+			renamed(&file, &option_path("a.b.c"))
+				.into_iter()
+				.map(|(from, _)| from.join("."))
+				.collect::<Vec<_>>()
+		};
+		assert_eq!(
+			names("{ imports = [ (lib.mkRenamedOptionModule [ \"x\" ] [ \"a\" \"b\" ]) ]; }"),
+			["x.c"]
+		);
+		assert_eq!(
+			names(
+				"[ (mkRenamedOptionModuleWith { sinceRelease = 1; from = [ \"y\" ]; to = [ \"a\" \"b\" \"c\" ]; }) ]"
+			),
+			["y"]
+		);
+		// Another option, and a path that is not written there.
+		assert_eq!(
+			names(
+				"[ (mkAliasOptionModule [ \"x\" ] [ \"a\" \"d\" ]) (mkAliasOptionModule old [ \"a\" ]) ]"
+			),
+			Vec::<String>::new()
+		);
 	}
 
 	/// Whether the module can declare `a.b`, and whether its definition of it

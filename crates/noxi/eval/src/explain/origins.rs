@@ -35,6 +35,9 @@ use crate::syntax::ast::{self, AstNode, HasEntry};
 pub struct Operand {
 	/// The expression as written.
 	pub expression: String,
+	/// The call the value was passed to, if it is not a value of the failing
+	/// expression itself. Whether that call looked at it is not known.
+	pub passed_to: Option<String>,
 	/// The positions the value came through, nearest first. The last one is
 	/// where it was written, or as far as it could be followed.
 	pub through: Vec<Location>,
@@ -49,12 +52,18 @@ pub struct Operand {
 	pub set_at_attribute: bool,
 	/// Why the value could not be followed further.
 	pub unknown: Option<String>,
+	/// The call that gave the value, if it was followed to one, and the frame
+	/// that names in it are looked up from.
+	#[serde(skip)]
+	pub(super) call: Option<(Span, Option<usize>)>,
 }
 
 /// The most attributes of a set that is named by one of them.
 const MAX_NAMED_SET: usize = 64;
 /// The most operands explained.
-const MAX_OPERANDS: usize = 4;
+const MAX_OPERANDS: usize = 8;
+/// The most operands looked at, with what was passed to calls that gave them.
+const MAX_TRACED: usize = 64;
 /// The most bindings, arguments and files one value is followed through.
 const MAX_HOPS: usize = 64;
 /// The most steps taken for one operand, those that only decide between two
@@ -1251,7 +1260,13 @@ impl Tracer<'_> {
 				Some(Next::Written) => return (Some(point), certain),
 				Some(Next::Unknown(reason)) => match self.only_branch(&point, actual) {
 					Some(at) => point.at = at,
-					None => return (stop(operand, reason), certain),
+					None => {
+						operand.call = point
+							.path
+							.is_empty()
+							.then(|| (span_of(&point.file, &point.at), point.frame));
+						return (stop(operand, reason), certain);
+					}
 				},
 				Some(Next::Contradiction) => {
 					operand.through.clear();
@@ -1536,16 +1551,30 @@ impl Tracer<'_> {
 		self.files().locate(span_of(&file, &binding))
 	}
 
+	/// The value of the expression at `at` in the code that failed, if it was
+	/// computed.
+	fn computed<'t>(
+		&self,
+		file: &Arc<codemap::File>,
+		tree: &'t Tree<'t>,
+		at: &Range<u32>,
+		frame: Option<usize>,
+	) -> Option<Value> {
+		let expr = syntax::expression_at(tree, at).filter(|expr| range(expr.any()) == *at)?;
+		ready(&self.evaluate(file, expr, frame, 0)?.value)
+	}
+
 	/// Where the value of the attribute at `path` of the expression at `at`
 	/// came from. `shown` is the source to name it by, `value` what the error
 	/// says it was, and `missing` an attribute it did not have.
 	fn trace(
 		&self,
+		file: &Arc<File>,
+		frame: Option<usize>,
 		wanted: &Wanted,
 		value: Option<&Value>,
 		missing: Option<&str>,
 	) -> Option<Operand> {
-		let file = &self.failed.0;
 		self.budget.set(MAX_STEPS);
 		let expression = self
 			.files()
@@ -1553,13 +1582,14 @@ impl Tracer<'_> {
 			.expression;
 		let mut operand = Operand {
 			expression,
+			passed_to: None,
 			through: vec![],
 			definitions: vec![],
 			set_at: None,
 			set_at_attribute: false,
 			unknown: None,
+			call: None,
 		};
-		let frame = self.environment().innermost();
 		let actual = self
 			.with_tree(file, |tree| {
 				let expr = syntax::expression_at(tree, &wanted.at)
@@ -1587,6 +1617,9 @@ impl Tracer<'_> {
 			});
 			let (end, sure) = self.follow(start, known.as_ref(), &mut operand);
 			certain = sure;
+			if !certain {
+				operand.call = None;
+			}
 			if let Some(end) = end.filter(|end| end.path.is_empty())
 				&& let Some(literal) = self.with_tree(&end.file, |tree| {
 					syntax::expression_at(tree, &end.at)
@@ -1597,7 +1630,15 @@ impl Tracer<'_> {
 					(&literal, missing),
 					(Literal::Set(names, _), Some(missing)) if names.iter().any(|name| name == missing)
 				);
-				if has_missing || value.as_ref().is_some_and(|value| !literal.can_be(value)) {
+				// The value in the message can be what a set is coerced to.
+				let coerced = actual.is_none()
+					&& matches!(&literal, Literal::Set(names, all) if !all
+					|| names.iter().any(|name| {
+						matches!(name.as_str(), "outPath" | "__toString" | "__functor")
+					}))
+					&& !matches!(value, Some(Value::Attrs(_)));
+				let differs = value.as_ref().is_some_and(|value| !literal.can_be(value));
+				if has_missing || differs && !coerced {
 					operand.through.clear();
 					operand.unknown =
 						Some("it is not the value its name leads to in the source".into());
@@ -1706,7 +1747,7 @@ struct Wanted {
 
 impl Wanted {
 	fn whole(expr: ast::Expr<'_>) -> Self {
-		let at = range(expr.any());
+		let at = range(unwrap_parens(expr).unwrap_or(expr).any());
 		Self {
 			shown: at.clone(),
 			at,
@@ -1798,9 +1839,57 @@ fn selection<'t>(tree: &'t Tree<'t>, at: &Range<u32>) -> Option<(ast::Select<'t>
 	Some((select, index))
 }
 
+/// A sum in the source.
+pub(super) struct Sum {
+	pub(super) whole: Span,
+	pub(super) left: Span,
+	pub(super) right: Span,
+}
+
+/// The sum that the expression at `at` is an operand of, or that is there.
+fn sum_around<'t>(tree: &'t Tree<'t>, at: &Range<u32>) -> Option<ast::BinOp<'t>> {
+	let is_sum = |node: ast::AnyNode<'t>| {
+		node.cast::<ast::BinOp>()
+			.filter(|operation| operation.operator() == Some(BinOpKind::Add))
+	};
+	let mut node = syntax::expression_at(tree, at)?.any();
+	if range(node) != *at {
+		return None;
+	}
+	loop {
+		node = node.parent()?;
+		if node.cast::<ast::Paren>().is_none() {
+			return is_sum(node);
+		}
+	}
+}
+
+/// The sum whose right operand is at `span`, which is where the evaluator
+/// waits for a sum.
+pub(super) fn sum_of(source: &crate::SourceCode, span: Span) -> Option<Sum> {
+	let span = source.original_span(span);
+	let file = source.get_file(span);
+	let (whole, left, right) = syntax::with_tree(source, span, |tree, at| {
+		let sum = sum_around(tree, &at)?;
+		let (left, right) = (range(sum.lhs()?.any()), range(sum.rhs()?.any()));
+		(right.start <= at.start && at.end <= right.end).then(|| (range(sum.any()), left, right))
+	})?;
+	Some(Sum {
+		whole: span_of(&file, &whole),
+		left: span_of(&file, &left),
+		right: span_of(&file, &right),
+	})
+}
+
 /// The values used by the failing expression at `span` that were written
-/// somewhere else.
-pub(super) fn operands(situation: &Situation<'_>, span: Span, kind: &ErrorKind) -> Vec<Operand> {
+/// somewhere else, and how many more there are. `sum` tells that it is a sum,
+/// or its right operand, that failed, rather than something within.
+pub(super) fn operands(
+	situation: &Situation<'_>,
+	span: Span,
+	sum: bool,
+	kind: &ErrorKind,
+) -> (Vec<Operand>, usize) {
 	let files = situation.files;
 	let missing = match kind {
 		ErrorKind::AttributeNotFound { name, .. } => Some(name.as_str()),
@@ -1833,6 +1922,9 @@ pub(super) fn operands(situation: &Situation<'_>, span: Span, kind: &ErrorKind) 
 		passed: RefCell::default(),
 	};
 	let frame = situation.environment.innermost();
+	// Whether the value in the message is that of one of the operands, and not
+	// one within an argument or the result of a call.
+	let mut exact = no_set;
 	let found = tracer.with_tree(&file, |tree| {
 		// A selection fails at the attribute's name. What was selected before
 		// it lacks the attribute, or is not a set.
@@ -1856,7 +1948,7 @@ pub(super) fn operands(situation: &Situation<'_>, span: Span, kind: &ErrorKind) 
 				path,
 			}]);
 		}
-		let mut expr = syntax::expression_at(tree, &at)?;
+		let expr = syntax::expression_at(tree, &at)?;
 		let node = expr.any();
 		// `inherit (set) name;` selects from the set.
 		if let Some(inherit) = node.parent().and_then(|node| node.cast::<ast::Inherit>())
@@ -1867,10 +1959,31 @@ pub(super) fn operands(situation: &Situation<'_>, span: Span, kind: &ErrorKind) 
 		if missing.is_some() {
 			return None;
 		}
+		// The value of an attribute is waited for at its name.
+		if node
+			.parent()
+			.is_some_and(|path| path.kind() == rnix::SyntaxKind::NODE_ATTRPATH)
+		{
+			let select = syntax::selection_around(node)?;
+			return Some(vec![Wanted::whole(ast::Expr::Select(select))]);
+		}
+		// Neither the position nor the value in the message proves which
+		// operand of a sum is at fault: `x + 1` with a string `x` fails at 1.
+		if sum {
+			let sum = match expr {
+				ast::Expr::BinOp(sum) if range(node) == at => Some(sum),
+				_ => None,
+			}
+			.filter(|sum| sum.operator() == Some(BinOpKind::Add))
+			.or_else(|| sum_around(tree, &at))?;
+			let both = sum.lhs().into_iter().chain(sum.rhs());
+			return Some(both.map(Wanted::whole).collect());
+		}
 		// An interpolation is raised at `${…}`.
 		if let ast::Expr::Str(string) = expr
 			&& range(node) != at
 		{
+			exact = true;
 			return Some(
 				interpolated(string, &at)
 					.into_iter()
@@ -1878,20 +1991,44 @@ pub(super) fn operands(situation: &Situation<'_>, span: Span, kind: &ErrorKind) 
 					.collect(),
 			);
 		}
-		// The position of a sum is that of its right operand. The value at
-		// fault can be either one if that is written right there.
-		let written = match expr {
-			ast::Expr::Literal(_) | ast::Expr::Str(_) => true,
-			ast::Expr::Ident(name) => matches!(name.text(), "null" | "true" | "false"),
-			_ => false,
-		};
-		if written && let Some(sum) = node.parent().and_then(|node| node.cast::<ast::BinOp>()) {
-			expr = ast::Expr::BinOp(sum);
-		}
 		let mut wanted = parts(expr, not_callable, condition);
+		let call = matches!(unwrap_parens(expr), Some(ast::Expr::Apply(_)));
+		exact = !call;
+		// An argument that a builtin has not looked at is not a value it used.
+		if call && !matches!(kind, ErrorKind::InfiniteRecursion { .. }) {
+			// What is written in a list of its own can be at fault as well,
+			// unless it is known to be something else than the message says.
+			let elements: Vec<Wanted> = wanted
+				.iter()
+				.filter_map(|wanted| {
+					match unwrap_parens(syntax::expression_at(tree, &wanted.at)?)? {
+						ast::Expr::List(list) => Some(list.items().map(Wanted::whole)),
+						_ => None,
+					}
+				})
+				.flatten()
+				.filter(|wanted| {
+					let actual = tracer.computed(&file, tree, &wanted.at, frame);
+					match (&actual, &value) {
+						(Some(Value::Attrs(_) | Value::List(_)), _) => true,
+						(Some(actual), Some(value)) => {
+							likeness(actual, value) != Likeness::Different
+						}
+						(actual, _) => actual.is_some(),
+					}
+				})
+				.collect();
+			wanted.retain(|wanted| {
+				let found = syntax::expression_at(tree, &wanted.at)
+					.filter(|expr| range(expr.any()) == wanted.at)
+					.and_then(|expr| tracer.evaluate(&file, expr, frame, 0));
+				found.is_none_or(|found| ready(&found.value).is_some())
+			});
+			wanted.extend(elements);
+		}
 		// The value in the message tells the operand at fault from the others,
 		// which may not even have been computed.
-		if let Some(value) = value.as_ref().filter(|_| wanted.len() > 1) {
+		if let Some(value) = value.as_ref().filter(|_| exact && wanted.len() > 1) {
 			let likely: Vec<Option<bool>> = wanted
 				.iter()
 				.map(|wanted| {
@@ -1922,12 +2059,62 @@ pub(super) fn operands(situation: &Situation<'_>, span: Span, kind: &ErrorKind) 
 		Some(wanted)
 	});
 	let found = found.unwrap_or_default();
-	let value = value.filter(|_| found.len() == 1);
-	found
+	let value = value.filter(|_| exact && found.len() == 1);
+	let mut seen: Vec<Span> = found
 		.iter()
-		.take(MAX_OPERANDS)
-		.filter_map(|wanted| tracer.trace(wanted, value.as_ref(), missing))
-		.collect()
+		.map(|wanted| span_of(&file, &wanted.shown))
+		.collect();
+	let mut operands: Vec<Operand> = found
+		.iter()
+		.filter_map(|wanted| tracer.trace(&file, frame, wanted, value.as_ref(), missing))
+		.collect();
+	// What was passed to a call that gave one of them says more than the call.
+	let mut calls: Vec<_> = operands.iter().filter_map(|operand| operand.call).collect();
+	if matches!(kind, ErrorKind::InfiniteRecursion { .. }) {
+		calls.clear();
+	}
+	let mut next = 0;
+	while operands.len() < MAX_TRACED
+		&& let Some(&(call, frame)) = calls.get(next).filter(|_| next < MAX_TRACED)
+	{
+		next += 1;
+		let file = files.source.get_file(call);
+		if files.origin(file.name()) != Origin::User {
+			continue;
+		}
+		let passed = syntax::with_tree(&files.source, call, |tree, at| {
+			let call = syntax::expression_at(tree, &at).filter(|expr| range(expr.any()) == at)?;
+			let call = unwrap_parens(call).filter(|expr| matches!(expr, ast::Expr::Apply(_)))?;
+			let mut passed = parts(call, false, false);
+			passed.retain(|wanted| {
+				// One that is known not to have been computed is not at fault.
+				let found = syntax::expression_at(tree, &wanted.at)
+					.filter(|expr| range(expr.any()) == wanted.at)
+					.and_then(|expr| tracer.evaluate(&file, expr, frame, 0));
+				found.is_none_or(|found| ready(&found.value).is_some())
+			});
+			Some(passed)
+		});
+		for wanted in passed.unwrap_or_default() {
+			let span = span_of(&file, &wanted.shown);
+			if seen.contains(&span) {
+				continue;
+			}
+			seen.push(span);
+			let Some(mut operand) = tracer.trace(&file, frame, &wanted, None, None) else {
+				continue;
+			};
+			calls.extend(operand.call);
+			// The call shows an argument that is computed right there.
+			if operand.call.is_none_or(|(at, _)| at != span) {
+				operand.passed_to = files.locate(call).map(|call| call.expression);
+				operands.push(operand);
+			}
+		}
+	}
+	let more = operands.len().saturating_sub(MAX_OPERANDS);
+	operands.truncate(MAX_OPERANDS);
+	(operands, more)
 }
 
 /// The expressions whose value the one at `from` in the code of `frame` is or
@@ -2058,6 +2245,21 @@ pub(super) fn selection_of(source: &crate::SourceCode, span: Span) -> Option<Spa
 	let file = source.get_file(span);
 	let whole = syntax::with_tree(source, span, |tree, at| {
 		Some(range(selection(tree, &at)?.0.any()))
+	})?;
+	Some(span_of(&file, &whole))
+}
+
+/// The whole selection for a position the evaluator waits for one at.
+pub(super) fn waited_selection(source: &crate::SourceCode, span: Span) -> Option<Span> {
+	let span = source.original_span(span);
+	let file = source.get_file(span);
+	let whole = syntax::with_tree(source, span, |tree, at| {
+		let node = syntax::expression_at(tree, &at)?.any();
+		// The name of an attribute is a place of its own.
+		if range(node) != at || node.parent()?.kind() == rnix::SyntaxKind::NODE_ATTRPATH {
+			return None;
+		}
+		Some(range(syntax::selection_around(node)?.any()))
 	})?;
 	Some(span_of(&file, &whole))
 }

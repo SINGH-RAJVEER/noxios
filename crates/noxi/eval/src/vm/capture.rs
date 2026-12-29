@@ -177,7 +177,15 @@ impl<IO> VM<'_, IO> {
 					index,
 					Captured::Force {
 						written: *span,
-						forced_at: *forced_at,
+						// Only code knows which of its expressions asked. A
+						// generator that has entered code itself goes by the
+						// position of that code afterwards.
+						forced_at: forced_at.filter(|_| {
+							matches!(
+								index.checked_sub(1).map(|below| &self.frames[below]),
+								Some(Frame::BytecodeFrame { .. })
+							)
+						}),
 						deferred: thunk.is_some(),
 						id: thunk.as_ref().map(|thunk| thunk.as_ptr() as usize),
 						aliases: vec![],
@@ -195,13 +203,12 @@ impl<IO> VM<'_, IO> {
 					) {
 						// A builtin, or the `force` generator, entered the code of
 						// a deferred value itself.
-						let forced_at = self.frames[index - 1].span();
 						let (id, aliases) = known(*span);
 						frames.push((
 							index,
 							Captured::Force {
 								written: *span,
-								forced_at: Some(forced_at),
+								forced_at: None,
 								deferred: true,
 								id,
 								aliases,
@@ -244,7 +251,7 @@ impl<IO> VM<'_, IO> {
 				index,
 				Captured::Force {
 					written: self.reasonable_span,
-					forced_at: self.frames.last().map(Frame::span),
+					forced_at: None,
 					deferred: true,
 					id,
 					aliases,
@@ -273,6 +280,7 @@ impl<IO> VM<'_, IO> {
 			trailing: vec![],
 			earlier,
 			fatal,
+			in_code: in_code.is_some(),
 		})
 	}
 }

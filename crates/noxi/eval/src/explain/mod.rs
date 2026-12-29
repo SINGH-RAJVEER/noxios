@@ -30,8 +30,10 @@ use crate::value::{Lambda, NixString};
 use crate::{SourceCode, Value};
 
 pub(crate) use context::ContextObserver;
-pub use context::{ContextReport, Dependency, Dropped, Hop, Source};
-pub use failure::{Cause, Cycle, Failure, FileSteps, Link, Step, StepKind};
+pub use context::{ContextReport, Dependency, Dropped, Hop, Others, Source};
+pub use failure::{
+	Candidates, Cause, Cycle, Failure, FileSteps, Link, Step, StepKind, WithoutValue,
+};
 pub use files::{Location, Origin};
 pub use origins::Operand;
 
@@ -50,7 +52,8 @@ pub(crate) enum Captured {
 	Force {
 		/// The expression, where it was suspended.
 		written: Span,
-		/// The expression that needed it, if it is not that of the frame below.
+		/// The expression that needed it, if that is known apart from what the
+		/// code of the frame below waits for.
 		forced_at: Option<Span>,
 		/// Whether the value was deferred, rather than a part of the
 		/// surrounding expression that is computed at once.
@@ -146,6 +149,10 @@ pub(crate) struct Capture {
 	/// The record of the same error from when `tryEval` first caught it.
 	pub(crate) earlier: Option<u32>,
 	pub(crate) fatal: bool,
+	/// Whether an instruction of the running code failed, so that the position
+	/// of the error is its own. An operator or builtin that has computed a
+	/// value itself can give the error the position of that value instead.
+	pub(crate) in_code: bool,
 }
 
 #[derive(Default)]

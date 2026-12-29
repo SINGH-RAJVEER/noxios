@@ -30,11 +30,16 @@ pub struct Failure {
 	/// Where the values used by the expression that failed were written. If
 	/// that is not in the user's files, only the values that are.
 	pub operands: Vec<Operand>,
+	/// The expression in the user's files whose value the failing operation
+	/// computed last, if that was not written there. It need not be at fault.
+	pub computed_last: Option<Location>,
 	/// The definitions in the user's files that the message is about.
 	pub definitions: Vec<Location>,
 	/// Definitions in the user's files of options the message names, where it
 	/// is not known which of them it is about.
 	pub candidates: Vec<Candidates>,
+	/// The option the message says has no value.
+	pub without_value: Option<WithoutValue>,
 	/// The dependency cycle of an infinite recursion.
 	pub cycle: Option<Cycle>,
 	/// How the failing expression was reached, from the first consumer to the
@@ -50,6 +55,20 @@ pub struct Failure {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Candidates {
 	pub option: String,
+	/// The option of the message, if this one is only another name of it.
+	pub alias_of: Option<String>,
+	/// The call that makes it one.
+	pub renamed_at: Option<Location>,
+	pub definitions: Vec<Location>,
+}
+
+/// An option that was read without a definition or default that takes effect.
+#[derive(Clone, Debug, Serialize)]
+pub struct WithoutValue {
+	pub option: String,
+	/// Where options of that name are declared.
+	pub declarations: Vec<Location>,
+	/// The definitions of it in the user's files, which gave it no value.
 	pub definitions: Vec<Location>,
 }
 
@@ -279,6 +298,13 @@ impl Explainer {
 			return false;
 		}
 		let within = whole.span.0.contains(location.span.0) && whole.span != location.span;
+		// The code of the step gave back its own result as another value.
+		if step.record.returned
+			&& within
+			&& syntax::is_result_of(&self.files.source, whole.span.0, location.span.0)
+		{
+			return true;
+		}
 		match self.place(written) {
 			Some(Place::Expression) if step.record.returned => within,
 			Some(Place::Expression) => {
@@ -286,16 +312,21 @@ impl Explainer {
 					|| within
 						&& syntax::is_same_code(&self.files.source, whole.span.0, location.span.0)
 			}
-			// The value of `with set; name` is that of `name`.
-			Some(Place::Binding(_)) => {
-				within && step.record.returned && step.name == self.value_name(written, location)
-			}
 			_ => false,
 		}
 	}
 
-	/// Add steps for values that turned out to be the one after them.
-	fn aliases(&mut self, steps: &mut Vec<Step>, aliases: &[Alias], mut needed: Option<Location>) {
+	/// Add steps for values that turned out to be the one after them, except
+	/// that the value `repeated` keeps a step of its own. `needed` is what the
+	/// first of them is needed by. Returns what the value after them is needed
+	/// by, unless that is the last step itself.
+	fn aliases(
+		&mut self,
+		steps: &mut Vec<Step>,
+		aliases: &[Alias],
+		mut needed: Option<Location>,
+		repeated: Option<usize>,
+	) -> Option<Location> {
 		for alias in aliases {
 			let Some(written) = alias.written else {
 				continue;
@@ -303,13 +334,16 @@ impl Explainer {
 			let Some((name, location)) = self.value(written) else {
 				continue;
 			};
-			let part = steps
-				.last()
-				.cloned()
-				.is_some_and(|step| self.is_part(&step, written, &location, needed.as_ref()));
+			// The evaluator gives a value the identity of the one it turned out
+			// to be, so that several in a row can have that of the repeated one.
+			let part = steps.last().cloned().is_some_and(|step| {
+				(repeated != Some(alias.id) || step.record.id == repeated)
+					&& self.is_part(&step, written, &location, needed.as_ref())
+			});
 			if part && let Some(step) = steps.last_mut() {
 				step.record.waiting = Some((written, step.record.waiting.and_then(|at| at.1)));
-				step.waiting_for = Some(location);
+				step.waiting_for = Some(location.clone());
+				needed = Some(location);
 				continue;
 			}
 			steps.push(Step {
@@ -326,6 +360,7 @@ impl Explainer {
 				},
 			});
 		}
+		needed
 	}
 
 	/// The steps of a recorded frame stack, outermost first.
@@ -339,6 +374,9 @@ impl Explainer {
 			match frame {
 				Captured::Running(running) => {
 					let code = codes.next();
+					if let Some((location, _)) = self.running(capture.span) {
+						waiting = Some(location);
+					}
 					if let Some(step) = steps.last_mut()
 						&& matches!(step.kind, StepKind::Value | StepKind::Call)
 						&& !step.record.returned
@@ -385,24 +423,30 @@ impl Explainer {
 					if !deferred {
 						continue;
 					}
-					let mut needed_at = forced_at
+					let needed_at = forced_at
 						.and_then(|span| self.running(span))
 						.map(|(location, _)| location)
 						.or_else(|| waiting.clone());
-					let before = steps.len();
-					self.aliases(&mut steps, aliases, needed_at.clone());
-					if steps.len() > before {
-						needed_at = None;
-					}
+					let needed_at = self
+						.aliases(&mut steps, aliases, needed_at, capture.repeated)
+						// The value of a file is not said to be needed by the
+						// file.
+						.filter(|needed| {
+							let source = &self.files.source;
+							let written = source.original_span(*written);
+							needed.span.0 == written
+								|| !source.get_file(needed.span.0).span.contains(written)
+								|| !syntax::is_result_of(source, needed.span.0, written)
+						});
 					let Some((name, location)) = self.value(*written) else {
 						continue;
 					};
 					// A deferred part of the expression the last step computes
 					// only says what that step waits for.
-					let part = (id.is_none() || *id != capture.repeated)
-						&& steps.last().cloned().is_some_and(|step| {
-							self.is_part(&step, *written, &location, needed_at.as_ref())
-						});
+					let part = steps.last().cloned().is_some_and(|step| {
+						(id.is_none() || *id != capture.repeated || step.record.id == *id)
+							&& self.is_part(&step, *written, &location, needed_at.as_ref())
+					});
 					if part && let Some(step) = steps.last_mut() {
 						waiting = Some(location.clone());
 						step.record.waiting = Some((*written, None));
@@ -483,7 +527,7 @@ impl Explainer {
 			}
 		}
 		let needed = waiting.filter(|_| !capture.trailing.is_empty());
-		self.aliases(&mut steps, &capture.trailing, needed);
+		self.aliases(&mut steps, &capture.trailing, needed, capture.repeated);
 		steps
 	}
 
@@ -708,12 +752,21 @@ pub(super) fn binding_name(path: &[String]) -> String {
 	names.join(".")
 }
 
-/// The texts between each `open` and the `'` after it.
+/// The texts between each `open` and the quote after it.
 fn quoted<'a>(text: &'a str, open: &'a str) -> impl Iterator<Item = &'a str> {
 	text.match_indices(open).filter_map(move |(at, _)| {
 		let rest = &text[at + open.len()..];
-		rest.find('\'').map(|end| &rest[..end])
+		rest.find(['\'', '`']).map(|end| &rest[..end])
 	})
+}
+
+/// The file that the module system names a module by, without what it adds to
+/// that for modules of a flake or another module.
+fn module_file(name: &str) -> &str {
+	let name = name
+		.split_once(", via option ")
+		.map_or(name, |(file, _)| file);
+	name.split_once('#').map_or(name, |(file, _)| file)
 }
 
 /// A definition the module system's message prints.
@@ -792,14 +845,21 @@ fn asserted_options(message: &str) -> Vec<&str> {
 struct Named {
 	definitions: Vec<Location>,
 	candidates: Vec<Candidates>,
+	without_value: Option<WithoutValue>,
 	/// The user's files that the message names.
 	files: Vec<String>,
 	unknown: Vec<String>,
 }
 
 impl Named {
-	/// Note `definitions` of `option` that the message can be about.
-	fn suggest(&mut self, option: &[String], definitions: Vec<Location>) {
+	/// Note `definitions` of `option` that the message can be about. `alias`
+	/// is the option it is another name of, with where that is said.
+	fn suggest(
+		&mut self,
+		option: &[String],
+		alias: Option<(&[String], Option<Location>)>,
+		definitions: Vec<Location>,
+	) {
 		if definitions.is_empty() {
 			return;
 		}
@@ -811,8 +871,11 @@ impl Named {
 		{
 			Some(index) => index,
 			None => {
+				let (alias_of, renamed_at) = alias.unzip();
 				self.candidates.push(Candidates {
 					option,
+					alias_of: alias_of.map(binding_name),
+					renamed_at: renamed_at.flatten(),
 					definitions: vec![],
 				});
 				self.candidates.len() - 1
@@ -827,11 +890,51 @@ impl Named {
 	}
 }
 
+/// The most options that one is followed through by which another is renamed.
+const MAX_RENAMES: usize = 4;
+
+/// The options that are other names of `option`, each with the one it is a name
+/// of and where that is said. `first` is the file that defines `option` by
+/// passing on the value of another, if that is known.
+fn other_names(
+	explainer: &Explainer,
+	option: &[String],
+	first: Option<&codemap::File>,
+) -> Vec<(Vec<String>, Vec<String>, Option<Location>)> {
+	let mut found: Vec<(Vec<String>, Vec<String>, Option<Location>)> = vec![];
+	let mut pending = vec![(option.to_vec(), 0)];
+	while let Some((wanted, depth)) = pending.pop() {
+		for file in &explainer.files.loaded {
+			let is_meant = depth > 0 || first.is_none_or(|first| first.span == file.span);
+			if !is_meant || !modules::can_rename(file.source()) {
+				continue;
+			}
+			for (name, call) in modules::renamed(file, &wanted) {
+				if name == option || found.iter().any(|(known, _, _)| *known == name) {
+					continue;
+				}
+				let call = file.span.subspan(call.start.into(), call.end.into());
+				if depth + 1 < MAX_RENAMES {
+					pending.push((name.clone(), depth + 1));
+				}
+				found.push((name, wanted.clone(), explainer.files.locate(call)));
+			}
+		}
+	}
+	found
+}
+
 /// Find the definitions the module system's message is about. It names the
 /// option, and the file and value of each definition that counts, but no
 /// position. A definition in the source is the one meant if nothing else in
-/// the modules of that file can have given the entry.
-fn named_definitions(explainer: &Explainer, message: &str, steps: &[Step]) -> Named {
+/// the modules of that file can have given the entry. `raised` is where the
+/// error was raised.
+fn named_definitions(
+	explainer: &Explainer,
+	message: &str,
+	raised: Option<&Location>,
+	steps: &[Step],
+) -> Named {
 	let mut named = Named::default();
 	let own_files = || {
 		explainer
@@ -845,20 +948,33 @@ fn named_definitions(explainer: &Explainer, message: &str, steps: &[Step]) -> Na
 			.files
 			.locate(file.span.subspan(range.start.into(), range.end.into()))
 	};
-	let everywhere = |option: &[String]| -> Vec<Location> {
+	// The definitions in all of the user's files, except those that write down
+	// another value than the one printed.
+	let everywhere = |option: &[String], value: Option<&String>| -> Vec<Location> {
 		own_files()
 			.flat_map(|file| {
 				modules::definitions(file, option)
 					.found
 					.into_iter()
+					.filter(|found| match (&found.value, value) {
+						(Some(literal), Some(value)) => literal.can_print(value),
+						_ => true,
+					})
 					.filter_map(|found| locate(file, &found.range))
 					.collect::<Vec<_>>()
 			})
 			.collect()
 	};
+	// Anyone can write such a text in a `throw` of their own.
+	if raised.is_some_and(|raised| raised.origin == Origin::User) {
+		return named;
+	}
 	for option in asserted_options(message) {
 		let option = syntax::option_path(option);
-		named.suggest(&option, everywhere(&option));
+		named.suggest(&option, None, everywhere(&option, None));
+	}
+	if raised.is_some_and(|raised| raised.origin != Origin::Framework) {
+		return named;
 	}
 	let contexts = || {
 		steps
@@ -867,36 +983,88 @@ fn named_definitions(explainer: &Explainer, message: &str, steps: &[Step]) -> Na
 			.filter(|step| step.kind == StepKind::Context)
 			.map(|step| step.name.as_str())
 	};
+	// The innermost option being evaluated, and the file whose definitions of
+	// it were.
+	let (evaluated, evaluated_file) = {
+		let mut file = None;
+		let mut option = None;
+		for text in contexts() {
+			if file.is_none() {
+				file = quoted(text, "definitions from `").next();
+			}
+			option = quoted(text, "the option `").next();
+			if option.is_some() {
+				break;
+			}
+		}
+		(option, file)
+	};
 	let in_message = quoted(message, "option `").next();
 	let option = in_message.or_else(|| {
 		// Only for an error the module system raises about definitions.
 		message
 			.contains("Definition values")
-			.then(|| contexts().find_map(|text| quoted(text, "the option `").next()))
+			.then_some(evaluated)
 			.flatten()
 	});
-	let Some(option) = option else {
+	let Some(shown) = option else {
 		return named;
 	};
-	let option = syntax::option_path(option);
+	let option = syntax::option_path(shown);
+	if message.contains("was accessed but has no value defined")
+		|| message.contains("is used but not defined")
+	{
+		let declared = |own: bool| -> Vec<Location> {
+			explainer
+				.files
+				.loaded
+				.iter()
+				.filter(|file| {
+					let origin = explainer.files.origin(file.name());
+					origin != Origin::Framework && (origin == Origin::User) == own
+				})
+				.flat_map(|file| {
+					modules::declarations(file.source(), &option)
+						.into_iter()
+						.filter_map(|range| locate(file, &range))
+						.collect::<Vec<_>>()
+				})
+				.collect()
+		};
+		let mut declarations = declared(true);
+		if declarations.is_empty() {
+			declarations = declared(false);
+		}
+		if declarations.is_empty() {
+			named.unknown.push(format!(
+				"where the option `{shown}` is declared was not found by its name"
+			));
+		}
+		named.without_value = Some(WithoutValue {
+			option: shown.to_owned(),
+			declarations,
+			definitions: everywhere(&option, None),
+		});
+		return named;
+	}
 	let mut entries = entries(message);
-	if entries.is_empty() {
+	if entries.is_empty()
 		// The message of a failed definition names its file around it.
-		entries.extend(
-			contexts()
-				.flat_map(|text| quoted(text, "definitions from `"))
-				.take(1)
-				.map(|file| Entry {
-					file: Some(file).filter(|file| !file.starts_with('<')),
-					value: None,
-				}),
-		);
+		&& let (Some(evaluated), Some(file)) = (evaluated, evaluated_file)
+		&& option.starts_with(&syntax::option_path(evaluated))
+	{
+		entries.push(Entry {
+			file: Some(file).filter(|file| !file.starts_with('<')),
+			value: None,
+		});
 	}
 	if entries.is_empty() {
-		named.suggest(&option, everywhere(&option));
+		named.suggest(&option, None, everywhere(&option, None));
 		return named;
 	}
 	let mut seen: Vec<&Entry<'_>> = vec![];
+	// The files of others that the message says define the option.
+	let mut foreign: Vec<&str> = vec![];
 	for entry in &entries {
 		if seen.contains(&entry) {
 			continue;
@@ -908,17 +1076,17 @@ fn named_definitions(explainer: &Explainer, message: &str, steps: &[Step]) -> Na
 		// A message without a file name does not tell which of several
 		// evaluations it is about, and these can have equal definitions.
 		let mut certain = entry.file.is_some();
-		let mut is_own = entry.file.is_none();
+		let is_file = |file: &codemap::File| {
+			entry.file.map(module_file).is_some_and(|name| {
+				name == file.name() || name == explainer.files.source.display_name(file).as_ref()
+			})
+		};
+		let names_file = explainer.files.loaded.iter().find(|file| is_file(file));
 		for file in own_files() {
 			let shown = explainer.files.source.display_name(file);
-			let is_named = entry
-				.file
-				.is_some_and(|name| name == file.name() || name == shown.as_ref());
-			if is_named {
-				is_own = true;
-				if !named.files.contains(&shown.to_string()) {
-					named.files.push(shown.to_string());
-				}
+			let is_named = is_file(file);
+			if is_named && !named.files.contains(&shown.to_string()) {
+				named.files.push(shown.to_string());
 			}
 			let definitions = modules::definitions(file, &option);
 			// One that cannot be read can have the same value and be the one in
@@ -944,7 +1112,7 @@ fn named_definitions(explainer: &Explainer, message: &str, steps: &[Step]) -> Na
 				};
 				if meant {
 					// The default of the option has the name of the file too.
-					certain &= !(definitions.declared && found.guarded);
+					certain &= !(found.whole || definitions.declared && found.guarded);
 					if !matches.contains(&location) {
 						matches.push(location);
 					}
@@ -955,10 +1123,6 @@ fn named_definitions(explainer: &Explainer, message: &str, steps: &[Step]) -> Na
 				}
 			}
 		}
-		if !is_own {
-			// Defined in someone else's code.
-			continue;
-		}
 		if matches.len() == times && certain {
 			for location in matches {
 				if !named.definitions.contains(&location) {
@@ -967,23 +1131,51 @@ fn named_definitions(explainer: &Explainer, message: &str, steps: &[Step]) -> Na
 			}
 			continue;
 		}
+		// A file of the user's, or a name that is of no file that was read.
+		let is_own = names_file
+			.is_none_or(|file| explainer.is_own(Some(explainer.files.origin(file.name()))));
 		let mut possible = matches;
 		possible.extend(elsewhere);
-		if possible.is_empty() {
-			let value = entry
-				.value
-				.as_ref()
-				.map(|value| format!(" `{}`", super::files::shorten(value)))
-				.unwrap_or_default();
-			let place = match entry.file {
-				Some(file) => format!("in `{}`", super::files::file_name(file)),
-				None => "in a module without a file name".to_owned(),
-			};
-			named.unknown.push(format!(
-				"the definition{value} {place} that the message names could not be located by the option's name"
-			));
+		let none = possible.is_empty();
+		named.suggest(&option, None, possible);
+		if !none {
+			continue;
 		}
-		named.suggest(&option, possible);
+		// The definition there can pass on that of another option.
+		let mut passed_on = false;
+		for (name, of, call) in other_names(explainer, &option, names_file.map(|file| &**file)) {
+			let definitions = everywhere(&name, entry.value.as_ref());
+			passed_on |= !definitions.is_empty();
+			named.suggest(&name, Some((&of, call)), definitions);
+		}
+		if passed_on {
+			continue;
+		}
+		if !is_own {
+			foreign.extend(entry.file);
+			continue;
+		}
+		let value = entry
+			.value
+			.as_ref()
+			.map(|value| format!(" `{}`", super::files::shorten(value)))
+			.unwrap_or_default();
+		let place = match entry.file {
+			Some(file) => format!("in `{}`", super::files::file_name(file)),
+			None => "in a module without a file name".to_owned(),
+		};
+		named.unknown.push(format!(
+			"the definition{value} {place} that the message names could not be located by the option's name"
+		));
+	}
+	if named.definitions.is_empty()
+		&& named.candidates.is_empty()
+		&& let Some(file) = foreign.first()
+	{
+		named.unknown.push(format!(
+			"the definition of `{shown}` that the message names is in `{}`, which is not yours; if that passes on the value of another option, the definition to change is one of that option, and it was not found",
+			super::files::file_name(module_file(file))
+		));
 	}
 	// What the message is about is not listed as a mere possibility as well.
 	let certain = &named.definitions;
@@ -1071,11 +1263,84 @@ pub(super) fn explain(
 		}
 		_ => info.span.or(Some(inner.span)),
 	};
+	// An operator or builtin is raised where the code waits for it, unless
+	// the error has a position of its own.
+	let mut is_sum = false;
+	let mut computed_last = None;
+	let raised = match &capture {
+		Some(capture)
+			if capture.fatal
+				&& !capture.in_code
+				&& raised == Some(inner.span)
+				&& capture
+					.frames
+					.iter()
+					.any(|(_, frame)| matches!(frame, Captured::At { .. })) =>
+		{
+			// Which operand a sum was computing is in its trace. With a number
+			// on the left, it fails at the right one whichever is wrong.
+			let adds = matches!(&inner.kind, ErrorKind::EvalError(message) if message.starts_with("cannot add "));
+			let sum = origins::sum_of(&error.source, capture.span);
+			if !matches!(inner.kind, ErrorKind::InfiniteRecursion { .. }) {
+				let last = syntax::given_back(&error.source, inner.span);
+				computed_last = explainer.files.locate(last);
+			}
+			let at_operand = sum.as_ref().and_then(|sum| {
+				info.traces
+					.iter()
+					.filter(|trace| trace.hint == "while evaluating a path segment")
+					.filter_map(|trace| Some(error.source.original_span(trace.span?)))
+					.find(|at| [sum.left, sum.right].contains(at))
+			});
+			match sum {
+				Some(sum) if adds || at_operand == Some(sum.right) => {
+					is_sum = true;
+					Some(sum.right)
+				}
+				// It fails at the left one also if a set there has a text and
+				// the right one has none.
+				Some(sum) if at_operand.is_some() => {
+					is_sum = true;
+					Some(sum.whole)
+				}
+				_ => Some(capture.span),
+			}
+		}
+		_ => raised,
+	};
+	let last = steps
+		.iter_mut()
+		.rev()
+		.find(|step| step.kind != StepKind::Context);
+	let raised = match (&inner.kind, &capture, last) {
+		// Code that ended in the value which is being computed already is no
+		// longer there to wait for it.
+		(ErrorKind::InfiniteRecursion { .. }, Some(capture), Some(last))
+			if !capture.in_code && last.kind == StepKind::Value && last.record.returned =>
+		{
+			last.record.waiting.map(|(span, _)| span).or(raised)
+		}
+		// Code waits for a sum at its right operand, whichever it was at.
+		(_, Some(capture), Some(last))
+			if is_sum
+				&& !last.record.returned
+				&& last
+					.record
+					.waiting
+					.is_some_and(|(at, _)| at == capture.span) =>
+		{
+			last.waiting_for = raised.and_then(|span| explainer.files.locate(span));
+			raised
+		}
+		_ => raised,
+	};
 	// A selection from a value that is not a set is raised at the name of the
 	// attribute, which the operands are found from. It is shown whole.
-	let selection = raised
-		.filter(|_| matches!(inner.kind, ErrorKind::TypeError { .. }))
-		.and_then(|span| origins::selection_of(&error.source, span));
+	let selection = raised.and_then(|span| match inner.kind {
+		ErrorKind::TypeError { .. } => origins::selection_of(&error.source, span),
+		ErrorKind::InfiniteRecursion { .. } => origins::waited_selection(&error.source, span),
+		_ => None,
+	});
 	let raised_at = selection
 		.or(raised)
 		.and_then(|span| explainer.files.locate(span));
@@ -1094,12 +1359,21 @@ pub(super) fn explain(
 	let Named {
 		definitions,
 		candidates,
+		without_value,
 		files: named_files,
 		unknown: unlocated,
-	} = named_definitions(&explainer, &info.message, &steps);
+	} = named_definitions(&explainer, &info.message, raised_at.as_ref(), &steps);
 	unknown.extend(unlocated);
-	let found_any = !definitions.is_empty() || !candidates.is_empty();
-	let mut operands = match raised {
+	let found_any = !definitions.is_empty()
+		|| !candidates.is_empty()
+		|| without_value.as_ref().is_some_and(|option| {
+			option
+				.declarations
+				.iter()
+				.chain(&option.definitions)
+				.any(|location| location.origin == Origin::User)
+		});
+	let (mut operands, more_operands) = match raised {
 		Some(raised) if raised_at.is_some() && concerns_operands(&inner.kind) => {
 			let option = steps
 				.iter()
@@ -1115,10 +1389,38 @@ pub(super) fn explain(
 					.unwrap_or_default(),
 				option,
 			};
-			origins::operands(&situation, raised, &inner.kind)
+			origins::operands(&situation, raised, is_sum, &inner.kind)
 		}
-		_ => vec![],
+		_ => (vec![], 0),
 	};
+	let computed_last = computed_last
+		.filter(|last| last.origin == Origin::User)
+		.filter(|last| {
+			// What is shown already is not repeated.
+			let mut shown = operands
+				.iter()
+				.flat_map(|operand| operand.through.iter().chain(&operand.set_at));
+			// An expression that the failing operation is a part of gave no value
+			// in this call.
+			let failed = raised_at
+				.as_ref()
+				.is_some_and(|raised| last.span.0.contains(raised.span.0));
+			if failed || shown.any(|location| location.span == last.span) {
+				return false;
+			}
+			let Some(raised) = raised_at
+				.as_ref()
+				.filter(|raised| raised.span.0.contains(last.span.0))
+			else {
+				return true;
+			};
+			// An argument within the call that failed can be long, and the
+			// value be that of a small part of it.
+			syntax::in_argument(&error.source, raised.span.0, last.span.0)
+				&& !operands
+					.iter()
+					.any(|operand| operand.expression == last.expression)
+		});
 	// Of the values someone else's code used, only the user's matter.
 	if let Some(raised) = &raised_at
 		&& raised.origin != Origin::User
@@ -1151,7 +1453,7 @@ pub(super) fn explain(
 	}
 	if explainer.own.len() > 1 && !steps.is_empty() {
 		unknown.push(
-			"none of your files take part in this failure, so the code of others is shown in full"
+			"none of the recorded steps is in your files, so the code of others is shown in full"
 				.into(),
 		);
 	}
@@ -1171,23 +1473,28 @@ pub(super) fn explain(
 				.into(),
 		);
 	}
-	match &capture {
-		None if matches!(
-			inner.kind,
-			ErrorKind::ParseErrors(_)
-				| ErrorKind::ImportParseError { .. }
-				| ErrorKind::ImportCompilerError { .. }
-				| ErrorKind::UnknownStaticVariable(_)
-				| ErrorKind::DuplicateDefinition { .. }
-				| ErrorKind::DynamicKeyInScope(_)
-				| ErrorKind::VariableAlreadyDefined(..)
-		) =>
-		{
-			unknown.push(
+	let compiled = !matches!(
+		inner.kind,
+		ErrorKind::ParseErrors(_)
+			| ErrorKind::ImportParseError { .. }
+			| ErrorKind::ImportCompilerError { .. }
+			| ErrorKind::UnknownStaticVariable(_)
+			| ErrorKind::DuplicateDefinition { .. }
+			| ErrorKind::DynamicKeyInScope(_)
+			| ErrorKind::VariableAlreadyDefined(..)
+	);
+	if !compiled {
+		unknown.push(
+			if steps.is_empty() {
 				"the code did not compile, so no value was being computed and there is no chain"
-					.into(),
-			)
-		}
+			} else {
+				"the file with the error did not compile, so none of its values was being computed, and the chain ends where it was imported"
+			}
+			.into(),
+		);
+	}
+	match &capture {
+		None if !compiled => {}
 		None => unknown.push(
 			missing.unwrap_or_else(|| "the evaluator recorded no chain for this error".into()),
 		),
@@ -1276,6 +1583,11 @@ pub(super) fn explain(
 	if cycle.as_ref().is_some_and(|cycle| cycle.steps > 1) {
 		operands.clear();
 	}
+	if more_operands > 0 && !operands.is_empty() {
+		unknown.push(format!(
+			"{more_operands} more of the values the failing expression used are not shown"
+		));
+	}
 	let chain = explainer.links(&steps);
 	if steps.len() > MAX_FRAMES {
 		let omitted = steps.len() - MAX_FRAMES;
@@ -1291,8 +1603,10 @@ pub(super) fn explain(
 		raised_at,
 		cause,
 		operands,
+		computed_last,
 		definitions,
 		candidates,
+		without_value,
 		cycle,
 		chain,
 		frames: steps,

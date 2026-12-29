@@ -670,7 +670,7 @@ fn says_when_more_places_made_the_same_text_than_are_counted() {
 	let text = success(project.path(), &["--file", "default.nix"]);
 	contains_in_order(
 		&text,
-		&["at least 7 other places produced the same text, and this is one of them"],
+		&["at least 7 other operations produced the same text, and this is one of them"],
 	);
 	assert!(!text.contains("the last one"), "{text}");
 }
@@ -1136,6 +1136,7 @@ fn follows_long_strings_by_a_sample() {
 		&[
 			"has 1 store dependency:",
 			"through the concatenation `a` at default.nix:3:27",
+			"more operations, not listed here",
 			"from the derivation `tool`",
 			"Not determined:",
 			"longer than 4096 bytes are recognised by their length, dependencies and 3072 of their bytes",
@@ -1359,7 +1360,8 @@ fn says_when_definitions_made_by_a_function_cannot_be_located() {
 			"the definition `\"eighty\"` in `extra.nix` that the message names could not be located by the option's name",
 		],
 	);
-	assert!(!text.contains("none of your files take part"), "{text}");
+	assert!(!text.contains("take part"), "{text}");
+	assert!(!text.contains("is in your files, so"), "{text}");
 	assert!(!text.contains("no expression in a source file"), "{text}");
 }
 
@@ -1518,6 +1520,31 @@ fn assert_cases(codes: &[String], reported: &[String], expected: &[String]) {
 /// expression ends: at the expression that wrote it, or `?` if that is said
 /// not to be known. A wrong place is worse than none.
 const ORIGINS: &[(&str, &str)] = &[
+	// What was passed to a call that a value is the result of.
+	(
+		"let f = x: x; b = { q = 1; }; a = f b; in \"x${a}\"",
+		"a = ?, b = { q = 1; }",
+	),
+	(
+		"let f = x: x; g = x: x; c = null; b = g c; a = f b; in \"x${a}\"",
+		"a = ?, b = ?, c = null",
+	),
+	(
+		"let f = x: x; b = null; a = f b; in builtins.stringLength (a)",
+		"a = ?, b = null",
+	),
+	(
+		"let f = x: x; g = p: let a = f p; in \"x${a}\"; n = null; in g n",
+		"a = ?, p = null",
+	),
+	(
+		"(q: let f = x: y: x; b = null; c = throw \"c\"; a = f b c; in \"x${a}\") 1",
+		"a = ?, b = null",
+	),
+	(
+		"let f = x: x; g = x: x; c = null; a = f (g c); in \"x${a}\"",
+		"a = ?, c = null",
+	),
 	// Defaults of selections.
 	(
 		"let d = { }; in (d.port or null) + 1",
@@ -1647,27 +1674,36 @@ const ORIGINS: &[(&str, &str)] = &[
 		"c.foo = foo = null;",
 	),
 	// Calls whose last argument is not the one asked for.
-	("let f = x: y: x + y; h = f null; in h 3", "x = ?"),
+	("let f = x: y: x + y; h = f null; in h 3", "x = ?, y = 3"),
 	(
 		"let f = a: b: a + b; mk = x: f (x + 1); in mk 1 \"s\"",
-		"b = \"s\"",
+		"a = ?, b = \"s\"",
 	),
-	("let f = x: y: x + y; in f null 3", "x = null"),
-	("let f = x: y: z: x + y + z; in f 1 null 3", "y = null"),
-	("let f = x: y: z: x + y + z; in (f 1 2) null", "z = null"),
+	("let f = x: y: x + y; in f null 3", "x = null, y = 3"),
+	(
+		"let f = x: y: z: x + y + z; in f 1 null 3",
+		"x = 1, y = null",
+	),
+	(
+		"let f = x: y: z: x + y + z; in (f 1 2) null",
+		"x + y = ?, z = null",
+	),
 	(
 		"let f = x: y: z: x + y + z; g = f 1; in g null 3",
-		"y = null",
+		"x = ?, y = null",
 	),
-	("let f = x: y: x + y; in (f 1) null", "y = null"),
-	("let f = x: y: x + y; in (f null) null", "x = null"),
+	("let f = x: y: x + y; in (f 1) null", "x = 1, y = null"),
+	(
+		"let f = x: y: x + y; in (f null) null",
+		"x = null, y = null",
+	),
 	(
 		"let f = a: b: a + b; mk = x: f (x + 1); in (mk 1) \"s\"",
-		"b = \"s\"",
+		"a = ?, b = \"s\"",
 	),
 	(
 		"let g = a: b: c: a; f = x: (y: z: x + y + z); in f (g 1 2 3) null 3",
-		"y = null",
+		"x = ?, y = null",
 	),
 	(
 		"let s = { __functor = self: x: x + null; }; in s 26",
@@ -1689,7 +1725,7 @@ const ORIGINS: &[(&str, &str)] = &[
 	),
 	(
 		"let on = 1 == 2; v = if on then \"a\" else null; in \"x${v}\"",
-		"if on then \"a\" else null = null",
+		"v = null",
 	),
 	("let v = if v2 then 1 else 2; v2 = null; in v", "v2 = null"),
 	("let v = let w = null; in w; in v + 1", "v = null"),
@@ -1700,7 +1736,8 @@ const ORIGINS: &[(&str, &str)] = &[
 		"let path = null; in \"/srv/${path}\" != \"\"",
 		"path = null",
 	),
-	// Only the operand at fault, since another one may not have been computed.
+	// Of these, only the operand at fault, since another one may not have been
+	// computed.
 	("let a = \"x\"; b = null; in a && b", "a = \"x\""),
 	("let a = \"x\"; b = \"x\"; in a || b", "a = \"x\""),
 	("let a = true; b = 2; in a -> b", "b = 2"),
@@ -1711,6 +1748,48 @@ const ORIGINS: &[(&str, &str)] = &[
 		"path = null",
 	),
 	("rec { v = null; w = v + 1; }.w", "v = null"),
+	// Either operand of a sum can be the wrong one.
+	(
+		"let cfg = { port = \"80\"; }; in cfg.port + 1",
+		"cfg.port = \"80\"",
+	),
+	(
+		"let port = 8080; host = \"h\"; in port + host",
+		"port = 8080, host = \"h\"",
+	),
+	("let f = x: x + 1; in f \"a\"", "x = \"a\""),
+	("let a = null; b = null; in a + b", "a = null, b = null"),
+	(
+		"let s = { outPath = null; }; in s + \"x\"",
+		"s = { outPath = null; }",
+	),
+	// The last one was not used.
+	(
+		"let a = 1; b = null; c = \"z\"; in a + b + c",
+		"a = 1, b = null",
+	),
+	// A call gave the value, not what is passed to it.
+	(
+		"let ports = { }; portOf = name: ports.${name} or null; in \"x${portOf \"db\"}\"",
+		"portOf \"db\" = ?",
+	),
+	(
+		"\"n\" + builtins.stringLength \"abc\"",
+		"builtins.stringLength \"abc\" = ?",
+	),
+	(
+		"let cfg = { host = null; }; hostOf = c: c.host; in \"x${hostOf cfg}\"",
+		"hostOf cfg = ?, cfg = { host = null; }",
+	),
+	(
+		"let s = { user = null; }; inherit (s) user; in \"x${user}\"",
+		"user = null",
+	),
+	// An element of a list written in the call, without those not computed.
+	(
+		"let h = { ip = null; }; e = throw \"no\"; in builtins.concatStringsSep \",\" [ \"a\" h.ip e ]",
+		"h.ip = null",
+	),
 ];
 
 /// Where each value used ends.
@@ -1738,6 +1817,217 @@ fn names_the_right_origin_or_none() {
 	// Code from the command line has positions of its own.
 	let reported = reports(project.path(), &codes, |index| given(&codes[index]), ENDS);
 	assert_cases(&codes, &reported, &expected);
+}
+
+#[test]
+fn says_which_values_were_passed_to_a_call() {
+	let project = project(&[(
+		"default.nix",
+		"let\n\tid = x: x;\n\thost = null;\n\tname = id host;\nin \"run ${name}\"\n",
+	)]);
+	contains_in_order(
+		&failure(project.path(), &["--file", "default.nix"]),
+		&[
+			"`name` is `id host`  default.nix:4:9",
+			"origin not determined: it is computed by `id host`",
+			"`host`, passed to `id host`, is `null`  default.nix:3:9",
+		],
+	);
+}
+
+/// The expression an error is said to be raised at, and the steps to it, each
+/// with what it is needed by and what it needs. A value that is said to be
+/// computed last follows.
+const STEPS: &[(&str, &str)] = &[
+	("let a = 1; in a.b", "a.b | the value of the file > a.b"),
+	(
+		"let f = x: x + 1; in f \"a\"",
+		"1 | the value of the file > f \"a\"; `f` < f \"a\" > 1",
+	),
+	(
+		"let pkg = with outer; with inner; host; outer = { host = \"h-${name}\"; }; inner = { other = 1; }; name = \"n-${pkg}\"; in \"run ${name}\"",
+		"${name} | the value of the file > \"run ${name}\" | `name` < \"h-${name}\"; `pkg` < \"n-${pkg}\" > host; `outer.host` < host",
+	),
+	(
+		"let a = b; b = \"x${b}\"; in \"y${a}\"",
+		"${b} | the value of the file > \"y${a}\"; `a` < \"y${a}\" | `b`",
+	),
+	(
+		"let a = throw \"t\"; in \"x\" + a",
+		"throw \"t\" | the value of the file > a; `a` < a; `builtins.throw` < throw \"t\"",
+	),
+	// The operator or builtin fails, not the value it computed last.
+	(
+		"let f = x: x; s = null; u = f s; in \"a${u}\"",
+		"${u} | the value of the file > \"a${u}\"",
+	),
+	(
+		"let f = x: x; s = null; u = f s; in builtins.stringLength u",
+		"builtins.stringLength u | the value of the file > builtins.stringLength u; `builtins.stringLength` < builtins.stringLength u",
+	),
+	(
+		"let a = null; in a + \"x\"",
+		"a + \"x\" | the value of the file > a + \"x\"",
+	),
+	(
+		"let a = null; in \"x\" + a",
+		"a | the value of the file > a",
+	),
+	(
+		"{ __functor = null; } 2",
+		"{ __functor = null; } 2 | the value of the file",
+	),
+	(
+		"let a = 7; b = null; in a < b",
+		"< | the value of the file > a < b",
+	),
+	(
+		"let a = 7; b = \"s\"; in builtins.head [ (a - b) ]",
+		"- | the value of the file > builtins.head [ (a - b) ]; the list element `a - b` < builtins.head [ (a - b) ]",
+	),
+	(
+		"let a = null; in \"${\"ok\"}/${a}/y\"",
+		"${a} | the value of the file > \"${\"ok\"}/${a}/y\"",
+	),
+	(
+		"let f = x: null; in builtins.concatStringsSep \",\" [ \"s\" (f 1) ]",
+		"builtins.concatStringsSep \",\" [ \"s\" (f 1) ] | the value of the file > builtins.concatStringsSep \",\" [ \"s\" (f 1) ]; `builtins.concatStringsSep` < builtins.concatStringsSep \",\" [ \"s\" (f 1) ] | computed last: f 1",
+	),
+	// Values that end in one that needs them.
+	("let x = x; in x", "x | the value of the file | `x`"),
+	(
+		"rec { a = if true then a else 2; }.a",
+		"if true then a else 2 | the value of the file | `a`",
+	),
+	(
+		"rec { a = if a then 1 else 2; }.a",
+		"a | the value of the file | `a` < a > a",
+	),
+	(
+		"let s = { a = s.a.b 1; }; in s.a",
+		"s.a.b | the value of the file > s.a | `s.a` < s.a.b > s.a.b",
+	),
+];
+
+const STEP: &str = "r:
+	let
+		by = sign: at: step: if at == null || at.expression == (step.written.expression or null) then \"\" else \" ${sign} ${at.expression}\";
+		show = step: if step.type != \"step\" then step.type else step.name + by \"<\" step.needed_at step + by \">\" step.waiting_for step;
+		all = builtins.concatStringsSep \"; \";
+	in r.raised_at.expression + \" | \"
+		+ (if r.cycle == null then all (map show r.chain) else all (map show r.cycle.reached_through) + \" | \" + all (map show r.cycle.links))
+		+ (if r.computed_last or null == null then \"\" else \" | computed last: \" + r.computed_last.expression)";
+
+#[test]
+fn says_what_needs_each_step() {
+	let project = project(&[]);
+	let codes: Vec<String> = STEPS.iter().map(|(code, _)| (*code).to_owned()).collect();
+	let expected: Vec<String> = STEPS.iter().map(|(_, steps)| (*steps).to_owned()).collect();
+	let reported = reports(project.path(), &codes, |_| vec![], STEP);
+	assert_cases(&codes, &reported, &expected);
+}
+
+#[test]
+fn names_the_value_a_failing_builtin_computed_last() {
+	let project = project(&[(
+		"default.nix",
+		"let\n\tjoin = list: builtins.concatStringsSep \",\" list;\nin join (map (host: host.port) [ { port = 80; } ])\n",
+	)]);
+	contains_in_order(
+		&failure(project.path(), &["--file", "default.nix"]),
+		&[
+			"Raised at default.nix:2:15, in `join`",
+			"The value the failing operation computed last, which need not be the one at fault:",
+			"`host.port`  default.nix:3:21",
+		],
+	);
+	// An element of a list that is the result of a call.
+	std::fs::write(
+		project.path().join("default.nix"),
+		"let\n\tport = _: null;\nin builtins.concatStringsSep \",\" [ \"s\" (port \"http\") ]\n",
+	)
+	.expect("write default.nix");
+	contains_in_order(
+		&failure(project.path(), &["--file", "default.nix"]),
+		&[
+			"The value the failing operation computed last, which need not be the one at fault:",
+			"`port \"http\"`  default.nix:3:41",
+		],
+	);
+}
+
+/// Where strings are said to have a dependency from: the operations with their
+/// operands, `=` for those that leave the text as it is and `?` for those that
+/// others can be meant in place of, and the source with its line.
+const SOURCES: &[(&str, &str)] = &[
+	// Operations that leave the text as it is.
+	("let\na = \"${../f}\";\nin a + \"\"", "a= < path 2"),
+	(
+		"let\na = builtins.toFile \"x\" \"t\";\nin a + \"\"",
+		"a= < builtin 2",
+	),
+	(
+		"let\na = \"run ${../f}\";\nin \"\" + a + (if a == \"\" then \"x\" else \"\")",
+		"\"\" + a= < a < ../f < path 2",
+	),
+	// Sources that are used twice.
+	(
+		"let\na = \"${../f}\";\nb = \"${../f}\";\nin builtins.seq a (builtins.seq b (a + \"/x\"))",
+		"a < path 3?",
+	),
+	(
+		"let\na = builtins.toFile \"x\" \"t\";\nb = builtins.toFile \"x\" \"t\";\nin builtins.seq a (builtins.seq b (a + \"/x\"))",
+		"a < builtin 3?",
+	),
+	(
+		"let\na = \"one ${../f}\";\nb = \"two ${../f}\";\nin builtins.seq a (builtins.seq b a)",
+		"../f < path 2",
+	),
+	// Values that are made strings by the operation.
+	("\"a\" + ../f", "path 1"),
+	("let x.outPath = ../f; in \"${x}\"", "path 1"),
+	// More values than are looked at.
+	(
+		"builtins.toJSON (builtins.genList (i: if i == 300 then \"${../f}\" else i) 301)",
+		"unknown",
+	),
+];
+
+#[test]
+fn finds_the_source_of_a_dependency_that_is_used_again() {
+	let project = project(&[("f", "text")]);
+	let codes: Vec<String> = SOURCES.iter().map(|(code, _)| (*code).to_owned()).collect();
+	let expected: Vec<String> = SOURCES.iter().map(|(_, from)| (*from).to_owned()).collect();
+	let reported = reports(
+		project.path(),
+		&codes,
+		|_| vec![],
+		"r: builtins.concatStringsSep \", \" (map (d:
+			let
+				others = x: if x.other_places or 0 > 0 then \"?\" else \"\";
+				hop = h: \"${h.part.expression or h.operation}${if h.unchanged or false then \"=\" else \"\"}${others h} < \";
+			in builtins.concatStringsSep \"\" (map hop d.through) + (if d.incomplete or false then \"... < \" else \"\")
+				+ (if d.source.type == \"unknown\" then \"unknown\" else \"${d.source.type} ${toString d.source.location.line}\") + others d.source) r.dependencies)",
+	);
+	assert_cases(&codes, &reported, &expected);
+}
+
+#[test]
+fn says_that_an_imported_file_did_not_compile() {
+	let project = project(&[
+		("default.nix", "{ a = import ./broken.nix; }\n"),
+		("broken.nix", "{ b = nothing; }\n"),
+	]);
+	let text = failure(project.path(), &["--file", "default.nix", "a"]);
+	contains_in_order(
+		&text,
+		&[
+			"error: undefined variable 'nothing'",
+			"Raised at broken.nix:1:7",
+			"the file with the error did not compile, so none of its values was being computed",
+		],
+	);
+	assert!(!text.contains("there is no chain"), "{text}");
 }
 
 /// The names of the values of a cycle, and of those of them that are said to
@@ -1999,6 +2289,39 @@ const DEFINITIONS: &[(&str, &str)] = &[
 		"{ imports = map (x: x) [ { web.port = \"e\"; } ]; }",
 		"| | 1",
 	),
+	// An element of a list.
+	(
+		"{ lib, config, ... }: { options.own = lib.mkOption { type = lib.types.listOf lib.types.port; }; config = { own = [ 80 \"e\" ]; web.port = builtins.elemAt config.own 1; }; }",
+		"\"e\" | | 0",
+	),
+	(
+		"{ lib, config, ... }: { options.own = lib.mkOption { type = lib.types.listOf lib.types.port; }; config = { own = [ 80 ] ++ [ \"e\" ]; web.port = builtins.elemAt config.own 1; }; }",
+		"| own = [ 80 ] ++ [ \"e\" ]; | 0",
+	),
+	// Another name of the option.
+	(
+		"{ lib, ... }: { imports = [ (lib.mkRenamedOptionModule [ \"svc\" \"p\" ] [ \"web\" \"port\" ]) ]; options.warnings = lib.mkOption { }; config.svc.p = \"e\"; }",
+		"| config.svc.p = \"e\"; | 0",
+	),
+	(
+		"{ lib, ... }: { imports = [ (lib.mkAliasOptionModule [ \"svc\" \"p\" ] [ \"web\" \"port\" ]) { svc.p = \"e\"; } ]; }",
+		"| svc.p = \"e\"; | 0",
+	),
+	// A function of the user's with the name of one of the library.
+	(
+		"let mkForce = x: if x == \"e\" then 80 else \"e\"; in { web.port = mkForce 80; imports = [ { web.port = mkForce \"e\"; } ]; }",
+		"| web.port = mkForce 80; web.port = mkForce \"e\"; | 0",
+	),
+	// A module that names a file which was not read.
+	(
+		"{ imports = [ { _file = \"other.nix\"; web.port = \"e\"; } ]; }",
+		"| web.port = \"e\"; | 0",
+	),
+	// A message that is not one of the module system.
+	(
+		"{ web.name = \"n\"; web.port = throw \"The option `web.name' is no longer used\"; }",
+		"| | 0",
+	),
 ];
 
 /// The same for whole evaluations, given `lib`.
@@ -2111,6 +2434,26 @@ fn lists_the_definitions_a_message_is_about_and_no_others() {
 		.collect();
 	let reported = reports(project.path(), &codes, |_| vec![], select);
 	assert_cases(&codes, &reported, &expected);
+}
+
+#[test]
+#[ignore = "needs NOXI_NIXPKGS set to a Nixpkgs source tree"]
+fn names_what_gave_an_option_no_value() {
+	let text = module_failure(
+		"{ lib, config, ... }: {\n\toptions.note = lib.mkOption { type = lib.types.str; };\n\tconfig.note = lib.mkIf false \"n\";\n\tconfig.web.host = config.note;\n}\n",
+	);
+	contains_in_order(
+		&text,
+		&[
+			"error: The option `note' was accessed but has no value defined.",
+			"Definitions of `note` in your files, which gave it no value:",
+			"extra.nix:3:2",
+			"`note` is declared at:",
+			"extra.nix:2:2",
+		],
+	);
+	assert!(!text.contains("the message is about"), "{text}");
+	assert!(!text.contains("that the message names"), "{text}");
 }
 
 /// `config` in a submodule is not that of the whole system.
