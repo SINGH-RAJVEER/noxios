@@ -2,6 +2,8 @@
 
 As of 21 December 2026 at `bfeffb23`, the [comparison](NIX-PAIN-POINTS.md) identifies **17 needs without a first-party remedy** and **37 with partial support**. IDs match the evidence tables. The items below describe what would address the complaint. Some work may be better handled by integrations or upstream maintainers. The [MVP tracker](TODO.md) remains the source for release commitments.
 
+**Status on 29 December 2026:** 32 of these 54 rows now have a reviewed remedy, and the lists below keep the earlier state. Without one are L07 (options from pinned inputs), O22 (separate work) and the 20 rows that were put off. See [what there is now](NIX-PAIN-POINTS.md#status-on-29-december-2026).
+
 ## No first-party remedy found
 
 ### [Nix language](NIX-PAIN-POINTS.md#nix-language)

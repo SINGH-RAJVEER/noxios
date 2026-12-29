@@ -360,46 +360,62 @@ These items close the partial and missing rows of [the comparison](NIX-PAIN-POIN
 
 ### Nix language
 
-- [ ] L02 Laziness: explain why a value was forced, with `noxi why`. (merged, fixing review findings)
-- [ ] L03 Static checks: `noxi lint` reports wrong argument and attribute shapes before they run. (merged, fixing review findings)
-- [ ] L04 Recursion: `noxi why` shows the steps of a cycle, also through modules. (merged, fixing review findings)
+- [x] L02 Laziness: explain why a value was forced, with `noxi why`.
+- [x] L03 Static checks: `noxi lint` reports wrong argument and attribute shapes before they run.
+- [x] L04 Recursion: `noxi why` shows the steps of a cycle, also through modules.
 - [x] L05 Name resolution: `noxi names` shows which binding or `with` supplied a name.
-- [ ] L06 Long traces: lead with the line that failed. (merged, fixing review findings)
+- [x] L06 Long traces: lead with the line that failed.
 - [ ] L07 Editor support: `noxi lsp` with navigation and completion from the pinned inputs. (merged, options from pinned inputs deferred)
 - [x] L08 Shell code in Nix strings: find wrong escapes and show the right ones.
-- [ ] L09 String context: show where a dependency of a string came from. (merged, fixing review findings)
+- [x] L09 String context: show where a dependency of a string came from.
 
 ### Package manager and Nixpkgs
 
-- [ ] P05 Ambient inputs: `noxi inputs ambient` and `compare`. (merged, fixing review findings)
-- [ ] P07 Duplicated flake inputs: `noxi inputs duplicates`, tested before anything is written. (merged, fixing review findings)
+- [x] P05 Ambient inputs: `noxi inputs ambient` and `compare`.
+- [x] P07 Duplicated flake inputs: `noxi inputs duplicates`, tested before anything is written.
 - [x] P10 Package search: fast, and from the revision that is pinned.
 - [x] P11 Command index: which package provides a program.
-- [ ] P12 Installed programs: why a package is still there after its removal. (merged, fixing review findings)
-- [ ] P13 Updating one application: pin and unpin it, in every file or in none. (merged, fixing review findings)
+- [x] P12 Installed programs: why a package is still there after its removal.
+- [x] P13 Updating one application: pin and unpin it, in every file or in none.
 - [x] P14 Cache misses: say why something is built locally.
 - [x] P15 Comparing upgrades: which packages and versions change beyond the lock.
 - [x] P16 Working offline: `noxi offline check` proves that a command can run without a network.
 - [x] P17 Reclaiming space: `noxi store why-alive` and `noxi store reclaim`.
-- [ ] P19 Fixed-output hashes: `noxi fod check` finds reused and wrong hashes. (merged, fixing review findings)
-- [ ] P21 Reproducibility: `noxi build-diff` explains why two builds differ. (merged, fixing review findings)
-- [ ] P22 Overloaded machines: hold back local builds under memory pressure. (merged, fixing review findings)
-- [ ] P23 Remote builders: drain them, and choose them by availability and measured cost. (merged, fixing review findings)
+- [x] P19 Fixed-output hashes: `noxi fod check` finds reused and wrong hashes.
+- [x] P21 Reproducibility: `noxi build-diff` explains why two builds differ.
+- [x] P22 Overloaded machines: hold back local builds under memory pressure.
+- [x] P23 Remote builders: drain them, and choose them by availability and measured cost.
 - [x] P27 Missing or stale packages: show their status and alternatives. (upkeep of Nixpkgs is outside noxi)
 - [x] P30 Custom flake outputs: `noxi outputs show` and `check` with the schemas of a flake.
-- [ ] P31 Sandbox failures: `noxi build-replay` opens the sandbox of a failed build. (merged, fixing review findings)
+- [x] P31 Sandbox failures: `noxi build-replay` opens the sandbox of a failed build.
 
 ### NixOS
 
-- [ ] O02 One application without a system rebuild, for a user, a machine or a project. (merged, fixing review findings)
-- [ ] O08 Home Manager and Nixpkgs releases: `noxi inputs releases` finds a mismatch and tries a migration. (merged, fixing review findings)
+- [x] O02 One application without a system rebuild, for a user, a machine or a project.
+- [x] O08 Home Manager and Nixpkgs releases: `noxi inputs releases` finds a mismatch and tries a migration.
 - [x] O12 Boot partition: estimate the space before a switch and say what can go.
-- [ ] O15 Previews: `noxi system candidate` leaves the configuration as it was when a build fails. (merged, fixing review findings)
+- [x] O15 Previews: `noxi system candidate` leaves the configuration as it was when a build fails.
 - [x] O16 Progress and failures: tell evaluation, builds and activation apart.
 - [x] O19 Rollback of the configuration files together with the generation.
-- [ ] O20 Rollback of services with data: find migrations that cannot go back. (merged, fixing review findings)
-- [ ] O21 Failed activation: say what is active and how to recover. (merged, fixing review findings)
+- [x] O20 Rollback of services with data: find migrations that cannot go back.
+- [x] O21 Failed activation: say what is active and how to recover.
 - [ ] O22 Remote activation with recovery: `noxi system deploy`. (separate work, not reviewed here)
+
+### Found while closing them
+
+Known and open, none of them a reason to withhold a row above:
+
+- [ ] Evaluator: the operands of `+`, `==`, `++` and the parts of a string are forced from the right where CppNix starts at the left, which shows when both fail, as in `null + (throw "x")`. `{ a = 1; } ? b.${1}` and a duplicate name without a value in `listToAttrs` also differ.
+- [ ] A content-addressed `nix build` through a daemon whose store has another root succeeds and then exits 1 with "does not have an output named 'out'".
+- [ ] Several processes that create the same new store at once can stop with "database is locked", 11 of 24 against 1 of 24 with CppNix.
+- [ ] With `fallback`, CppNix leaves a binary cache that failed alone for 60 seconds. noxi asks it again for every path.
+- [ ] `nix flake check --no-build` does not print "all checks passed!", and `nix derivation show` and `nix path-info` refuse `--no-write-lock-file`.
+- [ ] A command-line argument that is not UTF-8 ends noxi with a panic and status 101, CppNix with an error and status 1.
+- [ ] `noxi lint` does not say in its output that it stopped reading other files.
+- [ ] `noxi why`: "Values it used" can list an argument the call did not use, and a renamed definition of a module without a file name can be left out.
+- [ ] `noxi system data`: say so when restored data could not be compared with a missing backup, and name the file, not its directory, when one cannot be read.
+- [ ] In the dendritic layout, `pin` does not see a second copy written as `(pkgs.NAME)` or with `lib.optional`, or in a file that only a specialisation or VM variant imports, so both versions are installed. The conventional layout refuses these.
+- [ ] Settings `why`: name a package used inside an expression, and say when a declaration depends on a condition.
 
 ### Deferred
 
