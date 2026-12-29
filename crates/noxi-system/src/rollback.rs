@@ -9,7 +9,9 @@ use noxi_events::codes;
 use serde_json::{Value, json};
 
 use crate::boot_space;
-use crate::data::{self, Policy, Prepared, Restoration};
+use crate::data::{self, Policy, Prepared};
+use crate::data_restore::{Restoration, unwritten};
+use crate::pause;
 use crate::recovery::{Planned, Services, Watch};
 use crate::snapshot::{Snapshot, SnapshotStore};
 use crate::source::{self, Found, Restored};
@@ -55,6 +57,7 @@ pub(crate) fn prepare(
 	let data = data::prepare(
 		&data::Question {
 			target: planned.to,
+			profile: planned.profile,
 			current_system: planned.current_system,
 			journal,
 			tree: planned.tree,
@@ -122,6 +125,8 @@ impl Ready {
 		if let Some(what) = self.data.restores() {
 			notes.push((false, format!("restoring the data of {what}")));
 		}
+		let passed_over = self.data.passed_over().iter();
+		notes.extend(passed_over.map(|line| (true, line.clone())));
 		if !self.restore_source {
 			notes.push((
 				false,
@@ -186,7 +191,18 @@ impl Ready {
 			}
 			_ => message,
 		};
-		let data = match self.data.apply(planned.current_system, planned.to) {
+		// A signal that came late still means that nothing is to follow.
+		let applied = self
+			.data
+			.apply(planned.current_system, planned.to)
+			.and_then(|data| match (data, pause::interrupted()) {
+				(Some(mut data), Err(e)) => Err(format!(
+					"{e}; {}",
+					back(&mut data, planned.current_system).join("; ")
+				)),
+				(data, _) => Ok(data),
+			});
+		let data = match applied {
 			Ok(data) => data,
 			Err(message) => {
 				watch.cancel();
@@ -207,6 +223,18 @@ impl Ready {
 			current_system: planned.current_system.to_owned(),
 			to: planned.to.to_owned(),
 		})
+	}
+}
+
+/// Put the data back, and say what there is to say about it.
+fn back(data: &mut Restoration, current_system: &Path) -> Vec<String> {
+	match data.back(current_system) {
+		Ok(undone) => std::iter::once("the data was put back".to_owned())
+			.chain(undone.notes())
+			.collect(),
+		Err(e) => vec![format!(
+			"the data could not be put back: {e}; `noxi system data undo` tries again"
+		)],
 	}
 }
 
@@ -256,17 +284,13 @@ pub struct Aftermath {
 }
 
 impl Going<'_> {
-	/// The profile could not be switched. Returns what is different all the
-	/// same.
+	/// The profile could not be switched. Returns what there is to say
+	/// besides: what was changed already, and what was put back.
 	pub fn abort(mut self) -> Vec<String> {
 		self.watch.cancel();
 		let mut notes = Vec::new();
-		if let Some(data) = &mut self.data
-			&& let Err(e) = data.back(&self.current_system)
-		{
-			notes.push(format!(
-				"the data could not be put back: {e}; `noxi system data undo` tries again"
-			));
+		if let Some(data) = &mut self.data {
+			notes.extend(back(data, &self.current_system));
 		}
 		if let Some(restored) = &self.restored {
 			notes.extend(restored.lines());
@@ -281,19 +305,24 @@ impl Going<'_> {
 	pub fn finish(mut self, code: Option<&str>, failed: &[String]) -> Aftermath {
 		let mut notes = Vec::new();
 		let mut data = self.check.check.json();
-		let runs = code.is_none()
-			|| std::fs::read_link(&self.current_system).ok().as_ref() == Some(&self.to);
+		// Only that counts, also when the program says that it succeeded.
+		let runs = std::fs::read_link(&self.current_system).ok().as_ref() == Some(&self.to);
 		if let Some(restoration) = &mut self.data {
 			notes.extend(restoration.conclude(runs, &self.current_system));
 			if runs {
 				data["restored"] = restoration.json();
 			}
+			if let Err(e) = pause::interrupted() {
+				notes.push((
+					true,
+					format!(
+						"{e} while the services of the restored data were stopped; noxi went on until the activation was over, and ends now"
+					),
+				));
+			}
 		}
-		if runs && let Err(e) = self.check.settle(&self.to) {
-			notes.push((
-				true,
-				format!("the versions of the data could not be written down: {e}"),
-			));
+		if runs && let Err(e) = self.check.settle(self.data.as_ref()) {
+			notes.push((true, unwritten(&e)));
 		}
 		if let Some(restored) = &self.restored {
 			notes.extend(restored.lines().into_iter().map(|line| (false, line)));

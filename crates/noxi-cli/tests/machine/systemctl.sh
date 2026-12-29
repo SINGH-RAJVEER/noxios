@@ -9,7 +9,10 @@
 #   NAME.limited   it was started too often, and is refused until reset-failed
 #   NAME.requires  the units it has Requires= for, one on each line
 #   NAME.onstart   a script that runs before it is started
+#   NAME.triggers  the units a socket or timer starts, one on each line. The
+#                  socket is refused while one of them runs
 #
+# `onshow` has a number: after so many answers to `show`, onshow.sh runs once.
 # A unit in the state `waiting` failed, its failure was reset, and it is started
 # again when it was looked at a few times; with NAME.broken that never happens.
 # `aliases` has lines of `ALIAS NAME`. What changes a unit is appended to
@@ -30,6 +33,13 @@ canonical() {
 		[ "$alias" = "$name" ] && name=$of
 	done < aliases
 	echo "$name"
+}
+
+# The units that start one.
+triggers() {
+	for file in *.triggers; do
+		[ -e "$file" ] && grep -qx "$1" "$file" && echo "${file%.triggers}"
+	done
 }
 
 # The units with Requires= for one.
@@ -63,6 +73,7 @@ describe() {
 		fi
 		;;
 	inactive) sub=dead ;;
+	activating) sub=start ;;
 	looping)
 		# It is seen running and waiting in turn.
 		restarts=$(($(cat "$unit.restarts" 2> /dev/null || echo 0) + 1))
@@ -78,8 +89,8 @@ describe() {
 	[ -e aliases ] && while read -r alias of; do
 		[ "$of" = "$unit" ] && names="$names $alias"
 	done < aliases
-	printf 'Id=%s\nNames=%s\nFollowing=\nLoadState=loaded\nActiveState=%s\nSubState=%s\nResult=%s\nType=simple\nNRestarts=%s\nExecMainStatus=%s\nInvocationID=%s\nWantedBy=multi-user.target\nRequiredBy=%s\nFragmentPath=/etc/systemd/system/%s\n\n' \
-		"$unit" "$names" "$state" "$sub" "$result" "$restarts" "$status" "$invocation" "$(echo $(dependents "$unit"))" "$unit"
+	printf 'Id=%s\nNames=%s\nFollowing=\nLoadState=loaded\nActiveState=%s\nSubState=%s\nResult=%s\nType=simple\nNRestarts=%s\nExecMainStatus=%s\nInvocationID=%s\nWantedBy=multi-user.target\nRequiredBy=%s\nTriggeredBy=%s\nInactiveExitTimestamp=%s\nFragmentPath=/etc/systemd/system/%s\n\n' \
+		"$unit" "$names" "$state" "$sub" "$result" "$restarts" "$status" "$invocation" "$(echo $(dependents "$unit"))" "$(echo $(triggers "$unit"))" "$(cat "$unit.began" 2> /dev/null)" "$unit"
 }
 
 put() {
@@ -114,6 +125,15 @@ if [ "$verb" = show ]; then
 		*) describe "$(canonical "$name")" ;;
 		esac
 	done
+	if [ -e onshow ]; then
+		left=$(($(cat onshow) - 1))
+		if [ "$left" = 0 ]; then
+			rm onshow
+			sh ./onshow.sh > /dev/null 2>&1
+		else
+			echo "$left" > onshow
+		fi
+	fi
 	exit 0
 fi
 
@@ -130,7 +150,15 @@ start() {
 			return 1
 		fi
 	done
+	[ -e "$1.triggers" ] && for other in $(cat "$1.triggers"); do
+		read -r state _ < "$other"
+		if [ "$state" = active ]; then
+			echo "Job for $1 failed. Socket service $other already active, refusing." >&2
+			return 1
+		fi
+	done
 	[ -e "$1.onstart" ] && sh "./$1.onstart"
+	date -u '+%a %F %T.%6N UTC' > "$1.began"
 	invocation=$(($(cat counter) + 1))
 	echo "$invocation" > counter
 	if [ -e "$1.limited" ]; then

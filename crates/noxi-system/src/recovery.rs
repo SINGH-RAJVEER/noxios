@@ -41,7 +41,8 @@ use serde_json::{Value, json};
 
 use crate::activation;
 use crate::boot_space;
-use crate::data::{self, Leftover, Restoration};
+use crate::data;
+use crate::data_restore::{Leftover, Restoration, unwritten};
 use crate::pause;
 use crate::progress::{Console, Format};
 use crate::rebuild::{self, RebuildOptions, RollbackRequest};
@@ -97,6 +98,12 @@ pub struct Unit {
 	/// The units that are stopped along with it.
 	#[serde(skip)]
 	pub dependents: Vec<String>,
+	/// The sockets, timers and paths that start it.
+	#[serde(skip)]
+	pub triggers: Vec<String>,
+	/// When it was started last.
+	#[serde(skip)]
+	pub began: Option<SystemTime>,
 }
 
 impl Unit {
@@ -135,14 +142,22 @@ const DEPENDENTS: [&str; 5] = [
 	"PropagatesStopTo",
 ];
 
-const PROPERTIES: &str = "Id,Names,LoadState,ActiveState,SubState,Result,Type,FragmentPath,Following,InvocationID,NRestarts,ExecMainStatus,ConditionResult,ConditionTimestampMonotonic,TriggeredBy,WantedBy,RequiredBy,UpheldBy,RequisiteOf,BoundBy,ConsistsOf,PropagatesStopTo";
+const PROPERTIES: &str = "Id,Names,LoadState,ActiveState,SubState,Result,Type,FragmentPath,Following,InvocationID,NRestarts,ExecMainStatus,ConditionResult,ConditionTimestampMonotonic,TriggeredBy,WantedBy,RequiredBy,UpheldBy,RequisiteOf,BoundBy,ConsistsOf,PropagatesStopTo,InactiveExitTimestamp";
 
 /// Ask `program` for every loaded unit, and for `names`, which need not be.
 /// The answer has each unit by its own name, which need not be the one it was
 /// asked for; [`crate::pause::resolve`] finds that out.
 pub(crate) fn show(program: &OsString, names: &[&String]) -> Result<Units, String> {
 	let output = Command::new(program)
-		.args(["show", "--no-pager", "-p", PROPERTIES, "--", "*"])
+		.args([
+			"show",
+			"--no-pager",
+			"--timestamp=us+utc",
+			"-p",
+			PROPERTIES,
+			"--",
+			"*",
+		])
 		.args(names)
 		.env("LC_ALL", "C")
 		.output()
@@ -156,6 +171,15 @@ pub(crate) fn show(program: &OsString, names: &[&String]) -> Result<Units, Strin
 		));
 	}
 	Ok(parse_show(&String::from_utf8_lossy(&output.stdout)))
+}
+
+/// A time as `--timestamp=us+utc` has it: `Mon 2026-12-28 10:00:15.123456 UTC`.
+fn moment(text: &str) -> Option<SystemTime> {
+	let mut words = text.split(' ').skip(1);
+	let (day, time) = (words.next()?, words.next()?);
+	let (seconds, micros) = time.split_once('.')?;
+	crate::snapshot::parse_rfc3339(&format!("{day}T{seconds}Z"))?
+		.checked_add(Duration::from_micros(micros.parse().ok()?))
 }
 
 fn parse_show(text: &str) -> Units {
@@ -192,6 +216,8 @@ fn parse_show(text: &str) -> Units {
 				skipped: get("ConditionResult") == "no"
 					&& !matches!(get("ConditionTimestampMonotonic").as_str(), "" | "0"),
 				triggered: !get("TriggeredBy").is_empty(),
+				triggers: words("TriggeredBy"),
+				began: moment(&get("InactiveExitTimestamp")),
 				wanted: ["WantedBy", "RequiredBy", "UpheldBy"]
 					.iter()
 					.any(|key| !get(key).is_empty()),
@@ -240,6 +266,10 @@ pub struct Services {
 	/// Units that were to be reloaded, which leaves no trace.
 	#[serde(default)]
 	pub unconfirmed: Vec<String>,
+	/// Units that are still starting or stopping and decide whether the
+	/// activation is complete. Only `noxi system recover` looks for them.
+	#[serde(skip)]
+	pub pending: Vec<String>,
 }
 
 impl Services {
@@ -322,6 +352,9 @@ struct Baseline {
 	/// What happens to each unit, in the words of [`units::Action`].
 	#[serde(default)]
 	expected: BTreeMap<String, String>,
+	/// This is about the units of a later boot.
+	#[serde(skip)]
+	booted: bool,
 }
 
 impl Baseline {
@@ -382,6 +415,16 @@ impl Baseline {
 			}
 		}
 		for (name, is) in now {
+			// A unit that something starts when it is needed is not waited
+			// for: it can be at its work.
+			if ended.recovers
+				&& is.is_changing()
+				&& (named(name)
+					|| !is.triggered
+						&& (self.expected.contains_key(name) || self.booted && is.wanted))
+			{
+				services.pending.push(name.clone());
+			}
 			if self.before.get(name).is_some_and(Unit::is_failed)
 				&& (is.is_failed() || looping.contains(name))
 				&& !named(name)
@@ -460,7 +503,8 @@ impl Baseline {
 			let returning = now
 				.values()
 				.any(|is| is.is_failed() && is.is_waiting() && is.result == "success");
-			let settled = (services.changing.is_empty() || !wait) && !returning;
+			let settled = (services.changing.is_empty() && services.pending.is_empty() || !wait)
+				&& !returning;
 			if settled && steady || Instant::now() >= deadline {
 				return services;
 			}
@@ -479,6 +523,7 @@ impl Baseline {
 				.filter(|(_, unit)| unit.is_failed())
 				.map(|(name, unit)| (name.clone(), unit.clone()))
 				.collect(),
+			booted: true,
 			..Default::default()
 		};
 		fresh.read(
@@ -486,8 +531,9 @@ impl Baseline {
 			&Ended {
 				complete: true,
 				named: &[],
+				recovers: true,
 			},
-			false,
+			true,
 		)
 	}
 }
@@ -498,6 +544,8 @@ struct Ended<'a> {
 	complete: bool,
 	/// The units it said had failed.
 	named: &'a [String],
+	/// It was over before, and the question is how things are now.
+	recovers: bool,
 }
 
 // The record.
@@ -511,7 +559,7 @@ struct Process {
 	boot: Option<String>,
 }
 
-fn boot_id() -> Option<String> {
+pub(crate) fn boot_id() -> Option<String> {
 	fs::read_to_string("/proc/sys/kernel/random/boot_id")
 		.ok()
 		.map(|id| id.trim().to_owned())
@@ -896,6 +944,7 @@ impl<'a> Watch<'a> {
 		let ended = Ended {
 			complete: code.is_none(),
 			named: &failed,
+			recovers: false,
 		};
 		let services =
 			self.record
@@ -1028,6 +1077,7 @@ fn baseline(planned: &Planned<'_>, from: Option<&Path>, open: Option<&Baseline>)
 		older,
 		before,
 		expected,
+		booted: false,
 	}
 }
 
@@ -1067,6 +1117,9 @@ enum Condition {
 	Failed,
 	/// It succeeded, and units are not as they should be.
 	Incomplete,
+	/// Units that belong to it are still starting or stopping, so how it ends
+	/// cannot be told.
+	Changing,
 	/// It succeeded, and nothing is known about the units.
 	Unchecked,
 	/// It succeeded, and another system is active or selected by now.
@@ -1085,6 +1138,7 @@ impl Condition {
 			Condition::Interrupted => "interrupted",
 			Condition::Failed => "failed",
 			Condition::Incomplete => "incomplete",
+			Condition::Changing => "units-changing",
 			Condition::Unchecked => "units-unknown",
 			Condition::Elsewhere => "superseded",
 			Condition::Data => "data-interrupted",
@@ -1099,6 +1153,9 @@ impl Condition {
 			Condition::Interrupted => "interrupted before it was done".to_owned(),
 			Condition::Failed => "failed".to_owned(),
 			Condition::Incomplete => "done, but some units are not as they should be".to_owned(),
+			Condition::Changing => {
+				"not complete yet: some units are still starting or stopping".to_owned()
+			}
 			Condition::Unchecked => "done, but its units could not be checked".to_owned(),
 			Condition::Elsewhere => {
 				"over, and another system is active or selected in the profile now".to_owned()
@@ -1127,8 +1184,9 @@ fn examine(record: &mut Record) -> Condition {
 			&Ended {
 				complete: record.state == State::Succeeded,
 				named: &record.failed_units,
+				recovers: true,
 			},
-			false,
+			true,
 		)
 	} else {
 		record.units.after_boot(&record.current_system)
@@ -1151,10 +1209,12 @@ fn judge(record: &Record, same_boot: bool) -> Condition {
 	let services = record.services.as_ref().unwrap_or(&nothing);
 	let wrong = !services.problems.is_empty();
 	let unknown = services.unknown.is_some() && record.action != Action::Boot;
+	let changing = !services.pending.is_empty();
 	match record.state {
 		State::Succeeded if wrong => Condition::Incomplete,
 		State::Succeeded if !there => Condition::Elsewhere,
 		State::Succeeded if unknown => Condition::Unchecked,
+		State::Succeeded if changing => Condition::Changing,
 		State::Succeeded => Condition::Complete,
 		State::Started if same_boot => Condition::Interrupted,
 		state => {
@@ -1170,7 +1230,11 @@ fn judge(record: &Record, same_boot: bool) -> Condition {
 				runs
 			};
 			if there && repaired && !wrong && !unknown {
-				Condition::Complete
+				if changing {
+					Condition::Changing
+				} else {
+					Condition::Complete
+				}
 			} else if state == State::Started {
 				Condition::Interrupted
 			} else {
@@ -1287,7 +1351,7 @@ impl Recovery {
 			Ok(leftover) => (leftover, None),
 			Err(message) => (None, Some(message)),
 		};
-		if self.condition == Condition::Complete {
+		if matches!(self.condition, Condition::Complete | Condition::Changing) {
 			if self.data.is_some() {
 				self.condition = Condition::Data;
 			} else if self.data_error.is_some() {
@@ -1309,7 +1373,14 @@ impl Recovery {
 			"running": fs::read_link(&record.current_system).ok(),
 			"boot": rebuild::profile_target(&record.profile),
 			"code": record.code,
-			"services": record.services.as_ref().map(Services::json),
+			"services": record.services.as_ref().map(|services| {
+				let mut value = services.json();
+				if services.problems.is_empty() && !services.pending.is_empty() {
+					value["status"] = json!("changing");
+					value["changing"] = json!(services.pending);
+				}
+				value
+			}),
 			"source": record.source,
 			"data": self.data.as_ref().map(Leftover::json),
 			"data_error": self.data_error,
@@ -1350,6 +1421,13 @@ impl Recovery {
 		if let Some(services) = &record.services {
 			match &services.unknown {
 				Some(reason) => writeln!(out, "services: not checked, {reason}")?,
+				None if services.problems.is_empty() && !services.pending.is_empty() => {
+					writeln!(
+						out,
+						"services: not known yet, still starting or stopping: {}",
+						services.pending.join(", ")
+					)?;
+				}
 				None if services.problems.is_empty() => {
 					writeln!(out, "services: as the system wants them")?;
 				}
@@ -1556,17 +1634,26 @@ fn without_record(args: &Arguments, console: &mut Console<'_>, out: &mut dyn Wri
 			console.diagnostic(&diagnostic, None);
 		} else {
 			let command = leftover.command(on);
-			if !args.dry_run
-				&& let Err(message) = data::permitted(options)
-					.and_then(|()| leftover.complete(on, &options.current_system))
-			{
-				return fail(console, &message);
+			let mut notes = Vec::new();
+			if !args.dry_run {
+				let known = data::look(
+					&options.current_system,
+					&options.profile,
+					&options.builder.tree(),
+				);
+				let done = data::permitted(options)
+					.and_then(|()| leftover.complete(on, &options.current_system, &known));
+				match done {
+					Ok(done) => notes = done,
+					Err(message) => return fail(console, &message),
+				}
 			}
 			if !args.dry_run {
 				value["data"] = Value::Null;
 			}
 			let verb = if args.dry_run { "would run" } else { "ran" };
 			lines.push(format!("{verb}: {command}"));
+			lines.extend(notes);
 			value["commands"] = json!([command]);
 			good = true;
 		}
@@ -1593,6 +1680,15 @@ fn advice(recovery: &Recovery) -> Vec<String> {
 		let mut advice = vec!["`noxi system recover --retry` completes it".to_owned()];
 		if recovery.data.as_ref().is_some_and(Leftover::is_restoration) {
 			advice.push("`noxi system data undo` puts the data back as it was".to_owned());
+		}
+		return advice;
+	}
+	if recovery.condition == Condition::Changing {
+		let mut advice = vec!["wait for them, and run `noxi system recover` again".to_owned()];
+		if record.from.is_some() {
+			advice.push(
+				"`noxi system recover --previous` returns to the system before it".to_owned(),
+			);
 		}
 		return advice;
 	}
@@ -1673,7 +1769,10 @@ fn recover(
 	if let Some(message) = recovery.data_error.clone() {
 		return recovery.stop(message, None);
 	}
-	if args.choice == Choice::Retry && condition == Condition::Complete {
+	// There is nothing to repeat while units are only on their way.
+	if args.choice == Choice::Retry
+		&& matches!(condition, Condition::Complete | Condition::Changing)
+	{
 		return recovery;
 	}
 	let action = recovery.record.action;
@@ -1692,6 +1791,8 @@ fn recover(
 		return recovery;
 	}
 	let current_system = &options.current_system;
+	// What ran until now cannot be told after an activation.
+	let known = data::look(current_system, &options.profile, &tree);
 	let going_back = args.choice == Choice::Previous || action == Action::Rollback;
 	if !going_back && args.data != data::Policy::default() {
 		return recovery.stop(
@@ -1710,12 +1811,17 @@ fn recover(
 		if !args.dry_run
 			&& let Some(leftover) = recovery.data.take()
 		{
-			let done = leftover.complete(on, current_system);
+			let done = leftover.complete(on, current_system, &known);
 			// Units were stopped and started for it.
 			recovery.condition = examine(&mut recovery.record);
 			recovery.look_at_data(&tree);
-			if let Err(message) = done {
-				return recovery.stop(message, None);
+			match done {
+				Ok(notes) => {
+					for note in notes {
+						console.notice(false, &note);
+					}
+				}
+				Err(message) => return recovery.stop(message, None),
 			}
 		}
 		return recovery;
@@ -1817,8 +1923,13 @@ fn recover(
 	if !args.dry_run
 		&& let Some(leftover) = recovery.data.take()
 	{
-		match leftover.settle(on, current_system) {
-			Ok(replaced) => restoration = replaced,
+		match leftover.settle(on, current_system, &known) {
+			Ok((replaced, notes)) => {
+				restoration = replaced;
+				for note in notes {
+					console.notice(false, &note);
+				}
+			}
 			Err(message) => {
 				recovery.look_at_data(&tree);
 				return recovery.stop(message, None);
@@ -1838,6 +1949,7 @@ fn recover(
 		} else {
 			let question = data::Question {
 				target: to,
+				profile: &options.profile,
 				current_system,
 				journal: Some(journal),
 				tree: &tree,
@@ -1853,8 +1965,9 @@ fn recover(
 					return recovery;
 				}
 			};
-			for warning in prepared.check.warnings() {
-				console.notice(true, &warning);
+			let warnings = prepared.check.warnings();
+			for warning in warnings.iter().chain(prepared.passed_over()) {
+				console.notice(true, warning);
 			}
 			if let Some(what) = prepared.restores() {
 				recovery
@@ -1959,23 +2072,33 @@ fn recover(
 			};
 			let activated = run.activate(console);
 			let runs = fs::read_link(current_system).ok().as_ref() == Some(to);
-			if let Some(mut restoration) = restoration.take() {
+			if let Some(restoration) = &mut restoration {
 				for (warning, note) in restoration.conclude(runs, current_system) {
 					console.notice(warning, &note);
 				}
-			}
-			if runs {
-				let written = match &decided {
-					Some(prepared) => prepared.settle(to),
-					None => data::activated(to, &tree),
-				};
-				if let Err(e) = written {
+				if let Err(e) = pause::interrupted() {
 					console.notice(
 						true,
-						&format!("the versions of the data could not be written down: {e}"),
+						&format!(
+							"{e} while the services of the restored data were stopped; noxi went on until they ran again, and ends now"
+						),
 					);
 				}
 			}
+			if runs {
+				let written = match (&decided, &restoration) {
+					(Some(prepared), _) => prepared.settle(restoration.as_ref()),
+					(None, Some(restoration)) => {
+						known.runs(&BTreeMap::new(), restoration.versions(false))
+					}
+					(None, None) => known.runs(&BTreeMap::new(), &BTreeMap::new()),
+				};
+				if let Err(e) = written {
+					console.notice(true, &unwritten(&e));
+				}
+			}
+			// With it the lock on the data, and that signals wait.
+			drop(restoration.take());
 			match activated {
 				Ok(snapshot) => recovery.snapshot = Some(snapshot),
 				Err(message) => {
@@ -2004,6 +2127,7 @@ fn recover(
 			complete: record.state == State::Succeeded
 				|| record.code.as_deref() == Some(codes::SERVICE_ACTIVATION),
 			named: &record.failed_units,
+			recovers: true,
 		},
 		record.action != Action::Boot,
 	));
@@ -2167,6 +2291,7 @@ mod tests {
 		let ended = Ended {
 			complete,
 			named: &[],
+			recovers: false,
 		};
 		baseline
 			.assess(&units(now), &ended, &BTreeSet::new())

@@ -6,7 +6,8 @@
 //! - Data is copied or exchanged only while every unit that uses it is known
 //!   to be stopped. A name is worth nothing until the service manager has
 //!   said which unit it stands for ([`resolve`]), and a unit it says nothing
-//!   about is not one that is stopped ([`Stopped::check`]).
+//!   about is not one that is stopped ([`Stopped::check`]). The sockets,
+//!   timers and paths that would start one meanwhile are stopped with it.
 //! - What was stopped, directly or along with a unit it depends on, is
 //!   started again or named. The names are in [`Paused`], on disk, before
 //!   the first unit stops, and a name leaves it only when its unit runs, did
@@ -57,6 +58,7 @@ extern "C" fn note(signal: libc::c_int) {
 
 /// While this is held, SIGINT, SIGTERM and SIGHUP do not end noxi but the
 /// work it is doing, so that the units it stopped are started again.
+#[derive(Debug)]
 pub(crate) struct Guard(());
 
 impl Guard {
@@ -380,11 +382,15 @@ fn start(program: &OsString, units: &BTreeSet<String>) -> Result<BTreeMap<String
 			));
 		}
 	};
-	let due: Vec<String> = units
+	// A socket is refused once its service runs, so what triggers a service
+	// comes before it.
+	let is_service = |unit: &String| unit.ends_with(".service");
+	let mut due: Vec<String> = units
 		.iter()
 		.filter(|unit| states.get(*unit).is_none_or(is_due))
 		.cloned()
 		.collect();
+	due.sort_by_key(is_service);
 	if due.is_empty() {
 		return Ok(BTreeMap::new());
 	}
@@ -420,6 +426,29 @@ fn start(program: &OsString, units: &BTreeSet<String>) -> Result<BTreeMap<String
 		std::thread::sleep(LOOK_LONGER);
 		states = recovery::show(program, &names)?;
 	}
+	// A socket is refused while its service runs, which something else can
+	// have started. The service is given its socket then.
+	let without: BTreeSet<&String> = names
+		.iter()
+		.copied()
+		.filter(|unit| unit.ends_with(".socket") && states.get(*unit).is_some_and(is_due))
+		.collect();
+	let running: Vec<String> = states
+		.iter()
+		.filter(|(_, state)| {
+			state.state == "active" && state.triggers.iter().any(|unit| without.contains(unit))
+		})
+		.map(|(name, _)| name.clone())
+		.collect();
+	if started.is_err() && !running.is_empty() {
+		systemctl(program, "stop", &running)?;
+		let mut all: Vec<String> = due.iter().chain(&running).cloned().collect();
+		all.sort_by_key(is_service);
+		all.dedup();
+		started = systemctl(program, "start", &all);
+		std::thread::sleep(LOOK_AGAIN);
+		states = recovery::show(program, &names)?;
+	}
 	let complaint = started.as_ref().err().cloned().unwrap_or_default();
 	Ok(due
 		.iter()
@@ -447,7 +476,7 @@ fn start(program: &OsString, units: &BTreeSet<String>) -> Result<BTreeMap<String
 		.collect())
 }
 
-fn systemctl(program: &OsString, verb: &str, units: &[String]) -> Result<(), String> {
+pub(crate) fn systemctl(program: &OsString, verb: &str, units: &[String]) -> Result<(), String> {
 	if units.is_empty() {
 		return Ok(());
 	}
@@ -470,6 +499,18 @@ fn systemctl(program: &OsString, verb: &str, units: &[String]) -> Result<(), Str
 			String::from_utf8_lossy(&output.stderr).trim()
 		))
 	}
+}
+
+/// The active units that would start one of `units`: its sockets, timers and
+/// paths, also while it does not run itself.
+fn triggers(states: &Units, units: &BTreeSet<String>) -> BTreeSet<String> {
+	units
+		.iter()
+		.filter_map(|unit| states.get(unit))
+		.flat_map(|unit| &unit.triggers)
+		.filter(|unit| states.get(*unit).is_some_and(Unit::is_active))
+		.cloned()
+		.collect()
 }
 
 /// The active units that systemd stops along with `units`.
@@ -518,6 +559,8 @@ impl Stopped {
 		let guard = Guard::hold();
 		let names: Vec<&String> = units.iter().collect();
 		let states = recovery::show(&program, &names)?;
+		let mut units = units.clone();
+		units.extend(triggers(&states, &units));
 		let running: BTreeSet<String> = units
 			.iter()
 			.filter(|unit| states.get(*unit).is_some_and(Unit::is_active))
@@ -530,9 +573,9 @@ impl Stopped {
 			paused.broken.remove(unit);
 		}
 		keep.save(&paused)?;
-		let mut stopped = Stopped {
+		let stopped = Stopped {
 			program,
-			units: units.clone(),
+			units,
 			ran,
 			paused,
 			_guard: guard,
@@ -540,18 +583,12 @@ impl Stopped {
 		let running: Vec<String> = running.into_iter().collect();
 		let done = systemctl(&stopped.program, "stop", &running).and_then(|()| stopped.check());
 		if let Err(e) = done {
-			return Err(match stopped.start(keep) {
+			return Err(match stopped.release(keep) {
 				Ok(()) => e,
 				Err(other) => format!("{e}; {other}"),
 			});
 		}
 		Ok(stopped)
-	}
-
-	/// Start these, too, which were stopped for the same work earlier.
-	pub fn also(&mut self, units: &BTreeSet<String>) {
-		self.ran.extend(units.iter().cloned());
-		self.paused.units.extend(units.iter().cloned());
 	}
 
 	/// Whether all of them are known to be stopped.
@@ -571,7 +608,7 @@ impl Stopped {
 		}
 		if !running.is_empty() {
 			return Err(format!(
-				"{} started while the data was worked on; declare the socket or timer that starts it, too",
+				"{} started while the data was worked on, and not by a socket or timer of its own",
 				running.join(", ")
 			));
 		}
@@ -582,6 +619,43 @@ impl Stopped {
 			));
 		}
 		Ok(())
+	}
+
+	/// Stop what was started since by something that noxi does not know.
+	/// Returns those units, which used the data while it was replaced.
+	pub fn again(&self) -> Result<Vec<String>, String> {
+		if self.check().is_ok() {
+			return Ok(Vec::new());
+		}
+		let names: Vec<&String> = self.units.iter().collect();
+		let states = recovery::show(&self.program, &names)?;
+		let running: Vec<String> = self
+			.units
+			.iter()
+			.filter(|unit| states.get(*unit).is_some_and(Unit::is_active))
+			.cloned()
+			.collect();
+		systemctl(&self.program, "stop", &running)?;
+		self.check()?;
+		Ok(running)
+	}
+
+	/// Nothing was changed: start what ran right before, and no more. What
+	/// was down already stays down and written down, because the data can be
+	/// half way from an earlier attempt.
+	pub fn release(mut self, keep: &dyn Keep) -> Result<(), String> {
+		let broken = start(&self.program, &self.ran)?;
+		self.paused
+			.units
+			.retain(|unit| !self.ran.contains(unit) || broken.contains_key(unit));
+		self.paused.broken.extend(broken.clone());
+		// It names more of them when it cannot be written, never less.
+		let _ = keep.save(&self.paused);
+		if broken.is_empty() {
+			Ok(())
+		} else {
+			Err(describe(&broken))
+		}
 	}
 
 	/// Start them again. It is an error when one that ran does not; one that

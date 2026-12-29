@@ -1072,3 +1072,624 @@ fn a_restoration_that_runs_out_of_space_leaves_nothing_behind() {
 	f.run(&rollback).success();
 	assert_eq!(f.db(), "one");
 }
+
+/// Two services with one version each, whose data is where `paths` says.
+fn pair(schema: u32, paths: [&str; 2]) -> String {
+	let files: String = ["ali", "app"]
+		.iter()
+		.zip(paths)
+		.map(|(name, path)| {
+			let declaration = json!({
+				"version": 1,
+				"units": [format!("{name}.service")],
+				"paths": [path],
+				"schema": schema,
+				"backup": "schema-change",
+			});
+			format!(
+				"units.\"{name}.service\" = \"[Service]\\nExecStart=/bin/{name}-{schema}\\n\"; files.\"etc/noxi/data.d/{name}.json\" = builtins.fromJSON ''{}''; ",
+				serde_json::to_string(&declaration.to_string()).unwrap()
+			)
+		})
+		.collect();
+	format!("lib.system {{ {files} }}")
+}
+
+impl Fixture {
+	/// Make a backup, and return its name.
+	fn backup(&self, services: &[&str]) -> String {
+		let args = [&["system", "data", "backup", "--json"], services].concat();
+		let run = self.run(&args).success();
+		run.json()["id"].as_str().unwrap().to_owned()
+	}
+
+	/// What is in the files that were put aside as `what`, sorted.
+	fn aside(&self, what: &str) -> Vec<String> {
+		let mut found: Vec<String> = self
+			.beside()
+			.iter()
+			.filter(|name| name.contains(&format!(".noxi-{what}-")))
+			.map(|name| {
+				let path = self.machine.path("data/var/lib").join(name);
+				fs::read_to_string(path.join("db"))
+					.or_else(|_| fs::read_to_string(path))
+					.unwrap()
+			})
+			.collect();
+		found.sort();
+		found
+	}
+}
+
+#[test]
+fn what_was_written_where_nothing_was_before_survives_an_undo() {
+	let paths = json!({ "paths": ["/var/lib/app", "/var/lib/new", "/var/lib/app.json"] });
+	let f = Fixture::new(&app(1, &paths), &app(2, &paths), &["app.service"]);
+	let id = f.backup(&[]);
+	f.machine.write("data/var/lib/new/db", "before");
+	f.run(&["system", "data", "restore", &id]).success();
+	assert!(!f.machine.path("data/var/lib/new").exists());
+	f.machine.write("data/var/lib/new/db", "since");
+	// A service writes a file like this.
+	f.machine.write("data/var/lib/app.json.tmp", "since, too");
+	fs::rename(
+		f.machine.path("data/var/lib/app.json.tmp"),
+		f.machine.path("data/var/lib/app.json"),
+	)
+	.unwrap();
+	let run = f.run(&["system", "data", "undo", "--json"]).success();
+	assert_eq!(f.machine.read("data/var/lib/new/db"), "before");
+	assert!(!f.machine.path("data/var/lib/app.json").exists());
+	assert_eq!(f.aside("undone"), ["since", "since, too"]);
+	assert_eq!(run.json()["kept"].as_array().unwrap().len(), 2);
+}
+
+#[test]
+fn data_that_was_removed_is_not_said_to_be_back() {
+	let f = Fixture::new(&app(1, &json!({})), &app(2, &json!({})), &["app.service"]);
+	let id = f.backup(&[]);
+	f.machine.write("data/var/lib/app/db", "later");
+	f.run(&["system", "data", "restore", &id]).success();
+	let replaced = f.machine.path("data/var/lib").join(&f.beside()[1]);
+	fs::remove_dir_all(replaced).unwrap();
+	f.jobs();
+	let run = f.run(&["system", "data", "undo"]).failure();
+	assert!(run.err.contains("does not exist any more"), "{}", run.err);
+	assert!(run.err.contains("nothing was changed"), "{}", run.err);
+	assert_eq!((f.db().as_str(), f.jobs().len()), ("one", 0));
+}
+
+#[test]
+fn services_that_share_a_directory_are_restored_together() {
+	let shared = ["/var/lib/app", "/var/lib/app"];
+	let units = ["ali.service", "app.service"];
+	let f = Fixture::new(&pair(1, shared), &pair(2, shared), &units);
+	f.activation(&f.new, "two");
+	let backup = f.switch().success().json()["data_backup"].clone();
+	assert_eq!(backup["bytes"], 3, "it is copied once: {backup}");
+	f.activation(&f.old, "one, and more");
+	f.run(&["system", "rollback", "--restore-data"]).success();
+	assert_eq!(f.db(), "one, and more");
+	assert_eq!(f.aside("replaced"), ["two"]);
+	f.run(&["system", "data", "undo", "--any-version"])
+		.success();
+	assert_eq!(f.db(), "two");
+	assert_eq!(f.aside("undone"), ["one, and more"]);
+
+	// Asked for one of them, the data of both changes, and its version.
+	let id = backup["id"].as_str().unwrap();
+	f.run(&["system", "data", "restore", id, "app"]).success();
+	assert_eq!(f.db(), "one");
+	f.jobs();
+	let id = f.backup(&["app"]);
+	assert_eq!(f.jobs()[0], "stop ali.service app.service");
+	let list = f
+		.run(&["system", "data", "list", "--json"])
+		.success()
+		.json();
+	let last = list["backups"].as_array().unwrap().last().unwrap().clone();
+	assert_eq!(last["id"], id.as_str());
+	let versions: Vec<&Value> = last["services"]
+		.as_array()
+		.unwrap()
+		.iter()
+		.map(|service| &service["schema"])
+		.collect();
+	assert_eq!(versions, [&json!(1), &json!(1)]);
+}
+
+#[test]
+fn services_that_were_backed_up_one_by_one_are_restored_together() {
+	let apart = ["/var/lib/ali", "/var/lib/app"];
+	let units = ["ali.service", "app.service"];
+	let f = Fixture::new(&pair(1, apart), &pair(2, apart), &units);
+	f.machine.write("data/var/lib/ali/db", "one");
+	let ids = [f.backup(&["app"]), f.backup(&["ali"])];
+	f.activation(&f.new, "two");
+	let args = [
+		"system",
+		"switch",
+		"--no-data-backup",
+		"--store-path",
+		&f.new,
+	];
+	f.run(&args).success();
+	f.machine.write("data/var/lib/ali/db", "two");
+	f.machine.activation(&f.old, "");
+	let run = f.run(&["system", "rollback"]).failure();
+	assert!(run.err.contains("puts back the backups of"), "{}", run.err);
+	let run = f
+		.run(&["system", "rollback", "--restore-data", "--json"])
+		.success();
+	for id in &ids {
+		assert!(
+			run.err.contains(&format!("from backup {id}")),
+			"{}",
+			run.err
+		);
+	}
+	assert_eq!(run.json()["data"]["backups"].as_array().unwrap().len(), 2);
+	assert_eq!(f.db(), "one");
+	assert_eq!(f.machine.read("data/var/lib/ali/db"), "one");
+	assert_eq!(f.aside("replaced"), ["two", "two"]);
+}
+
+#[test]
+fn a_signal_during_the_activation_waits_for_the_services() {
+	for signal in ["INT", "TERM", "HUP"] {
+		let f = Fixture::new(&app(1, &json!({})), &app(2, &json!({})), &["app.service"]);
+		f.activation(&f.new, "two");
+		f.switch().success();
+		let there = f.machine.path("there");
+		f.machine
+			.activation(&f.old, &format!("touch '{}'; sleep 0.5", there.display()));
+		let mut command = f.command(&["system", "rollback", "--restore-data"]);
+		let run = f.signalled_when(&mut command, &there, signal);
+		assert_eq!(run.code, None, "it ends by the signal: {}", run.err);
+		assert!(
+			run.err.contains(&format!("interrupted by SIG{signal}")),
+			"{}",
+			run.err
+		);
+		assert_eq!(f.machine.unit_state("app.service"), "active");
+		assert_eq!((f.running(), f.db()), (f.old.clone(), "one".to_owned()));
+		f.run(&["system", "recover"]).success();
+	}
+}
+
+#[test]
+fn a_service_that_runs_before_the_new_system_is_noticed() {
+	let f = Fixture::new(&app(1, &json!({})), &app(2, &json!({})), &["app.service"]);
+	f.activation(&f.new, "two");
+	let run = f.switch().success();
+	let id = run.json()["data_backup"]["id"].as_str().unwrap().to_owned();
+	let program = |before: &str| {
+		f.machine.activation(&f.old, "");
+		let path = "switch-to-configuration";
+		let text = f.machine.read(path);
+		f.machine.write(
+			path,
+			&text.replacen("case", &format!("{before}\nsleep 0.05\ncase"), 1),
+		);
+	};
+	let db = f.machine.path("data/var/lib/app/db");
+	let start = format!(
+		"'{}' start app.service",
+		f.machine.path("systemctl").display()
+	);
+	let write = format!("printf two > '{}'", db.display());
+	for before in [format!("{start}\n{write}"), write] {
+		if f.running() == f.old {
+			f.activation(&f.new, "two");
+			f.run(&[
+				"system",
+				"switch",
+				"--no-data-backup",
+				"--store-path",
+				&f.new,
+			])
+			.success();
+		}
+		program(&before);
+		f.jobs();
+		let run = f
+			.run(&["system", "rollback", "--to", "1", "--restore-data"])
+			.success();
+		assert!(!run.err.contains("is in place"), "{}", run.err);
+		assert!(
+			run.err.contains(&format!(
+				"`noxi system data restore {id}` puts it in place again"
+			)),
+			"{}",
+			run.err
+		);
+		if before.contains("start") {
+			assert!(
+				run.err.contains("something started app.service"),
+				"{}",
+				run.err
+			);
+			// It was the program of the system before.
+			assert!(f.jobs().contains(&"restart app.service".to_owned()));
+		}
+		let report = f
+			.run(&["system", "data", "check", "--to", "1", "--json"])
+			.success()
+			.json();
+		assert_eq!(report["services"][0]["verdict"], "unknown", "{report}");
+		// What it says is the way out.
+		f.run(&["system", "data", "restore", &id]).success();
+		assert_eq!(f.db(), "one");
+		let report = f
+			.run(&["system", "data", "check", "--to", "1", "--json"])
+			.success()
+			.json();
+		assert_eq!(report["services"][0]["verdict"], "compatible", "{report}");
+	}
+}
+
+#[test]
+fn a_socket_does_not_start_its_service_while_the_data_is_worked_on() {
+	let units = ["app.service", "app.socket"];
+	let f = Fixture::new(&app(1, &json!({})), &app(2, &json!({})), &units);
+	f.machine
+		.write("units/app.socket.triggers", "app.service\n");
+	let id = f.backup(&[]);
+	assert_eq!(
+		f.jobs(),
+		[
+			"stop app.service app.socket",
+			"start app.socket app.service"
+		]
+	);
+	// The service need not run for that.
+	f.machine.write("units/app.service", "inactive 7\n");
+	f.run(&["system", "data", "restore", &id]).success();
+	assert_eq!(f.jobs(), ["stop app.socket", "start app.socket"]);
+	f.machine.write("units/app.service", "active 8\n");
+	// The socket is refused while the service runs, which something started.
+	f.machine
+		.write("units/onshow.sh", "./../systemctl start app.service\n");
+	f.machine.write("units/onshow", "6");
+	f.run(&["system", "data", "undo"]);
+	for unit in units {
+		assert_eq!(f.machine.unit_state(unit), "active");
+	}
+}
+
+#[test]
+fn a_service_that_starts_during_an_undo_does_not_keep_the_wrong_data() {
+	let mut noticed = 0;
+	for after in 2..8 {
+		let f = Fixture::new(&app(1, &json!({})), &app(2, &json!({})), &["app.service"]);
+		let id = f.backup(&[]);
+		f.machine.write("data/var/lib/app/db", "later");
+		f.run(&["system", "data", "restore", &id]).success();
+		f.machine.write("data/var/lib/app/db", "since");
+		f.machine
+			.write("units/onshow.sh", "./../systemctl start app.service\n");
+		f.machine.write("units/onshow", &after.to_string());
+		f.jobs();
+		let run = f.run(&["system", "data", "undo"]);
+		assert_eq!(f.machine.unit_state("app.service"), "active");
+		if run.code == Some(0) {
+			assert_eq!(f.db(), "later");
+			assert_eq!(f.aside("undone"), ["since"]);
+			if run
+				.out
+				.contains("app.service was started by something else")
+			{
+				noticed += 1;
+				assert_eq!(
+					f.jobs()
+						.iter()
+						.filter(|job| job.starts_with("stop"))
+						.count(),
+					2
+				);
+			}
+		} else {
+			noticed += 1;
+			assert!(run.err.contains("app.service started while"), "{}", run.err);
+			assert!(run.err.contains("nothing was changed"), "{}", run.err);
+			assert_eq!(f.db(), "since");
+			f.run(&["system", "recover"]).success();
+		}
+	}
+	assert!(noticed >= 2, "it was noticed {noticed} times");
+}
+
+#[test]
+fn an_undo_without_space_changes_nothing_or_all() {
+	let f = Fixture::new(&app(1, &json!({})), &app(2, &json!({})), &["app.service"]);
+	let id = f.backup(&[]);
+	for nth in 1..12 {
+		f.machine.write("data/var/lib/app/db", "later");
+		f.run(&["system", "data", "restore", &id]).success();
+		f.machine.write("data/var/lib/app/db", "since");
+		let fault = format!("inject=fsync:error=ENOSPC:when={nth}+");
+		let command = f.command(&["system", "data", "undo"]);
+		let run = f.machine.finish(
+			&mut f
+				.machine
+				.traced(&command, &["-e", "trace=fsync", "-e", &fault]),
+		);
+		assert_eq!(
+			f.machine.unit_state("app.service"),
+			"active",
+			"{nth}: {}",
+			run.err
+		);
+		if run.code == Some(0) {
+			assert_eq!(f.db(), "later", "{nth}");
+		} else {
+			assert_eq!(f.db(), "since", "{nth}: {}", run.err);
+		}
+		let _ = f.run(&["system", "recover", "--retry"]);
+		f.run(&["system", "recover"]).success();
+	}
+}
+
+#[test]
+fn an_undo_that_was_killed_between_two_renames_can_be_finished() {
+	for (path, file) in [
+		("/var/lib/app", "app/db"),
+		("/var/lib/app.json", "app.json"),
+	] {
+		// Which call it is does not matter, only that it is each of them.
+		let calls = (1..4).map(|nth| ("renameat2", nth));
+		for (call, nth) in calls.chain((3..8).map(|nth| ("rename", nth))) {
+			let paths = json!({ "paths": [path] });
+			let f = Fixture::new(&app(1, &paths), &app(2, &paths), &["app.service"]);
+			let file = format!("data/var/lib/{file}");
+			f.machine.write(&file, "one");
+			let id = f.backup(&[]);
+			f.machine.write(&file, "later");
+			f.run(&["system", "data", "restore", &id]).success();
+			f.machine.write(&file, "since");
+			let fault = format!("inject={call}:signal=KILL:when={nth}");
+			let command = f.command(&["system", "data", "undo"]);
+			let run = f.machine.finish(
+				&mut f
+					.machine
+					.traced(&command, &["-e", "trace=rename,renameat2", "-e", &fault]),
+			);
+			// The machine is started again, and the service makes its data
+			// where it finds none.
+			let fresh = !f.machine.path(&file).exists();
+			if fresh {
+				f.machine.write(&file, "fresh");
+			}
+			f.machine.write("units/app.service", "active 900\n");
+			if run.code != Some(0) {
+				let left = f
+					.machine
+					.finish(&mut f.command(&["system", "recover", "--json"]));
+				let run = if left.json()["data"].is_null() {
+					// It had not begun.
+					f.run(&["system", "data", "undo"]).success()
+				} else {
+					f.run(&["system", "recover", "--retry"]).success()
+				};
+				for name in f.beside().iter().filter(|name| name.contains("undone")) {
+					assert!(run.out.contains(name.as_str()), "{}", run.out);
+				}
+			}
+			assert_eq!(f.machine.read(&file), "later", "{path} {nth}");
+			let mut kept = vec!["fresh"; usize::from(fresh)];
+			kept.push("since");
+			assert_eq!(f.aside("undone"), kept, "{path} {nth}");
+			assert_eq!(f.machine.unit_state("app.service"), "active");
+		}
+	}
+}
+
+#[test]
+fn a_restoration_goes_on_where_two_files_cannot_change_places() {
+	for nth in 1..4 {
+		let f = Fixture::new(&app(1, &json!({})), &app(2, &json!({})), &["app.service"]);
+		let id = f.backup(&[]);
+		f.machine.write("data/var/lib/app/db", "later");
+		let command = f.command(&["system", "data", "restore", &id]);
+		let kill = format!("inject=rename:signal=KILL:when={nth}");
+		// The renames of the journal come first.
+		let kill = kill.replace(&format!("when={nth}"), &format!("when={}", nth + 4));
+		let run = f.machine.finish(&mut f.machine.traced(
+			&command,
+			&[
+				"-e",
+				"trace=rename,renameat2",
+				"-e",
+				"inject=renameat2:error=EINVAL",
+				"-e",
+				&kill,
+			],
+		));
+		let fresh = !f.machine.path("data/var/lib/app").exists();
+		if fresh {
+			f.machine.write("data/var/lib/app/db", "fresh");
+		}
+		if run.code != Some(0) {
+			f.run(&["system", "recover", "--retry"]).success();
+		}
+		assert_eq!(f.db(), "one", "{nth}");
+		let mut replaced = vec!["fresh"; usize::from(fresh)];
+		replaced.push("later");
+		assert_eq!(f.aside("replaced"), replaced, "{nth}");
+		assert_eq!(f.aside("restore"), [] as [&str; 0], "{nth}");
+	}
+}
+
+#[test]
+fn a_program_that_only_says_it_succeeded_does_not_keep_the_restored_data() {
+	let f = Fixture::new(&app(1, &json!({})), &app(2, &json!({})), &["app.service"]);
+	f.activation(&f.new, "two");
+	f.switch().success();
+	f.machine
+		.write("switch-to-configuration", "#!/bin/sh\nexit 0\n");
+	let run = f.run(&["system", "rollback", "--restore-data"]).failure();
+	assert!(run.err.contains("so its data was put back"), "{}", run.err);
+	assert_eq!((f.running(), f.db()), (f.new.clone(), "two".to_owned()));
+	assert_eq!(f.machine.unit_state("app.service"), "active");
+}
+
+/// The verdict on `app` for a generation, with the exit status.
+fn verdict(f: &Fixture, to: &str, journal: Option<&Path>) -> (String, String) {
+	let mut command = f.command(&["system", "data", "check", "--to", to, "--json"]);
+	if let Some(journal) = journal {
+		command.env("NOXI_JOURNALCTL", journal);
+	}
+	let service = f.machine.finish(&mut command).json()["services"][0].clone();
+	(
+		service["verdict"].as_str().unwrap().to_owned(),
+		service["reasons"].to_string(),
+	)
+}
+
+#[test]
+fn an_older_system_that_noxi_did_not_start_does_not_say_what_the_data_is() {
+	for how in ["menu", "test"] {
+		let f = Fixture::new(&app(1, &json!({})), &app(2, &json!({})), &["app.service"]);
+		f.activation(&f.new, "two");
+		let action = if how == "menu" { "switch" } else { "test" };
+		f.run(&["system", action, "--store-path", &f.new]).success();
+		// The machine is started again, with the older system.
+		f.machine.started_with(&f.old);
+		let (found, why) = verdict(&f, "1", None);
+		assert_eq!(found, "incompatible", "{how}: {why}");
+		// Its own backup does not have version 1 either.
+		let id = f.backup(&[]);
+		let run = f.run(&["system", "data", "restore", &id]).failure();
+		assert!(run.err.contains("error[A0012]"), "{}", run.err);
+
+		// The way back is the backup from before, although the older system
+		// runs already.
+		f.machine.activation(&f.old, "");
+		if how == "menu" {
+			let run = f.run(&["system", "rollback"]).failure();
+			assert!(run.err.contains("error[A0012]"), "{}", run.err);
+			assert!(run.err.contains("--restore-data puts back"), "{}", run.err);
+			f.run(&["system", "rollback", "--restore-data"]).success();
+		} else {
+			// The profile never left it, so only the data is to go back.
+			let first = &f.machine.list("backups")[0];
+			f.run(&["system", "data", "restore", first]).success();
+		}
+		assert_eq!(f.db(), "one", "{how}");
+		assert_eq!(verdict(&f, "1", None).0, "compatible", "{how}");
+	}
+}
+
+#[test]
+fn ordinary_ways_to_a_system_leave_the_version_known() {
+	let f = Fixture::new(&app(1, &json!({})), &app(2, &json!({})), &["app.service"]);
+	// Nothing was ever written down.
+	assert_eq!(verdict(&f, "1", None).0, "compatible");
+	let generation = |number: u32, closure: &str| {
+		for (to, link) in [
+			(closure.to_owned(), format!("profiles/system-{number}-link")),
+			(
+				format!("system-{number}-link"),
+				"profiles/system".to_owned(),
+			),
+		] {
+			let _ = fs::remove_file(f.machine.path(&link));
+			std::os::unix::fs::symlink(to, f.machine.path(&link)).unwrap();
+		}
+	};
+	// Another tool made and started the newer one.
+	generation(2, &f.new);
+	f.machine.started_with(&f.new);
+	assert_eq!(verdict(&f, "2", None).0, "compatible");
+	assert_eq!(verdict(&f, "1", None).0, "incompatible");
+	// noxi installs a third for the next boot, which happens, twice.
+	let third = f.machine.build(&app(3, &json!({})));
+	f.machine.activation(&third, "");
+	f.run(&["system", "boot", "--store-path", &third]).success();
+	for _ in 0..2 {
+		f.machine.started_with(&third);
+		assert_eq!(verdict(&f, "3", None).0, "compatible");
+		assert_eq!(verdict(&f, "2", None).0, "incompatible");
+	}
+	// A backup from then is of use.
+	let fourth = f.machine.build(&app(4, &json!({})));
+	f.activation(&fourth, "four");
+	f.run(&["system", "switch", "--store-path", &fourth])
+		.success();
+	f.machine.activation(&third, "");
+	f.run(&["system", "rollback", "--restore-data"]).success();
+	assert_eq!(f.db(), "one");
+}
+
+#[test]
+fn a_later_generation_that_may_have_run_leaves_a_doubt_unless_the_journal_tells() {
+	let f = Fixture::new(&app(1, &json!({})), &app(2, &json!({})), &["app.service"]);
+	f.activation(&f.new, "two");
+	f.switch().success();
+	f.machine.activation(&f.old, "");
+	f.run(&["system", "rollback", "--restore-data"]).success();
+	assert_eq!(verdict(&f, "1", None).0, "compatible");
+	// After a reboot, nobody says that it was the first.
+	f.machine.started_with(&f.old);
+	let (found, why) = verdict(&f, "1", None);
+	assert_eq!(found, "unknown");
+	assert!(why.contains("it can have version 2 by now"), "{why}");
+	let boot = |system: &str| {
+		format!("Kernel command line: init=/nix/store/x/init quiet init={system}/init")
+	};
+	let journal = f.machine.journal(&[boot(&f.old)]);
+	assert_eq!(verdict(&f, "1", Some(&journal)).0, "compatible");
+	let journal = f.machine.journal(&[
+		boot(&f.old),
+		format!("switching to system configuration {}", f.new),
+		boot(&f.old),
+	]);
+	assert_eq!(verdict(&f, "1", Some(&journal)).0, "incompatible");
+	// One that does not go back far enough is no evidence.
+	f.machine.write("journalctl", "#!/bin/sh\nexit 1\n");
+	assert_eq!(verdict(&f, "1", Some(&journal)).0, "unknown");
+}
+
+#[test]
+fn a_system_without_declarations_gets_no_file() {
+	let plain = |version: u32| {
+		format!(
+			"lib.system {{ units.\"app.service\" = \"[Service]\\nExecStart=/bin/app-{version}\\n\"; }}"
+		)
+	};
+	let f = Fixture::new(&plain(1), &plain(2), &["app.service"]);
+	f.activation(&f.new, "two");
+	f.switch().success();
+	f.machine.activation(&f.old, "");
+	f.run(&["system", "rollback"]).success();
+	assert_eq!(f.machine.list("backups"), [] as [&str; 0]);
+}
+
+#[test]
+fn an_undo_that_cannot_write_down_the_version_does_not_leave_the_old_one() {
+	let f = Fixture::new(&app(1, &json!({})), &app(2, &json!({})), &["app.service"]);
+	f.activation(&f.new, "two");
+	let run = f.switch().success();
+	let id = run.json()["data_backup"]["id"].as_str().unwrap().to_owned();
+	f.machine.activation(&f.old, "");
+	f.run(&["system", "rollback", "--restore-data"]).success();
+	let mut undone = 0;
+	for nth in 1..14 {
+		let fault = format!("inject=fsync:error=ENOSPC:when={nth}+");
+		let command = f.command(&["system", "data", "undo", "--any-version"]);
+		f.machine.finish(
+			&mut f
+				.machine
+				.traced(&command, &["-e", "trace=fsync", "-e", &fault]),
+		);
+		if f.db() == "two" {
+			undone += 1;
+			let (found, why) = verdict(&f, "1", None);
+			assert_ne!(found, "compatible", "{nth}: {why}");
+			f.run(&["system", "recover", "--retry"]);
+			f.run(&["system", "data", "restore", &id]).success();
+		}
+		assert_eq!(f.db(), "one");
+	}
+	assert!(undone > 0);
+}

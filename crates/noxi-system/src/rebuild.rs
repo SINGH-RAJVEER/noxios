@@ -33,6 +33,8 @@ use crate::activation;
 use crate::boot_space::{self, Assessment};
 use crate::changes::Changes;
 use crate::data::{self, Backup, BeforeSwitch, Policy};
+use crate::data_restore::unwritten;
+use crate::data_version::Known;
 use crate::engine::{self, RealiseOptions, Realised};
 use crate::flake;
 use crate::origin::Trace;
@@ -2148,7 +2150,12 @@ fn run_phases(
 		}
 		watch
 	});
-	if let Some(outcome) = back_up_data(options, report, &closure, console) {
+	// What ran until now cannot be told after the activation.
+	let known =
+		mutates(action).then(|| data::look(&options.current_system, &options.profile, &tree));
+	if let Some(known) = &known
+		&& let Some(outcome) = back_up_data(options, report, &closure, known, console)
+	{
 		return outcome;
 	}
 	if let Some(watch) = &mut watch {
@@ -2214,12 +2221,10 @@ fn run_phases(
 			Err(e) => console.notice(true, &format!("the activation could not be recorded: {e}")),
 		}
 		if read_link(&options.current_system).as_deref() == Some(closure.as_path())
-			&& let Err(e) = data::activated(&closure, &tree)
+			&& let Some(known) = &known
+			&& let Err(e) = known.runs(&Default::default(), &Default::default())
 		{
-			console.notice(
-				true,
-				&format!("the versions of the data could not be written down: {e}"),
-			);
+			console.notice(true, &unwritten(&e));
 		}
 	}
 	if !activation.succeeded() {
@@ -2336,17 +2341,18 @@ fn back_up_data(
 	options: &RebuildOptions,
 	report: &mut Report,
 	closure: &Path,
+	known: &Known,
 	console: &mut Console<'_>,
 ) -> Option<Outcome> {
 	let action = options.action;
-	if !mutates(action) || options.no_data_backup {
+	if options.no_data_backup {
 		return None;
 	}
 	let running = report
 		.before
 		.as_ref()
 		.and_then(|state| state.running.clone());
-	let made = BeforeSwitch::plan(running.as_deref(), closure, &options.builder.tree()).and_then(
+	let made = BeforeSwitch::plan(running.as_deref(), closure, &options.builder.tree(), known).and_then(
 		|plan| {
 			if plan.is_empty() {
 				return Ok(None);

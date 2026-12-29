@@ -149,7 +149,10 @@ impl Machine {
 
 	/// `noxi` with everything it reads and writes in this machine.
 	pub fn command(&self) -> Command {
-		let mut command = Command::new(env!("CARGO_BIN_EXE_noxi"));
+		// Another one shows what a test finds in an earlier noxi.
+		let program = std::env::var_os("NOXI_TEST_BIN");
+		let mut command =
+			Command::new(program.unwrap_or_else(|| env!("CARGO_BIN_EXE_noxi").into()));
 		command
 			.current_dir(self.path("tmp"))
 			.env_clear()
@@ -193,6 +196,71 @@ impl Machine {
 			out: String::from_utf8(stdout).unwrap(),
 			err: String::from_utf8(stderr).unwrap(),
 		}
+	}
+
+	/// `command` under strace with `options`, such as an error that a system
+	/// call gives. Only noxi is traced, and not what it starts. The calls are
+	/// in `trace` afterwards.
+	pub fn traced(&self, command: &Command, options: &[&str]) -> Command {
+		let mut traced = Command::new("strace");
+		traced
+			.env_clear()
+			.args(["-qq", "-e", "signal=none", "-o"])
+			.arg(self.path("trace"))
+			.args(options)
+			.arg(command.get_program())
+			.args(command.get_args());
+		for (name, value) in command.get_envs() {
+			if let Some(value) = value {
+				traced.env(name, value);
+			}
+		}
+		if let Some(dir) = command.get_current_dir() {
+			traced.current_dir(dir);
+		}
+		traced
+	}
+
+	/// The machine was started with the system `closure`, which nothing told
+	/// noxi.
+	pub fn started_with(&self, closure: &str) {
+		let link = self.path("current-system");
+		let _ = fs::remove_file(&link);
+		symlink(closure, link).unwrap();
+	}
+
+	/// A stand-in for `journalctl` with these systems, oldest first, each as
+	/// the message of its entry. They are of the present boot, and later than
+	/// all that was done.
+	pub fn journal(&self, messages: &[String]) -> PathBuf {
+		let boot = fs::read_to_string("/proc/sys/kernel/random/boot_id").unwrap();
+		let later = 4_000_000_000_000_000u64;
+		let entries: String = messages
+			.iter()
+			.enumerate()
+			.map(|(at, message)| {
+				format!(
+					"{}\n",
+					serde_json::json!({
+						"MESSAGE": message,
+						"_BOOT_ID": boot.trim().replace('-', ""),
+						"__REALTIME_TIMESTAMP": (later + at as u64).to_string(),
+					})
+				)
+			})
+			.collect();
+		self.write("journal", &entries);
+		let program = self.path("journalctl");
+		fs::write(
+			&program,
+			format!(
+				"#!/bin/sh\ncase \" $* \" in *\" --until\"*) echo '{{}}' ;; *) cat '{}' ;; esac\n",
+				self.path("journal").display()
+			),
+		)
+		.unwrap();
+		fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+		program
 	}
 
 	/// Build the configuration and make it the running system, at

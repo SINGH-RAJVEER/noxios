@@ -18,12 +18,14 @@
 //! again; then the copy is compared with what was read. A rollback can put
 //! that back: the current data changes places with the copy and stays next
 //! to it. Data that is not declared is read at most for its times, and never
-//! changed. [`pause`](crate::pause) has the rules for the units.
+//! changed. [`pause`](crate::pause) has the rules for the units,
+//! `data_restore` those for replacing data, and `data_version` those for the
+//! version it has.
 //!
-//! Data is called compatible only with positive evidence: a version that is
-//! known, and that the target declares to read, in the place where the
-//! target looks. What is missing, unreadable or was changed behind the back
-//! of the declarations is unknown, and says so for that service only.
+//! Data is called compatible only with positive evidence: the target declares
+//! to read every version the data can have, and looks for it where it is.
+//! What is missing, unreadable or was changed behind the back of the
+//! declarations is unknown, and says so for that service only.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
@@ -43,7 +45,8 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use crate::boot_space;
-use crate::candidate;
+use crate::data_restore::{Restoration, Wanted, unwritten};
+use crate::data_version::{Known, Schema, Version};
 use crate::pause::{self, Guard, Keep, Paused, Stopped};
 use crate::rebuild::{self, RebuildOptions};
 use crate::recovery;
@@ -67,39 +70,21 @@ pub const ROOT_ENV: &str = "NOXI_DATA_ROOT";
 const DECLARATIONS: &str = "etc/noxi/data.d";
 const STATE_VERSION: &str = "etc/noxi/state-version";
 const MANIFEST: &str = "backup.json";
-const JOURNAL: &str = "restore.json";
-const PAUSED: &str = "stopped.json";
-const KEPT: &str = "versions.json";
+pub(crate) const JOURNAL: &str = "restore.json";
+pub(crate) const PAUSED: &str = "stopped.json";
 const PARTIAL: &str = ".partial-";
-const VERSION: u32 = 1;
+pub(crate) const VERSION: u32 = 1;
 /// How [`digest`] reads files: 1 without extended attributes, 2 with them.
-const DIGEST: u32 = 2;
+pub(crate) const DIGEST: u32 = 2;
 /// How many files are looked at for the time they were written.
 const LOOK_AT: usize = 20_000;
 
 // Declarations.
 
-/// A version of data, which is only compared for equality.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(untagged)]
-enum Schema {
-	Number(i64),
-	Text(String),
-}
-
-impl std::fmt::Display for Schema {
-	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-		match self {
-			Schema::Number(number) => write!(f, "{number}"),
-			Schema::Text(text) => f.write_str(text),
-		}
-	}
-}
-
 /// When the data is backed up before a switch.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
-enum When {
+pub(crate) enum When {
 	#[default]
 	Never,
 	SchemaChange,
@@ -113,38 +98,53 @@ enum When {
 /// backed up, and nothing would say so.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct Declaration {
-	version: u32,
+pub(crate) struct Declaration {
+	pub version: u32,
 	/// The units that use the data, all of them.
-	units: Vec<String>,
+	pub units: Vec<String>,
 	/// Directories and files.
-	paths: Vec<PathBuf>,
+	pub paths: Vec<PathBuf>,
 	/// The version of the data this system writes.
 	#[serde(default)]
-	schema: Option<Schema>,
+	pub schema: Option<Schema>,
 	/// The versions it can read; only `schema` when it does not say.
 	#[serde(default)]
-	reads: Option<Vec<Schema>>,
+	pub reads: Option<Vec<Schema>>,
 	/// A file whose content is the version the data really has.
 	#[serde(default)]
-	schema_file: Option<PathBuf>,
+	pub schema_file: Option<PathBuf>,
 	#[serde(default)]
-	backup: When,
+	pub backup: When,
 }
 
-type Declarations = BTreeMap<String, Declaration>;
+pub(crate) type Declarations = BTreeMap<String, Declaration>;
 
 impl Declaration {
+	/// A system that only the version it wrote is known of.
+	pub fn writes(schema: Schema) -> Self {
+		Declaration {
+			version: VERSION,
+			units: Vec::new(),
+			paths: Vec::new(),
+			schema: Some(schema),
+			reads: None,
+			schema_file: None,
+			backup: When::Never,
+		}
+	}
+
 	/// The versions the system declares to read.
-	fn readable(&self) -> Vec<&Schema> {
+	pub fn readable(&self) -> Vec<&Schema> {
 		match &self.reads {
 			Some(reads) => reads.iter().collect(),
 			None => self.schema.iter().collect(),
 		}
 	}
 
-	fn reads(&self, schema: &Schema) -> bool {
-		self.readable().iter().any(|reads| same(reads, schema))
+	pub fn reads(&self, schema: &Schema) -> bool {
+		self.readable()
+			.iter()
+			.any(|reads| crate::data_version::same(reads, schema))
 	}
 
 	/// The data is where `other` looks for it.
@@ -156,7 +156,7 @@ impl Declaration {
 
 /// What a system declares, and why some of its files are not usable, by the
 /// name of the service. One mistake does not hide the other declarations.
-fn declared_by(
+pub(crate) fn declared_by(
 	system: &Path,
 	tree: &Tree,
 ) -> Result<(Declarations, BTreeMap<String, String>), String> {
@@ -197,8 +197,22 @@ fn declared_by(
 	Ok((found, broken))
 }
 
+/// Whether a system can be read at all. One that cannot be looks like one
+/// that declares nothing.
+pub(crate) fn readable(system: &Path, tree: &Tree) -> Result<(), String> {
+	if tree.exists(system) {
+		Ok(())
+	} else {
+		Err(format!(
+			"cannot read {}, so it is not known which data it declares",
+			system.display()
+		))
+	}
+}
+
 /// All declarations of a system, for work that must not leave one out.
-fn declarations(system: &Path, tree: &Tree) -> Result<Declarations, String> {
+pub(crate) fn declarations(system: &Path, tree: &Tree) -> Result<Declarations, String> {
+	readable(system, tree)?;
 	let (found, broken) = declared_by(system, tree)?;
 	if let Some(reason) = broken.into_values().next() {
 		return Err(reason);
@@ -217,7 +231,10 @@ fn declarations(system: &Path, tree: &Tree) -> Result<Declarations, String> {
 
 /// The declared units of every service with data at one of `paths`, or in
 /// or around it: all of them use what is there.
-fn users(declarations: &Declarations, paths: &[PathBuf]) -> BTreeMap<String, Vec<String>> {
+pub(crate) fn users(
+	declarations: &Declarations,
+	paths: &[PathBuf],
+) -> BTreeMap<String, Vec<String>> {
 	declarations
 		.iter()
 		.filter(|(_, declaration)| {
@@ -234,7 +251,7 @@ fn users(declarations: &Declarations, paths: &[PathBuf]) -> BTreeMap<String, Vec
 /// [`users`] of the system `running`. A declaration that is not usable is an
 /// error, also one of another service: it could be about the same paths, and
 /// name units that nobody would stop.
-fn users_of(
+pub(crate) fn users_of(
 	running: &Path,
 	tree: &Tree,
 	paths: &[PathBuf],
@@ -243,7 +260,7 @@ fn users_of(
 }
 
 /// Whether a system has a unit, by a name or as an instance.
-fn defines(system: &Path, tree: &Tree, unit: &str) -> bool {
+pub(crate) fn defines(system: &Path, tree: &Tree, unit: &str) -> bool {
 	let dir = system.join(units::SYSTEM_UNITS);
 	tree.exists(&dir.join(unit))
 		|| units::template(unit).is_some_and(|name| tree.exists(&dir.join(name)))
@@ -253,13 +270,13 @@ fn defines(system: &Path, tree: &Tree, unit: &str) -> bool {
 
 /// Where data and backups are.
 #[derive(Clone, Debug)]
-struct Places {
-	root: PathBuf,
-	backups: PathBuf,
+pub(crate) struct Places {
+	pub root: PathBuf,
+	pub backups: PathBuf,
 }
 
 impl Places {
-	fn detect() -> Self {
+	pub fn detect() -> Self {
 		let from = |name: &str, default: &str| {
 			std::env::var_os(name)
 				.filter(|value| !value.is_empty())
@@ -273,7 +290,7 @@ impl Places {
 
 	/// Keep other processes from working on data meanwhile. It is given up
 	/// with the file, also when noxi is killed.
-	fn lock(&self) -> Result<fs::File, String> {
+	pub fn lock(&self) -> Result<fs::File, String> {
 		create_private(&self.backups)?;
 		let wrong = |e: String| format!("cannot lock {}: {e}", self.backups.display());
 		let dir = fs::File::open(&self.backups).map_err(|e| wrong(e.to_string()))?;
@@ -284,7 +301,7 @@ impl Places {
 		}
 	}
 
-	fn physical(&self, path: &Path) -> PathBuf {
+	pub fn physical(&self, path: &Path) -> PathBuf {
 		self.root.join(path.strip_prefix("/").unwrap_or(path))
 	}
 
@@ -292,7 +309,7 @@ impl Places {
 	/// declaration must not move a directory of the system. No part of a path
 	/// may be a link: the lists here and the mounts are compared by name, and
 	/// a service that owns the directory above could plant one.
-	fn check(&self, paths: &[PathBuf]) -> Result<(), String> {
+	pub fn check(&self, paths: &[PathBuf]) -> Result<(), String> {
 		const WHOLE: [&str; 16] = [
 			"/etc",
 			"/nix",
@@ -431,13 +448,13 @@ impl Keep for Places {
 }
 
 /// The units that were stopped for the data and do not run again yet.
-fn paused(places: &Places) -> Result<Paused, String> {
+pub(crate) fn paused(places: &Places) -> Result<Paused, String> {
 	let mut paused: Paused = read_json(&places.backups.join(PAUSED))?.unwrap_or_default();
 	paused.version = VERSION;
 	Ok(paused)
 }
 
-fn create_private(dir: &Path) -> Result<(), String> {
+pub(crate) fn create_private(dir: &Path) -> Result<(), String> {
 	fs::DirBuilder::new()
 		.recursive(true)
 		.mode(0o700)
@@ -445,7 +462,7 @@ fn create_private(dir: &Path) -> Result<(), String> {
 		.map_err(|e| format!("cannot create {}: {e}", dir.display()))
 }
 
-fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<Option<T>, String> {
+pub(crate) fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<Option<T>, String> {
 	match fs::read(path) {
 		Ok(bytes) => serde_json::from_slice(&bytes)
 			.map(Some)
@@ -455,12 +472,25 @@ fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<Option<T>, S
 	}
 }
 
-fn write_json(path: &Path, value: &impl Serialize) -> Result<(), String> {
+pub(crate) fn write_json(path: &Path, value: &impl Serialize) -> Result<(), String> {
 	let json = serde_json::to_vec_pretty(value).map_err(|e| e.to_string())?;
 	snapshot::write_atomic(path, &json).map_err(|e| e.to_string())
 }
 
-fn sync_dir(dir: &Path) {
+pub(crate) fn exists(path: &Path) -> bool {
+	path.symlink_metadata().is_ok()
+}
+
+pub(crate) fn remove(path: &Path) -> io::Result<()> {
+	match path.symlink_metadata() {
+		Ok(metadata) if metadata.is_dir() => fs::remove_dir_all(path),
+		Ok(_) => fs::remove_file(path),
+		Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+		Err(e) => Err(e),
+	}
+}
+
+pub(crate) fn sync_dir(dir: &Path) {
 	if let Ok(dir) = fs::File::open(dir) {
 		let _ = dir.sync_all();
 	}
@@ -544,7 +574,7 @@ fn attributes(path: &Path) -> io::Result<BTreeMap<Vec<u8>, Vec<u8>>> {
 ///
 /// Holes are not read: a block of zeros counts the same as a hole, because
 /// a copy can turn one into the other.
-fn digest(path: &Path, format: u32) -> io::Result<(String, u64)> {
+pub(crate) fn digest(path: &Path, format: u32) -> io::Result<(String, u64)> {
 	const BLOCK: usize = 64 * 1024;
 	fn whole(mut file: fs::File, content: &mut Sha256) -> io::Result<()> {
 		let mut buffer = vec![0; 256 * 1024];
@@ -690,7 +720,7 @@ fn size(path: &Path) -> io::Result<u64> {
 
 /// Copy `from` to `to` with everything a file has. What was copied before a
 /// failure stays at `to`; [`verify`] tells whether the copy is good.
-fn copy(from: &Path, to: &Path) -> Result<(), String> {
+pub(crate) fn copy(from: &Path, to: &Path) -> Result<(), String> {
 	let needed = size(from).map_err(|e| format!("cannot read {}: {e}", from.display()))?;
 	let parent = to.parent().unwrap_or(Path::new("/"));
 	let free = boot_space::free(parent)
@@ -730,7 +760,7 @@ fn copy(from: &Path, to: &Path) -> Result<(), String> {
 }
 
 /// Compare a copy of `from` with the digest of the original.
-fn verify(from: &Path, copy: &Path, expected: &str, format: u32) -> Result<(), String> {
+pub(crate) fn verify(from: &Path, copy: &Path, expected: &str, format: u32) -> Result<(), String> {
 	let (found, _) =
 		digest(copy, format).map_err(|e| format!("cannot read {}: {e}", copy.display()))?;
 	if found == expected {
@@ -745,7 +775,7 @@ fn verify(from: &Path, copy: &Path, expected: &str, format: u32) -> Result<(), S
 
 /// Write everything to the disk that `path` is on. This waits for whatever
 /// else is written there too, so no service may be stopped for it.
-fn sync(path: &Path) {
+pub(crate) fn sync(path: &Path) {
 	if let Ok(file) = fs::File::open(path) {
 		// SAFETY: the descriptor is open for the duration of the call.
 		unsafe {
@@ -758,7 +788,7 @@ fn sync(path: &Path) {
 /// not complete. The lock is held, and no restoration is open. A unit that
 /// does not start stays in what is returned, and is no reason to stop: the
 /// system that is about to be activated may be the one that repairs it.
-fn resume(places: &Places, program: &OsString) -> Result<Paused, String> {
+pub(crate) fn resume(places: &Places, program: &OsString) -> Result<Paused, String> {
 	let mut paused = paused(places)?;
 	paused.start(program)?;
 	paused.partial = None;
@@ -780,33 +810,50 @@ fn resume(places: &Places, program: &OsString) -> Result<Paused, String> {
 // Backups.
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-struct Copied {
-	path: PathBuf,
+pub(crate) struct Copied {
+	pub path: PathBuf,
 	/// Below the backup; `None` when there was nothing at `path`.
-	copy: Option<PathBuf>,
-	digest: String,
+	pub copy: Option<PathBuf>,
+	pub digest: String,
 	/// How the digest was made.
 	#[serde(default = "first")]
-	format: u32,
+	pub format: u32,
 	bytes: u64,
 }
 
 /// The first version of a format, which did not write down its number.
-fn first() -> u32 {
+pub(crate) fn first() -> u32 {
 	1
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-struct Service {
-	units: Vec<String>,
+pub(crate) struct Service {
+	pub units: Vec<String>,
 	/// The units have the names systemd gives them, and were known to it.
 	#[serde(default)]
-	resolved: bool,
+	pub resolved: bool,
 	schema: Option<Schema>,
-	/// Why `schema` is not known, although versions are declared.
+	/// Why `schema` is not known, although versions are declared, or not
+	/// certain.
 	#[serde(default)]
 	uncertain: Option<String>,
-	paths: Vec<Copied>,
+	/// The versions the data can have besides `schema`.
+	#[serde(default)]
+	besides: Vec<Option<Schema>>,
+	pub paths: Vec<Copied>,
+}
+
+impl Service {
+	/// What is known of the version.
+	pub fn version(&self) -> Version {
+		Version {
+			has: self
+				.schema
+				.clone()
+				.filter(|_| self.uncertain.is_none() || !self.besides.is_empty()),
+			besides: self.besides.clone(),
+		}
+	}
 }
 
 /// A backup, in a directory of its name.
@@ -816,16 +863,19 @@ pub(crate) struct Backup {
 	pub id: String,
 	created_at: String,
 	/// The system that wrote the data.
-	closure: PathBuf,
-	services: BTreeMap<String, Service>,
+	pub closure: PathBuf,
+	pub services: BTreeMap<String, Service>,
 }
 
 impl Backup {
+	/// What several services share is there once.
 	fn bytes(&self) -> u64 {
 		self.services
 			.values()
 			.flat_map(|service| &service.paths)
-			.map(|path| path.bytes)
+			.map(|path| (&path.path, path.bytes))
+			.collect::<BTreeMap<_, _>>()
+			.values()
 			.sum()
 	}
 
@@ -864,9 +914,7 @@ impl Backup {
 			return false;
 		}
 		match &service.schema {
-			Some(schema) if !then.readable().is_empty() => {
-				service.uncertain.is_none() && then.reads(schema)
-			}
+			Some(_) if !then.readable().is_empty() => service.version().is_read_by(then),
 			_ => own && then.readable().is_empty(),
 		}
 	}
@@ -886,7 +934,7 @@ impl Backup {
 	}
 }
 
-fn load(dir: &Path) -> Result<Backup, String> {
+pub(crate) fn load(dir: &Path) -> Result<Backup, String> {
 	let path = dir.join(MANIFEST);
 	let bytes = fs::read(&path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
 	serde_json::from_slice(&bytes).map_err(|e| format!("{} is not valid: {e}", path.display()))
@@ -897,7 +945,7 @@ fn load(dir: &Path) -> Result<Backup, String> {
 /// the others.
 type Listed = (Vec<Backup>, Vec<(String, String)>);
 
-fn list(places: &Places) -> Result<Listed, String> {
+pub(crate) fn list(places: &Places) -> Result<Listed, String> {
 	let entries = match fs::read_dir(&places.backups) {
 		Ok(entries) => entries,
 		Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Listed::default()),
@@ -936,7 +984,7 @@ fn get(places: &Places, id: &str) -> Result<Backup, String> {
 }
 
 /// A name that sorts by time.
-fn new_id() -> String {
+pub(crate) fn new_id() -> String {
 	let now = SystemTime::now()
 		.duration_since(UNIX_EPOCH)
 		.unwrap_or_default();
@@ -945,159 +993,6 @@ fn new_id() -> String {
 		.filter(char::is_ascii_alphanumeric)
 		.collect();
 	format!("{time}-{:03}", now.subsec_millis())
-}
-
-fn same(a: &Schema, b: &Schema) -> bool {
-	a.to_string() == b.to_string()
-}
-
-/// Data whose version is not the one the running system declares to write,
-/// because a rollback went on without putting it back. Without this, the
-/// older system's own declaration would pass for the version of the data.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-struct Kept {
-	version: u32,
-	/// The system that ran when this was written.
-	system: PathBuf,
-	/// The version by service; `None` when it is not known.
-	services: BTreeMap<String, Option<Schema>>,
-}
-
-impl Kept {
-	/// What holds for the system `running`. One that was started since, and
-	/// that declares to read a kept version, has made the data its own.
-	fn load(places: &Places, running: &Path, tree: &Tree) -> Result<Self, String> {
-		let mut kept: Kept = read_json(&places.backups.join(KEPT))?.unwrap_or_default();
-		kept.version = VERSION;
-		if kept.system != running {
-			if !kept.services.is_empty() {
-				let (declared, _) = declared_by(running, tree)?;
-				kept.services
-					.retain(|name, schema| !takes_over(declared.get(name), schema.as_ref()));
-			}
-			running.clone_into(&mut kept.system);
-		}
-		Ok(kept)
-	}
-}
-
-/// Whether data of the version `schema` becomes data of the version a system
-/// declares, once that system runs.
-fn takes_over(declaration: Option<&Declaration>, schema: Option<&Schema>) -> bool {
-	declaration.is_some_and(|declaration| {
-		declaration.schema.is_some() && schema.is_some_and(|schema| declaration.reads(schema))
-	})
-}
-
-/// Write down which versions the data has now that `running` runs with it.
-/// `versions` has the services that were looked at.
-fn settle(
-	places: &Places,
-	running: &Path,
-	tree: &Tree,
-	versions: &BTreeMap<String, Option<Schema>>,
-) -> Result<(), String> {
-	let path = places.backups.join(KEPT);
-	let before: Option<Kept> = read_json(&path)?;
-	let mut kept = Kept::load(places, running, tree)?;
-	let (declared, _) = declared_by(running, tree)?;
-	for (name, schema) in versions {
-		let declaration = declared.get(name);
-		if takes_over(declaration, schema.as_ref()) {
-			kept.services.remove(name);
-		} else if schema.is_some() || declaration.is_some_and(|it| it.schema.is_some()) {
-			kept.services.insert(name.clone(), schema.clone());
-		}
-		// Otherwise nothing would be taken for the version, and what was
-		// written down before still holds.
-	}
-	if before.as_ref() == Some(&kept) || before.is_none() && kept.services.is_empty() {
-		return Ok(());
-	}
-	create_private(&places.backups)?;
-	write_json(&path, &kept)
-}
-
-/// The system `running` was activated, and no data was looked at.
-pub(crate) fn activated(running: &Path, tree: &Tree) -> Result<(), String> {
-	settle(&Places::detect(), running, tree, &BTreeMap::new())
-}
-
-/// The version the data of a service has: what its own file says, or what
-/// was written down when it was kept, or else what the system that writes it
-/// declares. `None` when nobody declares one. It is an error, and nothing is
-/// put in its place, when a file that is declared to say it does not.
-fn version_now(
-	places: &Places,
-	kept: &Result<Kept, String>,
-	name: &str,
-	now: Option<&Declaration>,
-	then: Option<&Declaration>,
-) -> Result<Option<Schema>, String> {
-	let files: BTreeSet<&PathBuf> = [now, then]
-		.into_iter()
-		.flatten()
-		.filter_map(|declaration| declaration.schema_file.as_ref())
-		.collect();
-	let mut found: Option<(Schema, &PathBuf)> = None;
-	for file in files {
-		let text = fs::read_to_string(places.physical(file)).map_err(|e| {
-			format!(
-				"{} is to say which version the data has, and cannot be read: {e}",
-				file.display()
-			)
-		})?;
-		let schema = Schema::Text(text.trim().to_owned());
-		if text.trim().is_empty() {
-			return Err(format!(
-				"{} is to say which version the data has, and is empty",
-				file.display()
-			));
-		}
-		if let Some((other, first)) = &found
-			&& !same(other, &schema)
-		{
-			return Err(format!(
-				"{} says that the data has version {other}, and {} that it has {schema}",
-				first.display(),
-				file.display()
-			));
-		}
-		found = Some((schema, file));
-	}
-	if let Some((schema, _)) = found {
-		return Ok(Some(schema));
-	}
-	match kept {
-		Err(reason) => Err(reason.clone()),
-		Ok(kept) => match kept.services.get(name) {
-			Some(Some(schema)) => Ok(Some(schema.clone())),
-			Some(None) => Err(
-				"it was kept over an earlier rollback, and nothing says which version it has"
-					.to_owned(),
-			),
-			None => Ok(now.and_then(|now| now.schema.clone())),
-		},
-	}
-}
-
-/// The version the data had when it was kept, if that is all that is known
-/// of it. The system that has used it since writes another one, so it is no
-/// evidence that a system can read what is there now.
-fn kept_over<'a>(
-	kept: &'a Result<Kept, String>,
-	name: &str,
-	now: Option<&Declaration>,
-	then: Option<&Declaration>,
-) -> Option<&'a Schema> {
-	let has_file = [now, then]
-		.into_iter()
-		.flatten()
-		.any(|declaration| declaration.schema_file.is_some());
-	kept.as_ref()
-		.ok()
-		.filter(|_| !has_file)
-		.and_then(|kept| kept.services.get(name)?.as_ref())
 }
 
 /// The data of a service that is backed up.
@@ -1118,6 +1013,7 @@ struct Work<'a> {
 	services: &'a BTreeMap<String, Due>,
 	/// All units that use the paths, by the service that declares them.
 	users: &'a BTreeMap<String, Vec<String>>,
+	known: &'a Known,
 }
 
 /// Copy the data of services with their units stopped meanwhile. They are
@@ -1142,7 +1038,6 @@ fn back_up(places: &Places, work: &Work<'_>) -> Result<Backup, String> {
 	let units = pause::resolve(&program, work.users, &|unit| {
 		work.next.is_some_and(|next| defines(next, work.tree, unit))
 	})?;
-	let kept = Kept::load(places, work.running, work.tree);
 	let mut paused = resume(places, &program)?;
 	let id = new_id();
 	let name = format!("{PARTIAL}{id}");
@@ -1169,9 +1064,15 @@ fn back_up(places: &Places, work: &Work<'_>) -> Result<Backup, String> {
 			closure: work.running.to_owned(),
 			services: BTreeMap::new(),
 		};
+		// What several services share is copied once.
+		let mut done: BTreeMap<PathBuf, Copied> = BTreeMap::new();
 		for (at, (name, due)) in work.services.iter().enumerate() {
 			let mut paths = Vec::new();
 			for (number, path) in due.declaration.paths.iter().enumerate() {
+				if let Some(copied) = done.get(path) {
+					paths.push(copied.clone());
+					continue;
+				}
 				let from = places.physical(path);
 				let mut copied = Copied {
 					path: path.clone(),
@@ -1187,22 +1088,27 @@ fn back_up(places: &Places, work: &Work<'_>) -> Result<Backup, String> {
 						.map_err(|e| format!("cannot read {}: {e}", from.display()))?;
 					copied.copy = Some(to);
 				}
+				done.insert(path.clone(), copied.clone());
 				paths.push(copied);
 			}
-			let version = version_now(
-				places,
-				&kept,
-				name,
-				due.writer.as_ref(),
-				Some(&due.declaration),
-			);
+			let version = work
+				.known
+				.version(name, due.writer.as_ref(), Some(&due.declaration));
+			let (version, uncertain) = match version {
+				Ok(version) => {
+					let doubt = version.doubt();
+					(version, doubt)
+				}
+				Err(reason) => (Version::default(), Some(reason)),
+			};
 			backup.services.insert(
 				name.clone(),
 				Service {
 					units: units.get(name).into_iter().flatten().cloned().collect(),
 					resolved: true,
-					schema: version.clone().ok().flatten(),
-					uncertain: version.err(),
+					schema: version.has,
+					uncertain,
+					besides: version.besides,
 					paths,
 				},
 			);
@@ -1213,8 +1119,9 @@ fn back_up(places: &Places, work: &Work<'_>) -> Result<Backup, String> {
 	// They run again whatever happened.
 	let started = stopped.start(places);
 	let finished = copied.and_then(|backup| {
+		let mut verified = BTreeSet::new();
 		for path in backup.services.values().flat_map(|service| &service.paths) {
-			if let Some(copy) = &path.copy {
+			if let Some(copy) = path.copy.as_ref().filter(|copy| verified.insert(*copy)) {
 				verify(&path.path, &partial.join(copy), &path.digest, path.format)?;
 			}
 		}
@@ -1253,30 +1160,38 @@ pub(crate) struct BeforeSwitch {
 	closure: PathBuf,
 	next: PathBuf,
 	tree: Tree,
+	known: Option<Known>,
 }
 
 impl BeforeSwitch {
 	/// The services whose data has to be backed up before `candidate`
 	/// replaces `running`.
-	pub fn plan(running: Option<&Path>, candidate: &Path, tree: &Tree) -> Result<Self, String> {
+	pub fn plan(
+		running: Option<&Path>,
+		candidate: &Path,
+		tree: &Tree,
+		known: &Known,
+	) -> Result<Self, String> {
 		let Some(running) = running.filter(|running| *running != candidate) else {
 			return Ok(BeforeSwitch::default());
 		};
-		let places = Places::detect();
 		let (old, new) = (declarations(running, tree)?, declarations(candidate, tree)?);
-		let kept = Kept::load(&places, running, tree);
 		let names: BTreeSet<&String> = old.keys().chain(new.keys()).collect();
 		let mut services = BTreeMap::new();
 		for name in names {
 			let (was, will) = (old.get(name), new.get(name));
 			let when = was.max_by_when(will);
 			let changes = match (
-				version_now(&places, &kept, name, was, will),
+				known.version(name, was, will),
 				will.and_then(|will| will.schema.as_ref()),
 			) {
-				(Ok(Some(now)), Some(next)) => {
-					!same(&now, next) || kept_over(&kept, name, was, will).is_some()
-				}
+				(
+					Ok(Version {
+						has: Some(now),
+						besides,
+					}),
+					Some(next),
+				) => !crate::data_version::same(&now, next) || !besides.is_empty(),
 				// The service goes, and its data stays as it is.
 				(_, None) if will.is_none() => false,
 				_ => true,
@@ -1316,6 +1231,7 @@ impl BeforeSwitch {
 			closure: running.to_owned(),
 			next: candidate.to_owned(),
 			tree: tree.clone(),
+			known: Some(known.clone()),
 		})
 	}
 
@@ -1332,6 +1248,9 @@ impl BeforeSwitch {
 	}
 
 	pub fn back_up(&self, current_system: &Path) -> Result<Backup, String> {
+		let Some(known) = &self.known else {
+			return Err("there is nothing to back up".to_owned());
+		};
 		back_up(
 			&Places::detect(),
 			&Work {
@@ -1341,12 +1260,13 @@ impl BeforeSwitch {
 				tree: &self.tree,
 				services: &self.services,
 				users: &self.users,
+				known,
 			},
 		)
 	}
 }
 
-const UNFINISHED: &str = "restoring data was interrupted; `noxi system recover` or `noxi system data undo` has to finish that first";
+pub(crate) const UNFINISHED: &str = "restoring data was interrupted; `noxi system recover` or `noxi system data undo` has to finish that first";
 
 trait Stricter {
 	fn max_by_when(self, other: Self) -> When;
@@ -1388,18 +1308,23 @@ struct Finding {
 	declared: bool,
 	reasons: Vec<String>,
 	/// The version the data of a declared service has, if it is known.
-	version: Option<Option<Schema>>,
+	version: Option<Version>,
 }
 
 /// What is known about the data, before a rollback.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Check {
 	findings: Vec<Finding>,
-	/// The newest backup with data that the target reads, and the services
-	/// it would be put back for.
-	backup: Option<(Backup, Vec<String>)>,
+	/// The newest backups with data that the target reads, and the services
+	/// each would be put back for. It is one, unless no single one has the
+	/// data of all services.
+	backups: Vec<(Backup, Vec<String>)>,
 	/// What there is instead when there is none.
 	others: Option<String>,
+	/// Newer backups that are not used, because it is not certain that the
+	/// target reads what they have.
+	passed_over: Vec<String>,
+	known: Option<Known>,
 	/// What is wrong with the backups themselves. It says nothing about the
 	/// data, and does not change what the findings say.
 	trouble: Vec<String>,
@@ -1411,6 +1336,7 @@ pub(crate) struct Check {
 /// What a rollback is about.
 pub(crate) struct Question<'a> {
 	pub target: &'a Path,
+	pub profile: &'a Path,
 	pub current_system: &'a Path,
 	pub journal: Option<&'a SnapshotStore>,
 	pub tree: &'a Tree,
@@ -1441,9 +1367,9 @@ fn since(question: &Question<'_>) -> Option<SystemTime> {
 		})
 }
 
-/// Whether something at `path` was written after `since`; `None` when that
-/// cannot be told.
-fn written(path: &Path, since: SystemTime) -> Option<bool> {
+/// Whether something at `path` was written at a time that `when` is true for;
+/// `None` when that cannot be told.
+pub(crate) fn written(path: &Path, when: &dyn Fn(SystemTime) -> bool) -> Option<bool> {
 	let (mut queue, mut seen, mut complete) = (vec![path.to_owned()], 0, true);
 	while let Some(next) = queue.pop() {
 		seen += 1;
@@ -1454,7 +1380,7 @@ fn written(path: &Path, since: SystemTime) -> Option<bool> {
 			complete = false;
 			continue;
 		};
-		if metadata.modified().is_ok_and(|time| time > since) {
+		if metadata.modified().is_ok_and(when) {
 			return Some(true);
 		}
 		if metadata.is_dir() {
@@ -1467,19 +1393,31 @@ fn written(path: &Path, since: SystemTime) -> Option<bool> {
 	complete.then_some(false)
 }
 
-/// Compare the running system's data with what `question.target` can use.
+/// What is known of the data before a system is activated.
+pub(crate) fn look(current_system: &Path, profile: &Path, tree: &Tree) -> Known {
+	Known::look(&Places::detect(), current_system, profile, tree)
+}
+
+/// Compare the data as it is with what `question.target` can use. That is a
+/// question also when the target runs already: chosen in the boot menu, it
+/// has the data the later system left.
 pub(crate) fn check(question: &Question<'_>) -> Check {
 	let Ok(running) = fs::read_link(question.current_system) else {
 		return Check::default();
 	};
-	if running == question.target {
-		return Check::default();
-	}
 	let places = Places::detect();
+	let known = Known::look(
+		&places,
+		question.current_system,
+		question.profile,
+		question.tree,
+	);
 	let since = since(question);
 	let mut findings = Vec::new();
 	let mut broken: BTreeMap<String, Vec<String>> = BTreeMap::new();
-	let mut read = |system: &Path| match declared_by(system, question.tree) {
+	let mut read = |system: &Path| match readable(system, question.tree)
+		.and_then(|()| declared_by(system, question.tree))
+	{
 		Ok((declarations, unusable)) => {
 			for (name, reason) in unusable {
 				broken.entry(name).or_default().push(reason);
@@ -1498,7 +1436,6 @@ pub(crate) fn check(question: &Question<'_>) -> Check {
 		}
 	};
 	let (now, then) = (read(&running), read(question.target));
-	let kept = Kept::load(&places, &running, question.tree);
 	let names: BTreeSet<&String> = now.keys().chain(then.keys()).chain(broken.keys()).collect();
 	for name in names {
 		if let Some(reasons) = broken.get(name) {
@@ -1508,29 +1445,38 @@ pub(crate) fn check(question: &Question<'_>) -> Check {
 				declared: true,
 				reasons: reasons.clone(),
 				version: Some(
-					version_now(&places, &kept, name, now.get(name), None)
+					known
+						.version(name, now.get(name), None)
 						.ok()
-						.flatten()
-						.filter(|_| now.contains_key(name)),
+						.filter(|_| now.contains_key(name))
+						.unwrap_or_default(),
 				),
 			});
 			continue;
 		}
 		findings.push(declared(
 			&places,
-			&kept,
+			&known,
 			name,
 			now.get(name),
 			then.get(name),
 			since,
 		));
 	}
-	let known: BTreeSet<&String> = now
+	let declared_units: BTreeSet<&String> = now
 		.values()
 		.chain(then.values())
 		.flat_map(|declaration| &declaration.units)
 		.collect();
-	findings.extend(undeclared(&places, question, &running, &known, since));
+	if running != question.target {
+		findings.extend(undeclared(
+			&places,
+			question,
+			&running,
+			&declared_units,
+			since,
+		));
+	}
 	let state = |system: &Path| {
 		question
 			.tree
@@ -1553,6 +1499,7 @@ pub(crate) fn check(question: &Question<'_>) -> Check {
 	}
 	let mut check = Check {
 		findings,
+		known: Some(known),
 		..Check::default()
 	};
 	// The verdicts are there. No backup, usable or not, changes them.
@@ -1566,11 +1513,16 @@ pub(crate) fn check(question: &Question<'_>) -> Check {
 			format!("{name} in the directory of the backups is no usable backup: {reason}")
 		}));
 	check.choose(backups, &then, question.target);
-	if let Some((backup, services)) = &check.backup {
-		let paths: Vec<PathBuf> = services
+	if !check.backups.is_empty() {
+		let paths: Vec<PathBuf> = check
+			.backups
 			.iter()
-			.filter_map(|name| backup.services.get(name))
-			.flat_map(|service| service.paths.iter().map(|path| path.path.clone()))
+			.flat_map(|(backup, services)| {
+				services
+					.iter()
+					.filter_map(|name| backup.services.get(name))
+					.flat_map(|service| service.paths.iter().map(|path| path.path.clone()))
+			})
 			.collect();
 		check.users = Some(users_of(&running, question.tree, &paths));
 	}
@@ -1579,52 +1531,157 @@ pub(crate) fn check(question: &Question<'_>) -> Check {
 
 impl Check {
 	/// Take the newest backup that has, for every service whose data the
-	/// target cannot read, data that it can.
-	fn choose(&mut self, backups: Vec<Backup>, then: &Declarations, target: &Path) {
-		let incompatible = self.with(&[Verdict::Incompatible]);
-		let unknown = self.with(&[Verdict::Unknown]);
-		let mut others = Vec::new();
-		let mut chosen = None;
-		for backup in backups.into_iter().rev() {
-			let fits = |service: &&&str| backup.fits(service, then.get(**service), target);
-			let services: Vec<String> = incompatible
+	/// target cannot read, data that it can. When there is none, because the
+	/// services were backed up one by one, each gets the newest of its own.
+	/// Services with a path in common have the same data there, so they get it
+	/// from the same backup.
+	fn choose(&mut self, mut backups: Vec<Backup>, then: &Declarations, target: &Path) {
+		backups.reverse();
+		let owned =
+			|names: Vec<&str>| -> Vec<String> { names.into_iter().map(str::to_owned).collect() };
+		let incompatible = owned(self.with(&[Verdict::Incompatible]));
+		let unknown = owned(self.with(&[Verdict::Unknown]));
+		let fits = |backup: &Backup, name: &String| backup.fits(name, then.get(name), target);
+		let mut chosen: BTreeMap<usize, Vec<String>> = BTreeMap::new();
+		// For all of `needed`, and for those of `welcome` that it fits.
+		let mut take = |needed: &[&String], welcome: &[&String]| -> bool {
+			let found = backups.iter().position(|backup| {
+				needed.iter().all(|name| fits(backup, name))
+					&& needed.iter().chain(welcome).any(|name| fits(backup, name))
+			});
+			let Some(at) = found else {
+				return false;
+			};
+			let names = needed.iter().copied().chain(
+				welcome
+					.iter()
+					.copied()
+					.filter(|name| fits(&backups[at], name)),
+			);
+			chosen.entry(at).or_default().extend(names.cloned());
+			true
+		};
+		let all: Vec<&String> = incompatible.iter().chain(&unknown).collect();
+		let mut complete = take(
+			&incompatible.iter().collect::<Vec<_>>(),
+			&unknown.iter().collect::<Vec<_>>(),
+		);
+		let groups = groups(&all, &backups, then);
+		if !complete && !incompatible.is_empty() {
+			complete = groups
 				.iter()
-				.chain(&unknown)
-				.filter(fits)
-				.map(|service| (*service).to_owned())
-				.collect();
-			if incompatible.iter().all(|service| fits(&service)) && !services.is_empty() {
-				chosen = Some((backup, services));
-				break;
+				.filter(|group| group.iter().any(|name| incompatible.contains(name)))
+				.all(|group| {
+					let (needed, welcome): (Vec<&String>, Vec<&String>) =
+						group.iter().partition(|name| incompatible.contains(name));
+					take(&needed, &welcome)
+				});
+		}
+		if complete || incompatible.is_empty() {
+			// The rest is only welcome, and in backups of its own.
+			for group in &groups {
+				if !chosen.values().flatten().any(|name| group.contains(&name)) {
+					take_rest(&mut chosen, &backups, group, &fits);
+				}
 			}
+		} else {
+			chosen.clear();
+		}
+		let version = |service: &Service| {
+			service.schema.as_ref().map_or_else(
+				|| "an unknown version".to_owned(),
+				|it| format!("version {it}"),
+			)
+		};
+		let mut others = Vec::new();
+		for (at, backup) in backups.iter().enumerate() {
 			for (name, service) in &backup.services {
-				if incompatible.contains(&name.as_str()) {
-					others.push(format!(
-						"backup {} has version {} of {name}",
-						backup.id,
-						service
-							.schema
-							.as_ref()
-							.map_or_else(|| "an unknown".to_owned(), Schema::to_string)
-					));
+				let has = format!("backup {} has {} of {name}", backup.id, version(service));
+				let newer = chosen
+					.iter()
+					.any(|(taken, names)| *taken > at && names.contains(name));
+				if newer && let Some(why) = &service.uncertain {
+					self.passed_over
+						.push(format!("the newer {has}, and is not used: {why}"));
+				}
+				if incompatible.contains(name) {
+					let why = service.uncertain.as_ref();
+					others.push(has + &why.map_or_else(String::new, |why| format!(" ({why})")));
 				}
 			}
 		}
-		self.backup = chosen;
-		self.others = (!others.is_empty()).then(|| others.join(", "));
+		self.others = (chosen.is_empty() && !others.is_empty()).then(|| others.join(", "));
+		self.backups = backups
+			.into_iter()
+			.enumerate()
+			.filter_map(|(at, backup)| Some((backup, chosen.remove(&at)?)))
+			.collect();
 	}
+}
+
+/// Take the newest backup that fits any of `group`, for those that it fits.
+fn take_rest(
+	chosen: &mut BTreeMap<usize, Vec<String>>,
+	backups: &[Backup],
+	group: &[&String],
+	fits: &dyn Fn(&Backup, &String) -> bool,
+) {
+	let found = backups
+		.iter()
+		.position(|backup| group.iter().any(|name| fits(backup, name)));
+	if let Some(at) = found {
+		let names = group.iter().filter(|name| fits(&backups[at], name));
+		chosen
+			.entry(at)
+			.or_default()
+			.extend(names.map(|name| (*name).clone()));
+	}
+}
+
+/// The services by the data they share: those with a path in common, or in
+/// one of another, are in one group.
+fn groups<'a>(
+	names: &[&'a String],
+	backups: &[Backup],
+	then: &Declarations,
+) -> Vec<Vec<&'a String>> {
+	let paths = |name: &String| -> BTreeSet<&Path> {
+		let there = then.get(name).into_iter().flat_map(|it| &it.paths);
+		let copied = backups
+			.iter()
+			.filter_map(|backup| backup.services.get(name))
+			.flat_map(|service| service.paths.iter().map(|path| &path.path));
+		there.chain(copied).map(PathBuf::as_path).collect()
+	};
+	let mut groups: Vec<(Vec<&String>, BTreeSet<&Path>)> = Vec::new();
+	for name in names {
+		let mut group = (vec![*name], paths(name));
+		groups.retain_mut(|other| {
+			let apart = !other
+				.1
+				.iter()
+				.any(|a| group.1.iter().any(|b| a.starts_with(b) || b.starts_with(a)));
+			if !apart {
+				group.0.append(&mut other.0);
+				group.1.append(&mut other.1);
+			}
+			apart
+		});
+		groups.push(group);
+	}
+	groups.into_iter().map(|(names, _)| names).collect()
 }
 
 fn declared(
 	places: &Places,
-	kept: &Result<Kept, String>,
+	known: &Known,
 	name: &str,
 	now: Option<&Declaration>,
 	then: Option<&Declaration>,
 	since: Option<SystemTime>,
 ) -> Finding {
 	let mut reasons = Vec::new();
-	let version = version_now(places, kept, name, now, then);
+	let version = known.version(name, now, then);
 	let mut verdict = match then {
 		None => {
 			reasons.push("the target does not declare which data it reads".to_owned());
@@ -1644,29 +1701,28 @@ fn declared(
 					reasons.push(reason.clone());
 					Verdict::Unknown
 				}
-				Ok(None) => {
+				Ok(Version { has: None, .. }) => {
 					reasons.push("nothing says which version the data has".to_owned());
 					Verdict::Unknown
 				}
-				Ok(Some(_)) if reads.is_empty() => {
+				Ok(_) if reads.is_empty() => {
 					reasons.push("the target does not declare which versions it reads".to_owned());
 					Verdict::Unknown
 				}
-				Ok(Some(has))
-					if then.reads(has) && kept_over(kept, name, now, Some(then)).is_some() =>
-				{
-					reasons.push(format!(
-						"the data had version {has}, which the target declares to read, when an earlier rollback kept it, and a system that does not declare to read that version has used it since"
-					));
-					Verdict::Unknown
-				}
-				Ok(Some(has)) if then.reads(has) => {
+				Ok(version @ Version { has: Some(has), .. }) if version.is_read_by(then) => {
 					reasons.push(format!(
 						"the data has version {has}, which the target declares to read"
 					));
 					Verdict::Compatible
 				}
-				Ok(Some(has)) => {
+				Ok(version @ Version { has: Some(has), .. }) if then.reads(has) => {
+					reasons.push(format!(
+						"the data had version {has}, which the target declares to read, and {}",
+						version.doubt().unwrap_or_default()
+					));
+					Verdict::Unknown
+				}
+				Ok(Version { has: Some(has), .. }) => {
 					reasons.push(format!(
 						"the data has version {has}, and the target declares to read {}",
 						text(&reads)
@@ -1695,7 +1751,7 @@ fn declared(
 		verdict,
 		declared: true,
 		reasons,
-		version: Some(version.ok().flatten()),
+		version: Some(version.unwrap_or_default()),
 	}
 }
 
@@ -1703,7 +1759,7 @@ fn since_text(places: &Places, paths: &[PathBuf], since: Option<SystemTime>) -> 
 	let since = since?;
 	let written: Vec<Option<bool>> = paths
 		.iter()
-		.map(|path| written(&places.physical(path), since))
+		.map(|path| written(&places.physical(path), &|time| time > since))
 		.collect();
 	if written.contains(&Some(true)) {
 		return Some("it was written to since that system ran".to_owned());
@@ -1854,16 +1910,20 @@ fn undeclared(
 
 impl Check {
 	pub fn json(&self) -> Value {
-		json!({
+		let mut value = json!({
 			"services": self.findings.iter().map(|finding| json!({
 				"service": finding.service,
 				"verdict": finding.verdict.as_str(),
 				"declared": finding.declared,
 				"reasons": finding.reasons,
 			})).collect::<Vec<_>>(),
-			"backup": self.backup.as_ref().map(|(backup, _)| backup.json()),
+			"backup": self.backups.first().map(|(backup, _)| backup.json()),
 			"backups_unusable": self.trouble,
-		})
+		});
+		if self.backups.len() > 1 {
+			value["backups"] = self.backups.iter().map(|(it, _)| it.json()).collect();
+		}
+		value
 	}
 
 	/// What there is to say, one line for each service.
@@ -1974,18 +2034,31 @@ pub(crate) fn prepare(question: &Question<'_>, policy: Policy) -> Result<Prepare
 		let message = format!(
 			"the target declares that it cannot read the data of {incompatible} as it is now"
 		);
-		let help = match &check.backup {
-			Some((backup, _)) => format!(
+		let help = match check.backups.as_slice() {
+			[(backup, _)] => format!(
 				"--restore-data puts back the backup of {} and keeps the current data next to it; --keep-data goes on with the data as it is",
 				backup.created_at
 			),
-			None => format!(
+			[_, ..] => format!(
+				"--restore-data puts back the backups of {} and keeps the current data next to them; --keep-data goes on with the data as it is",
+				check
+					.backups
+					.iter()
+					.map(|(backup, services)| format!(
+						"{} ({})",
+						backup.created_at,
+						services.join(", ")
+					))
+					.collect::<Vec<_>>()
+					.join(" and ")
+			),
+			[] => format!(
 				"there is no backup of data that the target reads{nothing}; --keep-data goes on with the data as it is"
 			),
 		};
 		return Err(refuse(message, &help));
 	}
-	if check.backup.is_none() {
+	if check.backups.is_empty() {
 		// Everything is as the target reads it.
 		if !check.findings.is_empty()
 			&& check.with(&[Verdict::Compatible]).len() == check.findings.len()
@@ -2002,12 +2075,33 @@ pub(crate) fn prepare(question: &Question<'_>, policy: Policy) -> Result<Prepare
 
 impl Prepared {
 	pub fn restores(&self) -> Option<String> {
-		self.chosen()
-			.map(|(backup, services)| format!("{} from backup {}", services.join(", "), backup.id))
+		let chosen = self.chosen();
+		(!chosen.is_empty()).then(|| {
+			chosen
+				.iter()
+				.map(|(backup, services)| {
+					format!("{} from backup {}", services.join(", "), backup.id)
+				})
+				.collect::<Vec<_>>()
+				.join(", and of ")
+		})
 	}
 
-	fn chosen(&self) -> Option<&(Backup, Vec<String>)> {
-		self.check.backup.as_ref().filter(|_| self.restores)
+	/// Newer backups that are left out.
+	pub fn passed_over(&self) -> &[String] {
+		if self.restores {
+			&self.check.passed_over
+		} else {
+			&[]
+		}
+	}
+
+	fn chosen(&self) -> &[(Backup, Vec<String>)] {
+		if self.restores {
+			&self.check.backups
+		} else {
+			&[]
+		}
 	}
 
 	/// Stop the services and put their backup in place for `target`.
@@ -2016,16 +2110,19 @@ impl Prepared {
 		current_system: &Path,
 		target: &Path,
 	) -> Result<Option<Restoration>, String> {
-		let Some((backup, services)) = self.chosen() else {
+		let (backups, Some(known)) = (self.chosen(), &self.check.known) else {
 			return Ok(None);
 		};
+		if backups.is_empty() {
+			return Ok(None);
+		}
 		Restoration::begin(
 			&Places::detect(),
 			&Wanted {
 				current_system,
 				tree: &self.tree,
-				backup,
-				services,
+				known,
+				backups,
 				users: self
 					.check
 					.users
@@ -2037,835 +2134,21 @@ impl Prepared {
 		.map(Some)
 	}
 
-	/// `target` runs now, with the data that was put back or kept. Without
+	/// The target runs now, with the data that was put back or kept. Without
 	/// this, what it declares to write would pass for what the data is.
-	pub fn settle(&self, target: &Path) -> Result<(), String> {
-		let mut versions: BTreeMap<String, Option<Schema>> = self
+	pub fn settle(&self, restoration: Option<&Restoration>) -> Result<(), String> {
+		let Some(known) = &self.check.known else {
+			return Ok(());
+		};
+		let versions: BTreeMap<String, Version> = self
 			.check
 			.findings
 			.iter()
 			.filter_map(|finding| Some((finding.service.clone(), finding.version.clone()?)))
 			.collect();
-		if let Some((backup, services)) = self.chosen() {
-			for name in services {
-				if let Some(service) = backup.services.get(name) {
-					versions.insert(name.clone(), service.schema.clone());
-				}
-			}
-		}
-		settle(&Places::detect(), target, &self.tree, &versions)
-	}
-}
-
-// Restoring.
-
-/// One path that is replaced.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-struct Step {
-	path: PathBuf,
-	/// The copy in the backup; `None` when there was nothing then.
-	copy: Option<PathBuf>,
-	digest: String,
-	/// How the digest was made.
-	#[serde(default = "first")]
-	format: u32,
-	/// There is something at `path` that is kept.
-	exists: bool,
-	/// The copy next to `path` is complete.
-	staged: bool,
-	/// The inode of that copy, by which it is known wherever it is. What is
-	/// in it tells nothing: it can be the same as the data it replaces, and
-	/// somebody can have changed it.
-	#[serde(default)]
-	inode: Option<u64>,
-	/// The data that was there is back.
-	#[serde(default)]
-	undone: bool,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-struct Journal {
-	version: u32,
-	id: String,
-	backup: String,
-	/// The system of the rollback this belongs to; `None` when only data is
-	/// restored.
-	target: Option<PathBuf>,
-	/// What was stopped, and all of the services' units.
-	stopped: BTreeSet<String>,
-	units: BTreeSet<String>,
-	steps: Vec<Step>,
-	/// The versions of the data that is put in place, and of the data that
-	/// was there, by service; `None` when it is not known.
-	#[serde(default)]
-	restored: BTreeMap<String, Option<Schema>>,
-	#[serde(default)]
-	replaced: BTreeMap<String, Option<Schema>>,
-	/// It is being reversed, which cannot be turned around.
-	undoing: bool,
-	done: bool,
-}
-
-/// Data that is being replaced by a backup. The journal and what is at the
-/// paths tell where it is, so it can go on or go back after an interruption:
-///
-/// 1. the backup is copied next to the path, as `PATH.noxi-restore-ID`. The
-///    services still run: nothing of theirs is read or written.
-/// 2. the units are stopped, and the two change places
-/// 3. what was there is renamed to `PATH.noxi-replaced-ID`
-///
-/// Until the second step nothing has happened to the data, and going back
-/// means to remove the copies. It is done before anything else is written,
-/// because they can be what fills the disk.
-#[derive(Debug)]
-pub(crate) struct Restoration {
-	places: Places,
-	tree: Tree,
-	journal: Journal,
-	/// Held from the first change on.
-	lock: Option<fs::File>,
-}
-
-fn beside(path: &Path, what: &str, id: &str) -> PathBuf {
-	let mut name = path.as_os_str().to_owned();
-	name.push(format!(".noxi-{what}-{id}"));
-	name.into()
-}
-
-fn exists(path: &Path) -> bool {
-	path.symlink_metadata().is_ok()
-}
-
-fn remove(path: &Path) -> io::Result<()> {
-	match path.symlink_metadata() {
-		Ok(metadata) if metadata.is_dir() => fs::remove_dir_all(path),
-		Ok(_) => fs::remove_file(path),
-		Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-		Err(e) => Err(e),
-	}
-}
-
-/// Whether the copy is still what the backup has.
-fn is_copy(step: &Step, path: &Path) -> bool {
-	digest(path, step.format).is_ok_and(|(digest, _)| digest == step.digest)
-}
-
-/// Whether what is at `path` is the copy that was made of the backup.
-fn is_ours(step: &Step, path: &Path) -> bool {
-	match step.inode {
-		Some(inode) => path
-			.symlink_metadata()
-			.is_ok_and(|metadata| metadata.ino() == inode),
-		// From a noxi that did not write it down.
-		None => is_copy(step, path),
-	}
-}
-
-/// What is put in place.
-struct Wanted<'a> {
-	current_system: &'a Path,
-	tree: &'a Tree,
-	backup: &'a Backup,
-	services: &'a [String],
-	/// The declared units of the running system that use the paths.
-	users: BTreeMap<String, Vec<String>>,
-	target: Option<&'a Path>,
-}
-
-/// Where the parts of a step are.
-struct Parts {
-	/// Where the service has its data.
-	path: PathBuf,
-	/// The copy of the backup, until it takes the place.
-	new: PathBuf,
-	/// The data that was there.
-	old: PathBuf,
-}
-
-impl Restoration {
-	/// Whether one was not finished.
-	fn is_open(places: &Places) -> Result<bool, String> {
-		let journal: Option<Journal> = read_json(&places.backups.join(JOURNAL))?;
-		Ok(journal.is_some_and(|journal| !journal.done))
-	}
-
-	fn last(places: &Places, tree: &Tree) -> Result<Option<Self>, String> {
-		Ok(
-			read_json(&places.backups.join(JOURNAL))?.map(|journal| Restoration {
-				places: places.clone(),
-				tree: tree.clone(),
-				journal,
-				lock: None,
-			}),
-		)
-	}
-
-	fn save(&self) -> Result<(), String> {
-		write_json(&self.places.backups.join(JOURNAL), &self.journal)
-	}
-
-	fn forget(&mut self) -> Result<(), String> {
-		let path = self.places.backups.join(JOURNAL);
-		remove(&path).map_err(|e| format!("cannot remove {}: {e}", path.display()))?;
-		self.journal.done = true;
-		Ok(())
-	}
-
-	fn parts(&self, step: &Step) -> Parts {
-		let path = self.places.physical(&step.path);
-		Parts {
-			new: beside(&path, "restore", &self.journal.id),
-			old: beside(&path, "replaced", &self.journal.id),
-			path,
-		}
-	}
-
-	/// Whether nothing happened to the data at the path of a step.
-	fn is_untouched(&self, step: &Step) -> bool {
-		let Parts { path, new, old } = self.parts(step);
-		if step.undone || exists(&old) {
-			return false;
-		}
-		if step.copy.is_none() || !step.staged {
-			return true;
-		}
-		if exists(&new) {
-			return is_ours(step, &new);
-		}
-		// The copy is gone: it is in place, or somebody removed it.
-		!exists(&path) || step.inode.is_some() && !is_ours(step, &path)
-	}
-
-	/// Take the lock, and look again at what another noxi did meanwhile.
-	fn take(&mut self) -> Result<(), String> {
-		if self.lock.is_none() {
-			let lock = self.places.lock()?;
-			let now =
-				Self::last(&self.places, &self.tree)?.ok_or("the data was put back meanwhile")?;
-			self.journal = now.journal;
-			self.lock = Some(lock);
-		}
-		Ok(())
-	}
-
-	/// Stop the units, which may run again since, and those that the system
-	/// `current_system` leads to has for the same paths.
-	fn stop(
-		&mut self,
-		program: OsString,
-		current_system: Option<&Path>,
-	) -> Result<Stopped, String> {
-		self.take()?;
-		if let Some(running) = current_system.and_then(|link| fs::read_link(link).ok()) {
-			let paths: Vec<PathBuf> = self
-				.journal
-				.steps
-				.iter()
-				.map(|step| step.path.clone())
-				.collect();
-			let resolve = |using: &BTreeMap<String, Vec<String>>| {
-				pause::resolve(&program, using, &|unit| defines(&running, &self.tree, unit))
-			};
-			let units: Vec<_> = if self.journal.done {
-				let using = users_of(&running, &self.tree, &paths)?;
-				resolve(&using)?.into_values().collect()
-			} else {
-				// It is half way, and the units from its beginning are
-				// known and can be stopped. A declaration that is not usable
-				// now must not keep it there for good.
-				let (declared, _) = declared_by(&running, &self.tree)?;
-				users(&declared, &paths)
-					.into_iter()
-					.filter_map(|one| resolve(&BTreeMap::from([one])).ok())
-					.flat_map(BTreeMap::into_values)
-					.collect()
-			};
-			self.journal.units.extend(units.into_iter().flatten());
-		}
-		let stopped = Stopped::stop(
-			&self.places,
-			program,
-			&self.journal.units,
-			paused(&self.places)?,
-		)?;
-		self.journal
-			.stopped
-			.extend(stopped.paused.units.iter().cloned());
-		self.save()?;
-		Ok(stopped)
-	}
-
-	fn begin(places: &Places, wanted: &Wanted<'_>) -> Result<Self, String> {
-		let backup = wanted.backup;
-		let chosen: Vec<(&String, &Service)> = wanted
-			.services
-			.iter()
-			.filter_map(|name| Some((name, backup.services.get(name)?)))
-			.collect();
-		let paths: Vec<PathBuf> = chosen
-			.iter()
-			.flat_map(|(_, service)| service.paths.iter().map(|path| path.path.clone()))
-			.collect();
-		places.check(&paths)?;
-		let _guard = Guard::hold();
-		let lock = places.lock()?;
-		if Self::is_open(places)? {
-			return Err(UNFINISHED.to_owned());
-		}
-		let program = units::service_manager(wanted.current_system)?;
-		let running = fs::read_link(wanted.current_system)
-			.map_err(|e| format!("cannot read {}: {e}", wanted.current_system.display()))?;
-		// The backup has the units of the system that made it, and the
-		// running system can have others for the same data.
-		let mut using = wanted.users.clone();
-		let mut resolved = BTreeSet::new();
-		for (name, service) in &chosen {
-			using
-				.entry((*name).clone())
-				.or_default()
-				.extend(service.units.iter().cloned());
-			if service.resolved {
-				resolved.extend(service.units.iter().cloned());
-			}
-		}
-		let units = pause::resolve(&program, &using, &|unit| {
-			resolved.contains(unit)
-				|| [
-					Some(running.as_path()),
-					wanted.target,
-					Some(&backup.closure),
-				]
-				.into_iter()
-				.flatten()
-				.any(|system| defines(system, wanted.tree, unit))
-		})?;
-		let kept = Kept::load(places, &running, wanted.tree);
-		let (declared, _) = declared_by(&running, wanted.tree)?;
-		resume(places, &program)?;
-		let mut restoration = Restoration {
-			places: places.clone(),
-			tree: wanted.tree.clone(),
-			journal: Journal {
-				version: VERSION,
-				id: new_id(),
-				backup: backup.id.clone(),
-				target: wanted.target.map(Path::to_owned),
-				stopped: BTreeSet::new(),
-				units: units.into_values().flatten().collect(),
-				steps: chosen
-					.iter()
-					.flat_map(|(_, service)| &service.paths)
-					.map(|path| Step {
-						path: path.path.clone(),
-						copy: path.copy.clone(),
-						digest: path.digest.clone(),
-						format: path.format,
-						exists: exists(&places.physical(&path.path)),
-						staged: false,
-						inode: None,
-						undone: false,
-					})
-					.collect(),
-				restored: chosen
-					.iter()
-					.map(|(name, service)| ((*name).clone(), service.schema.clone()))
-					.collect(),
-				replaced: chosen
-					.iter()
-					.map(|(name, _)| {
-						let version = version_now(places, &kept, name, declared.get(*name), None);
-						((*name).clone(), version.ok().flatten())
-					})
-					.collect(),
-				undoing: false,
-				done: false,
-			},
-			lock: Some(lock),
-		};
-		restoration.save()?;
-		let done = restoration.stage().and_then(|()| {
-			let stopped = restoration.stop(program.clone(), None)?;
-			restoration.exchange(&stopped)
-		});
-		match done {
-			Ok(()) => Ok(restoration),
-			Err(e) => Err(match restoration.back_with(program, None) {
-				Ok(_) => format!("{e}; the data is as it was"),
-				Err(other) => format!(
-					"{e}; the data could not be put back: {other}; `noxi system data undo` tries again"
-				),
-			}),
-		}
-	}
-
-	/// Go on after an interruption. The units stay stopped until
-	/// [`Restoration::finish`].
-	fn forward(&mut self, current_system: &Path) -> Result<(), String> {
-		let _guard = Guard::hold();
-		self.take()?;
-		self.stage()?;
-		let stopped = self.stop(
-			units::service_manager(current_system)?,
-			Some(current_system),
-		)?;
-		self.exchange(&stopped)
-	}
-
-	/// Copy the backup next to the data, which takes the time and can fail.
-	/// No unit has to be stopped for it.
-	fn stage(&mut self) -> Result<(), String> {
-		for at in 0..self.journal.steps.len() {
-			let step = self.journal.steps[at].clone();
-			let Parts { new, .. } = self.parts(&step);
-			let Some(copy_in) = step.copy.as_ref().filter(|_| self.is_untouched(&step)) else {
-				continue;
-			};
-			// One that was changed since it was made is not the backup.
-			if step.staged && exists(&new) && is_copy(&step, &new) {
-				continue;
-			}
-			let from = self.places.backups.join(&self.journal.backup).join(copy_in);
-			remove(&new).map_err(|e| format!("cannot remove {}: {e}", new.display()))?;
-			if step.staged {
-				self.journal.steps[at].staged = false;
-				self.save()?;
-			}
-			copy(&from, &new)?;
-			verify(&from, &new, &step.digest, step.format)?;
-			let metadata = new
-				.symlink_metadata()
-				.map_err(|e| format!("cannot read {}: {e}", new.display()))?;
-			sync(new.parent().unwrap_or(Path::new("/")));
-			self.journal.steps[at].inode = Some(metadata.ino());
-			self.journal.steps[at].staged = true;
-			self.save()?;
-		}
-		pause::interrupted()
-	}
-
-	/// Let the copies and the data change places. The units are stopped, and
-	/// that is looked at right before.
-	fn exchange(&mut self, stopped: &Stopped) -> Result<(), String> {
-		let paths: Vec<PathBuf> = self
-			.journal
-			.steps
-			.iter()
-			.map(|step| step.path.clone())
-			.collect();
-		self.places.check(&paths)?;
-		stopped.check()?;
-		// The services ran until now, and can have made or removed it.
-		for at in 0..self.journal.steps.len() {
-			if self.is_untouched(&self.journal.steps[at]) {
-				let Parts { path, .. } = self.parts(&self.journal.steps[at]);
-				self.journal.steps[at].exists = exists(&path);
-			}
-		}
-		self.save()?;
-		pause::interrupted()?;
-		for step in &self.journal.steps {
-			let Parts { path, new, old } = self.parts(step);
-			let failed = |e: io::Error| format!("cannot replace {}: {e}", step.path.display());
-			if exists(&old) {
-				// Between two renames.
-				if exists(&new) && !exists(&path) {
-					fs::rename(&new, &path).map_err(failed)?;
-				}
-			} else if step.copy.is_none() {
-				if exists(&path) {
-					fs::rename(&path, &old).map_err(failed)?;
-				}
-			} else if !step.exists {
-				if exists(&new) {
-					fs::rename(&new, &path).map_err(failed)?;
-				} else if !exists(&path) {
-					return Err(failed(io::Error::other(format!(
-						"{} is gone",
-						new.display()
-					))));
-				}
-			} else if exists(&new) {
-				if is_ours(step, &new) {
-					match candidate::rename_with(&new, &path, libc::RENAME_EXCHANGE) {
-						Ok(Some(())) => fs::rename(&new, &old).map_err(failed)?,
-						Ok(None) => {
-							fs::rename(&path, &old).map_err(failed)?;
-							fs::rename(&new, &path).map_err(failed)?;
-						}
-						Err(e) => return Err(failed(e)),
-					}
-				} else {
-					// They changed places already.
-					fs::rename(&new, &old).map_err(failed)?;
-				}
-			} else if self.is_untouched(step) {
-				return Err(failed(io::Error::other(format!(
-					"{} is gone",
-					new.display()
-				))));
-			}
-			sync_dir(path.parent().unwrap_or(Path::new("/")));
-		}
-		Ok(())
-	}
-
-	/// Put the data back that was there. What was written to the restored
-	/// copy meanwhile stays next to it, and its places are returned.
-	pub fn back(&mut self, current_system: &Path) -> Result<Vec<PathBuf>, String> {
-		self.back_with(
-			units::service_manager(current_system)?,
-			Some(current_system),
-		)
-	}
-
-	fn back_with(
-		&mut self,
-		program: OsString,
-		current_system: Option<&Path>,
-	) -> Result<Vec<PathBuf>, String> {
-		let _guard = Guard::hold();
-		// This is the cleaning up, also after a signal.
-		let _shield = pause::Shield::hold();
-		self.take()?;
-		// Our copy is only removed while it is still that.
-		let id = self.journal.id.clone();
-		let undone = |path: &Path| beside(path, "undone", &id);
-		let give_up = |step: &Step, ours: &Path, path: &Path| -> io::Result<()> {
-			if !step.staged || is_copy(step, ours) {
-				return remove(ours);
-			}
-			fs::rename(ours, undone(path))
-		};
-		let kept = |restoration: &Self| -> Vec<PathBuf> {
-			restoration
-				.journal
-				.steps
-				.iter()
-				.map(|step| undone(&restoration.places.physical(&step.path)))
-				.filter(|path| exists(path))
-				.collect()
-		};
-		if !self.journal.undoing
-			&& self
-				.journal
-				.steps
-				.iter()
-				.all(|step| self.is_untouched(step))
-		{
-			// The data was not touched, so no unit is in the way. The space
-			// is free before anything is written.
-			for step in &self.journal.steps {
-				let Parts { path, new, .. } = self.parts(step);
-				if exists(&new) {
-					give_up(step, &new, &path)
-						.map_err(|e| format!("cannot remove {}: {e}", new.display()))?;
-				}
-			}
-			let started = self.start(&program);
-			self.forget()?;
-			started?;
-			return Ok(kept(self));
-		}
-		let mut stopped = self.stop(program, current_system)?;
-		if !self.journal.undoing {
-			self.journal.undoing = true;
-			self.journal.done = false;
-			self.save()?;
-		}
-		for at in 0..self.journal.steps.len() {
-			let step = self.journal.steps[at].clone();
-			if step.undone {
-				continue;
-			}
-			let Parts { path, new, old } = self.parts(&step);
-			let failed = |e: io::Error| format!("cannot put {} back: {e}", step.path.display());
-			let give_up = |ours: &Path| give_up(&step, ours, &path).map_err(failed);
-			if exists(&old) {
-				if exists(&path) {
-					give_up(&path)?;
-				}
-				fs::rename(&old, &path).map_err(failed)?;
-				if exists(&new) {
-					give_up(&new)?;
-				}
-			} else if step.exists && step.staged && exists(&new) && !is_ours(&step, &new) {
-				// They changed places, and the last rename is missing.
-				if exists(&path) {
-					give_up(&path)?;
-				}
-				fs::rename(&new, &path).map_err(failed)?;
-			} else if exists(&new) {
-				give_up(&new)?;
-			} else if !step.exists && step.staged && exists(&path) {
-				give_up(&path)?;
-			}
-			sync_dir(path.parent().unwrap_or(Path::new("/")));
-			self.journal.steps[at].undone = true;
-			self.save()?;
-		}
-		stopped.also(&self.journal.stopped);
-		let started = stopped.start(&self.places);
-		// It cannot be undone twice. A unit that does not start is in the
-		// other file now.
-		self.forget()?;
-		started?;
-		Ok(kept(self))
-	}
-
-	/// Start what was stopped for this. A unit that does not run afterwards
-	/// stays written down.
-	fn start(&self, program: &OsString) -> Result<(), String> {
-		let mut paused = paused(&self.places)?;
-		paused.units.extend(self.journal.stopped.iter().cloned());
-		paused.start(program)?;
-		// They run, whether this can be written or not. What is written
-		// already names more of them.
-		let saved = self.places.save(&paused);
-		if paused.broken.is_empty() {
-			saved
-		} else {
-			Err(pause::describe(&paused.broken))
-		}
-	}
-
-	/// The backup stays in place. Start the units that ran, except those
-	/// the system does not have any more.
-	pub fn finish(&mut self, current_system: &Path) -> Result<(), String> {
-		self.journal.done = true;
-		let saved = self.save();
-		let started = self.start(&units::service_manager(current_system)?);
-		saved.and(started)
-	}
-
-	/// The versions of the services' data now that the backup is in place,
-	/// or now that it is `back`.
-	fn versions(&self, back: bool) -> &BTreeMap<String, Option<Schema>> {
-		if back {
-			&self.journal.replaced
-		} else {
-			&self.journal.restored
-		}
-	}
-
-	/// The activation of the system it is for is over. When that system
-	/// `runs`, the backup stays; without its programs, its data is of no
-	/// use and the other data goes back. Returns what to say about it, and
-	/// whether it is a warning.
-	pub fn conclude(&mut self, runs: bool, current_system: &Path) -> Vec<(bool, String)> {
-		if runs {
-			let mut notes = Vec::new();
-			if let Err(e) = self.finish(current_system) {
-				notes.push((true, format!("the restored data is in place, but: {e}")));
-			}
-			notes.extend(self.lines().into_iter().map(|line| (false, line)));
-			return notes;
-		}
-		let note = match self.back(current_system) {
-			Ok(kept) if kept.is_empty() => {
-				"the system still runs as before, so its data was put back".to_owned()
-			}
-			Ok(kept) => format!(
-				"the system still runs as before, so its data was put back; what was written meanwhile is in {}",
-				kept.iter()
-					.map(|path| path.display().to_string())
-					.collect::<Vec<_>>()
-					.join(", ")
-			),
-			Err(e) => {
-				format!("the data could not be put back: {e}; `noxi system data undo` tries again")
-			}
-		};
-		vec![(true, note)]
-	}
-
-	/// Where the data is that was replaced.
-	pub fn replaced(&self) -> Vec<PathBuf> {
-		self.journal
-			.steps
-			.iter()
-			.map(|step| {
-				beside(
-					&self.places.physical(&step.path),
-					"replaced",
-					&self.journal.id,
-				)
-			})
-			.filter(|path| exists(path))
-			.collect()
-	}
-
-	pub fn json(&self) -> Value {
-		json!({
-			"backup": self.journal.backup,
-			"paths": self.journal.steps.iter().map(|step| &step.path).collect::<Vec<_>>(),
-			"replaced": self.replaced(),
-		})
-	}
-
-	/// What a report says about it.
-	pub fn lines(&self) -> Vec<String> {
-		let mut lines = vec![format!(
-			"the data of backup {} is in place",
-			self.journal.backup
-		)];
-		lines.extend(
-			self.replaced()
-				.iter()
-				.map(|path| format!("the data written since then is in {}", path.display())),
-		);
-		lines
-	}
-}
-
-// After an interruption.
-
-/// What a noxi that was killed left of its work on the data.
-pub(crate) struct Leftover {
-	places: Places,
-	restoration: Option<Restoration>,
-	/// Units that were stopped and not started again.
-	paused: Paused,
-}
-
-impl Leftover {
-	/// The error is also that of a noxi which is still at work. Units that
-	/// run by now are not left over.
-	pub fn find(current_system: &Path, tree: &Tree) -> Result<Option<Self>, String> {
-		let places = Places::detect();
-		let look = || -> Result<Option<(Option<Restoration>, Paused)>, String> {
-			let restoration =
-				Restoration::last(&places, tree)?.filter(|restoration| !restoration.journal.done);
-			let paused = paused(&places)?;
-			Ok((restoration.is_some() || !paused.is_empty()).then_some((restoration, paused)))
-		};
-		if look()?.is_none() {
-			return Ok(None);
-		}
-		let _lock = places.lock()?;
-		let Some((restoration, mut paused)) = look()? else {
-			return Ok(None);
-		};
-		if let Ok(program) = units::service_manager(current_system) {
-			paused.settle(&program)?;
-		}
-		if restoration.is_none() && paused.is_empty() {
-			// It only repeats what was just seen, so it may fail.
-			let _ = places.save(&paused);
-			return Ok(None);
-		}
-
-		Ok(Some(Leftover {
-			places,
-			restoration,
-			paused,
-		}))
-	}
-
-	/// Whether completing it for the system `to` means to go on, and not
-	/// to put the data back.
-	pub fn goes_on(&self, to: Option<&Path>) -> bool {
-		self.restoration.as_ref().is_none_or(|restoration| {
-			let journal = &restoration.journal;
-			!journal.undoing
-				&& journal
-					.target
-					.as_deref()
-					.is_none_or(|target| Some(target) == to)
-		})
-	}
-
-	pub fn is_restoration(&self) -> bool {
-		self.restoration.is_some()
-	}
-
-	pub fn describe(&self) -> String {
-		let mut text = match &self.restoration {
-			Some(restoration) if restoration.journal.undoing => format!(
-				"undoing the restoration of backup {} was interrupted",
-				restoration.journal.backup
-			),
-			Some(restoration) => format!(
-				"restoring backup {} was interrupted",
-				restoration.journal.backup
-			),
-			None if self.paused.partial.is_some() => {
-				"making a backup of the data was interrupted".to_owned()
-			}
-			None if !self.paused.broken.is_empty() => {
-				return format!(
-					"after work on the data, {}",
-					pause::describe(&self.paused.broken)
-				);
-			}
-			None => "work on the data was interrupted".to_owned(),
-		};
-		if !self.paused.units.is_empty() {
-			text.push_str(&format!(" with {} stopped", self.units().join(", ")));
-		}
-		if !self.paused.broken.is_empty() {
-			text.push_str(&format!("; {}", pause::describe(&self.paused.broken)));
-		}
-		text
-	}
-
-	fn units(&self) -> Vec<&str> {
-		self.paused.units.iter().map(String::as_str).collect()
-	}
-
-	/// What [`Leftover::settle`] does, in a few words.
-	pub fn command(&self, on: bool) -> String {
-		match &self.restoration {
-			Some(_) if on => "finish restoring the data".to_owned(),
-			Some(_) => "noxi system data undo".to_owned(),
-			None if self.paused.units.is_empty() => "remove the incomplete backup".to_owned(),
-			None => format!("systemctl start {}", self.units().join(" ")),
-		}
-	}
-
-	/// Go on, or put the data back. A restoration that goes on is returned:
-	/// its units stay stopped until it is finished or put back.
-	pub fn settle(self, on: bool, current_system: &Path) -> Result<Option<Restoration>, String> {
-		match self.restoration {
-			Some(mut restoration) if on => {
-				restoration.forward(current_system)?;
-				Ok(Some(restoration))
-			}
-			Some(mut restoration) => restoration.back(current_system).map(|_| None),
-			None => {
-				let _guard = Guard::hold();
-				let _lock = self.places.lock()?;
-				let paused = resume(&self.places, &units::service_manager(current_system)?)?;
-				if paused.broken.is_empty() {
-					Ok(None)
-				} else {
-					Err(pause::describe(&paused.broken))
-				}
-			}
-		}
-	}
-
-	/// [`Leftover::settle`] when no activation follows.
-	pub fn complete(self, on: bool, current_system: &Path) -> Result<(), String> {
-		match self.settle(on, current_system)? {
-			Some(mut restoration) => restoration.finish(current_system),
-			None => Ok(()),
-		}
-	}
-
-	pub fn json(&self) -> Value {
-		json!({
-			"interrupted": match &self.restoration {
-				Some(restoration) if restoration.journal.undoing => "undo",
-				Some(_) => "restore",
-				None => "backup",
-			},
-			"broken": self.paused.broken,
-			"backup": self.restoration.as_ref().map(|it| &it.journal.backup),
-			"paths": self.restoration.as_ref().map(|it| {
-				it.journal.steps.iter().map(|step| &step.path).collect::<Vec<_>>()
-			}),
-			"stopped": self.units(),
-		})
+		let nothing = BTreeMap::new();
+		let placed = restoration.map_or(&nothing, |restoration| restoration.versions(false));
+		known.runs(&versions, placed)
 	}
 }
 
@@ -3013,7 +2296,7 @@ pub(crate) fn permitted(options: &RebuildOptions) -> Result<(), String> {
 /// what is not known is said.
 fn gate(
 	running: &Declarations,
-	versions: &BTreeMap<String, Option<Schema>>,
+	versions: &BTreeMap<String, Version>,
 	any_version: bool,
 ) -> Result<Vec<String>, Failure> {
 	let (mut wrong, mut notes) = (Vec::new(), Vec::new());
@@ -3024,8 +2307,12 @@ fn gate(
 			));
 			continue;
 		};
-		match version {
-			Some(version) if declaration.reads(version) => {}
+		match &version.has {
+			Some(_) if version.is_read_by(declaration) => {}
+			Some(has) if declaration.reads(has) => notes.push(format!(
+				"{name}: not known whether the running system reads this data; it had version {has}, and {}",
+				version.doubt().unwrap_or_default()
+			)),
 			Some(version) if !declaration.readable().is_empty() => wrong.push(format!(
 				"the data of {name} would have version {version}, and the running system declares to read {}",
 				declaration
@@ -3062,6 +2349,7 @@ fn perform(args: &Arguments) -> Result<(Value, Vec<String>, bool), Failure> {
 	let places = Places::detect();
 	let current_system = &options.current_system;
 	let tree = options.builder.tree();
+	let known = || Known::look(&places, current_system, &options.profile, &tree);
 	let running = || {
 		fs::read_link(current_system)
 			.map_err(|e| format!("cannot read {}: {e}", current_system.display()))
@@ -3096,6 +2384,7 @@ fn perform(args: &Arguments) -> Result<(Value, Vec<String>, bool), Failure> {
 			let journal = rebuild::open_journal(&options.journal).and_then(Result::ok);
 			let check = check(&Question {
 				target: &closure,
+				profile,
 				current_system,
 				journal: journal.as_ref(),
 				tree: &tree,
@@ -3109,9 +2398,10 @@ fn perform(args: &Arguments) -> Result<(Value, Vec<String>, bool), Failure> {
 			if check.findings.is_empty() {
 				lines.push("  no service declares data, and nothing was found that speaks against it; that is not evidence that it is compatible".to_owned());
 			}
-			if let Some((backup, _)) = &check.backup {
+			for (backup, _) in &check.backups {
 				lines.push(format!("backup: {}", backup.line()));
 			}
+			lines.extend(check.passed_over.iter().cloned());
 			lines.extend(check.trouble.iter().cloned());
 			let open = Restoration::is_open(&places);
 			match &open {
@@ -3173,6 +2463,14 @@ fn perform(args: &Arguments) -> Result<(Value, Vec<String>, bool), Failure> {
 				.values()
 				.flat_map(|service| service.paths.clone())
 				.collect();
+			// A service with the same data gets its version written down, too.
+			for (name, declaration) in &all {
+				if !declaration.paths.is_empty()
+					&& declaration.paths.iter().all(|path| paths.contains(path))
+				{
+					services.insert(name.clone(), declaration.clone());
+				}
+			}
 			let mut using = users(&all, &paths);
 			for (name, declaration) in &services {
 				using
@@ -3200,6 +2498,7 @@ fn perform(args: &Arguments) -> Result<(Value, Vec<String>, bool), Failure> {
 						})
 						.collect(),
 					users: &using,
+					known: &known(),
 				},
 			)?;
 			Ok((backup.json(), vec![backup.line()], true))
@@ -3217,17 +2516,20 @@ fn perform(args: &Arguments) -> Result<(Value, Vec<String>, bool), Failure> {
 				services = backup.services.keys().cloned().collect();
 			}
 			let running = running()?;
-			let versions: BTreeMap<String, Option<Schema>> = services
-				.iter()
-				.filter_map(|name| Some((name.clone(), backup.services.get(name)?)))
-				.map(|(name, service)| (name, service.schema.clone()))
-				.collect();
-			let mut lines = gate(&declarations(&running, &tree)?, &versions, args.any_version)?;
-			let paths: Vec<PathBuf> = services
+			// Others that share all of their data with these get it as well.
+			let taken: BTreeSet<&PathBuf> = services
 				.iter()
 				.filter_map(|name| backup.services.get(name))
-				.flat_map(|service| service.paths.iter().map(|path| path.path.clone()))
+				.flat_map(|service| service.paths.iter().map(|path| &path.path))
 				.collect();
+			let versions: BTreeMap<String, Version> = backup
+				.services
+				.iter()
+				.filter(|(_, service)| service.paths.iter().all(|path| taken.contains(&path.path)))
+				.map(|(name, service)| (name.clone(), service.version()))
+				.collect();
+			let mut lines = gate(&declarations(&running, &tree)?, &versions, args.any_version)?;
+			let paths: Vec<PathBuf> = taken.into_iter().cloned().collect();
 			if args.dry_run {
 				lines.extend(
 					paths
@@ -3239,21 +2541,24 @@ fn perform(args: &Arguments) -> Result<(Value, Vec<String>, bool), Failure> {
 			}
 			permitted(options)?;
 			let _alone = alone()?;
+			let known = known();
 			let mut restoration = Restoration::begin(
 				&places,
 				&Wanted {
 					current_system,
 					tree: &tree,
-					backup: &backup,
-					services: &services,
+					known: &known,
+					backups: &[(backup, services)],
 					users: users_of(&running, &tree, &paths)?,
 					target: None,
 				},
 			)?;
 			let finished = restoration.finish(current_system);
-			settle(&places, &running, &tree, restoration.versions(false))?;
-			finished.map_err(|e| format!("the backup is in place, but: {e}"))?;
 			lines.extend(restoration.lines());
+			if let Err(e) = known.runs(&BTreeMap::new(), restoration.versions(false)) {
+				lines.push(unwritten(&e));
+			}
+			finished.map_err(|e| format!("{}, but: {e}", lines.join("; ")))?;
 			Ok((restoration.json(), lines, true))
 		}
 		"undo" => {
@@ -3262,29 +2567,71 @@ fn perform(args: &Arguments) -> Result<(Value, Vec<String>, bool), Failure> {
 			let running = running()?;
 			let mut last = Restoration::last(&places, &tree)?.ok_or("no data was restored")?;
 			// One that was interrupted can be undone in any case.
-			let declared = if last.journal.done {
+			let declared = if last.is_done() {
+				if last.never_happened() {
+					return Err(format!(
+						"the restoration did not change the data: an earlier noxi reported it, and left the copy of the backup in {}; nothing was changed",
+						last.replaced()
+							.iter()
+							.map(|path| path.display().to_string())
+							.collect::<Vec<_>>()
+							.join(", ")
+					)
+					.into());
+				}
+				let missing = last.missing();
+				if !missing.is_empty() {
+					return Err(format!(
+						"the data that was replaced does not exist any more, so it cannot be put back: {}; nothing was changed",
+						missing
+							.iter()
+							.map(|path| path.display().to_string())
+							.collect::<Vec<_>>()
+							.join(", ")
+					)
+					.into());
+				}
 				declarations(&running, &tree)?
 			} else {
 				declared_by(&running, &tree)?.0
 			};
 			let mut lines = gate(&declared, last.versions(true), args.any_version)?;
-			let kept = last.back(current_system);
-			if last.journal.done {
-				settle(&places, &running, &tree, last.versions(true))?;
-			}
-			let kept = kept?;
-			lines.push("the data is as it was before the restoration".to_owned());
-			lines.extend(kept.iter().map(|path| {
+			let known = known();
+			last = last.with(&known);
+			let undone = last.back(current_system)?;
+			lines.push(if undone.gone.is_empty() {
+				"the data is as it was before the restoration".to_owned()
+			} else {
+				"the restoration is undone as far as the data still exists".to_owned()
+			});
+			lines.extend(undone.kept.iter().map(|path| {
 				format!(
 					"the restored data was written to and is in {}",
 					path.display()
 				)
 			}));
-			Ok((
-				json!({ "undone": last.journal.backup, "kept": kept }),
-				lines,
-				true,
-			))
+			let kept = undone.kept.clone();
+			let gone = undone.gone.clone();
+			let trouble = undone.trouble.clone();
+			lines.extend(
+				crate::data_restore::Undone {
+					kept: Vec::new(),
+					trouble: None,
+					..undone
+				}
+				.notes(),
+			);
+			if let Err(e) = known.runs(&BTreeMap::new(), last.versions(true)) {
+				lines.push(unwritten(&e));
+			}
+			if let Some(trouble) = trouble {
+				return Err(format!("{}, but: {trouble}", lines.join("; ")).into());
+			}
+			let mut value = json!({ "undone": last.backup(), "kept": kept });
+			if !gone.is_empty() {
+				value["gone"] = json!(gone);
+			}
+			Ok((value, lines, true))
 		}
 		_ => {
 			permitted(options)?;
@@ -3310,23 +2657,13 @@ fn perform(args: &Arguments) -> Result<(Value, Vec<String>, bool), Failure> {
 	}
 }
 
-/// Only the owner may read the directory of a backup.
-#[cfg(test)]
-fn is_private(path: &Path) -> bool {
-	path.metadata()
-		.is_ok_and(|metadata| metadata.mode() & 0o077 == 0)
-}
-
 #[cfg(test)]
 mod tests {
-	use std::os::unix::fs::PermissionsExt;
-
 	use super::*;
 
 	struct Fixture {
 		_dir: tempfile::TempDir,
 		places: Places,
-		systemctl: OsString,
 	}
 
 	fn fixture() -> Fixture {
@@ -3336,14 +2673,7 @@ mod tests {
 			backups: dir.path().join("backups"),
 		};
 		fs::create_dir_all(places.root.join("var/lib/app")).unwrap();
-		let systemctl = dir.path().join("systemctl");
-		fs::write(&systemctl, "#!/bin/sh\nexit 0\n").unwrap();
-		fs::set_permissions(&systemctl, fs::Permissions::from_mode(0o755)).unwrap();
-		Fixture {
-			_dir: dir,
-			places,
-			systemctl: systemctl.into(),
-		}
+		Fixture { _dir: dir, places }
 	}
 
 	#[test]
@@ -3424,111 +2754,5 @@ mod tests {
 			fs::write(fixture.places.root.join("other"), "x").unwrap();
 			digest(&fixture.places.root.join("other"), 1).unwrap().0
 		});
-	}
-
-	/// The states an interruption can leave, each reached by hand.
-	#[test]
-	fn an_interrupted_restoration_goes_on_or_back_from_anywhere() {
-		for stage in [
-			"copied",
-			"exchanged",
-			"renamed",
-			"between renames",
-			"half undone",
-		] {
-			for (forward, changed) in [(true, false), (false, false), (true, true), (false, true)] {
-				if stage == "half undone" && forward {
-					continue;
-				}
-				let fixture = fixture();
-				let places = &fixture.places;
-				let path = places.physical(Path::new("/var/lib/app"));
-				fs::write(path.join("db"), "old").unwrap();
-				create_private(&places.backups.join("b")).unwrap();
-				copy(&path, &places.backups.join("b/0")).unwrap();
-				let copied = digest(&path, DIGEST).unwrap();
-				assert!(is_private(&places.backups));
-				fs::write(path.join("db"), "new").unwrap();
-				let (new, old) = (
-					beside(&path, "restore", "1"),
-					beside(&path, "replaced", "1"),
-				);
-				copy(&places.backups.join("b/0"), &new).unwrap();
-				let inode = new.symlink_metadata().unwrap().ino();
-				// Somebody touched the copy: that it is one does not depend on
-				// what is in it.
-				if changed {
-					fs::write(new.join("db"), "changed").unwrap();
-				}
-				match stage {
-					"exchanged" => {
-						candidate::rename_with(&new, &path, libc::RENAME_EXCHANGE)
-							.unwrap()
-							.unwrap();
-					}
-					"renamed" => {
-						fs::rename(&path, &old).unwrap();
-						fs::rename(&new, &path).unwrap();
-					}
-					"between renames" => fs::rename(&path, &old).unwrap(),
-					// The data is still at the place of the copy.
-					"half undone" => {
-						fs::remove_dir_all(&new).unwrap();
-						fs::rename(&path, &new).unwrap();
-					}
-					_ => {}
-				}
-				let mut restoration = Restoration {
-					places: places.clone(),
-					tree: Tree::default(),
-					journal: Journal {
-						version: VERSION,
-						id: "1".to_owned(),
-						backup: "b".to_owned(),
-						target: None,
-						stopped: BTreeSet::new(),
-						units: BTreeSet::new(),
-						steps: vec![Step {
-							path: "/var/lib/app".into(),
-							copy: Some("0".into()),
-							digest: copied.0,
-							format: DIGEST,
-							exists: true,
-							staged: true,
-							inode: Some(inode),
-							undone: false,
-						}],
-						restored: BTreeMap::new(),
-						replaced: BTreeMap::new(),
-						undoing: false,
-						done: false,
-					},
-					lock: None,
-				};
-				restoration.save().unwrap();
-				let db = |dir: &Path| fs::read_to_string(dir.join("db")).ok();
-				if forward {
-					restoration.take().unwrap();
-					restoration.stage().unwrap();
-					let stopped = restoration.stop(fixture.systemctl.clone(), None).unwrap();
-					restoration.exchange(&stopped).unwrap();
-					// Before the exchange the copy is made again.
-					let expected = if changed && stage != "copied" {
-						"changed"
-					} else {
-						"old"
-					};
-					assert_eq!(db(&path).as_deref(), Some(expected), "{stage}");
-					assert_eq!(db(&old).as_deref(), Some("new"), "{stage}");
-				} else {
-					restoration
-						.back_with(fixture.systemctl.clone(), None)
-						.unwrap();
-					assert_eq!(db(&path).as_deref(), Some("new"), "{stage}");
-					assert!(!exists(&old), "{stage}");
-				}
-				assert!(!exists(&new), "{stage}");
-			}
-		}
 	}
 }

@@ -27,7 +27,7 @@ These flags of the existing commands belong to it:
 | `--keep-data` | the same, and `recover` | Go on with the data as it is, although the target declares that it cannot read it |
 | `--any-version` | `noxi system data restore`, `noxi system data undo` | Put data in place although the running system declares that it cannot read it |
 
-One activation goes on at a time. While one does, `switch`, `test`, `boot`, `rollback`, `noxi snapshot rollback`, `recover --retry`, `recover --previous`, and `data backup`, `restore` and `undo` stop before they change anything, those of an activation with `A0011`. That also holds when the noxi that started it was killed and its program goes on.
+One activation goes on at a time. While one does, `switch`, `test`, `boot`, `rollback`, `noxi snapshot rollback`, `recover --retry`, `recover --previous`, and `data backup`, `restore` and `undo` stop before they change anything, those of an activation with `A0011`. That also holds when the noxi that started it was killed and its program goes on, except after `--no-snapshot`: nothing is recorded then, so a program that outlived its noxi is not noticed.
 
 ## Boot partition space
 
@@ -83,8 +83,9 @@ Without a flag it reports, and exits 1 when the last activation is not complete.
 | Status | Meaning |
 |---|---|
 | `none` | No activation is recorded. It still exits 1 when work on data was interrupted |
-| `complete` | It succeeded, its system runs and is selected in the profile, the units are as they should be, and no work on data is open. Only this exits 0 |
+| `complete` | It succeeded, its system runs and is selected in the profile, the units are as they should be and none of them is still changing, and no work on data is open. Only this exits 0 |
 | `incomplete` | It succeeded, and units are not as they should be |
+| `units-changing` | Nothing is wrong so far, and units that belong to the activation are still starting or stopping, so it is not known how it ends. noxi waits for them for up to five seconds. `--retry` repeats nothing then |
 | `units-unknown` | It succeeded, and systemd could not be asked how the units are |
 | `superseded` | It succeeded, and another system runs or is selected in the profile by now |
 | `data-interrupted` | The activation is complete, and [work on the data](#after-an-interruption) of its services is not |
@@ -151,8 +152,8 @@ environment.etc."noxi/state-version".text = config.system.stateVersion;
 | Field | Meaning |
 |---|---|
 | `version` | The version of this format, `1` |
-| `units` | All units that use the data. They are stopped while it is copied or replaced. An alias, and a name without `.service`, stand for the unit systemd knows by them. A name systemd does not know, a template, and an empty list are refused, because it is not known then what uses the data |
-| `paths` | The directories and files. Directories of the system such as `/var/lib`, whole home directories, mount points, links, paths that lead through a link, paths in each other, and an empty list are refused |
+| `units` | All units that use the data. They are stopped while it is copied or replaced, together with the active sockets, timers and paths that would start them. An alias, and a name without `.service`, stand for the unit systemd knows by them. A name systemd does not know, a template, and an empty list are refused, because it is not known then what uses the data |
+| `paths` | The directories and files. Several services can declare the same path: it is copied and replaced once, and all their units are stopped. Directories of the system such as `/var/lib`, whole home directories, mount points, links, paths that lead through a link, paths in each other, and an empty list are refused |
 | `schema` | The version of the data this system writes, a number or a text. Versions are only compared for equality |
 | `reads` | The versions it can read; only `schema` by default |
 | `schemaFile` | A file with the version the data really has, which counts more than `schema` |
@@ -166,27 +167,52 @@ Any other field is an error. A misspelt `backup` would otherwise mean that nothi
 
 `noxi system data check` and every rollback give a verdict for each service:
 
-- `compatible` or `incompatible` come only from declarations. `compatible` needs a version of the data that is known, which the target declares to read, at the paths where the target looks.
-- `unknown` is everything else: a target without a declaration, a `schemaFile` that is missing or cannot be read, other paths in the target, a unit with a state directory whose program has another version there, or a `PG_VERSION` the target's PostgreSQL does not read. The reasons are listed, and whether files were written since the target last ran.
+- `incompatible`: the target does not declare to read the version the data should have.
+- `compatible`: the target declares to read every version the data can have, and looks for it where it is.
+- `unknown` is everything else: a target without a declaration, data that another system can have written to since, a `schemaFile` that is missing or cannot be read, other paths in the target, a unit with a state directory whose program has another version there, or a `PG_VERSION` the target's PostgreSQL does not read. The reasons are listed, and whether files were written since the target last ran.
 
-After `--keep-data`, the older system runs with data it did not write. noxi writes the version of that data to `versions.json` in the directory of the backups, and uses it for verdicts and new backups instead of what the older system declares. It holds until a system runs that declares to read it. Until then that version can rule a system out, and it is no evidence for one: the older system may have written what the newer one does not read, so without a `schemaFile` the verdict is `unknown`, and the next switch makes a backup where `backup` is `schema-change`. A backup that cannot be read is named and changes no verdict.
+This is also asked when the target runs already. After an older generation was chosen in the boot menu, its services have the data the newer one left, and `noxi system rollback --restore-data` puts back the backup it can read.
+
+#### Which version the data has
+
+A `schemaFile` alone decides, when one is declared. Without it, the version is that of the system that converted the data last, which need not be the running one:
+
+- After each activation noxi writes to `versions.json`, in the directory of the backups, which system runs, since which boot, and through which link. While these are the same, no other system ran.
+- When they are not, systems ran without noxi: from the boot menu, after a reboot that followed `noxi system test`, or through another tool. The systemd journal names them, by the command line of each boot and by what `switch-to-configuration` logs, and noxi follows them one after another. The journal counts only when it goes back to what noxi wrote down.
+- When the journal does not tell, every generation in the profile can have run. If one of them writes a version that the running system does not make its own, the version is not certain.
+- A system makes data its own when it declares to read it, or when it writes a newer version, as every upgrade does. The newer one of two versions is the one that a generation of the profile wrote first at a later time; noxi keeps that order, with the versions of systems it only tried or that were deleted. Data that was put in place under a system with another version counts as possibly not converted until the next activation. An older system that does not declare to read the newer version leaves it as it is, and can have written to it what the newer one does not read. This is so after `--keep-data`, too. The version then rules out systems that do not read it, and is no evidence for one that does.
+
+A backup records the version with the same doubts, and is only used for a system that reads all versions it can have. A newer backup that is left out for this reason is named. Declaring `reads` with the versions a service converts, or a `schemaFile`, removes these doubts.
+
+A backup that cannot be read is named and changes no verdict.
 
 Only `incompatible` stops a rollback, with `A0012` and before anything changes. `--restore-data` or `--keep-data` decides. `unknown` is a warning, because a rollback is often the way out of a broken system. An unattended rollback should pass `--keep-data`.
 
 ### Backups
 
-When the declaration of the running or the new system asks for it, `switch` and `test` stop the units, copy the paths, and start the units again, before the profile moves. Units that systemd stops along with them, because of `Requires=` or `BindsTo=`, are started again too. When systemd refuses that because of `StartLimitBurst=`, which counts these starts as well, noxi runs `systemctl reset-failed` and tries once more. The units are down for the copy and for reading the original once; the copy is compared, and the disk waited for, after they run again. If a unit does not stop, starts meanwhile, or the copy fails, the switch stops with `A0013` and the units are started again. Ctrl-C, SIGTERM and a closed terminal end the copy in the same way, and noxi then ends by that signal. If a unit does not start again, the switch stops too, the finished backup is kept, and the unit stays written down until it runs. `--no-data-backup` goes on without. `boot` makes no backup and says so, because the services go on writing until the reboot; `noxi system data backup` makes one by hand. Backups are in `/var/lib/noxi/backups`, readable only by root. They are complete copies on the same machine, for going back, and not a replacement for real backups. noxi removes none by itself; `noxi system data delete` does.
+When the declaration of the running or the new system asks for it, `switch` and `test` stop the units, copy the paths, and start the units again, before the profile moves. Units that systemd stops along with them, because of `Requires=` or `BindsTo=`, are started again too. When systemd refuses that because of `StartLimitBurst=`, which counts these starts as well, noxi runs `systemctl reset-failed` and tries once more. The units are down for the copy and for reading the original once; the copy is compared, and the disk waited for, after they run again. If a unit does not stop, is started meanwhile by something other than its own sockets, timers and paths, or the copy fails, the switch stops with `A0013` and the units are started again. Ctrl-C, SIGTERM and a closed terminal end the copy in the same way, and noxi then ends by that signal. If a unit does not start again, the switch stops too, the finished backup is kept, and the unit stays written down until it runs. `--no-data-backup` goes on without. `boot` makes no backup and says so, because the services go on writing until the reboot; `noxi system data backup` makes one by hand. Backups are in `/var/lib/noxi/backups`, readable only by root. They are complete copies on the same machine, for going back, and not a replacement for real backups. noxi removes none by itself; `noxi system data delete` does.
 
-`--restore-data` uses the newest backup whose recorded version the target declares to read, and is refused when there is none. Where no versions are declared, only a backup made while the target itself ran is used. The copy is prepared next to the data while the services run, the units are stopped, and the two change places by renaming. If there is no space for the copy, it is removed and no service was stopped. The data that was there stays beside it as `PATH.noxi-replaced-ID`, and the report names it. If the rollback fails before the target runs, the data goes back.
+`--restore-data` uses the newest backup whose recorded version the target declares to read, and is refused when there is none. When no single backup has the data of all services, each gets the newest one of its own; services that share a path get theirs from the same backup. Where no versions are declared, only a backup made while the target itself ran is used.
 
-`noxi system data undo` reverses a finished restoration, and keeps what was written since as `PATH.noxi-undone-ID`. It and `noxi system data restore` put data under the system that runs, so they ask the same question as a rollback: they stop with `A0012` when that system declares that it cannot read the data, unless `--any-version` is given.
+The copy is prepared next to the data while the services run, the units are stopped, and the two change places by renaming. If there is no space for the copy, it is removed and no service was stopped. The data that was there stays beside it as `PATH.noxi-replaced-ID`, and the report names it. If the running system is not the target afterwards, the data goes back, also when the activation program said that it succeeded.
+
+The units stay stopped from then until the activation is over. Ctrl-C, SIGTERM and a closed terminal do not end noxi in between: it waits for the activation program, which gets a Ctrl-C itself, starts the units, says so, and then ends by that signal. If something else started a service before the new system was there, or wrote to its data, noxi says that the data may not be that of the backup any more, names the command that puts it back again, and restarts the unit.
+
+`noxi system data undo` reverses a finished restoration, and keeps what was written since as `PATH.noxi-undone-ID`, which it names. When that name is taken, a number follows it. It and `noxi system data restore` put data under the system that runs, so they ask the same question as a rollback: they stop with `A0012` when that system declares that it cannot read the data, unless `--any-version` is given.
+
+These rules hold for all of this:
+
+- What was at a declared path is never deleted or overwritten, only renamed. noxi deletes its own copy of a backup alone, and one that a service could use only when it still has the content of the backup and the backup is still there.
+- While units are stopped, noxi only renames. Everything that needs space is written before, so a full disk changes nothing or stops nothing half way.
+- Units that ran are started again when the data is whole. If it is not, the message names them and the commands that go on.
+- If the data that was replaced was removed by hand, `undo` says so and changes nothing.
 
 ### After an interruption
 
 The names of the units are on disk before they are stopped, and each step of a restoration is journalled. When noxi was killed, `noxi system recover` names what is unfinished and exits 1, also after a reboot and when no activation is recorded.
 
 - After a backup, `--retry` starts the units that were left stopped, with those that went down with them, and removes the incomplete copy. So does the next backup. A unit that does not run after that stays named, and `recover` exits 1.
-- After a restoration, `--retry` goes on when the system it was for is the one that is completed or runs, and otherwise puts the data back. `--previous` and `noxi system data undo` always put it back. The units are stopped again before anything is replaced, because a reboot has started them. When the data had not been touched yet, putting it back only removes the copy, and stops nothing. Backups, other restorations and `delete` wait until this is done.
+- After a restoration, `--retry` goes on when the system it was for is the one that is completed or runs, and otherwise puts the data back. `--previous` and `noxi system data undo` always put it back. The units are stopped again before anything is replaced, because a reboot has started them. Data that a service made meanwhile, where it found none, is put aside and named. When the data had not been touched yet, putting it back only removes the copy, and stops nothing. Backups, other restorations and `delete` wait until this is done.
 
 Only one noxi at a time works on data.
 
@@ -201,19 +227,20 @@ The [report of a rebuild](system-commands.md#json-output) has these fields, null
 | `boot_space` | `status` (`fits`, `short`, `unknown`), `loader`, `reason`, `partitions` (sizes in bytes, with `lowest_free` below `margin` when it does not fit), `generations` (with `in_menu`, `kept_because`, `own_size`), `remedy`, `fallbacks_lost`, `warnings`, `not_included` |
 | `services` | `status` (`as-wanted`, `differ`, `unknown` with a `reason`), `problems` (`unit`, `fault`), `failed_before`, `changing` for units that had not settled, and `reload_unconfirmed` for units whose reload cannot be told from outside |
 | `data_backup` | The backup made before the switch |
-| `data` | Rollbacks: `services` (`service`, `verdict`, `declared`, `reasons`), the `backup` that fits, `backups_unusable`, and `restored` |
+| `data` | Rollbacks: `services` (`service`, `verdict`, `declared`, `reasons`), the `backup` that fits, all `backups` when it takes more than one, `backups_unusable`, and `restored` |
 | `generation_source` | Rollbacks: `found` with its `changes`, or `unknown` with the reason, and `restored` with the `kept` versions |
 
 `noxi system recover --json` prints `status`, `action`, `from`, `to`, `running`, `boot`, `services`, `source` (what an interrupted rollback did to the configuration), `data` (what was `interrupted`: `backup`, `restore` or `undo`, with the units it left `stopped`, and why some are `broken`), the `commands` it ran or would run, `snapshot` and `error`.
 
 ## Files and variables
 
-The journal's directory has `activation.json` (the last activation), `activation.lock` (held by the noxi that activates), `fallbacks.json`, and `sources/`. The directory of the backups has `stopped.json` (units to start again), `restore.json` (the last restoration), and `versions.json`. Everything here follows the [diversions](system-commands.md#privilege-and-diversion) of the other commands, and these:
+The journal's directory has `activation.json` (the last activation), `activation.lock` (held by the noxi that activates), `fallbacks.json`, and `sources/`. The directory of the backups has `stopped.json` (units to start again), `restore.json` (the last restoration), `restore.undo.json` (the same for the way back, while one goes on), and `versions.json`. Everything here follows the [diversions](system-commands.md#privilege-and-diversion) of the other commands, and these:
 
 | Variable | Overrides |
 |---|---|
 | `NOXI_BOOTED_SYSTEM` | The link to the booted system, `/run/booted-system` by default |
 | `NOXI_BACKUP_DIR` | The directory of backups |
+| `NOXI_JOURNALCTL` | The program that is asked which systems ran, `journalctl` by default. Without it, the journal is only asked about `/run/current-system` |
 | `NOXI_DATA_ROOT` | A directory that stands for `/` in declared paths and state directories |
 
 ## Verification
@@ -223,6 +250,7 @@ The tests are in `crates/noxi-cli/tests` and run the real `noxi` on a pretend ma
 - `system_boot.rs`: systems with systemd-boot and GRUB files on a small tmpfs in a user namespace. A switch that does not fit is refused before the profile moves, and the same switch with `--ignore-boot-space` runs out of space for real. An ignored test, `the_estimate_is_what_the_builder_of_nixpkgs_does`, runs the systemd-boot builder of `NOXI_NIXPKGS` itself, with stand-ins only for `bootctl` and `nix-env`, and with specialisations: the free space afterwards is the estimated one, the installation succeeds in exactly the space the estimate asks for, and it fails with one block less.
 - `system_recover.rs`: activations that forget a unit, fail, fail again after a repair, and are killed, with retry and return, a second activation beside the first, and a way back that is gone.
 - `system_source.rs`: uncommitted changes in a Git flake through each way of restoring, `--exact`, noxi killed after the configuration was replaced, directories that are links by now, a dry run after an interrupted publish, and a rollback whose profile cannot be switched.
+- `system_data_sequences.rs`: random sequences of writes, backups, restorations, undoing, switches, rollbacks, reboots into any generation, and noxi killed or without space at any system call, compared with a model of what the services wrote. After each step nothing that was written may be missing, what noxi says is in place has to be there, and no unit may be down without a word. `NOXI_TEST_SEED` repeats one.
 - `system_data.rs`: backups, refusals, names of units, broken backups, the version of data that was kept, the choice of a backup, restoration, a rollback that fails, a full disk, signals and kills during a backup and a restoration, services that do not start again, and evidence about undeclared services.
 
 ## Limits
@@ -231,6 +259,10 @@ The tests are in `crates/noxi-cli/tests` and run the real `noxi` on a pretend ma
 - The sizes of initrd secrets are not known before they are appended. The EFI program of GRUB on a partition of its own is not counted.
 - `noxi snapshot rollback` does not read which units its program names. When that program fails because of units, `recover` waits for every failed unit, also one that had failed before.
 - A backup of data without declared versions fits only the system that made it.
+- Which systems ran without noxi is only known from the systemd journal, back to its oldest entry, and from the generations that are still in the profile. A system of another tool that was only tried, and that neither has, is not noticed.
+- If something starts a service after its data was replaced, and the activation program stops it again before its own system is there, that shows only in the times of the files.
+- After an interruption, a reboot starts services with whatever is in place, also when only some of several paths had been replaced. `noxi system recover` names it.
+- `noxi system data restore` and `undo` know the last restoration only. The data an earlier one put aside stays where it was named.
 - Units are compared by their systemd state. A service that runs and does not work is not noticed. User units are not looked at.
 - Kept configurations and backups are not pruned.
 - The Settings app does not show these reports yet.

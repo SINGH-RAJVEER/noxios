@@ -460,3 +460,43 @@ fn complete_is_only_said_of_what_was_looked_at() {
 	std::os::unix::fs::symlink(&f.old, &link).unwrap();
 	assert_eq!(f.run(&recover).failure().json()["status"], "superseded");
 }
+
+#[test]
+fn a_unit_that_is_still_starting_is_not_complete() {
+	// The switch succeeds, and one unit is on its way.
+	let f = Fixture::new(&["a", "b"], &["a", "b"]);
+	f.activation(&f.new, "systemctl restart a.service b.service");
+	f.run(&["system", "switch", "--store-path", &f.new])
+		.success();
+	f.machine.write("units/a.service", "activating 300\n");
+	let changing = |args: &[&str]| {
+		let run = f.run(args).failure();
+		assert_eq!(run.json()["status"], "units-changing", "{}", run.out);
+		assert_eq!(run.json()["services"]["changing"], json!(["a.service"]));
+		assert!(run.err.contains("not complete yet"), "{}", run.err);
+	};
+	changing(&["system", "recover", "--json"]);
+	f.jobs();
+	let ran = f.machine.read("activation.log");
+	changing(&["system", "recover", "--retry", "--json"]);
+	assert_eq!(f.machine.read("activation.log"), ran, "nothing is repeated");
+	assert_eq!(f.jobs(), [] as [&str; 0]);
+	f.machine.write("units/a.service", "active 300\n");
+	f.run(&["system", "recover"]).success();
+
+	// It failed because of a unit that is started again.
+	let f = Fixture::new(&["a"], &["a"]);
+	f.machine.write("units/a.service.broken", "");
+	f.activation(
+		&f.new,
+		"systemctl restart a.service\necho 'warning: the following units failed: a.service'\nexit 4",
+	);
+	f.run(&["system", "switch", "--store-path", &f.new])
+		.failure();
+	f.machine.write("units/a.service", "activating 400\n");
+	let run = f.run(&["system", "recover", "--json"]).failure();
+	assert_eq!(run.json()["status"], "units-changing");
+	f.machine.write("units/a.service", "failed 400\n");
+	let run = f.run(&["system", "recover", "--json"]).failure();
+	assert_eq!(run.json()["status"], "failed");
+}
