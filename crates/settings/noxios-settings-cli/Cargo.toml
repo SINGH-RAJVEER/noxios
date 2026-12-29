@@ -1,9 +1,9 @@
 [package]
 name = "noxios-settings-cli"
 default-run = "noxios-settings"
-version.workspace = true
-edition.workspace = true
-license.workspace = true
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
 publish = false
 description = "Command-line package manager for NixOS and Home Manager, with no user interface"
 
@@ -22,4 +22,4 @@ noxios-settings-engine = { path = "../noxios-settings-engine" }
 rusqlite = { version = "0.40.2", features = ["bundled"] }
 serde_json = { workspace = true }
 tempfile = { workspace = true }
-tokio = { workspace = true }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "process", "io-util", "signal", "sync", "time"] }

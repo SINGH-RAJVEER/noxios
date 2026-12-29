@@ -1,9 +1,9 @@
 [package]
 name = "noxios-settings-gui"
 default-run = "noxios-settings-gui"
-version.workspace = true
-edition.workspace = true
-license.workspace = true
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
 publish = false
 keywords = ["nixos", "nix", "gui", "package-manager", "home-manager"]
 categories = ["command-line-utilities", "gui"]
@@ -33,14 +33,14 @@ path = "src/main.rs"
 required-features = ["native"]
 
 [dependencies]
-clap = { workspace = true, optional = true }
+clap = { workspace = true, optional = true, features = ["derive"] }
 noxios-settings-core = { path = "../noxios-settings-core", optional = true }
 noxios-settings-config = { path = "../noxios-settings-config", optional = true }
 noxios-settings-engine = { path = "../noxios-settings-engine", optional = true }
 anyhow = { workspace = true, optional = true }
-tokio = { workspace = true, optional = true }
+tokio = { workspace = true, optional = true, features = ["macros", "rt-multi-thread", "process", "io-util", "signal", "sync", "time"] }
 tracing = { workspace = true, optional = true }
-tracing-subscriber = { workspace = true, optional = true }
+tracing-subscriber = { workspace = true, optional = true, features = ["env-filter"] }
 # One facade over gpui, gpui-component, and the Lucide icons, pinned together.
 gpui-kit = { version = "0.6.6", optional = true }
 # Within-line diff emphasis, adapted from delta, uses the same tokenizer crates.

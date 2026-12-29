@@ -1,8 +1,8 @@
 [package]
 name = "noxios-settings-core"
-version.workspace = true
-edition.workspace = true
-license.workspace = true
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
 publish = false
 description = "Headless engine behind noxios-settings: manifest mutation, config wiring, and rebuild dispatch"
 
@@ -16,21 +16,21 @@ noxios-settings-engine = { path = "../noxios-settings-engine" }
 noxi-telemetry = { path = "../../../crates/noxi-telemetry" }
 anyhow = { workspace = true }
 directories = { workspace = true }
-serde = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 serde-saphyr = { workspace = true }
-tokio = { workspace = true }
-reqwest = { workspace = true }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "process", "io-util", "signal", "sync", "time"] }
+reqwest = { version = "0.12.28", default-features = false, features = ["brotli", "json", "rustls-tls-no-provider", "zstd"] }
 rustls = { workspace = true }
 webpki-roots = { workspace = true }
 rusqlite = { version = "0.40.2", features = ["bundled"] }
-thiserror = { workspace = true }
+thiserror = { version = "1.0" }
 libc = { workspace = true }
 
 tempfile = { workspace = true }
 
 [dev-dependencies]
 noxios-settings-engine = { path = "../noxios-settings-engine", features = ["test-util"] }
-tokio = { workspace = true, features = ["net", "test-util"] }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "process", "io-util", "signal", "sync", "time", "net", "test-util"] }
 
 

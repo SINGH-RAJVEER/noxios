@@ -27,10 +27,16 @@ let
 	# themselves (for example `nix-channel --update`).
 	unimplemented = [ ];
 	implemented = [ "noxi" "nix" "nix-build" "nix-instantiate" "nix-store" "nix-env" "nix-collect-garbage" "nix-daemon" "nix-shell" "nix-copy-closure" "nix-hash" "nix-channel" "nix-prefetch-url" ];
+	# The Settings crates share the workspace and have their own package.
+	workspace = import ./workspace-source.nix {
+		inherit lib;
+		member = path: !lib.hasPrefix "crates/settings/" path;
+	};
+	crates = lib.fileset.difference ../crates ../crates/settings;
 	notices = lib.fileset.toSource {
 		root = ../.;
 		fileset = lib.fileset.unions (
-			[ (lib.fileset.fileFilter (file: builtins.elem file.name [ "LICENSE" "PROVENANCE.md" ]) ../crates) ]
+			[ (lib.fileset.intersection crates (lib.fileset.fileFilter (file: builtins.elem file.name [ "LICENSE" "PROVENANCE.md" ]) ../crates)) ]
 			++ lib.filter builtins.pathExists [ ../LICENSE ]
 		);
 	};
@@ -48,7 +54,7 @@ let
 	version = (builtins.fromTOML (builtins.readFile ../crates/noxi-cli/Cargo.toml)).package.version;
 	src = lib.fileset.toSource {
 		root = ../.;
-		fileset = lib.fileset.unions [ ../.cargo ../Cargo.lock ../Cargo.toml ../crates ];
+		fileset = lib.fileset.unions [ ../.cargo crates ];
 	};
 	nativeBuildInputs = [ pkgs.pkg-config ];
 	buildInputs = [ pkgs.xz pkgs.zstd pkgs.sqlite libarchive pkgs.brotli ];
@@ -61,7 +67,8 @@ let
 	pgoProfile = rustPlatform.buildRustPackage {
 		pname = "noxi-pgo-profile";
 		inherit version src nativeBuildInputs buildInputs;
-		cargoLock.lockFile = ../Cargo.lock;
+		postPatch = workspace.install;
+		cargoLock.lockFileContents = workspace.lock;
 		# The same packages as the release build, so the same crate hashes,
 		# and only the evaluating executables pgo-profile.sh trains.
 		cargoBuildFlags = flags ++ lib.concatMap (bin: [ "--bin" bin ])
@@ -82,7 +89,8 @@ let
 	binaryPackage = rustPlatform.buildRustPackage {
 		pname = if replacement then "noxi-replacement-provisional" else "noxi-preview";
 		inherit version src nativeBuildInputs buildInputs;
-		cargoLock.lockFile = ../Cargo.lock;
+		postPatch = workspace.install;
+		cargoLock.lockFileContents = workspace.lock;
 		# The profile only steers inlining and code layout.
 		preBuild = ''
 			if [ -f ${pgoProfile}/noxi.profdata ]; then

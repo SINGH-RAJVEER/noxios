@@ -20,6 +20,13 @@ ci-release-check:
 release-plan:
 	uv run --no-project --no-config --no-managed-python --python python3 python scripts/publish-crates.py
 
+# The noxi crates. `--workspace` ignores default-members, and the Settings
+# crates have their own recipes below.
+noxi-crates := "--workspace --exclude 'noxios-settings-*'"
+
+# The Settings crates that build without graphics libraries.
+settings-crates := "-p noxios-settings-cli -p noxios-settings-cmd -p noxios-settings-tui -p noxios-settings-core -p noxios-settings-engine -p noxios-settings-config"
+
 # Format the Rust workspace.
 fmt:
 	cargo fmt --all
@@ -28,29 +35,54 @@ fmt:
 fmt-check:
 	cargo fmt --all -- --check
 
-# Type-check every workspace crate and feature.
+# Type-check every noxi crate and feature.
 check:
-	cargo check --workspace --all-features
+	cargo check {{noxi-crates}} --all-features
 
-# Run every workspace test, including compiler-diagnostic snapshots, then the doctests nextest skips.
+# Run every noxi test, including compiler-diagnostic snapshots, then the doctests nextest skips.
 test:
-	cargo nextest run --workspace --all-features --no-fail-fast
-	cargo test --doc --workspace --all-features --no-fail-fast
+	cargo nextest run {{noxi-crates}} --all-features --no-fail-fast
+	cargo test --doc {{noxi-crates}} --all-features --no-fail-fast
 
-# Run the workspace tests without the toolchain-sensitive UI snapshot crate.
+# Run the noxi tests without the toolchain-sensitive UI snapshot crate.
 test-core:
-	cargo nextest run --workspace --all-features --no-fail-fast --exclude nix-compat-derive-tests
+	cargo nextest run {{noxi-crates}} --all-features --no-fail-fast --exclude nix-compat-derive-tests
 
 # Run compatibility checks against the copied CppNix fixtures.
 test-fixtures:
 	cargo nextest run -p noxi-compat-tests --tests
+
+# Build the Settings command line and terminal interfaces.
+settings-build:
+	cargo build {{settings-crates}}
+
+# Test the Settings crates. The tests of drafts and projects run the debug `noxi` and `nix` of this checkout.
+settings-test:
+	cargo build -p noxi --bin noxi -p noxi-commands --bin nix
+	cargo test {{settings-crates}} --no-fail-fast
+
+# Lint the Settings crates.
+settings-lint:
+	cargo clippy {{settings-crates}} --all-targets
+
+# Lint the Settings crates with the strict rules of [workspace.lints], which they do not pass yet.
+settings-lint-strict:
+	cargo clippy {{settings-crates}} --all-targets -- -D clippy::pedantic -D clippy::nursery -D clippy::unwrap_used -D clippy::expect_used -D clippy::indexing_slicing -D clippy::arithmetic_side_effects -D clippy::unreachable -D clippy::unimplemented -D clippy::unchecked_time_subtraction -D clippy::todo -D clippy::string_slice -D clippy::panic_in_result_fn -D clippy::panic -D clippy::exit -D clippy::as_conversions
+
+# Build the desktop application, which needs the graphics libraries of the development shell.
+settings-desktop:
+	cargo build -p noxios-settings-gui --features native
+
+# Test the desktop application.
+settings-desktop-test:
+	cargo test -p noxios-settings-gui --features native
 
 # Harness tiers (docs/compatibility-results.md). Each writes noxi-compat-result/1 records, the run's provenance and a summary to target/compat-results/TIER.
 compat-results := "uv run --no-project --no-config --no-managed-python --python python3 python scripts/compat-results.py"
 
 # Fast tier: format and fixture checks that need no reference executable, store or daemon.
 test-fast results="target/compat-results/fast":
-	{{compat-results}} run --tier fast --dir "{{results}}" -- cargo nextest run --workspace --all-features --profile fast --no-fail-fast
+	{{compat-results}} run --tier fast --dir "{{results}}" -- cargo nextest run {{noxi-crates}} --all-features --profile fast --no-fail-fast
 
 # Store tier: reference comparisons in isolated diverted stores, including the functional scripts under both engines and the evaluation comparison.
 test-store results="target/compat-results/store": reference
@@ -58,13 +90,13 @@ test-store results="target/compat-results/store": reference
 	cargo build -p noxi --bin noxi
 	cargo build -p noxi-compat-tests --bin differential-eval
 	NOXI_REFERENCE_BIN="{{justfile_directory()}}/target/nix-reference/bin" NOXI_TEST_BUSYBOX="{{justfile_directory()}}/target/test-busybox" \
-		{{compat-results}} run --tier store --dir "{{results}}" -- bash -c 'status=0; cargo nextest run --workspace --all-features --profile store --no-fail-fast || status=$?; target/debug/differential-eval target/nix-reference/bin/nix-instantiate target/debug/noxi "$NOXI_RESULTS_DIR/differential-eval-report.json" || status=$?; exit $status'
+		{{compat-results}} run --tier store --dir "{{results}}" -- bash -c 'status=0; cargo nextest run {{noxi-crates}} --all-features --profile store --no-fail-fast || status=$?; target/debug/differential-eval target/nix-reference/bin/nix-instantiate target/debug/noxi "$NOXI_RESULTS_DIR/differential-eval-report.json" || status=$?; exit $status'
 
 # Daemon tier: daemon executables, worker-protocol exchanges and client/daemon pairings.
 test-daemon results="target/compat-results/daemon": reference
 	cargo build -p noxi-commands --bins
 	NOXI_REFERENCE_BIN="{{justfile_directory()}}/target/nix-reference/bin" \
-		{{compat-results}} run --tier daemon --dir "{{results}}" -- cargo nextest run --workspace --all-features --profile daemon --no-fail-fast
+		{{compat-results}} run --tier daemon --dir "{{results}}" -- cargo nextest run {{noxi-crates}} --all-features --profile daemon --no-fail-fast
 
 # System tier: boot one disposable qualification VM scenario and turn its report into records.
 test-system mode results="target/compat-results/system": (qualification-report mode)
@@ -90,13 +122,13 @@ compat-evidence:
 compat-evidence-check:
 	{{compat-results}} evidence --check
 
-# Archive the workspace tests for noxi-harness in a disposable VM (nix/harness-tiers.nix).
+# Archive the noxi tests for noxi-harness in a disposable VM (nix/harness-tiers.nix).
 harness-archive archive="target/compat-results/harness.tar.zst":
-	cargo nextest archive --workspace --all-features --archive-file "{{archive}}"
+	cargo nextest archive {{noxi-crates}} --all-features --archive-file "{{archive}}"
 
-# Check every shipped dependency license against the accepted set in deny.toml.
+# Check every license noxi ships against the accepted set in deny.toml. The Settings crates are not part of this check.
 licenses:
-	cargo deny check licenses
+	cargo deny --exclude noxios-settings-cli --exclude noxios-settings-cmd --exclude noxios-settings-config --exclude noxios-settings-core --exclude noxios-settings-engine --exclude noxios-settings-gui --exclude noxios-settings-tui check licenses
 
 # Compare the preview evaluator with an explicitly selected CppNix executable.
 eval-compare reference report="/tmp/noxi-eval-comparison.json":

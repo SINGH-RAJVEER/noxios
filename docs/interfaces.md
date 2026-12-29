@@ -48,7 +48,7 @@ Execution shows completed, failed, blocked, unreachable, and not-started targets
 
 ## GPUI-based Settings GUI
 
-The desktop application lives in `settings/crates/noxios-settings-gui` and shares the Settings engine with the CLI and TUI. The GUI runs as the desktop user and requests sudo for system activation. The planned operation interface adds a reviewed candidate plan and narrowly scoped system authorization. It must show the target host and scope before applying a change.
+The desktop application lives in `crates/settings/noxios-settings-gui` and shares the Settings engine with the CLI and TUI. The GUI runs as the desktop user and requests sudo for system activation. The planned operation interface adds a reviewed candidate plan and narrowly scoped system authorization. It must show the target host and scope before applying a change.
 
 Provide package search tied to the selected lock revision, option inspection with provenance, safe structured edits, a source editor path for expressions that cannot be represented as controls, plan and file-diff preview, build and activation progress, concise diagnostics with full logs on demand, generation comparison, and rollback. Long builds must leave the window responsive and support cancellation where the engine can cancel safely. After reconnecting or restarting, the GUI must recover operation state rather than imply that a still-running build failed or stopped.
 

@@ -1,4 +1,6 @@
 /target
+# Left behind by the Settings workspace that used to be in settings/.
+/settings/target/
 /.env
 /.devenv
 /.devenv.flake.nix

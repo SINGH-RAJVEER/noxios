@@ -1,8 +1,8 @@
 [package]
 name = "noxios-settings-tui"
-version.workspace = true
-edition.workspace = true
-license.workspace = true
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
 publish = false
 keywords = ["nixos", "nix", "tui", "package-manager", "home-manager"]
 description = "Terminal UI package manager for NixOS and Home Manager"
@@ -14,7 +14,7 @@ name = "noxios-settings-tui"
 path = "src/main.rs"
 
 [dependencies]
-clap = { workspace = true }
+clap = { workspace = true, features = ["derive"] }
 noxios-settings-engine = { path = "../noxios-settings-engine" }
 noxios-settings-core = { path = "../noxios-settings-core" }
 noxios-settings-config = { path = "../noxios-settings-config" }
@@ -22,11 +22,11 @@ anyhow = { workspace = true }
 ratatui = { workspace = true }
 crossterm = { workspace = true }
 tui-input = { workspace = true }
-tokio = { workspace = true }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "process", "io-util", "signal", "sync", "time"] }
 futures = { workspace = true }
 tracing = { workspace = true }
-tracing-subscriber = { workspace = true }
-serde = { workspace = true }
+tracing-subscriber = { workspace = true, features = ["env-filter"] }
+serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 directories = { workspace = true }
 

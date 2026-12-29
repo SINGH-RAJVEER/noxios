@@ -8,7 +8,20 @@ The shell supplies the Rust tools (Cargo, cargo-nextest, rustc, rustfmt, Clippy 
 
 The checked-in [`.envrc`](../.envrc) enters the same shell through direnv after `direnv allow`. The shell disables the optional dotenv setup hint; dependency and compiler pins remain in their lock files.
 
-Run `just` to list recipes. `just fmt-check` checks formatting, `just check` type-checks the workspace, `just test-fixtures` runs the copied CppNix fixture checks, including every language fixture against the evaluator ([outcome table](verification.md)), and `just test` runs the full workspace suite. Tests run under [cargo-nextest](https://nexte.st); `just test` follows it with `cargo test --doc` because nextest does not run doctests. `just ci` runs formatting, the offline snapshot check, type checking, and the full suite in sequence.
+Every crate is a member of the one cargo workspace at the repository root, with one `Cargo.lock` and one `target/`. The noxi crates are its default members, so `cargo build`, `cargo test` and `cargo clippy` at the root build what noxi needs and no graphics libraries. The noxios Settings crates in `crates/settings/` are built by name:
+
+| Recipe | What it does |
+|---|---|
+| `just settings-build` | Builds the Settings CLI and TUI |
+| `just settings-test` | Builds the debug `noxi` and `nix`, then tests the Settings crates |
+| `just settings-lint` | Clippy for the Settings crates |
+| `just settings-lint-strict` | The same with the strict rules of `[workspace.lints]`, which the crates do not pass yet |
+| `just settings-desktop` | Builds the desktop app, `-p noxios-settings-gui --features native` |
+| `just settings-desktop-test` | Tests the desktop app |
+
+`cargo --workspace` ignores the default members. With `--all-features` it also enables the desktop app's graphics stack, so the recipes for noxi add `--exclude 'noxios-settings-*'`. A release build of a Settings executable by hand takes `--profile settings`, as the package does; `--release` applies noxi's fat LTO.
+
+Run `just` to list recipes. `just fmt-check` checks formatting, `just check` type-checks the noxi crates, `just test-fixtures` runs the copied CppNix fixture checks, including every language fixture against the evaluator ([outcome table](verification.md)), and `just test` runs every noxi test suite. Tests run under [cargo-nextest](https://nexte.st); `just test` follows it with `cargo test --doc` because nextest does not run doctests. `just ci` runs formatting, the offline snapshot check, type checking, and the full suite in sequence.
 
 The local tests also cover behavior outside the copied Nix suite. `cargo nextest run -p noxi --test cli` checks the preview command's arguments, strict evaluation, file handling, and exit codes. `cargo nextest run -p noxi-compat-tests --test differential_eval` checks the comparison runner with mock executables, including its isolated environment, JSON report, mismatch handling, and version failure. These tests need no CppNix executable. The runner tests use POSIX shell mocks and run on Unix.
 
@@ -18,7 +31,7 @@ Run `just nix-tests-update` to fetch the latest numbered stable official Nix sou
 
 The imported `nix-compat-derive-tests` trybuild UI snapshots were captured under Rust 1.95 and have been updated for the current nightly's diagnostics. `deserialize_enum_non_exaustive.rs` used to trigger a rustc internal compiler error; `nix-compat-derive` now reports the uncovered version before generating the code that crashed the compiler. Never bless a compiler crash into a snapshot. `just test-core` skips the toolchain-sensitive UI snapshot crate for quick runs; it does not replace `just test` as the complete check. The copied CppNix shell and NixOS VM tests still need dedicated runners, as described in [verification](verification.md).
 
-Run `devenv shell -- just ci` for the complete Rust workspace; it passes on the nightly toolchain the shell resolves. Keep any nightly-specific UI snapshot changes separate from compatibility logic so reviewers can see which diagnostics changed.
+Run `devenv shell -- just ci` for the complete noxi check; it passes on the nightly toolchain the shell resolves. Keep any nightly-specific UI snapshot changes separate from compatibility logic so reviewers can see which diagnostics changed.
 
 License checks run in the same shell. `just licenses` runs `cargo deny check licenses` against [`deny.toml`](../deny.toml). [Licensing](licensing.md) records the project license and where copied code comes from.
 # Pure evaluator comparison

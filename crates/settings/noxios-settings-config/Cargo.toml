@@ -1,14 +1,14 @@
 [package]
 name = "noxios-settings-config"
-version.workspace = true
-edition.workspace = true
-license.workspace = true
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
 publish = false
 description = "Persisted user settings (channel, target, theme, paths) for noxios-settings"
 
 [dependencies]
 anyhow = { workspace = true }
-serde = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 directories = { workspace = true }
 libc = { workspace = true }

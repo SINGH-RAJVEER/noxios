@@ -13,7 +13,7 @@
 let
 	packages = version: runCommand "applications-nixpkgs-${version}" { } ''
 		mkdir $out
-		substitute ${../../../settings/crates/noxios-settings-cli/tests/fixtures/packages.nix} $out/default.nix \
+		substitute ${../../../crates/settings/noxios-settings-cli/tests/fixtures/packages.nix} $out/default.nix \
 			--replace-fail @busybox@ ${pkgsStatic.busybox}/bin/busybox \
 			--replace-fail @version@ ${version}
 	'';
