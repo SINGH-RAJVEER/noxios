@@ -73,7 +73,12 @@ impl LocalStore {
 	}
 
 	/// `optimisePath_`.
-	fn optimise_path_into(&self, path: &Path, stats: &mut OptimiseStats, repair: bool) -> Result<()> {
+	fn optimise_path_into(
+		&self,
+		path: &Path,
+		stats: &mut OptimiseStats,
+		repair: bool,
+	) -> Result<()> {
 		let real_store = &self.config().real_store_dir;
 		let links = real_store.join(".links");
 		fs::create_dir_all(&links)?;
