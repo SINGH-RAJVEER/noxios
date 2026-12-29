@@ -371,11 +371,12 @@ fn restored(
 	}
 	let content = |digest: &str| Ok(texts[digest].clone().into_bytes());
 	let origin = fixture.origin();
-	let mut candidate = Candidates::at(fixture.path("candidates")).stage_restoration(&origin)?;
+	let mut candidate =
+		Candidates::at(fixture.path("candidates")).stage_restoration(&origin, &wanted)?;
 	let substituted = candidate.substitute(&wanted, &BTreeMap::new(), &content, false);
 	let result = substituted.and_then(|substituted| {
 		if dry_run {
-			return Ok((substituted, candidate.rehearse()?, Vec::new()));
+			return Ok((substituted, candidate.rehearse()?.0, Vec::new()));
 		}
 		let done = candidate.overwrite()?;
 		Ok((substituted, done.changed, done.kept))
@@ -385,7 +386,7 @@ fn restored(
 }
 
 impl Fixture {
-	fn origin(&self) -> Origin {
+	pub(super) fn origin(&self) -> Origin {
 		let (kind, file) = if self.git {
 			("flake", "etc")
 		} else {
@@ -550,7 +551,9 @@ fn the_copy_of_a_killed_restoration_is_removed_by_the_next_command() {
 	for stop in 0.. {
 		let fixture = Fixture::new(false, &[("etc/a.nix", "now"), ("etc/b.nix", "now b")]);
 		let all = Candidates::at(fixture.path("candidates"));
-		let mut candidate = all.stage_restoration(&fixture.origin()).unwrap();
+		let mut candidate = all
+			.stage_restoration(&fixture.origin(), &Manifest::new())
+			.unwrap();
 		// Nobody else has to know about it while it is at work.
 		assert!(all.list().unwrap().is_empty());
 		fs::write(candidate.source().join("a.nix"), "recorded").unwrap();
@@ -568,7 +571,9 @@ fn the_copy_of_a_killed_restoration_is_removed_by_the_next_command() {
 		};
 		let named: BTreeSet<PathBuf> = kept.iter().map(|kept| kept.file.clone()).collect();
 		// The next one, which looks for that more than once.
-		let mut next = all.stage_restoration(&fixture.origin()).unwrap();
+		let mut next = all
+			.stage_restoration(&fixture.origin(), &Manifest::new())
+			.unwrap();
 		assert!(!candidate.dir.exists(), "{what}");
 		if ended {
 			assert_eq!(next.changes().unwrap(), []);
@@ -621,7 +626,7 @@ fn a_file_that_is_only_behind_a_link_is_no_reason_to_refuse() {
 	let settled = candidate.refreshed(Settle::Staged, &[]).unwrap();
 	assert_eq!(settled.conflicts, [""; 0]);
 	candidate
-		.replaceable(&candidate.changes().unwrap())
+		.replaceable(&candidate.changes().unwrap(), true)
 		.unwrap();
 	candidate.publish_all().unwrap();
 	assert_eq!(fixture.read("etc/mods/x.nix").unwrap(), "new x.nix");

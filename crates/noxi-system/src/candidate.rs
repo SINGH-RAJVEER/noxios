@@ -99,6 +99,7 @@ use crate::snapshot::{SourceKind, Status};
 mod access;
 mod aside;
 mod inside;
+mod scope;
 
 pub const USAGE: &str = "usage: noxi system candidate new [--flake PATH[#HOST] | --file PATH [--attr ATTR] [--nixos-config PATH]] [--json]
        noxi system candidate build CANDIDATE [--attr ATTR] [--json] [--events] [--print-build-logs]
@@ -139,7 +140,9 @@ pub struct Error {
 	pub files: Vec<String>,
 	/// Where versions of files are that are no longer in their place.
 	pub kept: Vec<Kept>,
-	pub help: Option<String>,
+	/// What else has to be said about files that were written before it.
+	pub notes: Box<[String]>,
+	pub help: Option<Box<str>>,
 }
 
 impl Error {
@@ -149,6 +152,7 @@ impl Error {
 			message: message.into(),
 			files: Vec::new(),
 			kept: Vec::new(),
+			notes: Box::default(),
 			help: None,
 		}
 	}
@@ -163,8 +167,17 @@ impl Error {
 	}
 
 	fn help(mut self, help: impl Into<String>) -> Self {
-		self.help = Some(help.into());
+		self.help = Some(help.into().into());
 		self
+	}
+
+	/// Take over what was said about files before the error.
+	fn note(&mut self, notes: &mut Vec<String>) {
+		if !notes.is_empty() {
+			let mut all = std::mem::take(&mut self.notes).into_vec();
+			all.append(notes);
+			self.notes = all.into();
+		}
 	}
 
 	/// Name `kept` as well.
@@ -486,6 +499,18 @@ struct Record {
 	nixos_config: Option<String>,
 	/// `--nixos-config`, as given.
 	given_config: Option<PathBuf>,
+	/// The directory that was named, when that is a link to the
+	/// configuration's.
+	#[serde(default)]
+	given: Option<PathBuf>,
+	/// The configuration's own directory below `root`, when that is a
+	/// repository with other things in it. See [`scope`].
+	#[serde(default)]
+	own: Option<String>,
+	/// Files of `root` that count as the configuration's as well, because an
+	/// earlier source has them.
+	#[serde(default)]
+	also: BTreeSet<String>,
 	/// The original's files when they were copied.
 	base: Manifest,
 	/// Links out of the configuration that were copied as files, with the
@@ -763,9 +788,10 @@ fn take(path: &Path, expected: Option<&str>, swap: &Path) -> io::Result<bool> {
 /// owner stays that of the file it replaces, or of the directory. It is an
 /// error if `from` is not what was recorded any more. `prefix` names the file
 /// while it is written, and `swap` is its name once it is complete. `once` is
-/// for a file that has to get the mode, group and access list it once had;
-/// others get those of the file they replace. The text returned says what became
-/// of the file when the group could not be kept.
+/// for a file that has to get the owner, mode, group and access list it once
+/// had; others get those of the file they replace. The text returned says what
+/// became of the file when not all of that could be kept, or when it had
+/// another hard link.
 fn replace(
 	from: &Path,
 	to: &Path,
@@ -792,7 +818,16 @@ fn replace(
 	};
 	let named = |e: io::Error| io::Error::new(e.kind(), format!("{}: {e}", from.display()));
 	let metadata = from.symlink_metadata().map_err(named)?;
-	let mut regrouped = None;
+	let mut changed = Vec::new();
+	if to
+		.symlink_metadata()
+		.is_ok_and(|to| to.is_file() && to.nlink() > 1)
+	{
+		changed.push(
+			"had another hard link, which keeps the earlier version and is separated from it now"
+				.to_owned(),
+		);
+	}
 	if metadata.is_symlink() {
 		let mut link = from.read_link()?;
 		// A link into the copy stands for one into the original.
@@ -829,7 +864,7 @@ fn replace(
 			}),
 		};
 		match access {
-			Some(access) => regrouped = access.give(temporary.as_file())?,
+			Some(access) => changed.extend(access.give(temporary.as_file())?),
 			None => temporary
 				.as_file()
 				.set_permissions(fs::Permissions::from_mode(new & 0o7777))?,
@@ -848,7 +883,10 @@ fn replace(
 	}
 	let done = put(swap, to, before, after)?;
 	sync_dir(dir);
-	Ok((done, regrouped.filter(|_| done)))
+	Ok((
+		done,
+		(done && !changed.is_empty()).then(|| changed.join("; it ")),
+	))
 }
 
 // Versions that are put aside.
@@ -883,7 +921,8 @@ struct Publish {
 	/// The configuration.
 	root: PathBuf,
 	journal: Journal,
-	/// Files that could not keep their group.
+	/// Files that could not keep their owner or group, or that had another
+	/// hard link.
 	notes: RefCell<Vec<String>>,
 }
 
@@ -914,7 +953,7 @@ impl Undone {
 			error.help = Some(format!(
 				"once the cause is removed, any `noxi system candidate` command for this configuration restores them; to leave everything as it is now instead, first copy the versions named here to where you want them, then remove {}",
 				self.journal.display()
-			));
+			).into());
 			format!(
 				"some of the original files could not be restored: {}",
 				self.failed
@@ -1750,7 +1789,9 @@ impl Candidates {
 		let resolved = rebuild::resolve(choice, hostname).map_err(unresolved)?;
 		let suffix = format!(".{}", rebuild::TOPLEVEL);
 		let base = resolved.attribute.strip_suffix(&suffix);
-		let (root, layout, entry, config, attribute);
+		let mut reference = resolved.source.clone();
+		// `place` is the directory of the main file.
+		let (root, layout, entry, config, attribute, own, place);
 		match resolved.kind {
 			SourceKind::Flake => {
 				let dir = resolved.flake_dir.clone().ok_or_else(|| {
@@ -1764,14 +1805,27 @@ impl Candidates {
 					.ok()
 					.and_then(|flake| Some(flake.parent()?.to_owned()))
 					.unwrap_or(dir);
-				let plain = resolved.source.starts_with("path:");
-				let repository = (!plain)
+				let remote = reference.starts_with("git+file://");
+				let plain = reference.starts_with("path:");
+				let above = (!plain)
 					.then(|| dir.ancestors().find(|dir| dir.join(".git").exists()))
 					.flatten();
-				(root, layout) = match repository {
-					Some(root) => (root.to_owned(), Layout::GitFlake),
-					None => (dir.clone(), Layout::Directory),
+				(root, layout) = match above {
+					Some(root) if scope::is_git(root) => (root.to_owned(), Layout::GitFlake),
+					_ => (dir.clone(), Layout::Directory),
 				};
+				if plain {
+					let query = reference.find('?').map_or("", |at| &reference[at..]);
+					reference = format!("path:{}{query}", dir.display());
+				} else if above.is_some() && layout == Layout::Directory && !remote {
+					// What is there is no repository, and a flake reference
+					// without a scheme would be taken for one in it.
+					reference = format!("path:{}", dir.display());
+				} else if !remote {
+					reference = dir.to_string_lossy().into_owned();
+				}
+				place = dir.clone();
+				own = None;
 				entry = Some(relative(&dir, &root)?);
 				config = None;
 				attribute = base
@@ -1809,11 +1863,9 @@ impl Candidates {
 				};
 				let name = file.file_name().unwrap_or_default().to_owned();
 				let dir = real(file.parent().unwrap_or(Path::new("/")))?;
-				root = dir
-					.ancestors()
-					.find(|dir| dir.join(".git").exists() || dir.join(".jj").is_dir())
-					.unwrap_or(&dir)
-					.to_owned();
+				root = scope::repository(&dir).unwrap_or(&dir).to_owned();
+				own = (root != dir).then(|| relative(&dir, &root)).transpose()?;
+				place = dir.clone();
 				let below = relative(&dir.join(&name), &root)?;
 				(entry, config) = if lookup {
 					(None, Some(below))
@@ -1822,9 +1874,7 @@ impl Candidates {
 				};
 			}
 		}
-		if root == Path::new("/")
-			|| std::env::var_os("HOME").is_some_and(|home| root == home)
-				&& layout == Layout::Directory
+		if root == Path::new("/") || is_home(&root) && layout == Layout::Directory && own.is_none()
 		{
 			return Err(unresolved(format!(
 				"the configuration's directory is {}, which is too much to copy; keep it in a directory of its own",
@@ -1845,11 +1895,14 @@ impl Candidates {
 				root,
 				layout,
 				kind: resolved.kind.as_str().to_owned(),
-				reference: resolved.source,
+				reference,
 				attribute,
 				entry,
 				nixos_config: config,
 				given_config: nixos_config.map(Path::to_owned),
+				given: named(choice, nixos_config).filter(|given| *given != place),
+				own,
+				also: BTreeSet::new(),
 				base: Manifest::new(),
 				followed: BTreeMap::new(),
 				unreadable: Vec::new(),
@@ -1877,9 +1930,11 @@ impl Candidates {
 	}
 
 	/// Copy the configuration of `origin`, to restore an earlier source with.
-	pub(crate) fn stage_restoration(&self, origin: &Origin) -> Result<Candidate> {
+	/// `files` are that source's.
+	pub(crate) fn stage_restoration(&self, origin: &Origin, files: &Manifest) -> Result<Candidate> {
 		let mut candidate = self.draft(&origin.choice(), origin.nixos_config.as_deref(), None)?;
 		candidate.record.restoring = true;
+		candidate.include_files(files);
 		self.stage_draft(candidate)
 	}
 
@@ -1938,6 +1993,40 @@ fn is_alive(dir: &Path) -> bool {
 /// The id of a candidate that this process creates.
 fn id(number: u128) -> String {
 	format!("{number:x}-{:x}", std::process::id())
+}
+
+/// Whether `dir`, which has no links in it, is the home directory.
+fn is_home(dir: &Path) -> bool {
+	std::env::var_os("HOME")
+		.is_some_and(|home| dir == home || fs::canonicalize(home).is_ok_and(|home| dir == home))
+}
+
+/// The directory that `choice` names, as the user wrote it, when that is a
+/// place in the file system.
+fn named(choice: &SourceChoice, nixos_config: Option<&Path>) -> Option<PathBuf> {
+	let dir = match choice {
+		SourceChoice::Default => PathBuf::from(rebuild::DEFAULT_FLAKE_DIR),
+		SourceChoice::Flake(reference) => {
+			let reference = reference.split('#').next().unwrap_or_default();
+			match rebuild::local_flake_dir(reference)? {
+				"" => PathBuf::from("."),
+				dir => PathBuf::from(dir),
+			}
+		}
+		SourceChoice::File { path, .. } => {
+			let path = if path.starts_with('<') {
+				nixos_config?
+			} else {
+				Path::new(path)
+			};
+			if path.is_dir() {
+				path.to_owned()
+			} else {
+				std::path::absolute(path).ok()?.parent()?.to_owned()
+			}
+		}
+	};
+	std::path::absolute(dir).ok()
 }
 
 fn relative(path: &Path, root: &Path) -> Result<String> {
@@ -2034,6 +2123,63 @@ impl Candidate {
 		&self.record.root
 	}
 
+	/// [`Candidate::root`] for a message, with the link to it that the user
+	/// named.
+	fn place(&self) -> String {
+		let root = self.record.root.display();
+		match &self.record.given {
+			Some(given) if fs::canonicalize(given).is_ok_and(|real| real == self.record.root) => {
+				format!("{} ({root})", given.display())
+			}
+			_ => root.to_string(),
+		}
+	}
+
+	/// The files that were copied from other places of the repository than the
+	/// configuration's own directory.
+	fn elsewhere(&self) -> Vec<&String> {
+		let Some(own) = &self.record.own else {
+			return Vec::new();
+		};
+		let files = self.record.base.iter().filter(|(_, entry)| *entry != "d");
+		files
+			.map(|(name, _)| name)
+			.filter(|name| !is_below(name, own))
+			.collect()
+	}
+
+	/// What was copied, in words.
+	fn copied(&self) -> String {
+		let root = self.record.root.display();
+		match (&self.record.own, self.record.layout) {
+			(Some(own), _) => {
+				let own = format!("everything in {}", self.record.root.join(own).display());
+				match self.elsewhere().len() {
+					0 => {
+						format!("{own}; nothing in it names another file of the repository {root}")
+					}
+					count => format!(
+						"{own}, and {} of the repository {root} that it names: {}",
+						noxi_events::status::plural(count, "file", "files"),
+						some(&self.elsewhere())
+					),
+				}
+			}
+			(None, Layout::GitFlake) => {
+				format!("the files of the repository {root} that Git does not ignore")
+			}
+			(None, Layout::Directory) => format!("everything in {root}"),
+		}
+	}
+
+	/// Count the files of an earlier source as the configuration's too.
+	pub(crate) fn include_files(&mut self, files: &Manifest) {
+		if self.record.own.is_some() {
+			let files = files.iter().filter(|(_, entry)| *entry != "d");
+			self.record.also = files.map(|(name, _)| name.clone()).collect();
+		}
+	}
+
 	fn save(&self) -> Result<()> {
 		let path = self.dir.join(RECORD);
 		write_json(&path, &self.record).map_err(during("write", &path))
@@ -2088,25 +2234,36 @@ impl Candidate {
 		}
 		work(self).map_err(|mut e| {
 			e.name(std::mem::take(&mut self.kept));
+			e.note(&mut self.notes);
 			e
 		})
 	}
 
 	/// The names to look at in the original or in the copy. A submodule is one
-	/// entry, as a flake sees it.
+	/// entry, as a flake sees it. Of the original they are only what belongs to
+	/// the configuration, and all that is in the copy does.
 	fn names(&self, dir: &Path) -> Result<Vec<String>> {
+		if let Some(own) = self.record.own.as_ref().filter(|_| dir == self.record.root) {
+			return scope::files(dir, own, &self.record.also).map_err(during("read", dir));
+		}
 		match self.record.layout {
 			Layout::Directory => walk(dir).map_err(during("read", dir)),
 			Layout::GitFlake => {
-				let output = run(git(dir).args([
-					"ls-files",
-					"-z",
-					"--cached",
-					"--others",
-					"--exclude-standard",
-				]))
-				.map_err(|e| Error::unusable(format!("git ls-files in {}: {e}", dir.display())))?;
-				let mut names = names(&output);
+				let list = |args: &[&str]| {
+					run(git(dir).args(["ls-files", "-z"]).args(args)).map_err(|e| {
+						Error::unusable(format!("git ls-files in {}: {e}", dir.display()))
+					})
+				};
+				let mut names = names(&list(&["--cached"])?);
+				let others = ["--others", "--exclude-standard", "--"];
+				// A flake does not see what Git does not know, and in a home
+				// directory that is everything else.
+				let own = self.record.entry.as_deref().filter(|own| {
+					!own.is_empty() && dir == self.record.root && is_home(&self.record.root)
+				});
+				names.extend(self::names(&list(
+					&[&others[..], &[own.unwrap_or(".")]].concat(),
+				)?));
 				names.sort();
 				names.dedup();
 				Ok(names)
@@ -3066,35 +3223,69 @@ impl Candidate {
 		})
 	}
 
-	/// Refuse a publish that would replace a file that cannot be replaced and
-	/// stay what it is, before anything is written.
-	fn replaceable(&self, changed: &[Change]) -> Result<()> {
-		let mut reasons = Vec::new();
-		let mut files = Vec::new();
-		for change in changed.iter().filter(|change| {
-			// One behind a link is another one, and stays what it is.
-			change.kind != "removed" && link_above(&self.record.root, &change.path).is_none()
-		}) {
-			let target = self
-				.record
-				.followed
-				.get(&change.path)
-				.cloned()
-				.unwrap_or_else(|| self.record.root.join(&change.path));
-			if let Some(reason) = access::obstacle(&target) {
-				reasons.push(format!("{} {reason}", target.display()));
-				files.push(change.path.clone());
-			}
-		}
+	/// The files of the original that `changed` is about, without those behind
+	/// a link in the place of a directory: these are others, and stay as they
+	/// are.
+	fn targets<'a>(
+		&'a self,
+		changed: &'a [Change],
+	) -> impl Iterator<Item = (&'a Change, PathBuf)> + 'a {
+		let record = &self.record;
+		let changed = changed
+			.iter()
+			.filter(|change| link_above(&record.root, &change.path).is_none());
+		changed.map(|change| {
+			// Of a link that is removed, what it leads to stays.
+			let outside = record.followed.get(&change.path);
+			let target = outside.filter(|_| change.kind != "removed").cloned();
+			let target = target.unwrap_or_else(|| record.root.join(&change.path));
+			(change, target)
+		})
+	}
+
+	/// Which of `changed` cannot be written to the original, by name, and why.
+	/// `saving` is stricter than a restoration, which keeps every version that
+	/// it replaces: see [`access::objection`].
+	fn blocked(&self, changed: &[Change], saving: bool) -> Vec<(String, String)> {
+		self.targets(changed)
+			.filter_map(|(change, target)| {
+				let reason = access::obstacle(&target).or_else(|| {
+					(saving && change.kind != "removed")
+						.then(|| access::objection(&target))
+						.flatten()
+				})?;
+				Some((
+					change.path.clone(),
+					format!("{} {reason}", target.display()),
+				))
+			})
+			.collect()
+	}
+
+	/// Refuse to replace files of which one cannot be, before anything is
+	/// written.
+	fn replaceable(&self, changed: &[Change], saving: bool) -> Result<()> {
+		let (files, reasons): (Vec<String>, Vec<String>) =
+			self.blocked(changed, saving).into_iter().unzip();
 		if reasons.is_empty() {
 			return Ok(());
 		}
-		Err(Error::new(
-			codes::PUBLISH,
-			format!("{}; nothing was written", reasons.join("; ")),
+		let (code, help) = if self.record.restoring {
+			(
+				codes::SOURCE_RESTORE,
+				"then run the command again".to_owned(),
+			)
+		} else {
+			(
+				codes::PUBLISH,
+				format!("then run `noxi system candidate publish {}`", self.id()),
+			)
+		};
+		Err(
+			Error::new(code, format!("{}; nothing was written", reasons.join("; ")))
+				.files(files)
+				.help(help),
 		)
-		.files(files)
-		.help("once these files can be replaced, publish again"))
 	}
 
 	/// Refuse changes that cannot be written to the original. Nothing is
@@ -3157,7 +3348,7 @@ impl Candidate {
 		if !unknown.is_empty() {
 			return Err(Error::new(
 				codes::PUBLISH,
-				"the staged copy adds files that the configuration already has, but that were not copied because Git ignores them or they cannot be read; nothing was written",
+				"the staged copy adds files that the configuration already has, but that were not copied, because Git ignores them, they cannot be read, or nothing in the configuration names them; nothing was written",
 			)
 			.files(unknown)
 			.help("rename them in the staged copy, or move them out of the configuration"));
@@ -3393,6 +3584,12 @@ impl Candidate {
 	}
 
 	fn json(&self) -> Value {
+		let blocked = |changed: Vec<Change>| -> Value {
+			let blocked = self.blocked(&changed, true).into_iter();
+			blocked
+				.map(|(path, reason)| json!({ "path": path, "reason": reason }))
+				.collect()
+		};
 		let list = |changes: Result<Vec<Change>>| {
 			changes.ok().map(|changes| {
 				changes
@@ -3409,13 +3606,21 @@ impl Candidate {
 			"created_at": record.created_at,
 			"kind": record.kind,
 			"root": record.root.to_string_lossy(),
+			"given": record.given.as_ref().map(|given| given.to_string_lossy()),
 			"reference": record.reference,
 			"attribute": record.attribute,
+			"copied": self.copied(),
+			"elsewhere": self.elsewhere(),
 			"source": source.to_string_lossy(),
 			"entry": record.entry.as_ref().map(|entry| source.join(entry).to_string_lossy().into_owned()),
 			"nixos_config": record.nixos_config.as_ref().map(|config| source.join(config).to_string_lossy().into_owned()),
 			"changes": list(self.changes()),
 			"conflicts": if record.published { Some(Vec::new()) } else { list(self.conflicts()) },
+			"blocked": if record.published {
+				json!([])
+			} else {
+				self.changes().map_or(Value::Null, blocked)
+			},
 			"unreadable": record.unreadable,
 			"lookup_path": self.lookup_path(),
 			"built": self.is_built().unwrap_or(false),
@@ -3444,7 +3649,8 @@ impl Candidate {
 			"not built"
 		};
 		writeln!(out, "candidate: {}", self.record.id)?;
-		writeln!(out, "of: {}", self.record.root.display())?;
+		writeln!(out, "of: {}", self.place())?;
+		writeln!(out, "copied: {}", self.copied())?;
 		writeln!(out, "state: {state}")?;
 		writeln!(out, "edit: {}", self.source().display())?;
 		for built in &self.record.built {
@@ -3525,6 +3731,21 @@ impl Candidate {
 			built.derivation
 		))
 	}
+}
+
+/// The first of `names`, for a line of text.
+fn some(names: &[&String]) -> String {
+	const SHOWN: usize = 5;
+	let mut text = names
+		.iter()
+		.take(SHOWN)
+		.map(|name| name.as_str())
+		.collect::<Vec<_>>()
+		.join(", ");
+	if names.len() > SHOWN {
+		text.push_str(&format!(" and {} more", names.len() - SHOWN));
+	}
+	text
 }
 
 /// As one word of a shell command.
@@ -3726,14 +3947,15 @@ fn build(
 			"'--attr' names an output of a flake, and this is a file",
 		));
 	}
-	let (before, published) = candidate.with_lock(|candidate| {
+	let (before, published, blocked) = candidate.with_lock(|candidate| {
 		// The original, which the copy is compared with, is whole again.
 		candidate.recover()?;
 		candidate.copy_vcs()?;
 		candidate.save()?;
 		candidate.track()?;
 		let before = candidate.manifest(&candidate.source(), true)?;
-		Ok((before, candidate.record.published))
+		let blocked = candidate.blocked(&candidate.changes()?, true);
+		Ok((before, candidate.record.published, blocked))
 	})?;
 	let mut options = rebuild::default_options(candidate.choice(true)).map_err(Error::unusable)?;
 	options.out_link = Some(candidate.dir.join(match attribute {
@@ -3750,6 +3972,17 @@ fn build(
 	options.display = display;
 	let link = options.out_link.clone();
 	let console = &mut display.console(err);
+	if !blocked.is_empty() {
+		// Another user may publish what this one builds, so it is no error.
+		let mut warning = Diagnostic::warning(
+			Some(codes::PUBLISH),
+			"the copy can be built, but as it is now you cannot publish it",
+		);
+		for (_, reason) in blocked {
+			warning = warning.note(reason);
+		}
+		console.diagnostic(&warning, Some("build"));
+	}
 	let report = rebuild::perform(&options, console);
 	let ok = report.status() == Status::Success;
 	report.show(console);
@@ -3900,7 +4133,7 @@ fn publish(candidate: &mut Candidate, display: Display, err: &mut dyn Write) -> 
 				codes::SOURCE_CHANGED,
 				format!(
 					"{} was edited after the candidate was staged; nothing was written",
-					candidate.root().display()
+					candidate.place()
 				),
 			)
 			.files(conflicts.into_iter().map(|change| change.path).collect())
@@ -3911,14 +4144,14 @@ fn publish(candidate: &mut Candidate, display: Display, err: &mut dyn Write) -> 
 		}
 		let staged = candidate.manifest(&candidate.source(), true)?;
 		let changed = file_changes(&candidate.record.base, &staged);
-		candidate.replaceable(&changed)?;
+		candidate.replaceable(&changed, true)?;
 		console.begin(
 			"publish",
 			"Publishing",
 			format!(
 				"{} to {}",
 				noxi_events::status::plural(changed.len(), "file", "files"),
-				candidate.root().display()
+				candidate.place()
 			),
 		);
 		// Links the copy removed or replaced are not followed any more.
@@ -3997,7 +4230,7 @@ fn publish(candidate: &mut Candidate, display: Display, err: &mut dyn Write) -> 
 			"Published",
 			format!(
 				"{}, which evaluates to {}",
-				candidate.root().display(),
+				candidate.place(),
 				builds
 					.iter()
 					.map(|built| built.derivation.as_str())
@@ -4049,7 +4282,8 @@ pub(crate) struct Overwritten {
 	pub changed: Vec<Change>,
 	/// Where every version that was replaced or removed is.
 	pub kept: Vec<Kept>,
-	/// Files that could not keep their group.
+	/// Files that could not keep their owner or group, or that had another
+	/// hard link.
 	pub notes: Vec<String>,
 }
 
@@ -4221,14 +4455,27 @@ impl Candidate {
 		})
 	}
 
-	/// The changes that [`Candidate::overwrite`] would make, or why it would
-	/// refuse. The original is not changed.
-	pub(crate) fn rehearse(&self) -> Result<Vec<Change>> {
+	/// The changes that [`Candidate::overwrite`] would make, with what it would
+	/// say about the files, or why it would refuse. The original is not changed.
+	pub(crate) fn rehearse(&self) -> Result<(Vec<Change>, Vec<String>)> {
 		self.check_edits()?;
 		let changed = self.changes()?;
 		let staged = self.manifest(&self.source(), true)?;
 		self.check_changes(&changed, &staged)?;
-		Ok(changed)
+		self.replaceable(&changed, false)?;
+		let mut notes = Vec::new();
+		for (change, target) in self.targets(&changed) {
+			// What is removed, or gives way to a link, has no access to keep.
+			if !staged
+				.get(&change.path)
+				.is_some_and(|entry| is_regular(entry))
+			{
+				continue;
+			}
+			let changes = access::changes(&target).into_iter();
+			notes.extend(changes.map(|note| format!("{} {note}", target.display())));
+		}
+		Ok((changed, notes))
 	}
 
 	/// Refuse to restore a source when the original is not what was copied.
@@ -4258,6 +4505,7 @@ impl Candidate {
 			candidate.check_edits()?;
 			let staged = candidate.manifest(&candidate.source(), true)?;
 			let changed = candidate.changes()?;
+			candidate.replaceable(&changed, false)?;
 			let root = candidate.record.root.clone();
 			let mut aside = Aside::new(&candidate.dir, &root);
 			let written = (|| {
@@ -4506,14 +4754,18 @@ fn kept_json(kept: &[Kept]) -> Value {
 }
 
 fn error_json(error: &Error) -> Value {
-	json!({
+	let mut outcome = json!({
 		"status": "failed",
 		"code": error.code,
 		"message": error.message,
 		"files": error.files,
 		"kept": kept_json(&error.kept),
 		"help": error.help,
-	})
+	});
+	if !error.notes.is_empty() {
+		outcome["notes"] = json!(error.notes);
+	}
+	outcome
 }
 
 /// Run `noxi system candidate ARGS`.
@@ -4553,6 +4805,7 @@ pub fn run_command(
 	});
 	if let Outcome::Failed(error) = &mut done.outcome {
 		error.name(std::mem::take(&mut done.kept));
+		error.note(&mut done.notes);
 	}
 	let mut failed = true;
 	let mut outcome = match &done.outcome {
@@ -4643,6 +4896,9 @@ fn report_error(error: &Error, args: &Arguments, err: &mut dyn Write) {
 	for kept in &error.kept {
 		diagnostic = diagnostic.note(kept.text());
 	}
+	for note in &error.notes {
+		diagnostic = diagnostic.note(note.clone());
+	}
 	if let Some(help) = &error.help {
 		diagnostic = diagnostic.help(help.clone());
 	}
@@ -4701,6 +4957,7 @@ mod tests {
 	use super::*;
 
 	mod links;
+	mod scope;
 
 	thread_local! {
 		/// After how many steps the work stops, and whether it is killed
@@ -5158,7 +5415,7 @@ mod tests {
 		let sealed = fs::Permissions::from_mode(0o444);
 		fs::set_permissions(fixture.path("etc/b.nix"), sealed).unwrap();
 		let e = candidate
-			.replaceable(&candidate.changes().unwrap())
+			.replaceable(&candidate.changes().unwrap(), true)
 			.unwrap_err();
 		assert!(e.message.contains("another hard link"), "{}", e.message);
 		assert!(

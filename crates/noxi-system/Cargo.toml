@@ -17,6 +17,7 @@ noxi-flakeref = { path = "../noxi-flakeref", version = "0.0.3" }
 noxi-glue = { path = "../noxi-glue", version = "0.0.4" }
 noxi-events = { path = "../noxi-events", version = "0.0.1" }
 noxi-store = { path = "../noxi-store", version = "0.0.5" }
+rnix.workspace = true
 bstr.workspace = true
 serde_json.workspace = true
 libc.workspace = true

@@ -308,7 +308,7 @@ pub(crate) fn find(journal: &SnapshotStore, snapshot: &Snapshot) -> Result<Found
 		other.id != snapshot.id
 			&& other.closure.is_some()
 			&& other.closure == snapshot.closure
-			&& other.source.path == snapshot.source.path
+			&& same_source(&other.source.path, &snapshot.source.path)
 	});
 	for other in others.iter().rev() {
 		if let Some(found) = kept(journal, other)? {
@@ -316,6 +316,17 @@ pub(crate) fn find(journal: &SnapshotStore, snapshot: &Snapshot) -> Result<Found
 		}
 	}
 	committed(snapshot)
+}
+
+/// Whether two snapshots name the same source. Earlier ones have the name of a
+/// link where later ones have the directory that it leads to.
+fn same_source(one: &str, other: &str) -> bool {
+	let real = |source: &str| {
+		let local = rebuild::local_flake_dir(source)?;
+		let query = source.find('?').map_or("", |at| &source[at..]);
+		Some((fs::canonicalize(local).ok()?, query.to_owned()))
+	};
+	one == other || real(one).is_some_and(|one| real(other) == Some(one))
 }
 
 /// The files that were kept for this very snapshot.
@@ -436,6 +447,7 @@ impl Found {
 			.draft(&origin.choice(), origin.nixos_config.as_deref(), None)
 			.map_err(|e| e.message)?;
 		self.same_place(&candidate)?;
+		candidate.include_files(&self.record.files);
 		let now = candidate.original_files().map_err(|e| e.message)?;
 		let (others, changes) = candidate::file_changes(&now, &self.record.files)
 			.into_iter()
@@ -525,7 +537,8 @@ pub(crate) struct Restored {
 	/// Recorded files that Git ignores by now, which were left out.
 	pub ignored: Vec<String>,
 	pub kept: Vec<Kept>,
-	/// Files that could not keep their group.
+	/// Files that could not keep their owner or group, or that had another hard
+	/// link. In a dry run, those that could not.
 	pub notes: Vec<String>,
 	pub dry_run: bool,
 	/// What builds the restored configuration.
@@ -557,6 +570,7 @@ pub(crate) fn restore(
 		message,
 		files: Vec::new(),
 		kept: Vec::new(),
+		notes: Box::default(),
 		help: None,
 	};
 	let mut all = Candidates::open()?;
@@ -565,9 +579,12 @@ pub(crate) fn restore(
 		if let Some(id) = all.unfinished(&origin.root)? {
 			return Err(candidate::Error {
 				code: codes::PUBLISH,
-				help: Some(format!(
-					"`noxi system candidate refresh {id}` undoes it, and so does restoring without a dry run"
-				)),
+				help: Some(
+					format!(
+						"`noxi system candidate refresh {id}` undoes it, and so does restoring without a dry run"
+					)
+					.into(),
+				),
 				..unusable(format!(
 					"a publish of candidate {id} to {} was interrupted, or is still going on; a dry run does not undo it",
 					origin.root.display()
@@ -579,14 +596,17 @@ pub(crate) fn restore(
 		all = Candidates::at(dir.path().join("candidates"));
 		scratch = Some(dir);
 	}
-	let mut candidate = all.stage_restoration(origin)?;
+	let mut candidate = all.stage_restoration(origin, &found.record.files)?;
 	let result = (|| {
 		found.same_place(&candidate).map_err(unusable)?;
 		let content = |digest: &str| found.contents.read(digest);
 		let substituted =
 			candidate.substitute(&found.record.files, &found.record.modes, &content, exact)?;
 		let (changes, kept, notes) = if dry_run {
-			(candidate.rehearse()?, Vec::new(), Vec::new())
+			{
+				let (changes, notes) = candidate.rehearse()?;
+				(changes, Vec::new(), notes)
+			}
 		} else {
 			let done = candidate.overwrite()?;
 			(done.changed, done.kept, done.notes)
@@ -902,6 +922,9 @@ pub(crate) fn diagnostic(error: &candidate::Error) -> Diagnostic {
 			kept.path,
 			kept.file.display()
 		));
+	}
+	for note in &error.notes {
+		diagnostic = diagnostic.note(note.clone());
 	}
 	if let Some(help) = &error.help {
 		diagnostic = diagnostic.help(help.clone());

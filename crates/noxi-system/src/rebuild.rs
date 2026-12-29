@@ -1364,7 +1364,7 @@ pub(crate) struct Resolved {
 }
 
 /// The local directory a flake reference names, if it is local.
-fn local_flake_dir(reference: &str) -> Option<&str> {
+pub(crate) fn local_flake_dir(reference: &str) -> Option<&str> {
 	if let Some(path) = reference.strip_prefix("path:") {
 		return Some(path.split('?').next().unwrap_or(path));
 	}
@@ -1421,10 +1421,15 @@ pub(crate) fn resolve(source: &SourceChoice, hostname: Option<&str>) -> Result<R
 							dir.display()
 						));
 					}
-					let source = if path == local {
-						dir.to_string_lossy().into_owned()
-					} else {
-						path.to_owned()
+					// A `path:` flake cannot be a link, and a relative path means
+					// something else in another directory.
+					let scheme = ["path:", "git+file://"]
+						.into_iter()
+						.find(|scheme| path.starts_with(scheme));
+					let query = path.find('?').map_or("", |at| &path[at..]);
+					let source = match scheme {
+						Some(scheme) => format!("{scheme}{}{query}", dir.display()),
+						None => dir.to_string_lossy().into_owned(),
 					};
 					(source, Some(dir))
 				}

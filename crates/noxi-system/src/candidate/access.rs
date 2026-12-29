@@ -19,9 +19,17 @@ fn is_root() -> bool {
 	unsafe { libc::geteuid() == 0 }
 }
 
-/// The group, mode, access list and user attributes of a file.
+fn user() -> u32 {
+	// SAFETY: `geteuid` has no preconditions.
+	unsafe { libc::geteuid() }
+}
+
+/// The owner, group, mode, access list and user attributes of a file.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct Access {
+	/// Older journals do not say.
+	#[serde(default)]
+	pub owner: Option<u32>,
 	pub group: u32,
 	pub mode: u32,
 	pub list: Option<Vec<u8>>,
@@ -52,6 +60,7 @@ impl Access {
 			}
 		}
 		Ok(Some(Access {
+			owner: Some(metadata.uid()),
 			group: metadata.gid(),
 			mode: metadata.permissions().mode() & 0o7777,
 			list,
@@ -59,17 +68,29 @@ impl Access {
 		}))
 	}
 
-	/// Give them to `file`, a new one. Only root and members of the group can
-	/// keep that. For anyone else `file` has another one, and the rights of
-	/// both groups shrink to what everyone had. The text returned says so.
+	/// Give them to `file`, a new one. Only root can keep another user's file,
+	/// and only root and members of the group can keep that. Anyone else becomes
+	/// the owner, and without the group the rights of both groups shrink to what
+	/// everyone had. The text returned says so.
 	pub fn give(mut self, file: &File) -> io::Result<Option<String>> {
-		let now = file.metadata()?.gid();
-		let lost = now != self.group
-			&& match fchown(file, None, Some(self.group)) {
-				Err(e) if !is_root() && e.kind() == io::ErrorKind::PermissionDenied => true,
-				given => given.map(|()| false)?,
-			};
+		let new = file.metadata()?;
+		let refused = |given: io::Result<()>| match given {
+			Err(e) if !is_root() && e.kind() == io::ErrorKind::PermissionDenied => Ok(true),
+			given => given.map(|()| false),
+		};
+		let (user, now) = (new.uid(), new.gid());
+		let left = self.owner.filter(|owner| *owner != user);
+		let left = match left {
+			Some(owner) => refused(fchown(file, Some(owner), None))?.then_some(owner),
+			None => None,
+		};
+		let lost = now != self.group && refused(fchown(file, None, Some(self.group)))?;
 		let old = self.mode;
+		if left.is_some() {
+			// It does not run as the new owner, who can read it already, and
+			// can write it if everyone in a group could.
+			self.mode = self.mode & !0o4000 | 0o400 | u32::from(self.mode & 0o022 != 0) << 7;
+		}
 		if lost {
 			self.narrow()?;
 		}
@@ -82,12 +103,28 @@ impl Access {
 			set(file, &CString::new(name.as_str())?, value)?;
 		}
 		file.set_permissions(fs::Permissions::from_mode(self.mode))?;
-		Ok(lost.then(|| {
-			format!(
-				"belongs to group {now} now, since only a member of group {} or root can keep that one; so that nobody can do more with it than before, its mode is {:04o}, and it was {old:04o}",
-				self.group, self.mode
-			)
-		}))
+		let mut notes = Vec::new();
+		if let Some(owner) = left {
+			notes.push(format!(
+				"belongs to user {user} now, since only root can keep a file of another user; user {owner}, who had it before, can do with it what its group and everyone else can, and its mode is {:04o}",
+				self.mode
+			));
+		}
+		if lost {
+			let mode = if self.mode == old {
+				format!("its mode is still {old:04o}")
+			} else {
+				format!(
+					"so that nobody can do more with it than before, its mode is {:04o}, and it was {old:04o}",
+					self.mode
+				)
+			};
+			notes.push(format!(
+				"belongs to group {now} now, since only a member of group {} or root can keep that one; {mode}",
+				self.group
+			));
+		}
+		Ok((!notes.is_empty()).then(|| notes.join("; it ")))
 	}
 
 	/// Leave no right to a group, or to everyone, that they did not have:
@@ -136,20 +173,8 @@ impl Access {
 	}
 }
 
-/// Why the file at `path` cannot be replaced and stay what it is, or `None`
-/// when it can. Whoever may not write to it may not replace it either.
-pub(super) fn obstacle(path: &Path) -> Option<String> {
-	let metadata = path.symlink_metadata().ok()?;
-	if !metadata.is_file() {
-		return None;
-	}
-	let name = CString::new(path.as_os_str().as_bytes()).ok()?;
-	if metadata.nlink() > 1 {
-		return Some(
-			"has another hard link, and replacing it would separate the two; use a symbolic link"
-				.to_owned(),
-		);
-	}
+/// What is known of a file or directory but not from its metadata.
+fn attributes(name: &CStr) -> u64 {
 	// SAFETY: all fields are integers, for which zero is a value.
 	let mut found: libc::statx = unsafe { std::mem::zeroed() };
 	// SAFETY: the name is NUL-terminated and `found` has room for the result.
@@ -162,24 +187,137 @@ pub(super) fn obstacle(path: &Path) -> Option<String> {
 			&raw mut found,
 		)
 	};
-	if done == 0 && found.stx_attributes & libc::STATX_ATTR_MOUNT_ROOT as u64 != 0 {
-		return Some("is a mount point; change the file that is mounted there".to_owned());
-	}
-	if is_root() {
-		return None;
-	}
-	// SAFETY: as above.
-	let user = unsafe { libc::geteuid() };
-	if metadata.uid() != user {
+	if done == 0 { found.stx_attributes } else { 0 }
+}
+
+/// Why this user may not do `what` with `name`, if so. That is also asked for
+/// root, who cannot write to a read-only file system either.
+fn denied(name: &CStr, what: libc::c_int) -> Option<io::Error> {
+	// SAFETY: the name is NUL-terminated.
+	let allowed = unsafe { libc::faccessat(libc::AT_FDCWD, name.as_ptr(), what, libc::AT_EACCESS) };
+	(allowed != 0).then(io::Error::last_os_error)
+}
+
+const FIXED: u64 = (libc::STATX_ATTR_IMMUTABLE | libc::STATX_ATTR_APPEND) as u64;
+
+/// Why nothing can be put at `path`, or taken away there, or `None`. The next
+/// directory above it that exists decides for one that does not, also when a
+/// file is in its place that gives way to it.
+fn closed(path: &Path) -> Option<String> {
+	let dir = path.ancestors().skip(1).find(|dir| dir.is_dir())?;
+	let name = CString::new(dir.as_os_str().as_bytes()).ok()?;
+	if let Some(e) = denied(&name, libc::W_OK | libc::X_OK) {
 		return Some(format!(
-			"belongs to user {}, and only that user or root can replace it and keep it so",
-			metadata.uid()
+			"cannot be replaced, since nothing can be written in {}: {e}; get write permission on that directory first",
+			dir.display()
 		));
 	}
-	// SAFETY: the name is NUL-terminated.
-	let writable =
-		unsafe { libc::faccessat(libc::AT_FDCWD, name.as_ptr(), libc::W_OK, libc::AT_EACCESS) };
-	(writable != 0).then(|| format!("cannot be written: {}", io::Error::last_os_error()))
+	(attributes(&name) & FIXED != 0).then(|| {
+		format!(
+			"cannot be replaced, since {} is append-only; remove that attribute with chattr first",
+			dir.display()
+		)
+	})
+}
+
+/// Why the file at `path` cannot be replaced or removed by another one, or
+/// `None` when it can. What is lost with it is for [`changes`] to say.
+pub(super) fn obstacle(path: &Path) -> Option<String> {
+	let Ok(metadata) = path.symlink_metadata() else {
+		return closed(path);
+	};
+	let name = CString::new(path.as_os_str().as_bytes()).ok()?;
+	let attributes = attributes(&name);
+	if attributes & libc::STATX_ATTR_MOUNT_ROOT as u64 != 0 {
+		return Some("is a mount point; change the file that is mounted there".to_owned());
+	}
+	if attributes & FIXED != 0 {
+		return Some(
+			"is immutable or append-only; remove that attribute with chattr first".to_owned(),
+		);
+	}
+	if let Some(closed) = closed(path) {
+		return Some(closed);
+	}
+	let dir = path.parent()?.metadata().ok()?;
+	let user = user();
+	(dir.mode() & 0o1000 != 0 && !is_root() && dir.uid() != user && metadata.uid() != user).then(
+		|| {
+			format!(
+				"belongs to user {}, and in a directory with the sticky bit only that user or root can replace it; do this as one of them",
+				metadata.uid()
+			)
+		},
+	)
+}
+
+/// Why saving a candidate does not replace the file at `path`, although it
+/// could: another name of it would keep the old text, or its owner did not
+/// want it to be written.
+pub(super) fn objection(path: &Path) -> Option<String> {
+	let metadata = path.symlink_metadata().ok()?;
+	if !metadata.is_file() {
+		return None;
+	}
+	if metadata.nlink() > 1 {
+		return Some(
+			"has another hard link, and replacing it would separate the two; use a symbolic link"
+				.to_owned(),
+		);
+	}
+	let name = CString::new(path.as_os_str().as_bytes()).ok()?;
+	let e = denied(&name, libc::W_OK)?;
+	let owner = metadata.uid();
+	Some(if owner == user() {
+		format!("cannot be written: {e}; make it writable first")
+	} else {
+		format!(
+			"belongs to user {owner} and cannot be written: {e}; do this as that user, or let a group that you are in write it"
+		)
+	})
+}
+
+/// Whether this user can give a file to `group`.
+fn is_member(group: u32) -> bool {
+	// SAFETY: `getegid` has no preconditions, and without a buffer `getgroups`
+	// only counts.
+	let (own, count) = unsafe { (libc::getegid(), libc::getgroups(0, std::ptr::null_mut())) };
+	let mut groups = vec![0; usize::try_from(count).unwrap_or(0)];
+	// SAFETY: the buffer has room for `count` groups.
+	let count = unsafe { libc::getgroups(count, groups.as_mut_ptr()) };
+	groups.truncate(usize::try_from(count).unwrap_or(0));
+	own == group || groups.contains(&group)
+}
+
+/// What replacing the file at `path` would change about it besides its text,
+/// for saying so before it is done.
+pub(super) fn changes(path: &Path) -> Vec<String> {
+	let Some(metadata) = path.symlink_metadata().ok().filter(fs::Metadata::is_file) else {
+		return Vec::new();
+	};
+	let mut notes = Vec::new();
+	if metadata.nlink() > 1 {
+		notes.push(
+			"has another hard link, which would keep the earlier version and be separated from it"
+				.to_owned(),
+		);
+	}
+	if !is_root() {
+		if metadata.uid() != user() {
+			notes.push(format!(
+				"belongs to user {}, and would belong to user {}",
+				metadata.uid(),
+				user()
+			));
+		}
+		if !is_member(metadata.gid()) {
+			notes.push(format!(
+				"belongs to group {}, and would belong to another one, with fewer rights for both",
+				metadata.gid()
+			));
+		}
+	}
+	notes
 }
 
 fn none(e: &io::Error) -> bool {
@@ -279,6 +417,7 @@ mod tests {
 	fn another_group_lets_nobody_do_more() {
 		let narrowed = |mode, entries: Option<&[(u16, u8, u32)]>| {
 			let mut access = Access {
+				owner: None,
 				group: 1,
 				mode,
 				list: entries.map(list),

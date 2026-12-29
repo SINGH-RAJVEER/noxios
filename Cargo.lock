@@ -2206,6 +2206,7 @@ dependencies = [
  "noxi-glue",
  "noxi-store",
  "noxi-test-support",
+ "rnix 0.14.0",
  "serde",
  "serde_json",
  "sha2",

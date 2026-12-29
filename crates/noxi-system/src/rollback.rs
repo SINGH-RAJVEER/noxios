@@ -222,10 +222,13 @@ fn stop(error: crate::candidate::Error) -> Stop {
 			kept.file.display()
 		));
 	}
+	for note in &error.notes {
+		message.push_str(&format!("; {note}"));
+	}
 	Stop {
 		code: error.code,
 		message,
-		help: error.help,
+		help: error.help.map(Into::into),
 	}
 }
 
