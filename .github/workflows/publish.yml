@@ -34,7 +34,7 @@
 "validate"
 ],
 "runs-on": "ubuntu-24.04",
-"timeout-minutes": 90,
+"timeout-minutes": 180,
 "steps": [
 {
 "uses": "actions/checkout@11d5960a326750d5838078e36cf38b85af677262"
@@ -76,7 +76,7 @@
 "cache"
 ],
 "runs-on": "ubuntu-24.04",
-"timeout-minutes": 90,
+"timeout-minutes": 180,
 "concurrency": {
 "group": "crates-io-publish",
 "cancel-in-progress": false
