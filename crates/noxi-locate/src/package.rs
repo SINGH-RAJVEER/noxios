@@ -199,32 +199,12 @@ impl StorePath {
 
 	/// Returns the name of the store path, which is the part of the file name that
 	/// is not the hash.  In the above example, it would be `bash-4.4-p5`.
-	///
-	/// # Example
-	///
-	/// ```
-	/// use nix_index::package::{PathOrigin, StorePath};
-	///
-	/// let origin = PathOrigin { attr: "dummy".to_string(), output: "out".to_string(), toplevel: true, system: None };
-	/// let store_path = StorePath::parse(origin, "/nix/store/010yd8jls8w4vcnql4zhjbnyp2yay5pl-bash-4.4-p5").unwrap();
-	/// assert_eq!(&store_path.name(), "bash-4.4-p5");
-	/// ```
 	pub fn name(&self) -> Cow<'_, str> {
 		Cow::Borrowed(&self.name)
 	}
 
 	/// The hash of the store path. This is the part just before the name of
 	/// the path.
-	///
-	/// # Example
-	///
-	/// ```
-	/// use nix_index::package::{PathOrigin, StorePath};
-	///
-	/// let origin = PathOrigin { attr: "dummy".to_string(), output: "out".to_string(), toplevel: true, system: None };
-	/// let store_path = StorePath::parse(origin, "/nix/store/010yd8jls8w4vcnql4zhjbnyp2yay5pl-bash-4.4-p5").unwrap();
-	/// assert_eq!(&store_path.name(), "bash-4.4-p5");
-	/// ```
 	pub fn hash(&self) -> Cow<'_, str> {
 		Cow::Borrowed(&self.hash)
 	}
@@ -233,31 +213,11 @@ impl StorePath {
 	///
 	/// Currently, this will be `/nix/store` in almost all cases, but
 	/// we include it here anyway for completeness.
-	///
-	/// # Example
-	///
-	/// ```
-	/// use nix_index::package::{PathOrigin, StorePath};
-	///
-	/// let origin = PathOrigin { attr: "dummy".to_string(), output: "out".to_string(), toplevel: true, system: None };
-	/// let store_path = StorePath::parse(origin, "/nix/store/010yd8jls8w4vcnql4zhjbnyp2yay5pl-bash-4.4-p5").unwrap();
-	/// assert_eq!(&store_path.store_dir(), "/nix/store");
-	/// ```
 	pub fn store_dir(&self) -> Cow<'_, str> {
 		Cow::Borrowed(&self.store_dir)
 	}
 
 	/// Converts the store path back into an absolute path.
-	///
-	/// # Example
-	///
-	/// ```
-	/// use nix_index::package::{PathOrigin, StorePath};
-	///
-	/// let origin = PathOrigin { attr: "dummy".to_string(), output: "out".to_string(), toplevel: true, system: None };
-	/// let store_path = StorePath::parse(origin, "/nix/store/010yd8jls8w4vcnql4zhjbnyp2yay5pl-bash-4.4-p5").unwrap();
-	/// assert_eq!(&store_path.as_str(), "/nix/store/010yd8jls8w4vcnql4zhjbnyp2yay5pl-bash-4.4-p5");
-	/// ```
 	pub fn as_str(&self) -> Cow<'_, str> {
 		Cow::Owned(format!("{}/{}-{}", self.store_dir, self.hash, self.name))
 	}
@@ -265,16 +225,6 @@ impl StorePath {
 	/// Returns the origin that describes how we discovered this store path.
 	///
 	/// See the documentation of `PathOrigin` for more information about this field.
-	///
-	/// # Example
-	///
-	/// ```
-	/// use nix_index::package::{PathOrigin, StorePath};
-	///
-	/// let origin = PathOrigin { attr: "dummy".to_string(), output: "out".to_string(), toplevel: true, system: None };
-	/// let store_path = StorePath::parse(origin.clone(), "/nix/store/010yd8jls8w4vcnql4zhjbnyp2yay5pl-bash-4.4-p5").unwrap();
-	/// assert_eq!(store_path.origin().as_ref(), &origin);
-	/// ```
 	pub fn origin(&self) -> Cow<'_, PathOrigin> {
 		Cow::Borrowed(&self.origin)
 	}
@@ -283,5 +233,27 @@ impl StorePath {
 impl Display for StorePath {
 	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
 		f.write_str(&self.as_str())
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn a_store_path_is_taken_apart_and_put_together() {
+		let origin = PathOrigin {
+			attr: "dummy".to_owned(),
+			output: "out".to_owned(),
+			toplevel: true,
+			system: None,
+		};
+		let text = "/nix/store/010yd8jls8w4vcnql4zhjbnyp2yay5pl-bash-4.4-p5";
+		let path = StorePath::parse(origin.clone(), text).unwrap();
+		assert_eq!(path.name(), "bash-4.4-p5");
+		assert_eq!(path.hash(), "010yd8jls8w4vcnql4zhjbnyp2yay5pl");
+		assert_eq!(path.store_dir(), "/nix/store");
+		assert_eq!(path.as_str(), text);
+		assert_eq!(path.origin().as_ref(), &origin);
 	}
 }
