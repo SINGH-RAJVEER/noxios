@@ -163,9 +163,9 @@ fn run(args: Args) -> Result<()> {
 				);
 				match (opened, notice) {
 					(Err(error), _) => {
-					rendering::retry_window(&error);
-					eprintln!("noxios-settings-gui: opening the window failed: {error:#}");
-					std::process::exit(1);
+						rendering::retry_window(&error);
+						eprintln!("noxios-settings-gui: opening the window failed: {error:#}");
+						std::process::exit(1);
 					}
 					(Ok(_), None) => telemetry.started(),
 					(Ok(window), Some(notice)) => {

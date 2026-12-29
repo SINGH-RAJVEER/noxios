@@ -67,7 +67,9 @@ pub(crate) fn show_notice(notice: String, window: &mut Window, cx: &mut App) {
 
 	let notice = SharedString::from(notice);
 	window.open_dialog(cx, move |dialog, _, _| {
-		dialog.title("Usage count").child(div().child(notice.clone()))
+		dialog
+			.title("Usage count")
+			.child(div().child(notice.clone()))
 	});
 }
 

@@ -571,7 +571,9 @@ async fn event_loop(
 		app.mode = Mode::SettingsSelect;
 		app.settings_page = SettingsPage::Telemetry;
 		app.settings_cursor = 0;
-		app.status = "From its next start, noxi counts that it was started; turn that off here. Esc closes.".into();
+		app.status =
+			"From its next start, noxi counts that it was started; turn that off here. Esc closes."
+				.into();
 	}
 	app.source_choice = choice;
 	prepare_package_catalog(&mut app, tx.clone());

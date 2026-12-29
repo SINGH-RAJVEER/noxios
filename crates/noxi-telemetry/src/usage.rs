@@ -170,7 +170,8 @@ fn today() -> u64 {
 pub fn recording(category: Category) -> bool {
 	RECIPIENT.is_some()
 		&& !ANNOUNCED.load(Ordering::Relaxed)
-		&& consent::suppressed().is_none() && allowed(&consent::load(), category)
+		&& consent::suppressed().is_none()
+		&& allowed(&consent::load(), category)
 }
 
 fn allowed(consent: &consent::Consent, category: Category) -> bool {
@@ -566,7 +567,11 @@ mod tests {
 		consent.set(Category::Commands, false);
 		consent.set(Category::Diagnostics, true);
 		assert!(!allowed(&consent, Category::Basic));
-		assert!(notice_for(&consent, "https://counts.example").unwrap().contains("https://counts.example"));
+		assert!(
+			notice_for(&consent, "https://counts.example")
+				.unwrap()
+				.contains("https://counts.example")
+		);
 	}
 
 	#[test]
@@ -575,7 +580,11 @@ mod tests {
 		assert_eq!(notice_for(&consent, "https://counts.example"), None);
 		consent.set(Category::Commands, true);
 		assert!(!allowed(&consent, Category::Commands));
-		assert!(notice_for(&consent, "https://counts.example").unwrap().contains("the outcomes you turned on"));
+		assert!(
+			notice_for(&consent, "https://counts.example")
+				.unwrap()
+				.contains("the outcomes you turned on")
+		);
 		consent.notice = consent::VERSION;
 		assert!(allowed(&consent, Category::Commands));
 		assert_eq!(notice_for(&consent, "https://counts.example"), None);
