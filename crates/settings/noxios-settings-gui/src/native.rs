@@ -126,8 +126,7 @@ fn run(args: Args) -> Result<()> {
 	});
 	let engine = Engine::for_interface(config)?;
 	let helper = std::env::current_exe().context("locating the noxios-settings executable")?;
-	let mut announced = false;
-	telemetry::announce(|_| announced = true);
+	let notice = telemetry::notice();
 	let telemetry = Telemetry::new(Interface::Gui);
 	let (session, build_rx) = Session::new(engine);
 	let session = session
@@ -157,23 +156,27 @@ fn run(args: Args) -> Result<()> {
 							let mut app = SettingsApp::new(session, build_rx, handle, window, cx);
 							app.source_choice = choice;
 							app.prepare_catalog(cx);
-							if announced {
-								app.set_status(
-									"noxi counts that it was started; turn that off in Settings under Privacy.",
-									cx,
-								);
-							}
 							app
 						});
 						cx.new(|cx| Root::new(view, window, cx))
 					},
 				);
-				if let Err(error) = opened {
+				match (opened, notice) {
+					(Err(error), _) => {
 					rendering::retry_window(&error);
 					eprintln!("noxios-settings-gui: opening the window failed: {error:#}");
 					std::process::exit(1);
-				} else {
-					telemetry.started();
+					}
+					(Ok(_), None) => telemetry.started(),
+					(Ok(window), Some(notice)) => {
+						// Only a notice that is on the screen counts as shown.
+						if window
+							.update(cx, |_, window, cx| app::show_notice(notice, window, cx))
+							.is_ok()
+						{
+							telemetry::acknowledge();
+						}
+					}
 				}
 			})
 			.detach();

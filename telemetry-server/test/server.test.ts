@@ -70,7 +70,7 @@ describe("ingest", () => {
 		const { send } = setup();
 		const from = (address: string) => send(body, { "x-forwarded-for": address });
 		for (let request = 0; request < 20; request += 1) expect((await from("a")).status).toBe(200);
-		expect((await from("a")).status).toBe(429);
+		for (let request = 0; request < 600; request += 1) expect((await from("a")).status).toBe(429);
 		expect((await from("b")).status).toBe(200);
 	});
 

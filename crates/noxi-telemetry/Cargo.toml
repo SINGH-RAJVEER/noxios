@@ -5,9 +5,9 @@ edition = "2024"
 rust-version = "1.95.0"
 description = "Consent, anonymous usage counts and OpenTelemetry export for noxi and noxios Settings"
 license = "GPL-3.0-or-later"
-repository = "https://github.com/SINGH-RAJVEER/nix-rs"
+repository = "https://github.com/SINGH-RAJVEER/noxios"
 
-# Also built by the Settings workspace, so nothing is inherited from a workspace.
+# Few dependencies: every noxi program and the Settings apps link this crate.
 [dependencies]
 libc = "0.2"
 serde = { version = "1", features = ["derive"] }

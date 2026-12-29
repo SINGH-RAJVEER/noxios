@@ -148,8 +148,11 @@ impl Consent {
 			Category::Diagnostics => self.diagnostics = enabled,
 			Category::Names => self.diagnostics_names = enabled,
 		}
-		// Whoever changes a switch has seen what it does.
-		self.notice = VERSION;
+		// Whoever sets the basic count has been told of it. The other switches
+		// say nothing about it, so its notice stays due.
+		if category == Category::Basic {
+			self.notice = VERSION;
+		}
 	}
 }
 
@@ -293,16 +296,16 @@ pub fn set(category: Category, enabled: bool) -> io::Result<Consent> {
 }
 
 fn switched_on(name: &str) -> bool {
-	std::env::var_os(name).is_some_and(|value| value == "1")
+	std::env::var_os(name).is_some_and(|value| affirmative(&value))
 }
 
 /// Why usage counts are off whatever the file says.
 pub fn suppressed() -> Option<&'static str> {
 	if switched_on("NOXI_NO_TELEMETRY") {
-		Some("NOXI_NO_TELEMETRY=1")
+		Some("NOXI_NO_TELEMETRY")
 	} else if switched_on("NOXIOS_SETTINGS_NO_TELEMETRY") {
-		Some("NOXIOS_SETTINGS_NO_TELEMETRY=1")
-	} else if std::env::var_os("DO_NOT_TRACK").is_some_and(|value| do_not_track(&value)) {
+		Some("NOXIOS_SETTINGS_NO_TELEMETRY")
+	} else if switched_on("DO_NOT_TRACK") {
 		Some("DO_NOT_TRACK")
 	} else if cfg!(debug_assertions) {
 		Some("development build")
@@ -315,7 +318,8 @@ pub fn suppressed() -> Option<&'static str> {
 	}
 }
 
-fn do_not_track(value: &std::ffi::OsStr) -> bool {
+/// Any value but an empty one, `0` and `false` switches usage counts off.
+fn affirmative(value: &std::ffi::OsStr) -> bool {
 	!(value.is_empty() || value == "0" || value.eq_ignore_ascii_case("false"))
 }
 
@@ -331,6 +335,17 @@ mod tests {
 			[true, false, false, false, false]
 		);
 		assert_ne!(consent.notice, VERSION);
+	}
+
+	#[test]
+	fn only_the_basic_switch_stands_for_its_notice() {
+		for category in Category::ALL {
+			for enabled in [false, true] {
+				let mut consent = Consent::default();
+				consent.set(category, enabled);
+				assert_eq!(consent.notice == VERSION, category == Category::Basic);
+			}
+		}
 	}
 
 	#[test]
@@ -381,7 +396,7 @@ mod tests {
 	}
 
 	#[test]
-	fn do_not_track_accepts_any_affirmative_value() {
+	fn an_off_switch_accepts_any_affirmative_value() {
 		for (value, expected) in [
 			("1", true),
 			("true", true),
@@ -390,7 +405,7 @@ mod tests {
 			("0", false),
 			("False", false),
 		] {
-			assert_eq!(do_not_track(value.as_ref()), expected, "{value}");
+			assert_eq!(affirmative(value.as_ref()), expected, "{value}");
 		}
 	}
 }

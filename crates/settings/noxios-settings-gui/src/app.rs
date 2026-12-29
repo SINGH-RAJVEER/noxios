@@ -61,6 +61,16 @@ pub fn bind_keys(cx: &mut App) {
 	cx.on_action(|_: &ResetZoom, cx| theme::set_zoom(theme::DEFAULT_ZOOM, cx));
 }
 
+/// Says what is counted and who receives it, once.
+pub(crate) fn show_notice(notice: String, window: &mut Window, cx: &mut App) {
+	use gpui_kit::{ParentElement as _, div};
+
+	let notice = SharedString::from(notice);
+	window.open_dialog(cx, move |dialog, _, _| {
+		dialog.title("Usage count").child(div().child(notice.clone()))
+	});
+}
+
 /// Which step of the Build page shows its log.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum BuildFocus {

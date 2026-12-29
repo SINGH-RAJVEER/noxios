@@ -556,10 +556,12 @@ async fn event_loop(
 	choice: SourceChoice,
 ) -> Result<()> {
 	use noxios_settings_core::telemetry::{self, Interface, Telemetry};
-	let mut announced = false;
-	telemetry::announce(|_| announced = true);
+	// The Telemetry page says what is counted and names the recipient.
+	let mut announced = telemetry::notice().is_some();
 	let telemetry = Telemetry::new(Interface::Tui);
-	telemetry.started();
+	if !announced {
+		telemetry.started();
+	}
 	let (session, mut build_rx) = Session::new(engine);
 	let session = session.with_telemetry(telemetry);
 	let mut app = App::from_session(session);
@@ -569,7 +571,7 @@ async fn event_loop(
 		app.mode = Mode::SettingsSelect;
 		app.settings_page = SettingsPage::Telemetry;
 		app.settings_cursor = 0;
-		app.status = "noxi counts that it was started; turn that off here. Esc closes.".into();
+		app.status = "From its next start, noxi counts that it was started; turn that off here. Esc closes.".into();
 	}
 	app.source_choice = choice;
 	prepare_package_catalog(&mut app, tx.clone());
@@ -579,6 +581,9 @@ async fn event_loop(
 
 	loop {
 		terminal.draw(|f| ui::draw(f, &app))?;
+		if std::mem::take(&mut announced) {
+			telemetry::acknowledge();
+		}
 		if app.should_quit {
 			if let Some(task) = app.search_task.take() {
 				task.abort();

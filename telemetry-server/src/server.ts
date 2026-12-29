@@ -39,11 +39,12 @@ class Rate {
 			this.#salt = randomBytes(16);
 		}
 		const key = createHash("sha256").update(this.#salt).update(address).digest("base64");
-		const count = (this.#addresses.get(key) ?? 0) + 1;
+		const count = this.#addresses.get(key) ?? 0;
+		// Only admitted requests count, so one address cannot use up the total.
+		if (count >= PER_ADDRESS || this.#total >= PER_MINUTE) return false;
 		this.#total += 1;
-		if (this.#total > PER_MINUTE) return false;
-		this.#addresses.set(key, count);
-		return count <= PER_ADDRESS;
+		this.#addresses.set(key, count + 1);
+		return true;
 	}
 }
 

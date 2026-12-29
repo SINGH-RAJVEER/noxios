@@ -25,9 +25,9 @@ Change a switch in any of these places; they all write `$XDG_CONFIG_HOME/noxi/te
 
 A build sends usage counts only if it was built with `NOXI_TELEMETRY_RECIPIENT` set to the base URL of a receiver. No build from this repository sets it, so nothing is counted or sent today. There is no runtime override, so `OTEL_*` variables never affect usage counts.
 
-Nothing is counted before a notice naming the recipient has been shown: on a terminal for native `noxi` commands and the Settings CLI, and on the first start of the Settings apps. Compatibility commands such as `nix-build` never print it.
+Nothing is counted before a notice naming the recipient has been shown: on a terminal for native `noxi` commands and the Settings CLI, and on the first start of the Settings apps. The program that shows it counts nothing itself, and nothing is sent until a day later, so there is time to turn the count off. Changing another switch does not stand for the notice. Compatibility commands such as `nix-build` never print it.
 
-Counts are also off when `NOXI_NO_TELEMETRY=1`, `NOXIOS_SETTINGS_NO_TELEMETRY=1` or `DO_NOT_TRACK` is set, in CI, in debug builds, in Settings VM builds, and when the telemetry file is malformed or belongs to another user. An opt-out made in an earlier Settings release still turns the basic count off.
+Counts are also off when `NOXI_NO_TELEMETRY`, `NOXIOS_SETTINGS_NO_TELEMETRY` or `DO_NOT_TRACK` is set to anything but `0`, `false` or nothing, in CI, in debug builds, in Settings VM builds, and when the telemetry file is malformed or belongs to another user. An opt-out made in an earlier Settings release still turns the basic count off.
 
 A command appends one line to `$XDG_STATE_HOME/noxi/usage.log`. At most once a day a detached copy of the program adds the lines up per day and posts them as OTLP/HTTP JSON delta sums to `/v1/metrics`. A failed send is dropped. Turning a category off deletes its unsent lines.
 
@@ -45,7 +45,7 @@ The export happens once, when the command ends, and is given 250 ms (`NOXI_OTEL_
 
 Attribute values come from fixed sets, so paths, URLs and arguments cannot be recorded. Derivation and unit names appear only with `diagnostics-names` or `NOXI_OTEL_INCLUDE_NAMES=1`.
 
-An administrator can write `/etc/noxi/telemetry.json`, for example with `{"diagnostics": true, "all_users": true, "endpoint": "http://localhost:4318"}`. It applies to root, including the daemon, and with `all_users` to other users. It only affects diagnostics, never usage counts. On NixOS, declare it with `environment.etc."noxi/telemetry.json".text`.
+An administrator can write `/etc/noxi/telemetry.json`, for example with `{"diagnostics": true, "all_users": true, "endpoint": "http://localhost:4318"}`. It applies to root, including the daemon, and with `all_users` to other users. It only affects diagnostics, never usage counts. With `all_users`, diagnostics are on also for a user who has them off; `NOXI_OTEL=0` still stops them. `DO_NOT_TRACK` is about usage counts and does not affect diagnostics. On NixOS, declare it with `environment.etc."noxi/telemetry.json".text`.
 
 | Span or metric | Covers |
 |---|---|
@@ -62,7 +62,7 @@ A rebuild started by Settings is a separate trace from the Settings span. Trace 
 
 ## Receiver
 
-`telemetry-server/` is the receiver for usage counts: a bun service that accepts OTLP JSON metrics on loopback, refuses everything not named in `allowlist.json`, and keeps daily totals in SQLite for 90 days. It writes no request and no address. `crates/noxi-telemetry/fixtures/usage.json` is checked by both the Rust client's tests and the server's, so the two cannot drift.
+`telemetry-server/` is the receiver for usage counts: a bun service that accepts OTLP JSON metrics on loopback, refuses every metric and attribute not named in `allowlist.json`, and keeps daily totals in SQLite for 90 days. It writes no request and no address. Command names, releases and error codes are checked by their form and not against a list. `crates/noxi-telemetry/fixtures/usage.json` is checked by both the Rust client's tests and the server's, so the two cannot drift.
 
 ```sh
 cd telemetry-server
@@ -71,6 +71,6 @@ NOXI_TELEMETRY_DB=counts.sqlite bun run start
 NOXI_TELEMETRY_DB=counts.sqlite bun run report --days 30 --csv
 ```
 
-To deploy it, import `nixosModules.telemetry-server` from the flake and set `services.noxi-telemetry-server.enable` and `.domain`. The module runs it behind Caddy with access logs off. Then build noxi and Settings with `telemetryRecipient = "https://that.domain"`. Before doing so, publish a privacy text that names who runs the server.
+To deploy it, import `nixosModules.telemetry-server` from the flake and set `services.noxi-telemetry-server.enable` and `.domain`. The module runs it behind Caddy with access logs off, and answers errors itself so that Caddy does not log the address of a client while the receiver is down. Then build noxi and Settings with `telemetryRecipient = "https://that.domain"`. Before doing so, publish a privacy text that names who runs the server.
 
 There is no authentication on ingest, because an open-source client cannot keep a secret. Counts can be forged, so treat them as indicative.

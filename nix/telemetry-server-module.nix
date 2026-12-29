@@ -66,9 +66,14 @@ in
 			enable = true;
 			virtualHosts.${cfg.domain} = {
 				logFormat = "output discard";
+				# Caddy logs an answer of 500 or more with the address of the client,
+				# whatever the access log is, unless an error route handles it.
 				extraConfig = ''
 					reverse_proxy 127.0.0.1:${toString cfg.port} {
 						header_up X-Forwarded-For {remote_host}
+					}
+					handle_errors {
+						respond "" {err.status_code}
 					}
 				'';
 			};

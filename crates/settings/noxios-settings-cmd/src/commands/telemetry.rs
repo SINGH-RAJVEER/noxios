@@ -39,12 +39,22 @@ pub fn run(action: &Action, global: &GlobalArgs) -> Result<ExitCode> {
 		Action::Status => status(global.json)?,
 		Action::Enable { category } => {
 			println!("{}", category.disclosure());
+			if !matches!(category, Category::Diagnostics | Category::Names) {
+				println!(
+					"Receiver: {}",
+					telemetry::RECIPIENT.unwrap_or("none; nothing is sent")
+				);
+			}
 			telemetry::set(*category, true)?;
 		}
 		Action::Disable { category } => {
 			telemetry::set(*category, false)?;
 		}
 		Action::Endpoint { url } => {
+			anyhow::ensure!(
+				url == "default" || url.starts_with("http://") || url.starts_with("https://"),
+				"the endpoint has to be an http:// or https:// URL, or `default`"
+			);
 			telemetry::set_endpoint((url != "default").then(|| url.clone()))?;
 		}
 	}

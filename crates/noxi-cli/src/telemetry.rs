@@ -28,6 +28,11 @@ pub fn main(args: Vec<String>) -> ExitCode {
 			Some(category) => change(category, *action == "enable"),
 			None => fail(USAGE),
 		},
+		["endpoint", url]
+			if *url != "default" && !url.starts_with("http://") && !url.starts_with("https://") =>
+		{
+			fail("error: the endpoint has to be an http:// or https:// URL, or `default`")
+		}
 		["endpoint", url] => {
 			let endpoint = (*url != "default").then(|| (*url).to_owned());
 			saved(consent::update(|consent| consent.endpoint = endpoint))
@@ -55,18 +60,25 @@ fn saved(result: std::io::Result<consent::Consent>) -> ExitCode {
 fn change(category: Category, enabled: bool) -> ExitCode {
 	if enabled {
 		println!("{}", category.disclosure());
+		if matches!(
+			category,
+			Category::Basic | Category::Commands | Category::Activations
+		) {
+			println!("Receiver: {}", receiver());
+		}
 	}
 	saved(consent::set(category, enabled))
+}
+
+fn receiver() -> &'static str {
+	usage::RECIPIENT.unwrap_or("none; nothing is sent")
 }
 
 fn status() -> ExitCode {
 	for category in [Category::Basic, Category::Commands, Category::Activations] {
 		println!("{}: {}", category.label(), usage::status(category));
 	}
-	println!(
-		"Receiver: {}",
-		usage::RECIPIENT.unwrap_or("none; nothing is sent")
-	);
+	println!("Receiver: {}", receiver());
 	println!("Local diagnostics: {}", diag::status());
 	ExitCode::SUCCESS
 }

@@ -13,6 +13,7 @@ use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -32,6 +33,10 @@ const MAX_COUNT: i64 = 1000;
 const MAX_POINTS: usize = 256;
 const MAX_AGE_DAYS: u64 = 30;
 const DAY: u64 = 86400;
+
+/// This process showed the notice, so it counts nothing: whoever reads it can
+/// still turn the count off first.
+static ANNOUNCED: AtomicBool = AtomicBool::new(false);
 
 static RELEASE: OnceLock<&'static str> = OnceLock::new();
 
@@ -163,7 +168,9 @@ fn today() -> u64 {
 
 /// Whether a category is being counted on this machine right now.
 pub fn recording(category: Category) -> bool {
-	RECIPIENT.is_some() && consent::suppressed().is_none() && allowed(&consent::load(), category)
+	RECIPIENT.is_some()
+		&& !ANNOUNCED.load(Ordering::Relaxed)
+		&& consent::suppressed().is_none() && allowed(&consent::load(), category)
 }
 
 fn allowed(consent: &consent::Consent, category: Category) -> bool {
@@ -185,20 +192,41 @@ pub fn status(category: Category) -> String {
 }
 
 /// The one-time notice to show before anything is counted, if it is due.
-/// Calling [`acknowledge`] after showing it starts the basic count.
+/// [`acknowledge`] says that it was shown; counting starts with the next
+/// program and sending a day later.
 pub fn notice() -> Option<String> {
-	let consent = consent::load();
 	let recipient = RECIPIENT?;
-	(consent.notice != consent::VERSION && consent.basic && consent::suppressed().is_none()).then(
-		|| {
-			format!(
-				"noxi counts that it was started (release, OS, CPU architecture; no IDs) and sends that once a day to {recipient}.\nTurn it off with `noxi telemetry disable basic` or in Settings under Privacy. More can be turned on there; nothing else is collected."
-			)
-		},
-	)
+	if consent::suppressed().is_some() {
+		return None;
+	}
+	notice_for(&consent::load(), recipient)
+}
+
+fn notice_for(consent: &consent::Consent, recipient: &str) -> Option<String> {
+	if consent.notice == consent::VERSION {
+		return None;
+	}
+	let outcomes = consent.get(Category::Commands) || consent.get(Category::Activations);
+	let what = match (consent.get(Category::Basic), outcomes) {
+		(true, false) => "that it was started (release, OS, CPU architecture; no IDs)",
+		(true, true) => {
+			"that it was started (release, OS, CPU architecture; no IDs) and the outcomes you turned on"
+		}
+		(false, true) => "the outcomes you turned on",
+		(false, false) => return None,
+	};
+	Some(format!(
+		"From its next start, noxi counts {what}, and sends that at most once a day, first tomorrow, to {recipient}, which sees your IP address then and does not store it.\nTurn it off with `noxi telemetry disable basic|commands|activations` or in Settings under Privacy. `noxi telemetry show` prints what would be sent."
+	))
 }
 
 pub fn acknowledge() {
+	ANNOUNCED.store(true, Ordering::Relaxed);
+	if let Some(directory) = state_dir()
+		&& fs::create_dir_all(&directory).is_ok()
+	{
+		let _ = stamp(&directory);
+	}
 	let _ = consent::update(|consent| consent.notice = consent::VERSION);
 }
 
@@ -246,13 +274,16 @@ fn append(directory: &Path, day: u64, event: Event) -> Option<()> {
 /// Claim today's send. The stamp is written first, so parallel commands start
 /// one sender.
 fn due(directory: &Path) -> bool {
-	let stamp = directory.join("usage.sent");
-	let recent = fs::metadata(&stamp)
+	let recent = fs::metadata(directory.join("usage.sent"))
 		.and_then(|metadata| metadata.modified())
 		.ok()
 		.and_then(|modified| modified.elapsed().ok())
 		.is_some_and(|age| age < Duration::from_secs(DAY));
-	!recent && fs::write(&stamp, today().to_string()).is_ok()
+	!recent && stamp(directory).is_ok()
+}
+
+fn stamp(directory: &Path) -> std::io::Result<()> {
+	fs::write(directory.join("usage.sent"), today().to_string())
 }
 
 fn spawn_sender() {
@@ -442,7 +473,10 @@ mod tests {
 	use crate::consent::Consent;
 
 	fn consent() -> Consent {
-		let mut consent = Consent::default();
+		let mut consent = Consent {
+			notice: consent::VERSION,
+			..Consent::default()
+		};
 		consent.set(Category::Commands, true);
 		consent
 	}
@@ -528,6 +562,23 @@ mod tests {
 	#[test]
 	fn nothing_is_counted_before_the_notice() {
 		assert!(!allowed(&Consent::default(), Category::Basic));
+		let mut consent = Consent::default();
+		consent.set(Category::Commands, false);
+		consent.set(Category::Diagnostics, true);
+		assert!(!allowed(&consent, Category::Basic));
+		assert!(notice_for(&consent, "https://counts.example").unwrap().contains("https://counts.example"));
+	}
+
+	#[test]
+	fn an_opt_in_without_the_basic_count_still_gets_its_notice() {
+		let mut consent = Consent::none();
+		assert_eq!(notice_for(&consent, "https://counts.example"), None);
+		consent.set(Category::Commands, true);
+		assert!(!allowed(&consent, Category::Commands));
+		assert!(notice_for(&consent, "https://counts.example").unwrap().contains("the outcomes you turned on"));
+		consent.notice = consent::VERSION;
+		assert!(allowed(&consent, Category::Commands));
+		assert_eq!(notice_for(&consent, "https://counts.example"), None);
 	}
 
 	#[test]
