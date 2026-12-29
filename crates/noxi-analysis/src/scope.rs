@@ -216,9 +216,12 @@ pub fn static_attr(attr: &ast::Attr<'_>) -> Option<String> {
 
 /// The expressions interpolated into a string or path node.
 pub fn interpolations<'a>(node: ast::AnyNode<'a>) -> impl Iterator<Item = ast::Expr<'a>> {
+	// Collected, because without Polonius the iterator would borrow `node`.
 	node.child_nodes()
 		.filter_map(|child| child.cast::<ast::Interpol>())
 		.filter_map(|interpol| interpol.expr())
+		.collect::<Vec<_>>()
+		.into_iter()
 }
 
 impl<'a> Scopes<'a> {
