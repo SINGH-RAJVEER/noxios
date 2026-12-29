@@ -386,13 +386,32 @@ pub async fn check_pin(
 		}
 		PinChoice::Channel(name) => resolve(name, system).await?,
 	};
+	if crate::configurations::selected_layout(&engine.config)?.is_none()
+		&& let Some(named) = noxios_settings_engine::declared::beside_the_managed(
+			&engine.config.main_file_for(scope),
+			&crate::configurations::package_file(&engine.config, scope)?,
+			scope == Target::HomeManager,
+			attr,
+		) {
+		bail!(
+			"{attr} is declared by hand in {} at {}:{}, where Settings cannot take it out; remove it there first, or both versions may be installed",
+			named.place,
+			named.file.display(),
+			named.line
+		);
+	}
 	if let Some(package) = engine
 		.external_packages
 		.iter()
 		.find(|package| package.name == attr && scope_matches(package.scope, scope))
 	{
+		let first = if package.migratable {
+			"migrate it first"
+		} else {
+			"remove it there first"
+		};
 		bail!(
-			"{attr} is declared by hand in {} at {}:{}; migrate it first, or both versions would be installed",
+			"{attr} is declared by hand in {} at {}:{}; {first}, or both versions would be installed",
 			package.source_attr,
 			engine.config.main_file_for(scope).display(),
 			package.line + 1

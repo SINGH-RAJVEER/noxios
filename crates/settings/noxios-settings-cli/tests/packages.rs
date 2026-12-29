@@ -609,17 +609,109 @@ fn a_pin_change_happens_in_every_file_or_in_none() {
 	assert!(text.contains("me = { imports = [ ./home.nix ]; };") || text.contains("./home.nix"));
 	assert_eq!(pinned(), 1);
 	std::fs::remove_file(&module).unwrap();
-	let chained = listed
-		.replace(
-			"\t\tviewer\n\t];",
-			"\t] ++ lib.optionals true [\n\t\tviewer\n\t];",
-		)
-		.replace("\t\tfinder\n\t] ++", "\t\tviewer\n\t] ++")
-		.replace("true [\n\t\tviewer", "true [\n\t\tfinder");
-	std::fs::write(&main, &chained).unwrap();
-	let said = fixture.fails(&pin);
-	assert!(said.contains("migrate it first"), "{said}");
-	assert_eq!(read(&main), chained);
+	// A copy that Settings cannot take out would stay beside the pin.
+	for value in [
+		"with pkgs; [\n\t\tviewer\n\t] ++ lib.optionals true [\n\t\tfinder\n\t]",
+		"lib.flatten [\n\t\tpkgs.finder\n\t\t(with pkgs; [ viewer ])\n\t]",
+		"with pkgs; [\n\t\t(finder)\n\t]",
+		"with pkgs; [\n\t\tfinder\n\t\t(finder.override { })\n\t]",
+		"with pkgs; [ viewer ] ++ lib.optional true finder",
+		"builtins.attrValues { inherit (pkgs) finder; }",
+		"let\n\t\ttools = [\n\t\t\tpkgs.finder\n\t\t];\n\tin\n\ttools",
+	] {
+		let text =
+			format!("{{ lib, pkgs, ... }}:\n{{\n\tenvironment.systemPackages = {value};\n}}\n");
+		std::fs::write(&main, &text).unwrap();
+		let said = fixture.fails(&pin);
+		assert!(said.contains("both versions"), "{said}");
+		assert_eq!(read(&main), text);
+	}
+	// So would one in a file that the module imports, also under `config`.
+	let part = fixture.path("config/part.nix");
+	let with_part = "{ pkgs, ... }:\n{\n\timports = [ ./part.nix ];\n\tenvironment.systemPackages = with pkgs; [\n\t\tfinder\n\t];\n}\n";
+	for text in [
+		"{ pkgs, ... }: { environment.systemPackages = [ pkgs.finder ]; }\n",
+		"{ lib, pkgs, ... }: { options.a = lib.mkEnableOption \"a\"; config = lib.mkIf true { environment.systemPackages = [ pkgs.finder ]; }; }\n",
+		"{ lib, pkgs, ... }: { config = lib.mkMerge [ { environment.systemPackages = [ pkgs.finder ]; } ]; }\n",
+	] {
+		std::fs::write(&part, text).unwrap();
+		std::fs::write(&main, with_part).unwrap();
+		let said = fixture.fails(&pin);
+		assert!(said.contains("part.nix:1"), "{said}");
+		assert_eq!(read(&main), with_part);
+	}
+	// A container is a system of its own, also when a file has it.
+	let system = "{ pkgs, ... }: { environment.systemPackages = [ pkgs.finder ]; }\n";
+	std::fs::write(&part, system).unwrap();
+	for container in [
+		"containers.web = { autoStart = true; config = { config, pkgs, ... }: {\n\t\tenvironment.systemPackages = with pkgs; [\n\t\t\tfinder\n\t\t];\n\t}; };",
+		"containers.web.config = import ./part.nix;",
+		"containers.web.config = { imports = [ ./part.nix ]; };",
+		"containers.web = mine.container { config = { environment.systemPackages = [ pkgs.finder ]; }; };",
+	] {
+		let text = format!(
+			"{{ pkgs, ... }}:\n{{\n\t{container}\n\tenvironment.systemPackages = with pkgs; [\n\t\tfinder\n\t\tviewer\n\t];\n}}\n"
+		);
+		std::fs::write(&main, &text).unwrap();
+		fixture.ok(&pin);
+		let left = text.matches("finder").count() - 1;
+		assert_eq!(
+			read(&main).matches("finder").count(),
+			left,
+			"{}",
+			read(&main)
+		);
+		std::fs::remove_file(&module).unwrap();
+	}
+
+	// A specialisation and a virtual machine variant have what the system has.
+	for variant in [
+		"specialisation.x.configuration = {",
+		"specialisation = { x = { configuration = { pkgs, ... }: {",
+		"virtualisation.vmVariant = {",
+		"virtualisation = { vmVariant = {",
+	] {
+		let close = "}".repeat(variant.matches('{').count() - variant.matches('}').count());
+		let close = close.replace('}', "};");
+		let text = format!(
+			"{{ pkgs, ... }}:\n{{\n\t{variant}\n\t\tenvironment.systemPackages = with pkgs; [\n\t\t\tfinder\n\t\t];\n\t{close}\n}}\n"
+		);
+		std::fs::write(&main, &text).unwrap();
+		let said = fixture.fails(&pin);
+		assert!(said.contains("configuration.nix:"), "{said}");
+		assert!(said.contains("remove it there first"), "{said}");
+		assert_eq!(read(&main), text);
+	}
+	// Also from a file that only the variant imports.
+	for variant in [
+		"specialisation.x.configuration.imports = [ ./part.nix ];",
+		"specialisation = { x = { configuration = { imports = [ ./part.nix ]; }; }; };",
+		"specialisation.x.configuration = import ./part.nix;",
+		"virtualisation.vmVariant.imports = [ ./part.nix ];",
+	] {
+		let text = format!("{{ pkgs, ... }}:\n{{\n\t{variant}\n}}\n");
+		std::fs::write(&main, &text).unwrap();
+		let said = fixture.fails(&pin);
+		assert!(said.contains("part.nix:1"), "{variant}: {said}");
+	}
+	// A package list beside `config` would not evaluate.
+	let dotted = "{ pkgs, ... }:\n{\n\tconfig.environment.systemPackages = with pkgs; [\n\t\tviewer\n\t];\n}\n";
+	std::fs::write(&main, dotted).unwrap();
+	let said = fixture.fails(&change(&["install", "finder"]));
+	assert!(said.contains("explicit config"), "{said}");
+	assert_eq!(read(&main), dotted);
+
+	// Something else of that name is no copy, and an import that a condition
+	// can leave out does not count.
+	let other = "{ lib, pkgs, ... }:\n{\n\timports = [ ] ++ lib.optional false ./noxios-settings-system-overrides.nix;\n\tenvironment.systemPackages = with pkgs; [\n\t\tfinder\n\t\t(writeShellScriptBin \"finder\" \"exit\")\n\t];\n}\n";
+	std::fs::write(&main, other).unwrap();
+	fixture.ok(&pin);
+	assert!(
+		read(&main).contains("imports = [ ./noxios-settings-system-overrides.nix ]"),
+		"{}",
+		read(&main)
+	);
+	std::fs::remove_file(&module).unwrap();
 
 	// A main file that cannot import the module gets no pin at all.
 	std::fs::write(&main, "import ./elsewhere.nix\n").unwrap();
@@ -1047,6 +1139,105 @@ fn a_new_file_that_git_refuses_is_named() {
 			&& text.contains("dubious ownership"),
 		"{text}"
 	);
+}
+
+#[test]
+fn a_pin_beside_a_copy_in_a_variant_is_refused_in_the_dendritic_layout() {
+	let fixture = Fixture::new();
+	fixture.package_set("old", "0.5");
+	fixture.lock_with_old("nixpkgs", "old");
+	fixture.dendritic();
+	let list = "environment.systemPackages = with pkgs; [\n\t\t\tfinder\n\t\t];";
+	for (variant, refused) in [
+		(
+			format!("virtualisation.vmVariant = {{\n\t\t{list}\n\t}};"),
+			true,
+		),
+		(
+			format!("virtualisation = {{ vmVariant = {{\n\t\t{list}\n\t}}; }};"),
+			true,
+		),
+		(
+			format!("specialisation.x.configuration = {{\n\t\t{list}\n\t}};"),
+			true,
+		),
+		(
+			format!("containers.x.config = {{\n\t\t{list}\n\t}};"),
+			false,
+		),
+	] {
+		let file = fixture.path("config/modules/desktop.nix");
+		let before = std::fs::read_to_string(&file).unwrap();
+		let marker = "flake.modules.nixos.desktop = {";
+		assert!(before.contains(marker), "{before}");
+		let with_variant =
+			format!("flake.modules.nixos.desktop = {{ pkgs, ... }}: {{\n\t{variant}");
+		let text = before.replacen(marker, &with_variant, 1);
+		std::fs::write(&file, &text).unwrap();
+		let pin = [
+			"--target",
+			"nixos",
+			"pin",
+			"finder",
+			"--revision",
+			OLD_REVISION,
+			"--yes",
+			"--no-rebuild",
+		];
+		if refused {
+			let said = fixture.fails(&pin);
+			assert!(said.contains("remove it there first"), "{said}");
+			assert_eq!(std::fs::read_to_string(&file).unwrap(), text);
+		} else {
+			fixture.ok(&pin);
+		}
+		std::fs::write(&file, &before).unwrap();
+	}
+}
+
+#[test]
+fn a_package_moves_and_its_entry_in_a_variant_stays() {
+	let variant = "specialisation.x.configuration = {\n\t\tenvironment.systemPackages = with pkgs; [\n\t\t\tviewer\n\t\t];\n\t};";
+	let host = "users.users.me.packages = with pkgs; [\n\t\tfinder\n\t\tviewer\n\t];";
+	for dendritic in [false, true] {
+		for names in [&["--all"][..], &["viewer"]] {
+			let fixture = Fixture::new();
+			let file = if dendritic {
+				fixture.dendritic();
+				let file = "config/modules/desktop.nix";
+				let before = std::fs::read_to_string(fixture.path(file)).unwrap();
+				let marker = "flake.modules.nixos.desktop = {";
+				let ours = format!(
+					"flake.modules.nixos.desktop = {{ pkgs, ... }}: {{\n\t{variant}\n\t{host}"
+				);
+				fixture.write(file, &before.replacen(marker, &ours, 1));
+				file
+			} else {
+				let file = "config/configuration.nix";
+				fixture.write(
+					file,
+					&format!("{{ pkgs, ... }}:\n{{\n\t{variant}\n\t{host}\n}}\n"),
+				);
+				file
+			};
+			let command = [
+				&["--target", "nixos", "migrate"],
+				names,
+				&["--yes", "--no-rebuild"],
+			]
+			.concat();
+			fixture.ok(&command);
+			let text = std::fs::read_to_string(fixture.path(file)).unwrap();
+			let (_, rest) = text.split_once("specialisation").expect("the variant");
+			let list = rest.split_once(']').unwrap().0;
+			assert!(list.contains("viewer"), "{text}");
+			let (_, users) = text.split_once("users").expect("the list of the user");
+			let users = users.split_once(']').unwrap().0;
+			assert!(!users.contains("viewer"), "{text}");
+			// Only the variant has it now, besides the managed list.
+			assert_eq!(users.contains("finder"), names == ["viewer"], "{text}");
+		}
+	}
 }
 
 #[test]

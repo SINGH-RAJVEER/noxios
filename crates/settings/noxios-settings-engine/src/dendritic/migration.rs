@@ -84,7 +84,7 @@ impl Layout {
 		self.plan_remove(home, |source, target| {
 			crate::scan::parse(source, target)
 				.into_iter()
-				.filter(|entry| names.contains(&entry.name))
+				.filter(|entry| names.contains(&entry.name) && !entry.of_variant)
 				.map(|entry| (entry.line, entry.name, entry.migratable))
 				.collect()
 		})

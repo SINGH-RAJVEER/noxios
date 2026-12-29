@@ -90,6 +90,9 @@ Publishes 22 crates: the 13 below at their next patch version, `noxi-system` 0.0
 - `remove`, `pin` and `migrate` no longer take a word of a script, a string or a comment in a package list for a package, which could delete that line. `list`, `why` and `install` do not count such words either.
 - An import is written into the module's own `imports`, and no longer into the first set or the first word `imports` of the file, such as a set in a `let`, a script or the module of a Home Manager user. `pin` leaves the package list alone when the import cannot be added.
 - `scan`, `install`, `pin` and `migrate` see every list of a value joined with `++`, `lib.optionals`, `lib.mkIf` or `lib.mkMerge`.
+- `pin` refuses when the target's package list, also in a file that it imports, has the package in a form that Settings cannot take out, such as `(NAME)` or a list from a `let`. Both versions would be installed otherwise. An import that a condition can leave out does not count as one.
+- `scan` and `migrate` leave the packages of containers, virtual machine variants, specialisations (whose packages `scan` lists as not movable) and, for NixOS, Home Manager users where they are. Before, `migrate --all` moved them to the host.
+- Settings refuses to write a package list or an option beside `config.NAME = ...`, as it did beside `config = { ... }`, since such a module does not evaluate.
 - `migrate` changes nothing when the package list cannot be written. Before, the package was already out of its old place. Its plan names the option that a package leaves.
 - The Settings app is part of the one cargo workspace, in `crates/settings/`.
 - It answers package search from the locked nixpkgs, explains where a package comes from, pins versions, and manages applications of a user, a machine or a project without a system rebuild.

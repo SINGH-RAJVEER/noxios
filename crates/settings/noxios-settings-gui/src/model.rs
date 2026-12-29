@@ -96,6 +96,7 @@ mod tests {
 				source_attr: "environment.systemPackages".into(),
 				line: 3,
 				migratable: true,
+				of_variant: false,
 				scope: ScanTarget::Nixos,
 			}],
 		)

@@ -43,8 +43,13 @@ pub async fn run(args: &MigrateArgs, global: &GlobalArgs) -> Result<ExitCode> {
 	let names: Vec<String> = if args.all {
 		let (migratable, stuck): (Vec<_>, Vec<_>) = in_scope.iter().partition(|ep| ep.migratable);
 		for ep in stuck {
+			let reason = if ep.of_variant {
+				"a variant of the system has it in"
+			} else {
+				"it shares a line in"
+			};
 			eprintln!(
-				"Skipping {}: it shares a line in {}, so noxios-settings will not rewrite it.",
+				"Skipping {}: {reason} {}, so noxios-settings will not rewrite it.",
 				ep.name, ep.source_attr
 			);
 		}
@@ -53,8 +58,15 @@ pub async fn run(args: &MigrateArgs, global: &GlobalArgs) -> Result<ExitCode> {
 		let mut chosen = Vec::new();
 		let mut problems = Vec::new();
 		for name in &args.packages {
-			match in_scope.iter().find(|ep| &ep.name == name) {
+			// An entry of a variant stays, and says nothing about the others.
+			let mut entries: Vec<_> = in_scope.iter().filter(|ep| &ep.name == name).collect();
+			entries.sort_by_key(|ep| ep.of_variant);
+			match entries.first() {
 				Some(ep) if ep.migratable => chosen.push(name.clone()),
+				Some(ep) if ep.of_variant => problems.push(format!(
+					"only a variant of the system has {name}, in {}; move it by hand",
+					ep.source_attr
+				)),
 				Some(ep) => problems.push(format!(
 					"{name} shares a line in {}; move it by hand",
 					ep.source_attr

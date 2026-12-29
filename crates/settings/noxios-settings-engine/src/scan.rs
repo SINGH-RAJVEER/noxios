@@ -26,9 +26,13 @@ pub struct ExternalPackage {
 	/// 0-indexed line in the source file.
 	pub line: usize,
 	/// True if this entry is on a dedicated line and can be cleanly removed
-	/// from the source as part of a migration. Same-line list entries
+	/// from the source as part of a migration. Those of a variant of the
+	/// system, which the system does not have, and same-line list entries
 	/// (`[ pkgs.foo pkgs.bar ]`) are tagged false.
 	pub migratable: bool,
+	/// True if only a specialisation or a virtual machine variant has it from
+	/// here, so that this entry stays when the package moves.
+	pub of_variant: bool,
 	/// Which target's scope this package belongs to (set by `scan`).
 	pub scope: ScanTarget,
 }
@@ -81,7 +85,8 @@ pub(crate) fn parse(raw: &str, target: ScanTarget) -> Vec<ExternalPackage> {
 				name: clean_token(&entry.token, entry.with_pkgs)?,
 				source_attr: entry.source_attr,
 				line: entry.line,
-				migratable: entry.own_line,
+				migratable: entry.own_line && !entry.of_variant,
+				of_variant: entry.of_variant,
 				scope: target,
 			})
 		})
@@ -102,7 +107,7 @@ pub(crate) fn parse_flake_packages(raw: &str, target: ScanTarget) -> Vec<Externa
 				.token
 				.contains(".packages.${pkgs.stdenv.hostPlatform.system}.")
 				|| entry.token.contains(".packages.${pkgs.system}.");
-			let migratable = entry.own_line && package_list && system_output;
+			let migratable = entry.own_line && !entry.of_variant && package_list && system_output;
 			Some(ExternalFlakePackage {
 				input,
 				package,
@@ -124,16 +129,19 @@ struct ListEntry {
 	line: usize,
 	/// Whether the token has a line to itself.
 	own_line: bool,
+	of_variant: bool,
 	with_pkgs: bool,
 }
 
 fn list_entries(raw: &str, target: ScanTarget) -> Vec<ListEntry> {
 	let mut out = Vec::new();
-	// Where the last list ended: what is bound inside of it is not one.
-	let mut end = 0;
+	// The lists so far: what is bound inside of one is not another.
+	let mut seen: Vec<rnix::TextRange> = Vec::new();
 	for binding in rnix::Root::parse(raw).syntax().descendants() {
 		if binding.kind() != Kind::NODE_ATTRPATH_VALUE
-			|| usize::from(binding.text_range().start()) < end
+			|| seen
+				.iter()
+				.any(|list| list.contains_range(binding.text_range()))
 		{
 			continue;
 		}
@@ -144,6 +152,11 @@ fn list_entries(raw: &str, target: ScanTarget) -> Vec<ListEntry> {
 		let Some(source_attr) = extract_trailing_attr_path(&path.to_string()) else {
 			continue;
 		};
+		let (source_attr, of_target) = match system_of(&binding, target) {
+			System::Target => (source_attr, true),
+			System::Variant(option) => (option, false),
+			System::Other => continue,
+		};
 		for (list, with_pkgs) in package_lists(raw, &path, &value) {
 			// `with pkgs;` is a strong signal that this is a package list, even
 			// when the key doesn't match the suffix heuristic (e.g. a
@@ -153,7 +166,11 @@ fn list_entries(raw: &str, target: ScanTarget) -> Vec<ListEntry> {
 			{
 				continue;
 			}
-			end = end.max(list.text_range().end().into());
+			// A list of a `let` in the value is also a binding of its own.
+			if seen.contains(&list.text_range()) {
+				continue;
+			}
+			seen.push(list.text_range());
 			out.extend(
 				crate::inline::list_items(raw, &list)
 					.into_iter()
@@ -162,12 +179,52 @@ fn list_entries(raw: &str, target: ScanTarget) -> Vec<ListEntry> {
 						source_attr: source_attr.clone(),
 						line: item.line,
 						own_line: item.own_line,
+						of_variant: !of_target,
 						with_pkgs,
 					}),
 			);
 		}
 	}
 	out
+}
+
+/// Whose option a binding sets.
+enum System {
+	Target,
+	/// That of a specialisation or a virtual machine variant, which have what
+	/// the system has as well. Holds the whole path of the option.
+	Variant(String),
+	/// That of a container or, for NixOS, a Home Manager user.
+	Other,
+}
+
+fn system_of(binding: &SyntaxNode, target: ScanTarget) -> System {
+	let mut path: Vec<String> = Vec::new();
+	let mut found = System::Target;
+	for names in binding
+		.ancestors()
+		.filter(|above| above.kind() == Kind::NODE_ATTRPATH_VALUE)
+		.filter_map(|above| above.children().next())
+	{
+		let outer = names
+			.children()
+			.map(|part| crate::manifest::unquote(&part.to_string()));
+		path.splice(0..0, outer);
+		let from = usize::from(path.first().is_some_and(|first| first == "config"));
+		let path = &path[from..];
+		match path {
+			[first, ..] if first == "containers" => return System::Other,
+			[first, ..] if first == "home-manager" && target == ScanTarget::Nixos => {
+				return System::Other;
+			}
+			[first, ..] if first == "specialisation" => found = System::Variant(path.join(".")),
+			[first, second, ..] if first == "virtualisation" && second.starts_with("vmVariant") => {
+				found = System::Variant(path.join("."));
+			}
+			_ => {}
+		}
+	}
+	found
 }
 
 /// Whether `node`, an operation, is `++`.
@@ -177,23 +234,20 @@ pub(crate) fn concatenates(node: &SyntaxNode) -> bool {
 }
 
 /// The lists that `value` puts together, and whether `with pkgs;` is around
-/// each. Without any, the first list in it counts if it opens on the line of
-/// its `path`.
+/// each. Of a part that is not understood, the first list counts if it opens on
+/// the line of the option's `path`.
 fn package_lists(raw: &str, path: &SyntaxNode, value: &SyntaxNode) -> Vec<(SyntaxNode, bool)> {
+	let first_in = |part: &SyntaxNode| {
+		part.descendants()
+			.find(|node| node.kind() == Kind::NODE_LIST)
+			.filter(|list| {
+				let between =
+					usize::from(path.text_range().end())..list.text_range().start().into();
+				!raw[between].contains('\n')
+			})
+	};
 	let mut lists = Vec::new();
-	collect_lists(value, &mut lists);
-	if lists.is_empty() {
-		lists.extend(
-			value
-				.descendants()
-				.find(|node| node.kind() == Kind::NODE_LIST)
-				.filter(|list| {
-					let between =
-						usize::from(path.text_range().end())..list.text_range().start().into();
-					!raw[between].contains('\n')
-				}),
-		);
-	}
+	collect_lists(value, &first_in, &mut lists);
 	lists
 		.into_iter()
 		.filter_map(|list| {
@@ -217,26 +271,32 @@ fn package_lists(raw: &str, path: &SyntaxNode, value: &SyntaxNode) -> Vec<(Synta
 		.collect()
 }
 
-/// Adds every list whose items `value` has, also if only under a condition.
-fn collect_lists(value: &SyntaxNode, lists: &mut Vec<SyntaxNode>) {
-	match value.kind() {
-		Kind::NODE_LIST => lists.push(value.clone()),
-		Kind::NODE_WITH | Kind::NODE_PAREN | Kind::NODE_LET_IN => {
-			if let Some(body) = value.children().last() {
-				collect_lists(&body, lists);
+/// Adds every list whose items `value` has, also if only under a condition,
+/// and what `first_in` finds in other parts.
+fn collect_lists(
+	value: &SyntaxNode,
+	first_in: &impl Fn(&SyntaxNode) -> Option<SyntaxNode>,
+	lists: &mut Vec<SyntaxNode>,
+) {
+	let children: Vec<SyntaxNode> = value.children().collect();
+	match (value.kind(), children.as_slice()) {
+		(Kind::NODE_LIST, _) => lists.push(value.clone()),
+		(Kind::NODE_WITH | Kind::NODE_PAREN, [.., body]) => collect_lists(body, first_in, lists),
+		(Kind::NODE_LET_IN, [bindings @ .., body]) => {
+			lists.extend(bindings.iter().filter_map(first_in));
+			collect_lists(body, first_in, lists);
+		}
+		(Kind::NODE_BIN_OP, sides) if concatenates(value) => {
+			for side in sides {
+				collect_lists(side, first_in, lists);
 			}
 		}
-		Kind::NODE_BIN_OP if concatenates(value) => {
-			for side in value.children() {
-				collect_lists(&side, lists);
+		(Kind::NODE_IF_ELSE, [_, branches @ ..]) => {
+			for branch in branches {
+				collect_lists(branch, first_in, lists);
 			}
 		}
-		Kind::NODE_IF_ELSE => {
-			for branch in value.children().skip(1) {
-				collect_lists(&branch, lists);
-			}
-		}
-		Kind::NODE_APPLY => {
+		(Kind::NODE_APPLY, [.., argument]) => {
 			let mut function = value.clone();
 			while function.kind() == Kind::NODE_APPLY {
 				let Some(inner) = function.children().next() else {
@@ -245,22 +305,24 @@ fn collect_lists(value: &SyntaxNode, lists: &mut Vec<SyntaxNode>) {
 				function = inner;
 			}
 			let function = function.to_string();
-			let name = function.rsplit('.').next().unwrap_or_default();
-			let Some(argument) = value.children().last() else {
-				return;
-			};
-			match name {
+			match function.rsplit('.').next().unwrap_or_default() {
 				"optionals" | "mkIf" | "mkForce" | "mkDefault" | "mkBefore" | "mkAfter"
-				| "mkOverride" | "mkOrder" => collect_lists(&argument, lists),
-				"mkMerge" | "concatLists" | "flatten" if argument.kind() == Kind::NODE_LIST => {
+				| "mkOverride" | "mkOrder" | "unique" => collect_lists(argument, first_in, lists),
+				name @ ("mkMerge" | "concatLists" | "flatten")
+					if argument.kind() == Kind::NODE_LIST =>
+				{
+					// Its own items are packages too.
+					if name == "flatten" {
+						lists.push(argument.clone());
+					}
 					for part in argument.children() {
-						collect_lists(&part, lists);
+						collect_lists(&part, first_in, lists);
 					}
 				}
-				_ => {}
+				_ => lists.extend(first_in(value)),
 			}
 		}
-		_ => {}
+		_ => lists.extend(first_in(value)),
 	}
 }
 
@@ -756,6 +818,81 @@ mod tests {
 			vec!["viewer", "orphan", "left", "right", "finder", "one", "two"]
 		);
 		assert!(pkgs.iter().all(|package| package.migratable));
+	}
+
+	#[test]
+	fn a_part_that_is_not_understood_hides_no_other() {
+		for (value, expected) in [
+			(
+				"lib.flatten [\n    pkgs.viewer\n    (with pkgs; [\n      orphan\n    ])\n  ]",
+				vec!["viewer", "orphan"],
+			),
+			(
+				"mine.pick (with pkgs; [\n    viewer\n  ]) ++ (with pkgs; [\n    orphan\n  ])",
+				vec!["viewer", "orphan"],
+			),
+			(
+				"let tools = with pkgs; [\n    viewer\n  ]; in tools ++ [\n    pkgs.orphan\n  ]",
+				vec!["viewer", "orphan"],
+			),
+		] {
+			for (option, target) in [
+				("home.packages", ScanTarget::HomeManager),
+				("environment.systemPackages", ScanTarget::Nixos),
+			] {
+				let src = format!("{{ lib, pkgs, ... }}: {{\n  {option} = {value};\n}}\n");
+				let pkgs = parse(&src, target);
+				assert_eq!(names(&pkgs), expected, "{src}");
+				assert!(pkgs.iter().all(|package| package.source_attr == option));
+			}
+		}
+		// On lines of their own, NixOS knows the list by its `with pkgs;`.
+		let src = "{ pkgs, ... }: {\n  environment.systemPackages = let\n    tools = with pkgs; [\n      viewer\n    ];\n  in tools ++ [\n    pkgs.orphan\n  ];\n}\n";
+		let pkgs = parse(src, ScanTarget::Nixos);
+		let mut found = names(&pkgs);
+		found.sort_unstable();
+		assert_eq!(found, vec!["orphan", "viewer"]);
+	}
+
+	#[test]
+	fn lists_of_another_system_are_not_those_of_the_target() {
+		let list = "with pkgs; [\n    viewer\n  ]";
+		for around in [
+			"containers.web.config = { pkgs, ... }: {\n  environment.systemPackages = LIST;\n  };",
+			"containers.web = {\n  config.environment.systemPackages = LIST;\n  };",
+			"config.containers = { web = { config = { environment = { systemPackages = LIST; }; }; }; };",
+			"home-manager.users.me = { home = {\n  packages = LIST;\n  }; };",
+		] {
+			let src = format!(
+				"{{ pkgs, ... }}: {{\n  {}\n}}\n",
+				around.replace("LIST", list)
+			);
+			assert!(parse(&src, ScanTarget::Nixos).is_empty(), "{src}");
+		}
+		// A variant has it besides what the system has, and it stays there.
+		for around in [
+			"virtualisation = { vmVariant = {\n  environment.systemPackages = LIST;\n  }; };",
+			"virtualisation.vmVariant = {\n  environment.systemPackages = LIST;\n  };",
+			"specialisation.other.configuration = {\n  environment.systemPackages = LIST;\n  };",
+		] {
+			let src = format!(
+				"{{ pkgs, ... }}: {{\n  {}\n}}\n",
+				around.replace("LIST", list)
+			);
+			let pkgs = parse(&src, ScanTarget::Nixos);
+			assert_eq!(names(&pkgs), vec!["viewer"], "{src}");
+			assert!(
+				!pkgs[0].migratable
+					&& pkgs[0].of_variant
+					&& pkgs[0].source_attr.contains(".environment.")
+			);
+			let left = without_packages(&src, ScanTarget::Nixos, &["viewer".into()]);
+			assert_eq!(left, (src, Vec::new()));
+		}
+		let src = format!(
+			"{{ pkgs, ... }}: {{\n  config = {{ environment.systemPackages = {list}; }};\n}}\n"
+		);
+		assert_eq!(names(&parse(&src, ScanTarget::Nixos)), vec!["viewer"]);
 	}
 
 	#[test]

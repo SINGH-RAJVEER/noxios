@@ -285,7 +285,7 @@ fn uninstall_flake(app: &mut App, flake: InstalledFlake) {
 	let name = flake.name();
 	if !flake.removable {
 		app.status = format!(
-			"{} shares a line in {} with other entries; remove it manually.",
+			"{} shares a line in {} with other entries, or only a variant of the system has it; remove it manually.",
 			name,
 			flake.declared_in.as_deref().unwrap_or("your config"),
 		);

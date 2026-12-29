@@ -290,6 +290,17 @@ impl ManagedFile {
 		self.write_target(manifest, false)
 	}
 
+	/// The lines, one-based, on which this file's package list has `name` as an
+	/// entry that Settings can take out.
+	pub(crate) fn lines_of(&self, home: bool, name: &str) -> Vec<usize> {
+		if !self.is_inline() {
+			return Vec::new();
+		}
+		crate::inline::Doc::read(&self.path)
+			.map(|doc| crate::inline::lines_of(&doc, home, name))
+			.unwrap_or_default()
+	}
+
 	/// Moves `names` from other places of this file, which the user wrote, into
 	/// its package list, which gets `manifest`, in one write. Fails with the
 	/// file as it was if that list cannot be written.
@@ -875,37 +886,92 @@ fn pathdiff_relative(target: &Path, base: &Path) -> String {
 	parts.join("/")
 }
 
-/// Whether the `imports` of the module `raw` itself have a path for which
-/// `wanted` holds. Those of another module in it, such as the one of a Home
-/// Manager user, are not its own, and neither is any other set.
+/// Whether the `imports` of the module `raw` itself always have a path for
+/// which `wanted` holds. One under a condition may not apply, and those of
+/// another module in it, such as the one of a Home Manager user, are not its
+/// own, and neither is any other set.
 fn own_imports_name(raw: &str, wanted: &impl Fn(&SyntaxNode) -> bool) -> bool {
-	fn names(
-		node: &SyntaxNode,
-		wanted: &impl Fn(&SyntaxNode) -> bool,
-		followed: &mut Vec<rnix::TextRange>,
-	) -> bool {
-		match node.kind() {
-			Kind::NODE_LAMBDA | Kind::NODE_LET_IN | Kind::NODE_WITH => node
-				.children()
-				.last()
-				.is_some_and(|body| names(&body, wanted, followed)),
-			// A module, so what counts is what that imports.
-			Kind::NODE_ATTR_SET => match own_imports(node) {
-				Some(Imports::Bound(value)) => names(&value, wanted, followed),
-				Some(Imports::Inherited(name)) => names(&name, wanted, followed),
-				None => false,
-			},
-			Kind::NODE_IDENT => let_binding(node).is_some_and(|value| {
-				let range = value.text_range();
-				!followed.contains(&range) && {
-					followed.push(range);
-					names(&value, wanted, followed)
-				}
-			}),
-			_ => wanted(node) || node.children().any(|part| names(&part, wanted, followed)),
+	imported(
+		&rnix::Root::parse(raw).syntax(),
+		wanted,
+		true,
+		&mut Vec::new(),
+	)
+}
+
+/// The literal paths in the `imports` of the module `raw` itself, which is in
+/// `directory`, also of those under a condition.
+pub(crate) fn own_imports_in(raw: &str, directory: &Path) -> Vec<PathBuf> {
+	imports_of(&rnix::Root::parse(raw).syntax(), directory)
+}
+
+/// The same for the module, or the list of modules, `node`.
+pub(crate) fn imports_of(node: &SyntaxNode, directory: &Path) -> Vec<PathBuf> {
+	let paths = std::cell::RefCell::new(Vec::new());
+	imported(
+		node,
+		&|node| {
+			paths.borrow_mut().extend(literal_path(node, directory));
+			false
+		},
+		false,
+		&mut Vec::new(),
+	);
+	paths.into_inner()
+}
+
+/// Whether `wanted` holds for a part of what the module `node` imports, or with
+/// `always`, for one that no condition can leave out.
+fn imported(
+	node: &SyntaxNode,
+	wanted: &impl Fn(&SyntaxNode) -> bool,
+	always: bool,
+	followed: &mut Vec<rnix::TextRange>,
+) -> bool {
+	match node.kind() {
+		Kind::NODE_LAMBDA | Kind::NODE_LET_IN | Kind::NODE_WITH => node
+			.children()
+			.last()
+			.is_some_and(|body| imported(&body, wanted, always, followed)),
+		// A module, so what counts is what that imports.
+		Kind::NODE_ATTR_SET => match own_imports(node) {
+			Some(Imports::Bound(value) | Imports::Inherited(value)) => {
+				imported(&value, wanted, always, followed)
+			}
+			None => false,
+		},
+		Kind::NODE_IDENT => let_binding(node).is_some_and(|value| {
+			let range = value.text_range();
+			!followed.contains(&range) && {
+				followed.push(range);
+				imported(&value, wanted, always, followed)
+			}
+		}),
+		Kind::NODE_IF_ELSE if always => false,
+		// `lib.optional a ./b.nix`, or any other function that may leave it out.
+		Kind::NODE_APPLY if always && !keeps_imports(node) => false,
+		_ => {
+			wanted(node)
+				|| node
+					.children()
+					.any(|part| imported(&part, wanted, always, followed))
 		}
 	}
-	names(&rnix::Root::parse(raw).syntax(), wanted, &mut Vec::new())
+}
+
+/// Whether the function of `node` leaves nothing out.
+fn keeps_imports(node: &SyntaxNode) -> bool {
+	let mut function = node.clone();
+	while function.kind() == Kind::NODE_APPLY {
+		let Some(inner) = function.children().next() else {
+			return false;
+		};
+		function = inner;
+	}
+	matches!(
+		function.to_string().as_str(),
+		"import" | "builtins.import" | "flatten" | "lib.flatten"
+	)
 }
 
 /// What the attribute set of a module has as its `imports`.
@@ -1252,11 +1318,15 @@ mod tests {
 			"{ ... }: let colors = { imports = [ ./mgr.nix ]; }; in { }",
 			"{ ... }: { home-manager.users.me = { imports = [ ./mgr.nix ]; }; }",
 			"{ ... }: { imports = [ { home-manager.users.me.imports = [ ./mgr.nix ]; } ]; }",
+			"{ lib, ... }: { imports = [ ./a.nix ] ++ lib.optional false ./mgr.nix; }",
+			"{ ... }: { imports = if true then [ ] else [ ./mgr.nix ]; }",
+			"{ ... }: { imports = builtins.filter (x: false) [ ./mgr.nix ]; }",
 		] {
 			assert!(!contains_import(raw, "./mgr.nix"), "{raw}");
 		}
 		for raw in [
-			"{ lib, ... }: { imports = [ ./a.nix ] ++ lib.optional true ./mgr.nix; }",
+			"{ ... }: { imports = [ ./a.nix ] ++ [ ./mgr.nix ]; }",
+			"{ lib, ... }: { imports = lib.flatten [ ./a.nix [ ./mgr.nix ] ]; }",
 			"{ ... }: let more = [ ./mgr.nix ]; in { imports = [ ./a.nix ] ++ more; }",
 			"{ ... }: let imports = [ ./mgr.nix ]; in { inherit imports; }",
 			"{ ... }: { a = 1; } // { imports = [ (import ./mgr.nix { }) ]; }",

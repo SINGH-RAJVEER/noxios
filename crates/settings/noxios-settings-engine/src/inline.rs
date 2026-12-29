@@ -936,6 +936,15 @@ pub(crate) fn infer_home(doc: &Doc) -> bool {
 
 /// The nixpkgs packages in the file's package list, keyed by name, with
 /// the entries that declare them.
+/// The one-based lines of `name` in the package list of `doc`.
+pub(crate) fn lines_of(doc: &Doc, home: bool, name: &str) -> Vec<usize> {
+	package_entries(doc, package_attr(home, mode(doc)))
+		.into_iter()
+		.filter(|(found, _)| found == name)
+		.map(|(_, entry)| entry.line + 1)
+		.collect()
+}
+
 fn package_entries(doc: &Doc, attr: &str) -> Vec<(String, Entry)> {
 	let Ok(Some(list)) = doc.find_list(attr) else {
 		return Vec::new();
@@ -1024,8 +1033,20 @@ pub(crate) fn nest(source: &str) -> Result<String> {
 
 pub(crate) fn validate_module(doc: &Doc) -> Result<()> {
 	let body = module_body(&doc.render())?;
+	// Also as `config.a.b = ...`.
+	let explicit = body.children().any(|entry| {
+		entry.kind() == Kind::NODE_ATTRPATH_VALUE
+			&& entry
+				.children()
+				.next()
+				.and_then(|path| path.children().next())
+				.is_some_and(|first| {
+					let first = crate::manifest::unquote(&first.to_string());
+					first == "config" || first == "options"
+				})
+	});
 	ensure!(
-		binding(&body, "config").is_none() && binding(&body, "options").is_none(),
+		!explicit,
 		"edit packages and settings by hand in modules that use explicit config or options bindings"
 	);
 	Ok(())

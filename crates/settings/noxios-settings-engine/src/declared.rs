@@ -25,6 +25,12 @@ pub struct Named {
 	pub file: PathBuf,
 	/// One-based.
 	pub line: usize,
+	/// Whether it is `attr` of `pkgs`, and not only something of that name,
+	/// such as a script or a package of a flake.
+	pub from_pkgs: bool,
+	/// The path of its option from the module that the file is, if known. That
+	/// of a container begins with `containers`.
+	pub option: Option<String>,
 }
 
 /// Something that may name packages and was not read.
@@ -63,6 +69,101 @@ pub struct Declared {
 #[must_use]
 pub fn read(roots: &[PathBuf]) -> Declared {
 	read_with(Reader::default(), roots)
+}
+
+/// Where the package list of a target, in its `main` file or one that this
+/// follows, has the package `attr` besides the entries that `managed` holds,
+/// which Settings itself can take out.
+#[must_use]
+pub fn beside_the_managed(
+	main: &Path,
+	managed: &crate::ManagedFile,
+	home: bool,
+	attr: &str,
+) -> Option<Named> {
+	let options = [
+		crate::PackageMode::Configuration,
+		crate::PackageMode::Profile,
+	]
+	.map(|mode| crate::inline::package_attr(home, mode));
+	let own = managed.lines_of(home, attr);
+	let managed = resolved(managed.path());
+	let mut reader = Reader::default();
+	let mut queue = vec![resolved(main)];
+	let mut seen = BTreeSet::new();
+	// Only what a module imports adds to its options. A file that is named
+	// elsewhere can be another system, such as a container.
+	while let Some((files, _)) = queue.pop().map(|path| files_at(&path).unwrap_or_default()) {
+		for file in files {
+			let file = resolved(&file);
+			if crate::inline::is_generated(&file) || !seen.insert(file.clone()) {
+				continue;
+			}
+			reader.file(&file);
+			if let Ok(source) = fs::read_to_string(&file) {
+				let directory = file.parent().unwrap_or(Path::new("/"));
+				queue.extend(crate::manifest::own_imports_in(&source, directory));
+				queue.extend(variant_imports(&source, directory));
+			}
+		}
+	}
+	reader.found.named.into_iter().find(|named| {
+		let option = named.option.as_deref().unwrap_or_default();
+		named.from_pkgs
+			&& named.attr == attr
+			&& options.contains(&inherited(option))
+			&& !(named.file == managed && own.contains(&named.line))
+	})
+}
+
+/// The files that the specialisations and virtual machine variants in the
+/// module `source`, which is in `directory`, import.
+fn variant_imports(source: &str, directory: &Path) -> Vec<PathBuf> {
+	rnix::Root::parse(source)
+		.syntax()
+		.descendants()
+		.filter(|node| node.kind() == Kind::NODE_ATTRPATH_VALUE)
+		.filter(|node| {
+			let Some(path) = module_option(node) else {
+				return false;
+			};
+			let mut path = path.as_slice();
+			if let [first, rest @ ..] = path
+				&& first == "config"
+			{
+				path = rest;
+			}
+			if let [rest @ .., last] = path
+				&& last == "imports"
+			{
+				path = rest;
+			}
+			match path {
+				[first, _, last] => first == "specialisation" && last == "configuration",
+				[first, last] => first == "virtualisation" && last.starts_with("vmVariant"),
+				_ => false,
+			}
+		})
+		.filter_map(|node| node.children().nth(1))
+		.flat_map(|value| crate::manifest::imports_of(&value, directory))
+		.collect()
+}
+
+/// `option` without the part that says that it is in a specialisation or a
+/// virtual machine variant. These have everything that the system has as well.
+fn inherited(option: &str) -> &str {
+	let plain = |option| str::strip_prefix(option, "config.").unwrap_or(option);
+	let option = plain(option);
+	let variant = option
+		.strip_prefix("virtualisation.vmVariant.")
+		.or_else(|| option.strip_prefix("virtualisation.vmVariantWithBootLoader."))
+		.or_else(|| {
+			let (_, rest) = option
+				.strip_prefix("specialisation.")?
+				.split_once(".configuration.")?;
+			Some(rest)
+		});
+	variant.map_or(option, plain)
 }
 
 /// What [`read`] finds in one configuration: in `root`, its main file, and in
@@ -212,6 +313,8 @@ enum Role {
 #[derive(Clone)]
 struct Context<'a> {
 	place: &'a str,
+	/// See [`Named::option`].
+	option: Option<&'a str>,
 	file: &'a Path,
 	source: &'a str,
 	depth: usize,
@@ -271,6 +374,7 @@ impl Reader {
 					if !readable && is_imported(&node) {
 						let context = Context {
 							place: "imports",
+							option: None,
 							file,
 							source: &source,
 							depth: 0,
@@ -283,8 +387,10 @@ impl Reader {
 						continue;
 					};
 					let place = path.join(".");
+					let from_module = module_option(&node).map(|path| path.join("."));
 					let context = Context {
 						place: &place,
+						option: from_module.as_deref(),
 						file,
 						source: &source,
 						depth: 0,
@@ -360,13 +466,15 @@ impl Reader {
 		}
 	}
 
-	fn name(&mut self, node: &SyntaxNode, attr: String, context: &Context<'_>) {
+	fn name(&mut self, node: &SyntaxNode, attr: String, from_pkgs: bool, context: &Context<'_>) {
 		let line = line(node, context.source);
 		let known = self.found.named.iter().any(|named| {
 			named.attr == attr
+				&& named.from_pkgs == from_pkgs
 				&& named.line == line
 				&& named.file == context.file
 				&& named.place == context.place
+				&& named.option.as_deref() == context.option
 		});
 		if !known {
 			self.found.named.push(Named {
@@ -374,6 +482,8 @@ impl Reader {
 				place: context.place.to_owned(),
 				file: context.file.to_path_buf(),
 				line,
+				from_pkgs,
+				option: context.option.map(str::to_owned),
 			});
 		}
 	}
@@ -520,15 +630,13 @@ impl Reader {
 				}
 			}
 			Bound::From(namespace) if role == Role::Package => {
-				self.name(node, below(&namespace, &name), context);
+				let from_pkgs = package_set(&namespace);
+				self.name(node, below(&namespace, &name), from_pkgs, context);
 			}
 			Bound::No if role == Role::Package && !scopes.is_empty() => {
-				let attr = scopes
-					.iter()
-					.rev()
-					.find(|scope| package_set(scope))
-					.map_or_else(|| name.clone(), |scope| below(scope, &name));
-				self.name(node, attr, context);
+				let set = scopes.iter().rev().find(|scope| package_set(scope));
+				let attr = set.map_or_else(|| name.clone(), |scope| below(scope, &name));
+				self.name(node, attr, set.is_some(), context);
 			}
 			_ => self.unread(node, context),
 		}
@@ -540,7 +648,7 @@ impl Reader {
 			&& role == Role::Package
 		{
 			let name = if package == "default" { input } else { package };
-			return self.name(node, unquote(&name), context);
+			return self.name(node, unquote(&name), false, context);
 		}
 		let Some((base, path)) = selected(node) else {
 			return self.unread(node, context);
@@ -561,15 +669,17 @@ impl Reader {
 		while path.len() > 1 && path.last().is_some_and(|part| is_output(part)) {
 			path.pop();
 		}
-		let attr = if base == "pkgs" {
+		let mut from_pkgs = base == "pkgs";
+		let attr = if from_pkgs {
 			path.join(".")
 		} else if scopes.is_empty() || matches!(base.as_str(), "config" | "inputs" | "self") {
 			// Such as `unstable.a`: the attribute has the name.
 			path.pop().unwrap_or_default()
 		} else {
+			from_pkgs = scopes.iter().any(|scope| scope == "pkgs");
 			format!("{base}.{}", path.join("."))
 		};
-		self.name(node, attr, context);
+		self.name(node, attr, from_pkgs, context);
 	}
 
 	fn apply(&mut self, node: &SyntaxNode, role: Role, scopes: &[String], context: &Context<'_>) {
@@ -635,12 +745,13 @@ impl Reader {
 					}
 					(_, Some((base, mut path))) if base.kind() == Kind::NODE_IDENT => {
 						path.pop();
-						let attr = if base.to_string() == "pkgs" {
+						let from_pkgs = base.to_string() == "pkgs";
+						let attr = if from_pkgs {
 							path.join(".")
 						} else {
 							path.last().cloned().unwrap_or_default()
 						};
-						self.name(node, attr, context);
+						self.name(node, attr, from_pkgs, context);
 					}
 					_ => self.unread(node, context),
 				}
@@ -648,7 +759,7 @@ impl Reader {
 			("writeShellScriptBin" | "writeScriptBin", Role::Package, 2) => {
 				match literal(&arguments[1]) {
 					Some(name) => {
-						self.name(node, name, context);
+						self.name(node, name, false, context);
 						self.aside(&last, context);
 					}
 					None => self.unread(node, context),
@@ -675,7 +786,7 @@ impl Reader {
 						match &from {
 							Some(from) => {
 								let attr = below(from, &unquote(&name.to_string()));
-								self.name(&name, attr, context);
+								self.name(&name, attr, package_set(from), context);
 							}
 							None => self.ident(&name, Role::Package, scopes, context),
 						}
@@ -810,6 +921,63 @@ fn option(node: &SyntaxNode) -> Option<(Vec<String>, SyntaxNode)> {
 			}
 			None => return Some((full, value)),
 		}
+	}
+}
+
+/// The path of the option that `node` binds, from the module that the file is.
+/// A module that is written out in `imports` is a part of that one. `None` when
+/// a function gets the set, or a `let` binds it.
+fn module_option(node: &SyntaxNode) -> Option<Vec<String>> {
+	let mut full: Vec<String> = Vec::new();
+	let mut at = node.clone();
+	loop {
+		let path = at.children().next()?;
+		let mut longer: Vec<String> = path
+			.children()
+			.map(|part| part_name(&part))
+			.collect::<Option<_>>()?;
+		if !full.is_empty() && longer.last().is_some_and(|last| last == "imports") {
+			longer.pop();
+		}
+		longer.append(&mut full);
+		full = longer;
+		let set = at
+			.parent()
+			.filter(|set| set.kind() == Kind::NODE_ATTR_SET)?;
+		let mut around = set.parent();
+		at = loop {
+			let Some(above) = around else {
+				return Some(full);
+			};
+			match above.kind() {
+				Kind::NODE_ATTRPATH_VALUE => break above,
+				Kind::NODE_APPLY => {
+					let mut function = above.clone();
+					while function.kind() == Kind::NODE_APPLY {
+						function = function.children().next()?;
+					}
+					let function = function.to_string();
+					let known = [
+						"mkIf",
+						"mkMerge",
+						"mkDefault",
+						"mkForce",
+						"mkBefore",
+						"mkAfter",
+						"mkOverride",
+						"optional",
+						"optionals",
+						"optionalAttrs",
+						"flatten",
+					];
+					if !known.contains(&function.rsplit('.').next()?) {
+						return None;
+					}
+				}
+				_ => {}
+			}
+			around = above.parent();
+		};
 	}
 }
 

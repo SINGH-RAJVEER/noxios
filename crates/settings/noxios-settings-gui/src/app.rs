@@ -963,7 +963,7 @@ impl SettingsApp {
 		if !flake.removable {
 			self.set_status(
 				format!(
-					"{name} shares a line in {} with other entries; remove it by hand.",
+					"{name} shares a line in {} with other entries, or only a variant of the system has it; remove it by hand.",
 					flake.declared_in.as_deref().unwrap_or("your config")
 				),
 				cx,
@@ -987,7 +987,7 @@ impl SettingsApp {
 		if !package.migratable {
 			self.set_status(
 				format!(
-					"{} shares a line in {} with other entries; move it by hand.",
+					"{} shares a line in {} with other entries, or only a variant of the system has it; move it by hand.",
 					package.name, package.source_attr
 				),
 				cx,

@@ -339,7 +339,10 @@ pub fn reaches(roots: &[PathBuf], config: &Path, module: &Path) -> Reach {
 								return Reach::Yes;
 							}
 							open.get_or_insert_with(|| {
-								format!("{} names it outside of its imports", file.display())
+								format!(
+									"{} names it, but not as an import that always applies",
+									file.display()
+								)
 							});
 							continue;
 						}

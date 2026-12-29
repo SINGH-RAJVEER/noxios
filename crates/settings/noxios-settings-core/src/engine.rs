@@ -817,7 +817,7 @@ impl Engine {
 		if let Some((path, _)) = replaced {
 			git_track(&path, reporter);
 			reporter.warn(format!(
-				"{} was deleted, but {} imports it. An empty one was written; pin the packages it held again.",
+				"{} does not exist, but {} imports it. An empty one was written. If it was deleted, pin the packages it held again.",
 				path.display(),
 				self.config.main_file_for(op.scope()).display()
 			));
@@ -1157,7 +1157,7 @@ impl Engine {
 				match imported {
 					Err(error) if adds && !error.is::<noxios_settings_config::files::Edited>() => {
 						Err(error.context(format!(
-							"{} has to import {}; add that import by hand and run this again",
+							"{} has to import {}; add that import by hand, under no condition, and run this again",
 							main_file.display(),
 							file.path().display()
 						)))
