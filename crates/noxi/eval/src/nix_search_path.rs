@@ -227,6 +227,7 @@ impl NixSearchPath {
 		if is_pseudo_url(value) {
 			fetched = io.resolve_lookup_path(value).unwrap_or_default();
 			if fetched.is_none() {
+				crate::ambient::effect("warning");
 				eprintln!(
 					"warning: Nix search path entry '{value}' cannot be downloaded, ignoring"
 				);
@@ -250,6 +251,7 @@ impl NixSearchPath {
 					if !allowed {
 						check_access(io, &path)?;
 					}
+					crate::ambient::effect("warning");
 					eprintln!("warning: Nix search path entry '{value}' does not exist, ignoring");
 					None
 				}

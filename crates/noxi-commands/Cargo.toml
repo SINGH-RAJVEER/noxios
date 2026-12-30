@@ -53,6 +53,7 @@ eval-allocation-diagnostics = []
 [dependencies]
 noxi-telemetry = { version = "0.0.1", path = "../noxi-telemetry" }
 bytes.workspace = true
+blake3.workspace = true
 bstr.workspace = true
 # `no_thp` stops mimalloc from madvising its arenas MADV_HUGEPAGE. On hosts whose
 # THP defrag mode is `madvise`, every first touch of a 2 MiB region then stalls in

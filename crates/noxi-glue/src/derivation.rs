@@ -125,8 +125,8 @@ fn populate_inputs(
 					let absolute = path.to_absolute_path();
 					let valid = match state.store() {
 						Some(local) => local.is_valid_path(path).unwrap_or(false),
-						None => std::fs::symlink_metadata(
-							state.physical_path(std::path::Path::new(&absolute)),
+						None => noxi_eval::ambient::probed::symlink_metadata(
+							&state.physical_path(std::path::Path::new(&absolute)),
 						)
 						.is_ok(),
 					};
@@ -713,12 +713,15 @@ pub(crate) mod derivation_builtins {
 									| "disallowedRequisites"
 									| "maxClosureSize"
 									| "maxSize"
-							) && nix_compat::log::log_enabled(
-								nix_compat::log::VerbosityLevel::Warn,
 							) {
-								eprintln!(
-									"warning: In a derivation named '{name}', 'structuredAttrs' disables the effect of the derivation attribute '{arg_name}'; use 'outputChecks.<output>.{arg_name}' instead"
-								);
+								noxi_eval::ambient::effect("warning");
+								if nix_compat::log::log_enabled(
+									nix_compat::log::VerbosityLevel::Warn,
+								) {
+									eprintln!(
+										"warning: In a derivation named '{name}', 'structuredAttrs' disables the effect of the derivation attribute '{arg_name}'; use 'outputChecks.<output>.{arg_name}' instead"
+									);
+								}
 							}
 						}
 						None => {

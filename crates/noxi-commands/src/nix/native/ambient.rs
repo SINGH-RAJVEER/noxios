@@ -503,6 +503,8 @@ impl Recorder {
 				real,
 				seen,
 			} => return self.file(op, path, real, &seen),
+			// This recorder does not ask for them.
+			Ambient::Probe { .. } | Ambient::Effect(_) => return,
 		};
 		self.write(value);
 	}

@@ -21,6 +21,7 @@ fn resolve_pseudo_url(url: &str) -> String {
 
 /// The store path of the tree a fetched lookup path entry names.
 pub(crate) fn resolve(store: &EvaluatorStore, value: &str) -> std::io::Result<PathBuf> {
+	noxi_eval::ambient::effect("fetch");
 	match value.strip_prefix("flake:") {
 		Some(reference) => resolve_flake(store, reference),
 		None => resolve_tarball(store, &resolve_pseudo_url(value)),

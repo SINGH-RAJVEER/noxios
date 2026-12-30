@@ -32,6 +32,9 @@ impl Lints {
 	}
 
 	fn emit(&self, diagnostics: Vec<Diagnostic>, code: &str, name: &str) -> Result<(), ErrorKind> {
+		if !diagnostics.is_empty() {
+			noxi_eval::ambient::effect("warning");
+		}
 		for diagnostic in diagnostics {
 			if diagnostic.severity == Severity::Fatal {
 				eprint!("{}", diagnostic.render(code, name));

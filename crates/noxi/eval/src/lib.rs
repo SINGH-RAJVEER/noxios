@@ -102,7 +102,10 @@ enum BuilderGlobals {
 /// `search_path` is the text for the list that `nixPath` is.
 fn observe_host_builtins(builtins: &mut [(&'static str, Value)], search_path: &str) {
 	for (name, value) in builtins.iter_mut() {
-		if !matches!(*name, "currentSystem" | "currentTime" | "nixPath") {
+		if !matches!(*name, "currentSystem" | "currentTime" | "nixPath")
+			// Its observer knows the others before the evaluation starts.
+			|| (ambient::prober().is_some() && *name != "currentTime")
+		{
 			continue;
 		}
 		let name: &'static str = name;

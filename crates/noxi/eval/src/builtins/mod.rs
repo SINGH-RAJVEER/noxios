@@ -350,6 +350,7 @@ impl BuiltinState {
 /// Print a `builtins.trace` message: strings as they are and other values
 /// with CppNix's `ValuePrinter`.
 async fn print_trace(co: &GenCo, message: Value, messages: &EvaluationMessages) {
+	crate::ambient::effect("trace");
 	let message = match message {
 		Value::String(s) => s,
 		message => generators::request_print(co, message, PrintOptions::UNLIMITED).await,
@@ -2311,6 +2312,7 @@ mod pure_builtins {
 		// Only strings are accepted, so that later versions can give other
 		// values a meaning.
 		let message = message.to_contextful_str()?;
+		crate::ambient::effect("warning");
 		if state.messages.warning_output.get() {
 			(state.messages.output.borrow())(&warning_lines(
 				b"evaluation warning: ",

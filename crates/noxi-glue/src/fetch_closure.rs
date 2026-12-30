@@ -34,6 +34,7 @@ pub(crate) mod closure_builtins {
 		co: GenCo,
 		value: Value,
 	) -> Result<Value, ErrorKind> {
+		noxi_eval::ambient::effect("fetch");
 		let store = state;
 		let attrs = value.to_attrs().map_err(|err| {
 			err.trace(

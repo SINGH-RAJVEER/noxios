@@ -77,6 +77,7 @@ pub fn parse_hash_format(name: &[u8]) -> Result<HashFormat, ErrorKind> {
 		b"base16" => Ok(HashFormat::Base16),
 		b"nix32" => Ok(HashFormat::Nix32),
 		b"base32" => {
+			crate::ambient::effect("warning");
 			eprintln!(r#"warning: "base32" is a deprecated alias for hash format "nix32"."#);
 			Ok(HashFormat::Nix32)
 		}

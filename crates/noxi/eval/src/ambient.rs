@@ -132,6 +132,12 @@ pub enum Ambient<'a> {
 		real: &'a Path,
 		seen: Seen<'a>,
 	},
+	/// One question to the filesystem and its answer, below what the other
+	/// events say. Only an observer of [`observe_probes`] gets these.
+	Probe { path: &'a Path, probe: Probe<'a> },
+	/// Something that a stored result could not repeat, such as a message.
+	/// Only an observer of [`observe_probes`] gets these.
+	Effect(&'static str),
 }
 
 /// Tell the observer about a file that a part of noxi reads for the
@@ -150,9 +156,29 @@ pub fn reads(op: &'static str, path: &Path, result: &std::io::Result<Vec<u8>>) {
 	}
 }
 
+/// One question to the filesystem and what it said. An evaluation that gets
+/// the same answers to all of them, and to the environment, has the same
+/// result.
+#[derive(Debug)]
+pub enum Probe<'a> {
+	/// `lstat`: the type, and whether the owner may execute it.
+	Kind(Result<(FileType, bool), &'a std::io::Error>),
+	/// `realpath`.
+	Real(Result<&'a Path, &'a std::io::Error>),
+	/// `readlink`.
+	Link(Result<&'a Path, &'a std::io::Error>),
+	/// The whole contents, with links followed.
+	Contents(Result<&'a [u8], &'a std::io::Error>),
+	/// The names in a directory.
+	Names(Result<&'a [std::ffi::OsString], &'a std::io::Error>),
+	/// The names in a directory with their types.
+	Entries(Result<&'a [(bytes::Bytes, FileType)], &'a std::io::Error>),
+}
+
 pub type Observer = Box<dyn Fn(Ambient<'_>) + Send + Sync>;
 
 static OBSERVER: OnceLock<Observer> = OnceLock::new();
+static PROBES: OnceLock<()> = OnceLock::new();
 
 /// Tell the observer that `what` starts.
 pub fn begins(what: &'static str, local: impl FnOnce() -> Option<std::path::PathBuf>) {
@@ -170,8 +196,112 @@ pub fn observe(observer: Observer) {
 	let _ = OBSERVER.set(observer);
 }
 
+/// Report this process's ambient uses to `observer`, with each question to the
+/// filesystem and each effect. Says whether this was the first observer.
+pub fn observe_probes(observer: Observer) -> bool {
+	let first = OBSERVER.set(observer).is_ok();
+	if first {
+		let _ = PROBES.set(());
+	}
+	first
+}
+
+/// The observer, if it asked for probes and effects.
+#[inline]
+pub fn prober() -> Option<&'static Observer> {
+	PROBES.get().and_then(|()| OBSERVER.get())
+}
+
+/// Tell the observer of probes about an effect.
+#[inline]
+pub fn effect(what: &'static str) {
+	if let Some(observer) = prober() {
+		observer(Ambient::Effect(what));
+	}
+}
+
 /// The observer, if this process records.
 #[inline]
 pub fn observer() -> Option<&'static Observer> {
 	OBSERVER.get()
+}
+
+/// Questions to the filesystem that the observer of probes hears of. Without
+/// one they are the calls they are named after.
+#[cfg(feature = "impure")]
+pub mod probed {
+	use std::ffi::OsString;
+	use std::fs::Metadata;
+	use std::io::{self, Read};
+	use std::os::unix::fs::PermissionsExt;
+	use std::path::{Path, PathBuf};
+
+	use super::{Ambient, Probe, prober};
+
+	/// Say what the answer to a question about `path` was.
+	pub fn tell(path: &Path, probe: Probe<'_>) {
+		if let Some(observer) = prober() {
+			observer(Ambient::Probe { path, probe });
+		}
+	}
+
+	#[inline]
+	pub fn symlink_metadata(path: &Path) -> io::Result<Metadata> {
+		let result = std::fs::symlink_metadata(path);
+		if prober().is_some() {
+			tell(
+				path,
+				Probe::Kind(result.as_ref().map(|metadata| {
+					(
+						metadata.file_type().into(),
+						metadata.permissions().mode() & 0o100 != 0,
+					)
+				})),
+			);
+		}
+		result
+	}
+
+	#[inline]
+	pub fn canonicalize(path: &Path) -> io::Result<PathBuf> {
+		let result = std::fs::canonicalize(path);
+		if prober().is_some() {
+			tell(path, Probe::Real(result.as_ref().map(PathBuf::as_path)));
+		}
+		result
+	}
+
+	#[inline]
+	pub fn read_link(path: &Path) -> io::Result<PathBuf> {
+		let result = std::fs::read_link(path);
+		if prober().is_some() {
+			tell(path, Probe::Link(result.as_ref().map(PathBuf::as_path)));
+		}
+		result
+	}
+
+	/// The names in the directory `path`.
+	pub fn names(path: &Path) -> io::Result<Vec<OsString>> {
+		let result = std::fs::read_dir(path).and_then(|entries| {
+			entries
+				.map(|entry| entry.map(|entry| entry.file_name()))
+				.collect::<io::Result<Vec<_>>>()
+		});
+		if prober().is_some() {
+			tell(path, Probe::Names(result.as_deref()));
+		}
+		result
+	}
+
+	/// The whole file, if there is an observer of probes: reading it in parts
+	/// could not say what the reader got.
+	pub fn read(path: &Path) -> Option<io::Result<Vec<u8>>> {
+		prober()?;
+		let mut bytes = Vec::new();
+		let result = std::fs::File::open(path)
+			.and_then(|mut file| file.read_to_end(&mut bytes))
+			.map(|_| bytes);
+		tell(path, Probe::Contents(result.as_deref()));
+		Some(result)
+	}
 }

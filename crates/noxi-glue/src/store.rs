@@ -14,7 +14,7 @@ use bstr::ByteSlice;
 use nix_compat::derivation::{Derivation, OutputHashMode};
 use nix_compat::nixhash::{HashAlgo, NixHash};
 use nix_compat::store_path::{self, StorePath};
-use noxi_eval::ambient::Seen;
+use noxi_eval::ambient::{Probe, Seen, probed};
 use noxi_eval::{
 	EvalIO, FileType, NixAttrs, NixContext, NixContextElement, NixString, StdIO, Value,
 };
@@ -204,6 +204,14 @@ impl EvaluatorStore {
 	}
 
 	pub(crate) fn access_store(&self) -> io::Result<Option<Rc<dyn Store>>> {
+		let store = self.selected_store()?;
+		if store.is_some() {
+			noxi_eval::ambient::effect("store");
+		}
+		Ok(store)
+	}
+
+	fn selected_store(&self) -> io::Result<Option<Rc<dyn Store>>> {
 		if let Some(store) = &self.store {
 			return Ok(Some(store.clone()));
 		}
@@ -845,7 +853,7 @@ impl EvaluatorStore {
 		self.check_visibility(path, false)?;
 		let mut ancestor = path.parent();
 		while let Some(parent) = ancestor {
-			if std::fs::symlink_metadata(self.physical_path(parent))
+			if probed::symlink_metadata(&self.physical_path(parent))
 				.is_ok_and(|metadata| metadata.file_type().is_symlink())
 			{
 				return Err(io::Error::other(format!(
@@ -1013,7 +1021,12 @@ impl EvaluatorStore {
 		if recursive {
 			self.dump_filtered(&mut capture, &physical, filter)?;
 		} else {
-			io::copy(&mut std::fs::File::open(physical)?, &mut capture)?;
+			match probed::read(&physical) {
+				Some(contents) => io::Write::write_all(&mut capture, &contents?)?,
+				None => {
+					io::copy(&mut std::fs::File::open(physical)?, &mut capture)?;
+				}
+			}
 		};
 		let bytes = capture.finish()?;
 		let hash = NixHash::Sha256(bytes.sha256());
@@ -1538,7 +1551,11 @@ impl StoreIO {
 				.collect()),
 			_ => {
 				let physical = self.store.physical_path(path);
-				let mut entries = StdIO.read_dir(&physical)?;
+				let entries = StdIO.read_dir(&physical);
+				if noxi_eval::ambient::prober().is_some() {
+					probed::tell(&physical, Probe::Entries(entries.as_deref()));
+				}
+				let mut entries = entries?;
 				// The union of both directories when the host and the
 				// diverted store have this one.
 				if let Some(real) = &self.store.real_store_dir
@@ -1598,11 +1615,11 @@ impl StoreIO {
 			// A store object is found where it is, not where its parent is.
 			Some(parent) if parent == Path::new(store_path::store_dir()) => {
 				match self.store.mount_of(path) {
-					Some(_) => self.store.physical_path(parent).canonicalize()?.join(name),
+					Some(_) => probed::canonicalize(&self.store.physical_path(parent))?.join(name),
 					None => self.store.physical_path(path),
 				}
 			}
-			Some(parent) => self.store.physical_path(parent).canonicalize()?.join(name),
+			Some(parent) => probed::canonicalize(&self.store.physical_path(parent))?.join(name),
 			None => path.to_owned(),
 		};
 		// Under an allow list the copy holds only what the evaluation may see.
@@ -1952,6 +1969,21 @@ impl EvalIO for StoreIO {
 		// Another look at the file could find something else than what the
 		// evaluation gets.
 		let result = result.map(ReadAhead::new);
+		if noxi_eval::ambient::prober().is_some() && corepkg(path).is_none() {
+			let physical = self.store.physical_path(path);
+			probed::tell(
+				&physical,
+				Probe::Contents(match &result {
+					Ok(ahead) => match &ahead.error {
+						Some(error) => Err(error),
+						None => Ok(ahead.contents.get_ref()),
+					},
+					Err(error) => Err(error),
+				}),
+			);
+			// The position of an attribute names the file that its source is.
+			let _ = probed::canonicalize(&physical);
+		}
 		self.store.note_file("read", path, &result, ReadAhead::seen);
 		Ok(Box::new(result?))
 	}

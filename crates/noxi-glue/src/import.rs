@@ -3,7 +3,6 @@
 
 use std::collections::{BTreeSet, HashSet};
 use std::ffi::OsString;
-use std::fs;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -13,7 +12,7 @@ use bstr::ByteSlice;
 use nix_compat::nixhash::{HashAlgo, NixHash};
 use nix_compat::store_path::StorePath;
 use noxi_eval::AddContext;
-use noxi_eval::ambient::Seen;
+use noxi_eval::ambient::{Seen, probed};
 use noxi_eval::builtin_macros::builtins;
 use noxi_eval::generators::{self, GenCo};
 use noxi_eval::{
@@ -32,7 +31,7 @@ fn io_error(path: &Path, error: std::io::Error) -> ErrorKind {
 }
 
 fn entry_type(path: &Path) -> Result<EntryType, ErrorKind> {
-	let file_type = fs::symlink_metadata(path)
+	let file_type = probed::symlink_metadata(path)
 		.map_err(|e| io_error(path, e))?
 		.file_type();
 	if file_type.is_symlink() {
@@ -60,13 +59,7 @@ async fn filtered_entries(
 	}
 
 	let read_sorted = |dir: &Path| -> Result<std::vec::IntoIter<OsString>, ErrorKind> {
-		let mut names = fs::read_dir(dir)
-			.and_then(|entries| {
-				entries
-					.map(|entry| entry.map(|entry| entry.file_name()))
-					.collect::<std::io::Result<Vec<_>>>()
-			})
-			.map_err(|e| io_error(dir, e))?;
+		let mut names = probed::names(dir).map_err(|e| io_error(dir, e))?;
 		names.sort_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
 		Ok(names.into_iter())
 	};
@@ -187,7 +180,8 @@ async fn copy_path(
 		BTreeSet::new()
 	};
 	// `addPath` follows every symlink in the path, including the last.
-	let resolved = fs::canonicalize(state.physical_path(path)).map_err(|e| io_error(path, e))?;
+	let resolved =
+		probed::canonicalize(&state.physical_path(path)).map_err(|e| io_error(path, e))?;
 	let included = match &filter {
 		Some(filter) => match filtered_entries(state, co, &resolved, filter).await? {
 			Ok(included) => Some(included),

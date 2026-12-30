@@ -27,6 +27,7 @@ pub mod nix_store;
 mod nix_store_ops;
 pub mod paths;
 pub mod prefetch_url;
+mod reuse;
 pub mod search_pattern;
 mod serve;
 pub mod store;

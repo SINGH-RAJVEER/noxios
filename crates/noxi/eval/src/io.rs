@@ -30,6 +30,8 @@ use std::{
 use std::os::unix::ffi::OsStringExt;
 
 #[cfg(feature = "impure")]
+use crate::ambient::probed;
+#[cfg(feature = "impure")]
 use std::fs::File;
 
 /// Types of files as represented by `builtins.readFileType` and `builtins.readDir` in Nix.
@@ -225,15 +227,15 @@ impl EvalIO for StdIO {
 		// CppNix resolves ancestor symlinks but uses lstat for the final
 		// component. A dangling symlink therefore exists. A trailing slash
 		// or `/.` is kept in the syscall path and requires a directory.
-		Ok(std::fs::symlink_metadata(path).is_ok())
+		Ok(probed::symlink_metadata(path).is_ok())
 	}
 
 	fn canonicalize(&self, path: &Path) -> io::Result<PathBuf> {
-		std::fs::canonicalize(path)
+		probed::canonicalize(path)
 	}
 
 	fn read_link(&self, path: &Path) -> io::Result<PathBuf> {
-		std::fs::read_link(path)
+		probed::read_link(path)
 	}
 
 	fn open(&self, path: &Path) -> io::Result<Box<dyn io::Read>> {
@@ -241,7 +243,7 @@ impl EvalIO for StdIO {
 	}
 
 	fn file_type(&self, path: &Path) -> io::Result<FileType> {
-		let file_type = std::fs::symlink_metadata(path)?;
+		let file_type = probed::symlink_metadata(path)?;
 
 		Ok(if file_type.is_dir() {
 			FileType::Directory

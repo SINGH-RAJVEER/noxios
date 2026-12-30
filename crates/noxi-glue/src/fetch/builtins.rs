@@ -182,6 +182,7 @@ async fn fetch_tree(
 	git: bool,
 	final_input: bool,
 ) -> Result<Value, ErrorKind> {
+	noxi_eval::ambient::effect("fetch");
 	let settings = store.fetch_settings();
 	let who = if git { "fetchGit" } else { "fetchTree" };
 	let mut input = match value {
@@ -383,6 +384,7 @@ async fn fetch_url(
 	value: Value,
 	unpack: bool,
 ) -> Result<Value, ErrorKind> {
+	noxi_eval::ambient::effect("fetch");
 	let who = if unpack { "fetchTarball" } else { "fetchurl" };
 	// CppNix forces the argument with no context of its own, so an error
 	// raised while forcing it carries no "while evaluating the url" frame;
@@ -621,6 +623,7 @@ pub(crate) mod fetch_builtins {
 		co: GenCo,
 		#[lazy] value: Value,
 	) -> Result<Value, ErrorKind> {
+		noxi_eval::ambient::effect("fetch");
 		if !state.fetch_settings().flakes {
 			return Err(error(
 				"experimental Nix feature 'flakes' is disabled; add '--extra-experimental-features flakes' to enable it",

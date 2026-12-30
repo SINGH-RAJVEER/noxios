@@ -1707,7 +1707,12 @@ pub fn main(settings: Settings, args: Vec<String>) -> Result<ExitCode, crate::cl
 		return Ok(find_files(&options));
 	}
 	let cwd = std::env::current_dir()?;
-	Ok(run(&options, &cwd, &mut io::stdout().lock()))
+	Ok(crate::reuse::run(
+		&options,
+		&cwd,
+		&mut io::stdout().lock(),
+		|stdout| run(&options, &cwd, stdout),
+	))
 }
 
 /// Open the shared owner once, or open an evaluation owner and a build owner.

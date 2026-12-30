@@ -270,6 +270,7 @@ pub(crate) mod mercurial_builtins {
 		co: GenCo,
 		args: Value,
 	) -> Result<Value, ErrorKind> {
+		noxi_eval::ambient::effect("fetch");
 		let mut url = String::new();
 		let mut name = "source".to_owned();
 		let mut revision = None;

@@ -9,6 +9,7 @@ use std::path::Path;
 
 use nix_compat::nar::MAX_DEPTH;
 use nix_compat::nar::writer::sync as nar;
+use noxi_eval::ambient::probed;
 use sha2::{Digest, Sha256};
 
 /// Decides which entries below the root are part of the archive. It is
@@ -56,7 +57,7 @@ pub fn dump_path<W: Write>(
 	path: &Path,
 	filter: Option<&mut Filter<'_>>,
 ) -> io::Result<()> {
-	let metadata = fs::symlink_metadata(path)?;
+	let metadata = probed::symlink_metadata(path)?;
 	let ty = entry_type(path, &metadata)?;
 	dump(nar::open(writer)?, path, &metadata, ty, filter, 0)
 }
@@ -77,23 +78,24 @@ fn dump<W: Write>(
 		)));
 	}
 	match ty {
-		EntryType::Symlink => node.symlink(fs::read_link(path)?.as_os_str().as_bytes()),
+		EntryType::Symlink => node.symlink(probed::read_link(path)?.as_os_str().as_bytes()),
 		EntryType::Regular => {
 			// CppNix counts a file as executable when its owner may run it.
 			let executable = metadata.permissions().mode() & 0o100 != 0;
+			if let Some(contents) = probed::read(path) {
+				return node.file(executable, metadata.len(), &mut contents?.as_slice());
+			}
 			let mut reader = BufReader::new(File::open(path)?);
 			node.file(executable, metadata.len(), &mut reader)
 		}
 		EntryType::Directory => {
-			let mut names = fs::read_dir(path)?
-				.map(|entry| entry.map(|entry| entry.file_name()))
-				.collect::<io::Result<Vec<_>>>()?;
+			let mut names = probed::names(path)?;
 			names.sort_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
 
 			let mut directory = node.directory()?;
 			for name in names {
 				let child = path.join(&name);
-				let metadata = fs::symlink_metadata(&child)?;
+				let metadata = probed::symlink_metadata(&child)?;
 				let ty = entry_type(&child, &metadata)?;
 				if let Some(filter) = filter.as_deref_mut()
 					&& !filter(&child, ty)?
@@ -123,6 +125,9 @@ pub fn nar_sha256(path: &Path, filter: Option<&mut Filter<'_>>) -> io::Result<[u
 
 /// The SHA-256 digest of a regular file's contents, for flat imports.
 pub fn file_sha256(path: &Path) -> io::Result<[u8; 32]> {
+	if let Some(contents) = probed::read(path) {
+		return Ok(Sha256::digest(contents?).into());
+	}
 	let mut hasher = Sha256::new();
 	io::copy(&mut File::open(path)?, &mut hasher)?;
 	Ok(hasher.finalize().into())
