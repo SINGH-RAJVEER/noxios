@@ -50,11 +50,8 @@ fn operations(chunk: &Chunk) -> impl Iterator<Item = (usize, Op)> + '_ {
 				Op::CoerceToString => at += 1,
 				_ => {
 					at += chunk.read_uvarint(at).1;
-					let (data, size) = chunk.read_uvarint(at);
-					at += size;
-					for _ in 0..data >> 1 {
-						at += chunk.read_uvarint(at).1;
-					}
+					let (header, list) = chunk.read_capture_header(at);
+					at = list + header.size();
 				}
 			},
 		}
@@ -65,17 +62,11 @@ fn operations(chunk: &Chunk) -> impl Iterator<Item = (usize, Op)> + '_ {
 /// The code a closure or thunk is made from by the instruction at `at`, and
 /// where its captures are read from.
 fn nested(chunk: &Chunk, at: usize) -> Option<(&Rc<Lambda>, Vec<Position>)> {
-	let mut at = at + 1;
-	let (constant, size) = chunk.read_uvarint(at);
-	at += size;
-	let (data, size) = chunk.read_uvarint(at);
-	at += size;
-	let positions = (0..data >> 1)
-		.map(|_| {
-			let (position, size) = chunk.read_uvarint(at);
-			at += size;
-			Position(position)
-		})
+	let (constant, size) = chunk.read_uvarint(at + 1);
+	let (header, list) = chunk.read_capture_header(at + 1 + size);
+	let list = &chunk.code[list..];
+	let positions = (0..header.count())
+		.map(|index| header.position(list, index))
 		.collect();
 	match chunk.get_constant(ConstantIdx(constant as usize))? {
 		Value::Blueprint(lambda) => Some((lambda, positions)),

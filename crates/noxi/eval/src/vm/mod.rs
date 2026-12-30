@@ -1669,11 +1669,16 @@ where
 					// A new thunk immediately consumed by Force cannot escape.
 					// Enter its unchanged bytecode and captures directly, retaining
 					// the force continuation for identical error/context handling.
-					// Deferred recursive captures and observers retain the old path.
+					// Deferred recursive captures and observers retain the old path,
+					// and so do closed expressions while recording: they can be the
+					// value of a file, which an explanation names by its thunk.
 					if op == Op::ThunkSuspended
 						&& !OBSERVED
 						&& frame.next_is(Op::Force)
 						&& !deferred
+						&& !(self.recording
+							&& upvalues.len() == 0
+							&& upvalues.with_stack_len() == 0)
 					{
 						debug_assert!(blueprint.suspended_span.is_some());
 						let suspended_at = blueprint.thunk_span();
