@@ -538,8 +538,9 @@ The [performance plan](docs/performance.md) defines 32 hypotheses and the [catal
 - [ ] Investigate evaluator caching/representation, sandbox reuse, allocators/LTO/PGO, filesystem copies, and GC improvements from measured profiles; keep cold/warm and memory regressions visible.
 - [x] Give each execution of a closed thunk or closure its own identity, as CppNix does. The earlier 6.7 times lead on a bulk package query depended on the shared instances and is withdrawn.
 - [ ] Reduce the work per evaluator operation, in four parallel lanes that are merged and reviewed together:
-	- [ ] Frames, calls and forces: smaller frames with fewer moves, and error contexts that cost nothing until an error is reported.
-	- [ ] Native builtins and comparisons: no resumable generator where the work finishes without suspending.
-	- [ ] Captures, operands and value copies: cheaper capture construction and bytecode operand decoding.
-	- [ ] Attribute sets, strings, the front end and derivation serialization.
+	- [x] Frames, calls and forces: smaller frames with fewer moves, and error contexts that cost nothing until an error is reported.
+	- [x] Native builtins and comparisons: no resumable generator where the work finishes without suspending.
+	- [x] Captures, operands and value copies: cheaper capture construction and bytecode operand decoding.
+	- [x] Attribute sets, strings, the front end and derivation serialization.
+- [x] Research which execution, memory and caching designs could reach five times the speed of CppNix at lower memory use, with estimates, soundness limits and a first experiment for each.
 - [ ] Evaluate chunked storage, lazy materialization, delta/metadata protocols, and fleet reuse in separate opt-in research lanes with first-use/full-use, offline, recovery, and compatibility import/export evidence.
