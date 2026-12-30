@@ -12,6 +12,8 @@ The [runner](../benchmarks/README.md) implements 39 subsets of the 153 scenarios
 
 ## Baselines and artifacts
 
+Run the benchmarks in the project devenv shell. The source fingerprint covers both devenv files, the flake and Cargo inputs, and the workspace Rust sources. The report records the active compiler’s verbose version separately from each measured executable’s digest.
+
 Use the project-pinned CppNix 2.35.2 release at `2c73b59da29606068c0c98db015dd3a66955525d`. Build it with the existing `just reference` recipe in `devenv shell`; identify the reference binaries explicitly rather than using whichever `nix` appears on PATH. The local official source checkout is optional evidence, not the executable baseline. Preserve `argv[0]` command symlinks because CppNix selects legacy commands through them.
 
 Build candidate binaries with the normal portable release profile and recorded feature set. The existing `release-with-debug` profile can support profiling; record any difference from distributed release settings. Do not time Cargo/Nix builds of the benchmarking tools or their package-manager artifacts inside installation scenarios. Record the packaging expression, source revision, dirty tree digest, Cargo lock digest, compiler, build flags, linked libraries, allocator, binary digests, executable paths, and versions for both engines. A JJ change ID alone is insufficient to identify a mutable working copy.

@@ -39,7 +39,7 @@ def write_json(path: Path, value: object):
 
 def source_identity(root: Path = ROOT) -> dict:
 	hash_ = hashlib.sha256()
-	paths = [root / name for name in ["Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".cargo/config.toml", "flake.nix", "flake.lock"]]
+	paths = [root / name for name in ["Cargo.toml", "Cargo.lock", "devenv.nix", "devenv.lock", ".cargo/config.toml", "flake.nix", "flake.lock"]]
 	paths += list((root / "crates").rglob("*.rs")) + list((root / "crates").rglob("Cargo.toml"))
 	for path in sorted(paths):
 		hash_.update(str(path.relative_to(root)).encode())
@@ -47,7 +47,8 @@ def source_identity(root: Path = ROOT) -> dict:
 	result = subprocess.run(["jj", "log", "-r", "@", "--no-graph", "-T", 'commit_id ++ "\\n"'], cwd=root, capture_output=True, text=True)
 	return {"source_tree_sha256": hash_.hexdigest(), "jj_revision": result.stdout.strip() if result.returncode == 0 else None,
 		"cargo_lock_sha256": digest(root / "Cargo.lock"), "flake_lock_sha256": digest(root / "flake.lock"),
-		"rust_toolchain": (root / "rust-toolchain.toml").read_text(), "cargo_config": (root / ".cargo/config.toml").read_text()}
+		"devenv_lock_sha256": digest(root / "devenv.lock"), "cargo_config": (root / ".cargo/config.toml").read_text(),
+		"rust_toolchain": subprocess.run(["rustc", "--version", "--verbose"], capture_output=True, text=True, check=True).stdout}
 
 
 def artifact(directory: Path, role: str, work: Path, timeout: float) -> dict:
@@ -470,7 +471,7 @@ def main() -> int:
 		metadata = {"schema_version": SCHEMA_VERSION, "run_id": output.name,
 			"runner_sources": {name: digest(ROOT / "benchmarks" / name) for name in ["run.py", "fixtures.py", "process.py", "exec.c", "catalog.tsv", "host.py", "eval-08.nix"]},
 			"collector_runtime": {"python": sys.version, "cc": subprocess.run(["cc", "--version"], capture_output=True, text=True, check=True).stdout.splitlines()[0],
-				"rustc": subprocess.run(["rustc", "--version", "--verbose"], capture_output=True, text=True, check=True).stdout},
+				"rustc": identity["rust_toolchain"]},
 			"reference_revision_declared_by_project_lock": PINNED_REVISION,
 			"reference_binary_revision_not_inferred_from_version": True,
 			"artifacts": artifacts, "candidate_source_identity": artifacts["candidate"].get("source_identity", identity),

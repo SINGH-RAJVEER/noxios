@@ -14,7 +14,22 @@ from unittest.mock import patch
 
 from fixtures import Fixtures, CacheServer, PACKAGE_PATHS, QUALIFICATION_DRVS, Operation, environment, make_tree, remove_tree, tree_digest
 from process import Cgroup, build_launcher, run_process
-from run import ROOT, evaluator_verdict, paired_summary, verify
+from run import ROOT, evaluator_verdict, paired_summary, source_identity, verify
+
+
+class SourceIdentityTests(unittest.TestCase):
+	def test_tracks_devenv_inputs(self):
+		with tempfile.TemporaryDirectory() as tmp:
+			root = Path(tmp)
+			(root / ".cargo").mkdir()
+			for name in ["Cargo.toml", "Cargo.lock", ".cargo/config.toml", "flake.nix", "flake.lock", "devenv.nix", "devenv.lock"]:
+				(root / name).touch()
+			before = source_identity(root)
+			self.assertIn("rustc ", before["rust_toolchain"])
+			(root / "devenv.lock").write_text("{}")
+			after = source_identity(root)
+			self.assertNotEqual(before["source_tree_sha256"], after["source_tree_sha256"])
+			self.assertNotEqual(before["devenv_lock_sha256"], after["devenv_lock_sha256"])
 
 
 class EvaluatorGateTests(unittest.TestCase):
