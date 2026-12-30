@@ -202,6 +202,20 @@ impl Scope {
 		}
 	}
 
+	/// As [`Scope::inherit`], built in the buffers of the finished scope
+	/// `spare`.
+	pub fn inherit_into(&self, mut spare: Self) -> Self {
+		spare.locals.clear();
+		spare.upvalues.clear();
+		spare.uninitialised_by_depth.clear();
+		Self {
+			locals: spare.locals,
+			upvalues: spare.upvalues,
+			uninitialised_by_depth: spare.uninitialised_by_depth,
+			..self.inherit()
+		}
+	}
+
 	/// Increase the `with`-stack size of this scope.
 	pub fn push_with(&mut self) {
 		self.with_stack_size += 1;

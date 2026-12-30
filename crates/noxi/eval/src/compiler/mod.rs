@@ -66,13 +66,31 @@ impl LambdaCtx {
 		}
 	}
 
-	fn inherit(&self) -> Self {
+	/// A context nested in this one, built in the buffers of a finished
+	/// context if there is one.
+	fn inherit(&self, spare: Option<SpareBuffers>) -> Self {
+		let mut lambda = Lambda::default();
+		let scope = match spare {
+			Some(spare) => {
+				lambda.chunk = spare.chunk;
+				self.scope.inherit_into(spare.scope)
+			}
+			None => self.scope.inherit(),
+		};
 		LambdaCtx {
-			lambda: Lambda::default(),
-			scope: self.scope.inherit(),
+			lambda,
+			scope,
 			captures_with_stack: false,
 		}
 	}
+}
+
+/// The buffers of a finished [`LambdaCtx`]. Most lambdas are small and a file
+/// has many, so without these each would grow several vectors from empty.
+struct SpareBuffers {
+	/// Empty, as [`Chunk::take_finished`] leaves it.
+	chunk: Chunk,
+	scope: Scope,
 }
 
 /// When compiling functions with an argument attribute set destructuring pattern,
@@ -156,6 +174,15 @@ pub fn global_builtin_names() -> &'static [&'static str] {
 
 pub struct Compiler<'source, 'observer> {
 	contexts: Vec<LambdaCtx>,
+
+	/// Buffers of finished contexts for later ones to reuse, at most as many
+	/// as contexts were ever open at once.
+	spare_buffers: Vec<SpareBuffers>,
+
+	/// The strings [`Compiler::push_context`] has emitted. There are only a
+	/// few different ones, each longer than strings are interned.
+	context_hints: Vec<(&'static str, Value)>,
+
 	warnings: Vec<EvalWarning>,
 	errors: Vec<Error>,
 	root_dir: PathBuf,
@@ -232,6 +259,8 @@ impl<'source, 'observer> Compiler<'source, 'observer> {
 			observer,
 			globals,
 			contexts: vec![LambdaCtx::new()],
+			spare_buffers: vec![],
+			context_hints: vec![],
 			warnings: vec![],
 			errors: vec![],
 			dead_scope: 0,
@@ -631,8 +660,17 @@ impl Compiler<'_, '_> {
 		}
 	}
 
-	fn push_context<N: ToSpan>(&mut self, hint: &str, node: &N) {
-		self.emit_constant(Value::from(hint), node);
+	fn push_context<N: ToSpan>(&mut self, hint: &'static str, node: &N) {
+		let known = self.context_hints.iter().find(|(known, _)| *known == hint);
+		let value = match known {
+			Some((_, value)) => value.clone(),
+			None => {
+				let value = Value::from(hint);
+				self.context_hints.push((hint, value.clone()));
+				value
+			}
+		};
+		self.emit_constant(value, node);
 		self.push_op(Op::PushContext, node);
 	}
 
@@ -1632,7 +1670,8 @@ impl Compiler<'_, '_> {
 			.lambda
 			.chunk
 			.push_op(Op::Return, self.span_for(node));
-		compiled.lambda.chunk.shrink_to_fit();
+		let finished = compiled.lambda.chunk.take_finished();
+		let spare_chunk = std::mem::replace(&mut compiled.lambda.chunk, finished);
 
 		// A thunk without captures becomes a constant suspended at the span of
 		// its expression. Record it before observers can share the lambda; the
@@ -1659,6 +1698,10 @@ impl Compiler<'_, '_> {
 				},
 				node,
 			);
+			self.spare_buffers.push(SpareBuffers {
+				chunk: spare_chunk,
+				scope: compiled.scope,
+			});
 			return;
 		}
 
@@ -1681,9 +1724,13 @@ impl Compiler<'_, '_> {
 		self.emit_upvalue_data(
 			outer_slot,
 			node,
-			compiled.scope.upvalues,
+			&compiled.scope.upvalues,
 			compiled.captures_with_stack,
 		);
+		self.spare_buffers.push(SpareBuffers {
+			chunk: spare_chunk,
+			scope: compiled.scope,
+		});
 
 		// The VM creates the thunk after reading these operands, at the span
 		// the last of them maps to, so record that span instead of looking it
@@ -1846,7 +1893,7 @@ impl Compiler<'_, '_> {
 		&mut self,
 		slot: LocalIdx,
 		_: &T, // TODO
-		upvalues: Vec<Upvalue>,
+		upvalues: &[Upvalue],
 		capture_with: bool,
 	) {
 		// Dead code puts nothing in `slot`, which holds the value of live code
@@ -1861,8 +1908,8 @@ impl Compiler<'_, '_> {
 		self.push_uvarint(data.into_raw());
 
 		for upvalue in upvalues {
-			match upvalue.kind {
-				UpvalueKind::Local(idx) => {
+			match &upvalue.kind {
+				&UpvalueKind::Local(idx) => {
 					let target = &self.scope()[idx];
 					let stack_idx = self.scope().stack_index(idx);
 
@@ -1880,7 +1927,7 @@ impl Compiler<'_, '_> {
 					}
 				}
 
-				UpvalueKind::Upvalue(idx) => {
+				&UpvalueKind::Upvalue(idx) => {
 					self.push_uvarint(Position::upvalue_index(idx).0);
 				}
 			};
@@ -1960,7 +2007,8 @@ impl Compiler<'_, '_> {
 	/// Open a new lambda context within which to compile a function,
 	/// closure or thunk.
 	fn new_context(&mut self) {
-		self.contexts.push(self.context().inherit());
+		let spare = self.spare_buffers.pop();
+		self.contexts.push(self.context().inherit(spare));
 	}
 
 	/// Declare a local variable known in the scope that is being
@@ -2336,7 +2384,9 @@ pub fn compile(
 	}
 	c.push_op(Op::Return, &root_span);
 
-	let lambda = Rc::new(c.contexts.pop().unwrap().lambda);
+	let mut lambda = c.contexts.pop().unwrap().lambda;
+	lambda.chunk.shrink_to_fit();
+	let lambda = Rc::new(lambda);
 	c.observer.observe_compiled_toplevel(&lambda);
 
 	Ok(CompilationOutput {

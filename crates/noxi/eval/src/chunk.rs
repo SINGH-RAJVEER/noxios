@@ -6,6 +6,24 @@ use std::io::Write;
 /// Maximum size of a u64 encoded in the vu128 varint encoding.
 const U64_VARINT_SIZE: usize = 9;
 
+/// Largest contents, in bytes, that [`take_exact`] copies out of a buffer.
+const MAX_COPIED_BYTES: usize = 16 * 1024;
+
+/// Move the contents of `buffer` into an allocation of their size, leaving
+/// `buffer` empty with its capacity. Long contents take the buffer with them
+/// instead of being copied.
+fn take_exact<T>(buffer: &mut Vec<T>) -> Vec<T> {
+	if std::mem::size_of_val(buffer.as_slice()) > MAX_COPIED_BYTES {
+		let mut taken = std::mem::take(buffer);
+		taken.shrink_to_fit();
+		return taken;
+	}
+
+	let mut exact = Vec::with_capacity(buffer.len());
+	exact.append(buffer);
+	exact
+}
+
 /// Represents a source location from which one or more operations
 /// were compiled.
 ///
@@ -129,6 +147,30 @@ impl Chunk {
 
 		let last_op = self.last_op as usize;
 		Some((self.code[last_op].into(), last_op))
+	}
+
+	/// Move the finished chunk out, leaving this one empty with its buffers
+	/// for the next chunk to be built in.
+	///
+	/// A finished chunk stays alive as long as its lambda, so it must not keep
+	/// spare capacity. Shrinking its vectors does not ensure that: mimalloc
+	/// leaves a reallocation in place while it fills at least half its block.
+	pub(crate) fn take_finished(&mut self) -> Chunk {
+		let mut attrsets_pos_spans = self.attrsets_pos_spans.take();
+		if let Some(spans) = &mut attrsets_pos_spans
+			&& spans.len() < spans.capacity()
+		{
+			**spans = take_exact(spans);
+		}
+
+		Chunk {
+			code: take_exact(&mut self.code),
+			constants: take_exact(&mut self.constants),
+			attrsets_pos_spans,
+			attrset_positions: std::mem::take(&mut self.attrset_positions),
+			spans: take_exact(&mut self.spans),
+			last_op: std::mem::take(&mut self.last_op),
+		}
 	}
 
 	/// Release the spare capacity of a finished chunk, which stays alive as
@@ -409,6 +451,38 @@ mod tests {
         ];
 
 		assert_eq!(chunk.code, expected);
+	}
+
+	#[test]
+	fn take_finished_leaves_an_empty_chunk() {
+		let mut chunk = Chunk::default();
+		for value in 0..5 {
+			let idx = chunk.push_constant(Value::Integer(value));
+			chunk.push_op(Op::Constant, dummy_span());
+			chunk.push_uvarint(idx.0 as u64);
+			chunk.push_attrsets_pos_span(dummy_span());
+		}
+		let code = chunk.code.clone();
+
+		let finished = chunk.take_finished();
+		assert_eq!(finished.code, code);
+		assert_eq!(finished.code.capacity(), code.len());
+		assert_eq!(finished.constants.len(), 5);
+		assert_eq!(finished.constants.capacity(), 5);
+		assert_eq!(finished.attrsets_pos_spans().len(), 5);
+		assert_eq!(finished.last_op(), Some((Op::Constant, 8)));
+		assert_eq!(finished.first_span(), dummy_span());
+
+		assert!(chunk.code.is_empty() && chunk.code.capacity() > 0);
+		assert!(chunk.constants.is_empty() && chunk.spans.is_empty());
+		assert!(chunk.attrsets_pos_spans().is_empty());
+		assert_eq!(chunk.last_op(), None);
+
+		// Nothing of the finished chunk reaches the next one.
+		chunk.push_op(Op::Return, dummy_span());
+		let next = chunk.take_finished();
+		assert_eq!(next.code, [Op::Return as u8]);
+		assert_eq!(next.first_span(), dummy_span());
 	}
 
 	#[test]
