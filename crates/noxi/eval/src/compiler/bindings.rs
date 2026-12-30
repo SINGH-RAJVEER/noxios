@@ -796,9 +796,9 @@ impl Compiler<'_, '_> {
 					c.emit_constant(c.source_string(name.as_str()), &span);
 					c.push_op(Op::AttrsTrySelect, &span);
 					let not_found = c.push_op(Op::JumpIfNotFound, &span);
-					c.push_u16(0);
+					c.push_u32(0);
 					let found = c.push_op(Op::Jump, &span);
-					c.push_u16(0);
+					c.push_u32(0);
 					c.patch_jump(not_found);
 
 					match value {

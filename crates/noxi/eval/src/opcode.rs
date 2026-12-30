@@ -287,7 +287,7 @@ pub enum OpArg {
 	None,
 	/// Unsigned variable-length integer.
 	Uvarint,
-	/// [`u16`] argument as two bytes.
+	/// [`u32`] argument as four bytes: the distance of a jump.
 	Fixed,
 	/// Operation-dependent type.
 	Custom,

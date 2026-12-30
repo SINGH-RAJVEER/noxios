@@ -44,7 +44,7 @@ fn operations(chunk: &Chunk) -> impl Iterator<Item = (usize, Op)> + '_ {
 		at += 1;
 		match op.arg_type() {
 			OpArg::None => {}
-			OpArg::Fixed => at += 2,
+			OpArg::Fixed => at += 4,
 			OpArg::Uvarint => at += chunk.read_uvarint(at).1,
 			OpArg::Custom => match op {
 				Op::CoerceToString => at += 1,

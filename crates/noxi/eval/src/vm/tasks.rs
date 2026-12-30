@@ -372,11 +372,9 @@ impl Loop {
 				}
 			}
 			Body::Join { context, out, .. } => {
-				let mut string = value.to_contextful_str()?;
+				let string = value.to_contextful_str()?;
 				out.push_str(&string);
-				if let Some(other) = string.take_context() {
-					context.extend(*other);
-				}
+				context.mimic(&string);
 			}
 			Body::Zip { merged, .. } => {
 				let set = value.to_attrs().trace(

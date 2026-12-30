@@ -606,3 +606,23 @@ fn scoped_imports_resolve_symlinks_each_time() {
 	assert!(result.errors.is_empty(), "{:?}", result.errors);
 	assert_matches!(result.value, Some(Value::Integer(23)));
 }
+
+/// The code of a large literal is emitted between a jump and its destination.
+#[test]
+fn jumps_pass_large_branches() {
+	let elements = "(x + 1) ".repeat(30_000);
+	for (expression, expected) in [
+		(format!("(x: if x == 0 then [ {elements} ] else 7) 1"), 7),
+		(format!("(x: if x == 1 then 7 else [ {elements} ]) 1"), 7),
+		(
+			format!("(x: if x == 1 && [ {elements} ] != [ ] then 7 else 8) 0"),
+			8,
+		),
+	] {
+		let result = Evaluation::builder_pure()
+			.build()
+			.evaluate(expression, None);
+		assert!(result.errors.is_empty(), "{:?}", result.errors);
+		assert!(matches!(result.value, Some(Value::Integer(value)) if value == expected));
+	}
+}

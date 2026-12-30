@@ -177,27 +177,28 @@ impl Chunk {
 		(CaptureHeader::from_raw(raw), idx + size)
 	}
 
-	pub fn push_u16(&mut self, data: u16) {
+	pub fn push_u32(&mut self, data: u32) {
 		self.code.extend_from_slice(&data.to_le_bytes())
 	}
 
 	/// Patches the argument to the jump operand of the jump at the given index
 	/// to point to the *next* instruction that will be emitted.
 	pub fn patch_jump(&mut self, idx: usize) {
-		let offset = (self.code.len() - idx - /* arg idx = */ 1 - /* jump arg size = */ 2) as u16;
-		self.code[idx + 1..idx + 3].copy_from_slice(&offset.to_le_bytes())
+		let offset = self.code.len() - idx - /* arg idx = */ 1 - /* jump arg size = */ 4;
+		let offset = u32::try_from(offset).expect("a jump exceeds 4 GiB");
+		self.code[idx + 1..idx + 5].copy_from_slice(&offset.to_le_bytes())
 	}
 
-	pub fn read_u16(&self, idx: usize) -> u16 {
-		if idx + 2 > self.code.len() {
-			panic!("noxi bug: invalid bytecode (expected u16 operand not found)")
+	pub fn read_u32(&self, idx: usize) -> u32 {
+		if idx + 4 > self.code.len() {
+			panic!("noxi bug: invalid bytecode (expected u32 operand not found)")
 		}
 
-		let byte_array: &[u8; 2] = &self.code[idx..idx + 2]
+		let byte_array: &[u8; 4] = &self.code[idx..idx + 4]
 			.try_into()
 			.expect("fixed-size slice can not fail to convert to array");
 
-		u16::from_le_bytes(*byte_array)
+		u32::from_le_bytes(*byte_array)
 	}
 
 	/// Get the first span of a chunk, no questions asked.
@@ -362,9 +363,9 @@ impl Chunk {
 			}
 
 			OpArg::Fixed => {
-				let arg = self.read_u16(idx.0 + 1);
+				let arg = self.read_u32(idx.0 + 1);
 				writeln!(writer, "Op{op:?}({arg})")?;
-				Ok(3)
+				Ok(5)
 			}
 
 			OpArg::Uvarint => {
@@ -422,7 +423,7 @@ impl Chunk {
 					let (_, len) = self.read_uvarint(idx + 1);
 					len + 1
 				}
-				OpArg::Fixed => 3,
+				OpArg::Fixed => 5,
 				OpArg::Custom => match op {
 					Op::CoerceToString => 2,
 
@@ -480,7 +481,7 @@ mod tests {
 		chunk.push_uvarint(0);
 
 		let idx = chunk.push_op(Op::Jump, dummy_span());
-		chunk.push_u16(0);
+		chunk.push_u32(0);
 
 		chunk.push_op(Op::Constant, dummy_span());
 		chunk.push_uvarint(1);
@@ -491,7 +492,7 @@ mod tests {
 		#[rustfmt::skip]
         let expected: Vec<u8> = vec![
             Op::Constant as u8, 0,
-            Op::Jump as u8, 2, 0,
+            Op::Jump as u8, 2, 0, 0, 0,
             Op::Constant as u8, 1,
             Op::Return as u8,
         ];
@@ -561,7 +562,7 @@ mod tests {
 		chunk.push_uvarint(0);
 
 		let idx = chunk.push_op(Op::Jump, dummy_span());
-		chunk.push_u16(0);
+		chunk.push_u32(0);
 
 		chunk.push_op(Op::Constant, dummy_span());
 		chunk.push_uvarint(1);
@@ -570,6 +571,6 @@ mod tests {
 		chunk.push_op(Op::Return, dummy_span());
 
 		assert_eq!(chunk.op_count(), 4);
-		assert_eq!(chunk.code.len(), 8);
+		assert_eq!(chunk.code.len(), 10);
 	}
 }

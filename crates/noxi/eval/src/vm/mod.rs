@@ -41,9 +41,9 @@ use crate::{
 	opcode::{CodeIdx, Op, Position, UpvalueIdx},
 	upvalues::{CaptureHeader, CapturePool, FrameUpvalues, Upvalues},
 	value::{
-		Aliases, Builtin, BuiltinResult, Closure, CodeContext, CoercionKind, Followed, Lambda, Leaf,
-		NixAttrs, NixContext, NixList, PointerEquality, PrintOptions, Thunk, Value, ValuePrinter,
-		canon_path,
+		Aliases, Builtin, BuiltinResult, Closure, CodeContext, CoercionKind, Followed, Lambda,
+		Leaf, NixAttrs, NixContext, NixList, PointerEquality, PrintOptions, Thunk, Value,
+		ValuePrinter, canon_path,
 	},
 	vm::generators::GenCo,
 	warnings::{EvalWarning, WarningKind},
@@ -159,7 +159,9 @@ impl<T, S: GetSpan, IO> WithSpan<T, S, IO> for Result<T, ErrorKind> {
 							error = Error::new(
 								ErrorKind::NativeError {
 									err: Box::new(error),
-									gen_type: trace.builtin_name().unwrap_or_else(|| pending.name()),
+									gen_type: trace
+										.builtin_name()
+										.unwrap_or_else(|| pending.name()),
 								},
 								*span,
 								vm.source.clone(),
@@ -386,10 +388,15 @@ impl BytecodeFrame {
 		arg
 	}
 
-	/// Read a fixed-size u16 and increment the frame pointer.
+	/// Read a fixed-size u32 and increment the frame pointer.
 	#[inline(always)]
-	fn read_u16(&mut self) -> u16 {
-		u16::from_le_bytes([self.read_u8(), self.read_u8()])
+	fn read_u32(&mut self) -> u32 {
+		u32::from_le_bytes([
+			self.read_u8(),
+			self.read_u8(),
+			self.read_u8(),
+			self.read_u8(),
+		])
 	}
 
 	/// Whether the next instruction is `op`. Not for use after
@@ -422,7 +429,7 @@ impl BytecodeFrame {
 			return false;
 		};
 		self.skip_fused();
-		let offset = self.read_u16() as usize;
+		let offset = self.read_u32() as usize;
 		debug_assert!(offset != 0);
 		if condition == jumps_on {
 			self.ip += offset;
@@ -1950,7 +1957,7 @@ where
 				},
 
 				Op::JumpIfFalse => {
-					let offset = frame.read_u16() as usize;
+					let offset = frame.read_u32() as usize;
 					debug_assert!(offset != 0);
 					if !self
 						.stack_peek(0)
@@ -1963,7 +1970,7 @@ where
 				}
 
 				Op::JumpIfCatchable => {
-					let offset = frame.read_u16() as usize;
+					let offset = frame.read_u32() as usize;
 					debug_assert!(offset != 0);
 					match *self.stack_peek(0) {
 						Value::Catchable(_) => frame.ip += offset,
@@ -1980,7 +1987,7 @@ where
 				}
 
 				Op::JumpIfNoFinaliseRequest => {
-					let offset = frame.read_u16() as usize;
+					let offset = frame.read_u32() as usize;
 					debug_assert!(offset != 0);
 					match self.stack_peek(0) {
 						Value::FinaliseRequest(finalise) => {
@@ -2049,7 +2056,7 @@ where
 				}
 
 				Op::JumpIfNotFound => {
-					let offset = frame.read_u16() as usize;
+					let offset = frame.read_u32() as usize;
 					debug_assert!(offset != 0);
 					if matches!(self.stack_peek(0), Value::AttrNotFound) {
 						self.stack_pop();
@@ -2058,7 +2065,7 @@ where
 				}
 
 				Op::Jump => {
-					let offset = frame.read_u16() as usize;
+					let offset = frame.read_u32() as usize;
 					debug_assert!(offset != 0);
 					frame.ip += offset;
 				}
@@ -2147,7 +2154,7 @@ where
 				}
 
 				Op::JumpIfTrue => {
-					let offset = frame.read_u16() as usize;
+					let offset = frame.read_u32() as usize;
 					debug_assert!(offset != 0);
 					if self
 						.stack_peek(0)
@@ -3073,19 +3080,18 @@ where
 	/// The frame that runs a closure whose argument is on top of the stack,
 	/// after [`VM::begin_call`] allowed the call. `lambda` is the closure's.
 	#[inline(always)]
-	fn closure_frame(&self, closure: Rc<Closure>, lambda: Rc<Lambda>, entry: Entry) -> BytecodeFrame {
+	fn closure_frame(
+		&self,
+		closure: Rc<Closure>,
+		lambda: Rc<Lambda>,
+		entry: Entry,
+	) -> BytecodeFrame {
 		let depth = self.call_depth + usize::from(lambda.counts_as_call);
 		// The stack offset is always `stack.len() - arg_count`, and
 		// since this handles native Nix functions (which always take
 		// only a single argument and are curried), the offset is
 		// `stack_len - 1`.
-		BytecodeFrame::new(
-			lambda,
-			closure.into(),
-			entry,
-			self.stack.len() - 1,
-			depth,
-		)
+		BytecodeFrame::new(lambda, closure.into(), entry, self.stack.len() - 1, depth)
 	}
 
 	fn call_value(
@@ -3566,13 +3572,13 @@ fn leaf_selection<'v>(
 			}
 			Op::Force => top = Some(forced(top?)?),
 			Op::JumpIfNotFound => {
-				let offset = chunk.read_u16(ip) as usize;
-				ip += 2;
+				let offset = chunk.read_u32(ip) as usize;
+				ip += 4;
 				if top.is_none() {
 					ip += offset;
 				}
 			}
-			Op::Jump => ip += 2 + chunk.read_u16(ip) as usize,
+			Op::Jump => ip += 4 + chunk.read_u32(ip) as usize,
 			Op::Return => return Some(forced(top?)?.share()),
 			_ => return None,
 		}
@@ -3983,7 +3989,9 @@ mod tests {
 	#[case(r#"let a = b; b = c; c = throw "no"; in [ (builtins.tryEval a) (builtins.tryEval a) (builtins.tryEval b) ]"#)]
 	#[case(r#"let a = b; b = c; c = throw "no"; in builtins.seq (builtins.tryEval a) b"#)]
 	#[case(r#"let a = b; b = c; c = 1 + a; in a"#)]
-	#[case(r#"(builtins.foldl' (a: _: { v = a.v; }) { v = 7; } (builtins.genList (x: x) 100000)).v"#)]
+	#[case(
+		r#"(builtins.foldl' (a: _: { v = a.v; }) { v = 7; } (builtins.genList (x: x) 100000)).v"#
+	)]
 	// Contexts around a failure, and one that a selection has replaced.
 	#[case(r#"let f = x: { } // x; in true && !(f 1)"#)]
 	#[case(r#"let s = { a.b = true; }; in (s.a.b && s.c) && true"#)]

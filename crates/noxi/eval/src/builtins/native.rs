@@ -236,13 +236,11 @@ fn elem(args: &mut [Value], _: &dyn Fn() -> Span) -> Begin {
 }
 
 fn concat_strings_sep(args: &mut [Value], _: &dyn Fn() -> Span) -> Begin {
-	let Value::String(mut separator) = take(&mut args[0]) else {
+	let Value::String(separator) = take(&mut args[0]) else {
 		return Begin::Generator;
 	};
 	let mut context = NixContext::new();
-	if let Some(own) = separator.take_context() {
-		context.extend(*own);
-	}
+	context.mimic(&separator);
 	looped(
 		&args[1],
 		Body::Join {

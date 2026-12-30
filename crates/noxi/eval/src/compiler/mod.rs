@@ -320,12 +320,12 @@ impl Compiler<'_, '_> {
 		self.chunk().push_uvarint(data);
 	}
 
-	fn push_u16(&mut self, data: u16) {
+	fn push_u32(&mut self, data: u32) {
 		if self.dead_scope > 0 {
 			return;
 		}
 
-		self.chunk().push_u16(data);
+		self.chunk().push_u32(data);
 	}
 
 	/// Emit a single constant to the current bytecode chunk and track
@@ -923,7 +923,7 @@ impl Compiler<'_, '_> {
 		self.compile_forced(slot, node.lhs().unwrap());
 
 		let throw_idx = self.push_op(Op::JumpIfCatchable, node);
-		self.push_u16(0);
+		self.push_u32(0);
 		// If this value is false, jump over the right-hand side - the
 		// whole expression is false.
 		let end_idx = self.push_op(
@@ -933,7 +933,7 @@ impl Compiler<'_, '_> {
 				.find(|x| x.kind() == SyntaxKind::TOKEN_AND_AND)
 				.unwrap(),
 		);
-		self.push_u16(0);
+		self.push_u32(0);
 
 		// Otherwise, remove the previous value and leave the
 		// right-hand side on the stack. Its result is now the value
@@ -966,11 +966,11 @@ impl Compiler<'_, '_> {
 		self.compile_forced(slot, node.lhs().unwrap());
 
 		let throw_idx = self.push_op(Op::JumpIfCatchable, node);
-		self.push_u16(0);
+		self.push_u32(0);
 		// Opposite of above: If this value is **true**, we can
 		// short-circuit the right-hand side.
 		let end_idx = self.push_op(Op::JumpIfTrue, node);
-		self.push_u16(0);
+		self.push_u32(0);
 		self.push_op(Op::Pop, node);
 		self.compile_forced(slot, node.rhs().unwrap());
 
@@ -989,12 +989,12 @@ impl Compiler<'_, '_> {
 		// Leave left-hand side value on the stack and invert it.
 		self.compile_forced(slot, node.lhs().unwrap());
 		let throw_idx = self.push_op(Op::JumpIfCatchable, node);
-		self.push_u16(0);
+		self.push_u32(0);
 		self.push_op(Op::Invert, node);
 
 		// Exactly as `||` (because `a -> b` = `!a || b`).
 		let end_idx = self.push_op(Op::JumpIfTrue, node);
-		self.push_u16(0);
+		self.push_u32(0);
 
 		self.push_op(Op::Pop, node);
 		self.compile_forced(slot, node.rhs().unwrap());
@@ -1220,11 +1220,11 @@ impl Compiler<'_, '_> {
 			self.compile_attr(slot, &fragment.clone());
 			self.push_op(Op::AttrsTrySelect, &fragment);
 			jumps.push(self.push_op(Op::JumpIfNotFound, &fragment));
-			self.push_u16(0);
+			self.push_u32(0);
 		}
 
 		let final_jump = self.push_op(Op::Jump, &path);
-		self.push_u16(0);
+		self.push_u32(0);
 
 		for jump in jumps {
 			self.patch_jump(jump);
@@ -1254,16 +1254,16 @@ impl Compiler<'_, '_> {
 		self.compile_forced(slot, node.condition().unwrap());
 
 		let throw_idx = self.push_op(Op::JumpIfCatchable, node);
-		self.push_u16(0);
+		self.push_u32(0);
 
 		let then_idx = self.push_op(Op::JumpIfFalse, node);
-		self.push_u16(0);
+		self.push_u32(0);
 
 		self.push_op(Op::Pop, node);
 		self.compile_body(slot, node.body().unwrap(), tail);
 
 		let else_idx = self.push_op(Op::Jump, node);
-		self.push_u16(0);
+		self.push_u32(0);
 
 		self.patch_jump(then_idx);
 		self.push_op(Op::Pop, node);
@@ -1308,16 +1308,16 @@ impl Compiler<'_, '_> {
 		self.compile_forced(slot, node.condition().unwrap());
 
 		let throw_idx = self.push_op(Op::JumpIfCatchable, &node.condition().unwrap());
-		self.push_u16(0);
+		self.push_u32(0);
 
 		let then_idx = self.push_op(Op::JumpIfFalse, &node.condition().unwrap());
-		self.push_u16(0);
+		self.push_u32(0);
 
 		self.push_op(Op::Pop, node); // discard condition value
 		self.compile_body(slot, node.body().unwrap(), tail);
 
 		let else_idx = self.push_op(Op::Jump, node);
-		self.push_u16(0);
+		self.push_u32(0);
 
 		self.patch_jump(then_idx); // patch jump *to* else_body
 		self.push_op(Op::Pop, node); // discard condition value
@@ -1415,7 +1415,7 @@ impl Compiler<'_, '_> {
 		self.scope_mut().mark_initialised(set_idx);
 		self.emit_force(pattern);
 		let throw_idx = self.push_op(Op::JumpIfCatchable, pattern);
-		self.push_u16(0);
+		self.push_u32(0);
 
 		// Evaluation fails on a type error, even if the argument(s) are unused.
 		self.push_op(Op::AssertAttrs, pattern);
@@ -1505,12 +1505,12 @@ impl Compiler<'_, '_> {
 					// avoiding unnecessary locals would mean we'd need to modify the chunk
 					// after the fact.
 					let jump_to_default = self.push_op(Op::JumpIfNotFound, default_expr);
-					self.push_u16(0);
+					self.push_u32(0);
 
 					self.emit_constant(Value::FinaliseRequest(false), default_expr);
 
 					let jump_over_default = self.push_op(Op::Jump, default_expr);
-					self.push_u16(0);
+					self.push_u32(0);
 
 					self.patch_jump(jump_to_default);
 
@@ -1552,7 +1552,7 @@ impl Compiler<'_, '_> {
 						self.push_op(Op::GetLocal, pattern);
 						self.push_uvarint(finalise_request_stack_idx.0 as u64);
 						let jump_over_finalise = self.push_op(Op::JumpIfNoFinaliseRequest, pattern);
-						self.push_u16(0);
+						self.push_u32(0);
 						self.push_op(Op::Finalise, pattern);
 						self.push_uvarint(stack_idx.0 as u64);
 						self.patch_jump(jump_over_finalise);
