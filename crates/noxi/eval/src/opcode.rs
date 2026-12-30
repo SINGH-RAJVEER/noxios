@@ -272,6 +272,7 @@ pub enum Op {
 const _ASSERT_SMALL_OP: () = assert!(std::mem::size_of::<Op>() == 1);
 
 impl From<u8> for Op {
+	#[inline(always)]
 	fn from(num: u8) -> Self {
 		if num >= Self::Invalid as u8 {
 			return Self::Invalid;
@@ -343,6 +344,7 @@ impl Position {
 		Position(((idx.0 as u64) << 2) | 2)
 	}
 
+	#[inline(always)]
 	pub fn runtime_stack_index(&self) -> Option<StackIdx> {
 		if (self.0 & 0b11) == 0 {
 			return Some(StackIdx((self.0 >> 2) as usize));
@@ -351,6 +353,7 @@ impl Position {
 		None
 	}
 
+	#[inline(always)]
 	pub fn runtime_deferred_local(&self) -> Option<StackIdx> {
 		if (self.0 & 0b11) == 1 {
 			return Some(StackIdx((self.0 >> 2) as usize));
@@ -359,6 +362,7 @@ impl Position {
 		None
 	}
 
+	#[inline(always)]
 	pub fn runtime_upvalue_index(&self) -> Option<UpvalueIdx> {
 		if (self.0 & 0b11) == 2 {
 			return Some(UpvalueIdx((self.0 >> 2) as usize));

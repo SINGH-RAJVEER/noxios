@@ -632,7 +632,11 @@ impl Compiler<'_, '_> {
 			let key_span = self.span_for(&key);
 
 			let pos_span = entry.lowered_from.unwrap_or(key_span);
-			self.push_attrset_pos(pos_span);
+			// Only attribute sets have positions. The body of a `let` can
+			// construct one in the same chunk.
+			if kind.is_attrs() {
+				self.push_attrset_pos(pos_span);
+			}
 
 			let key_slot = match expr_static_attr_str(&key) {
 				Some(name) if kind.is_attrs() => KeySlot::Static {
@@ -713,8 +717,28 @@ impl Compiler<'_, '_> {
 			BindingsKind::Attrs
 		};
 
+		self.chunk().constructs_attrset = true;
 		let guard = self.compile_bindings(slot, kind, node);
 		self.scope_mut().end_scope(guard);
+	}
+
+	/// Whether the current frame can construct this set itself where its value
+	/// is demanded, instead of entering a thunk for it.
+	///
+	/// A chunk records the positions of one set only. Recursive sets and shared
+	/// `inherit` namespaces declare locals, whose stack indices would be wrong
+	/// above values the scope does not track. Computed names can fail, and would
+	/// do so in another frame. What remains cannot fail at all.
+	pub(super) fn constructs_in_place(&mut self, node: &ast::AttrSet) -> bool {
+		!self.chunk().constructs_attrset
+			&& node.rec_token().is_none()
+			&& HasEntry::inherits(node).all(|inherit| inherit.from().is_none())
+			&& HasEntry::attrpath_values(node).all(|entry| {
+				entry
+					.attrpath()
+					.and_then(|path| path.attrs().next())
+					.is_some_and(|name| expr_static_attr_str(&name).is_some())
+			})
 	}
 
 	/// Emit definitions for all variables in the top-level global env passed to the evaluation (eg

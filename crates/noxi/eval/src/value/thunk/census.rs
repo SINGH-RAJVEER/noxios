@@ -1,8 +1,8 @@
 //! Read-only ownership census over values reachable from sampled surviving thunks.
 //!
 //! Each reference-counted allocation the census can enumerate becomes one
-//! node: thunk cells, attribute sets, lists, closures, shared closure
-//! captures, `with` stacks, lambdas and partially applied builtins. The
+//! node: thunk cells, attribute sets, lists, closures (with their captures),
+//! `with` stacks, lambdas and partially applied builtins. The
 //! census compares each strong count with the number of references found
 //! inside the explored graph. Any unexplained reference
 //! belongs to an owner outside the graph, such as the VM, an evaluator cache,
@@ -63,11 +63,10 @@ const BORROWED: u8 = 4;
 const ATTRS: u8 = 5;
 const LIST: u8 = 6;
 const CLOSURE: u8 = 7;
-const UPVALUES: u8 = 8;
-const WITH_STACK: u8 = 9;
-const LAMBDA: u8 = 10;
-const PARTIAL: u8 = 11;
-const KINDS: [&str; 12] = [
+const WITH_STACK: u8 = 8;
+const LAMBDA: u8 = 9;
+const PARTIAL: u8 = 10;
+const KINDS: [&str; 11] = [
 	"thunk_suspended",
 	"thunk_evaluated",
 	"thunk_native",
@@ -76,7 +75,6 @@ const KINDS: [&str; 12] = [
 	"attrs",
 	"list",
 	"closure",
-	"upvalues",
 	"with_stack",
 	"lambda",
 	"builtin_partial",
@@ -206,7 +204,6 @@ enum Pending {
 	Attrs(Rc<AttrsRep>),
 	List(Rc<Vec<Value>>),
 	Closure(Rc<Closure>),
-	Upvalues(Rc<Upvalues>),
 	WithStack(Rc<[Value]>),
 	Lambda(Rc<Lambda>),
 	Partial(Builtin),
@@ -456,15 +453,9 @@ impl Graph {
 				}
 			}
 			Pending::Closure(closure) => {
-				let upvalues = &closure.upvalues;
-				self.link(
-					upvalues,
-					|| UPVALUES,
-					|| Pending::Upvalues(Rc::clone(upvalues)),
-				);
+				self.captures(&closure.upvalues);
 				self.lambda(&closure.lambda);
 			}
-			Pending::Upvalues(upvalues) => self.captures(upvalues),
 			Pending::WithStack(stack) => {
 				for value in stack.iter() {
 					self.value(value);
@@ -901,7 +892,7 @@ mod tests {
 	/// A function value that captures `thunk`.
 	fn function(thunk: &Thunk) -> Value {
 		Value::Closure(Rc::new(Closure::new_with_upvalues(
-			Rc::new(Upvalues::from_single(Value::Thunk(thunk.clone()))),
+			Upvalues::from_single(Value::Thunk(thunk.clone())),
 			Rc::new(Lambda::default()),
 		)))
 	}

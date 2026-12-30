@@ -126,9 +126,7 @@ fn walk_value(
 				walk_value(value, slots, visit)?;
 			}
 		}
-		Value::Closure(closure)
-			if Rc::strong_count(closure) == 1 && Rc::strong_count(&closure.upvalues) == 1 =>
-		{
+		Value::Closure(closure) if Rc::strong_count(closure) == 1 => {
 			walk_captures(&closure.upvalues, slots, visit)?;
 		}
 		_ => {}

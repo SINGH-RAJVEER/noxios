@@ -35,7 +35,6 @@ use crate::errors::{Error, ErrorKind, EvalResult};
 use crate::observer::{CompilerObserver, OptionalCompilerObserver};
 use crate::opcode::{CodeIdx, Op, Position, UpvalueIdx};
 use crate::spans::ToSpan;
-use crate::upvalues::UpvalueData;
 use crate::value::{Formal, Formals, Lambda, LambdaName, NixAttrs, NixList, Thunk, Value};
 use crate::warnings::{EvalWarning, WarningKind};
 use crate::{CoercionKind, NixString};
@@ -1677,6 +1676,7 @@ impl Compiler<'_, '_> {
 			.push_op(Op::Return, self.span_for(node));
 		let finished = compiled.lambda.chunk.take_finished();
 		let spare_chunk = std::mem::replace(&mut compiled.lambda.chunk, finished);
+		compiled.lambda.leaf = compiled.lambda.chunk.leaf();
 
 		// Only the code is shared. Even a closed binding needs a fresh memo
 		// cell or closure identity each time its enclosing code executes.
@@ -1774,6 +1774,8 @@ impl Compiler<'_, '_> {
 	/// stay lazy, and `let` keeps its thunk: an operand can sit above values
 	/// the scope does not track, such as the left operand of a binary
 	/// operator, so locals declared here would get wrong stack indices.
+	/// Lists and simple attribute sets are constructed in this frame for the
+	/// same reason, see [`Compiler::constructs_in_place`].
 	/// Selections keep their thunk, which carries the selected path for the
 	/// error trace, and so does `with`: nothing may run while a `with` of this
 	/// frame is on the VM's with-stack.
@@ -1797,6 +1799,21 @@ impl Compiler<'_, '_> {
 			// A strict application cannot escape as a thunk. Emit its call in
 			// this frame, keeping argument evaluation lazy.
 			ast::Expr::Apply(apply) => self.compile_apply(slot, &apply),
+			// Constructing these cannot fail or suspend, and their elements stay
+			// lazy. The result is never a thunk, so nothing is left to force.
+			ast::Expr::AttrSet(attrs) if self.constructs_in_place(&attrs) => {
+				return self.compile_attr_set(slot, &attrs);
+			}
+			ast::Expr::List(list) if list.items().next().is_some() => {
+				// The list marks the slot of its first element as filled, which
+				// must not be the slot of this frame's result.
+				let guard = self.scope_mut().begin_scope("compile_forced::list");
+				let span = self.span_for(&list);
+				let first = self.scope_mut().declare_phantom(span, false);
+				self.compile_list(first, &list);
+				self.scope_mut().end_scope(guard);
+				return;
+			}
 			inner => self.compile_optimised(slot, inner),
 		}
 		// Recursive closures and builtin results can still be thunks.
@@ -1872,13 +1889,9 @@ impl Compiler<'_, '_> {
 			return;
 		}
 
-		// Push the count of arguments to be expected, with one bit set to
-		// indicate whether the with stack needs to be captured.
-		let data = UpvalueData::new(upvalues.len(), capture_with);
-		self.push_uvarint(data.into_raw());
-
+		let mut positions = Vec::with_capacity(upvalues.len());
 		for upvalue in upvalues {
-			match &upvalue.kind {
+			positions.push(match &upvalue.kind {
 				&UpvalueKind::Local(idx) => {
 					let target = &self.scope()[idx];
 					let stack_idx = self.scope().stack_index(idx);
@@ -1886,22 +1899,21 @@ impl Compiler<'_, '_> {
 					// If the target is not yet initialised, we need to defer
 					// the local access
 					if !target.initialised {
-						self.push_uvarint(Position::deferred_local(stack_idx).0);
 						self.scope_mut().mark_needs_finaliser(slot);
+						Position::deferred_local(stack_idx)
 					} else {
 						// a self-reference
 						if slot == idx {
 							self.scope_mut().mark_must_thunk(slot);
 						}
-						self.push_uvarint(Position::stack_index(stack_idx).0);
+						Position::stack_index(stack_idx)
 					}
 				}
 
-				&UpvalueKind::Upvalue(idx) => {
-					self.push_uvarint(Position::upvalue_index(idx).0);
-				}
-			};
+				&UpvalueKind::Upvalue(idx) => Position::upvalue_index(idx),
+			});
 		}
+		self.chunk().push_captures(&positions, capture_with);
 	}
 
 	pub fn compile_cur_pos(&mut self, node: &ast::CurPos) {

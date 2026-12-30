@@ -30,7 +30,7 @@ use crate::{
 	vm::generators::{self, GenCo},
 };
 
-use super::{Lambda, TotalDisplay};
+use super::{Lambda, Leaf, TotalDisplay};
 use cell::{RcCell, Ref, RefMut};
 use codemap::Span;
 
@@ -290,10 +290,7 @@ impl Thunk {
 
 	pub(crate) fn new_closure_with_upvalues(lambda: Rc<Lambda>, upvalues: Upvalues) -> Self {
 		Self::from_repr(
-			ThunkRepr::Evaluated(Value::Closure(Rc::new(Closure {
-				upvalues: Rc::new(upvalues),
-				lambda,
-			}))),
+			ThunkRepr::Evaluated(Value::Closure(Rc::new(Closure { upvalues, lambda }))),
 			"closure",
 		)
 	}
@@ -654,12 +651,63 @@ impl Thunk {
 	/// a memoized thunk, without taking ownership of the thunk.
 	pub(crate) fn value_if_evaluated(&self) -> Option<Value> {
 		let repr = self.0.borrow();
-		if !repr.is_forced() {
-			return None;
-		}
+		let value = match &*repr {
+			ThunkRepr::Evaluated(Value::Thunk(_)) => return None,
+			ThunkRepr::Evaluated(error @ Value::Catchable(_)) => {
+				Self::copy_memoized_error(error.clone())
+			}
+			ThunkRepr::Evaluated(value) => value.share(),
+			_ => return None,
+		};
 		#[cfg(feature = "eval-diagnostics")]
 		crate::perf_counters::thunk_force(false);
-		Some(Self::copy_memoized_error(repr.expect_ref().clone()))
+		Some(value)
+	}
+
+	/// The value of a memoized thunk, in place. `None` if forcing the thunk
+	/// would run code or copy a failure.
+	///
+	/// # Safety
+	///
+	/// No thunk may be forced, finalised or dropped while the reference lives:
+	/// it is not protected by a borrow of the cell.
+	pub(crate) unsafe fn memoized(&self) -> Option<&Value> {
+		match &*self.0.try_borrow().ok()? {
+			ThunkRepr::Evaluated(Value::Thunk(_) | Value::Catchable(_)) => None,
+			// SAFETY: the value is initialised and shared here, and the caller
+			// keeps everything that could replace or free it from running.
+			ThunkRepr::Evaluated(value) => Some(unsafe { &*std::ptr::from_ref(value) }),
+			_ => None,
+		}
+	}
+
+	/// Run `read` on the code and captures of a thunk that is suspended on a
+	/// [`Leaf`] body.
+	#[inline(always)]
+	pub(crate) fn read_leaf<R>(
+		&self,
+		read: impl FnOnce(&Lambda, &Upvalues) -> Option<R>,
+	) -> Option<R> {
+		match &*self.0.borrow() {
+			ThunkRepr::Suspended { lambda, upvalues } if lambda.leaf != Leaf::None => {
+				read(lambda, upvalues)
+			}
+			_ => None,
+		}
+	}
+
+	/// Store the value of a [`Leaf`] body as [`Thunk::finish_direct_force`]
+	/// does, and return the captures it no longer needs.
+	pub(crate) fn finish_leaf(&self, value: &Value) -> Option<Upvalues> {
+		#[cfg(feature = "eval-diagnostics")]
+		crate::perf_counters::thunk_force(true);
+		if RcCell::strong_count(&self.0) == 1 {
+			return None;
+		}
+		match self.0.replace(ThunkRepr::Evaluated(value.share())) {
+			ThunkRepr::Suspended { upvalues, .. } => Some(upvalues),
+			_ => unreachable!("only a suspended thunk has a leaf body"),
+		}
 	}
 
 	/// Returns a reference to the inner evaluated value of a thunk.
@@ -701,9 +749,10 @@ impl Thunk {
 		RefMut::map(self.0.borrow_mut(), |thunk| match thunk {
 			ThunkRepr::Suspended { upvalues, .. } => upvalues,
 			ThunkRepr::Evaluated(Value::Closure(c)) => {
-				Rc::get_mut(&mut Rc::get_mut(c).unwrap().upvalues).expect(
+				let closure = Rc::get_mut(c).expect(
 					"upvalues_mut() was called on a thunk which already had multiple references to it",
-				)
+				);
+				&mut closure.upvalues
 			}
 			thunk => panic!("upvalues() on non-suspended thunk: {thunk:?}"),
 		})

@@ -192,6 +192,14 @@ thread_local! {
 /// dropping a tagged string, as most attribute names are, touches no memory.
 pub struct NixString(NonNull<Header>);
 
+impl NixString {
+	/// Whether both strings are the same allocation.
+	#[inline(always)]
+	pub(super) fn ptr_eq(&self, other: &Self) -> bool {
+		self.0 == other.0
+	}
+}
+
 impl Drop for NixString {
 	#[inline]
 	fn drop(&mut self) {

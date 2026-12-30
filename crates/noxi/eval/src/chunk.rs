@@ -1,5 +1,6 @@
-use crate::opcode::{CodeIdx, ConstantIdx, Op, OpArg};
-use crate::value::Value;
+use crate::opcode::{CodeIdx, ConstantIdx, Op, OpArg, Position};
+use crate::upvalues::CaptureHeader;
+use crate::value::{Leaf, Value};
 use crate::{CoercionKind, SourceCode};
 use std::io::Write;
 
@@ -49,7 +50,7 @@ struct SourceSpan {
 /// emitted by the compiler.
 #[derive(Debug, Default)]
 pub struct Chunk {
-	pub code: Vec<u8>,
+	pub(crate) code: Vec<u8>,
 	pub constants: Vec<Value>,
 
 	/// Spans for AttrSet's keys. Needed for `unsafeGetAttrPos` builtin.
@@ -71,6 +72,10 @@ pub struct Chunk {
 	pub(crate) attrset_positions: std::cell::OnceCell<crate::value::AttrPositions>,
 
 	spans: Vec<SourceSpan>,
+
+	/// Whether this chunk constructs an attribute set, whose positions are then
+	/// the ones above.
+	pub(crate) constructs_attrset: bool,
 
 	/// Index of the last operation (i.e. not data) written to the code vector.
 	/// Some operations (e.g. jump patching) need to know this.
@@ -109,6 +114,67 @@ impl Chunk {
 			tmp[..self.code.len() - idx].copy_from_slice(&self.code[idx..]);
 			vu128::decode_u64(&tmp)
 		}
+	}
+
+	/// Write the capture operands of a thunk or closure: a [`CaptureHeader`],
+	/// then the list it describes.
+	pub(crate) fn push_captures(&mut self, positions: &[Position], captures_with: bool) {
+		let header = CaptureHeader::new(positions, captures_with);
+		self.push_uvarint(header.into_raw());
+		for position in positions {
+			self.code
+				.extend_from_slice(&position.0.to_le_bytes()[..header.width()]);
+		}
+	}
+
+	/// Recognise the bodies described at [`Leaf`] in a finished chunk.
+	pub(crate) fn leaf(&self) -> Leaf {
+		let op = |idx: usize| self.code.get(idx).map_or(Op::Invalid, |op| (*op).into());
+		match op(0) {
+			Op::Constant => {
+				let mut next = 1 + self.read_uvarint(1).1;
+				if op(next) == Op::Force {
+					next += 1;
+				}
+				if op(next) == Op::Return {
+					return Leaf::Selection;
+				}
+			}
+			Op::GetUpvalue => {
+				let next = 1 + self.read_uvarint(1).1;
+				if op(next) == Op::Force
+					&& op(next + 1) == Op::Constant
+					&& matches!(
+						op(next + 2 + self.read_uvarint(next + 2).1),
+						Op::AttrsSelect | Op::AttrsTrySelect | Op::HasAttr
+					) {
+					return Leaf::Selection;
+				}
+			}
+			Op::Closure => {
+				let (header, list) = self.read_capture_header(1 + self.read_uvarint(1).1);
+				let next = list + header.size();
+				match op(next) {
+					Op::Return => return Leaf::Closure,
+					Op::Force
+						if op(next + 1) == Op::CloseScope
+							&& self.read_uvarint(next + 2) == (1, 1)
+							&& op(next + 3) == Op::Return =>
+					{
+						return Leaf::Curried;
+					}
+					_ => {}
+				}
+			}
+			_ => {}
+		}
+		Leaf::None
+	}
+
+	/// The header of the capture operands at `idx`, and where its list starts.
+	pub(crate) fn read_capture_header(&self, idx: usize) -> (CaptureHeader, usize) {
+		let (raw, size) = self.read_uvarint(idx);
+		(CaptureHeader::from_raw(raw), idx + size)
 	}
 
 	pub fn push_u16(&mut self, data: u16) {
@@ -169,6 +235,7 @@ impl Chunk {
 			attrsets_pos_spans,
 			attrset_positions: std::mem::take(&mut self.attrset_positions),
 			spans: take_exact(&mut self.spans),
+			constructs_attrset: std::mem::take(&mut self.constructs_attrset),
 			last_op: std::mem::take(&mut self.last_op),
 		}
 	}
@@ -323,22 +390,14 @@ impl Chunk {
 					let (bp_idx, size) = self.read_uvarint(cidx);
 					cidx += size;
 
-					let (packed_count, size) = self.read_uvarint(cidx);
-					cidx += size;
-
-					let captures_with = packed_count & 0b1 == 1;
-					let count = packed_count >> 1;
+					let (header, list) = self.read_capture_header(cidx);
+					cidx = list + header.size();
 
 					write!(writer, "Op{op:?}(BP @ {bp_idx}, ")?;
-					if captures_with {
+					if header.captures_with() {
 						write!(writer, "captures with, ")?;
 					}
-					writeln!(writer, "{count} upvalues)")?;
-
-					for _ in 0..count {
-						let (_, size) = self.read_uvarint(cidx);
-						cidx += size;
-					}
+					writeln!(writer, "{} upvalues)", header.count())?;
 
 					Ok(cidx - idx.0)
 				}
@@ -368,22 +427,9 @@ impl Chunk {
 					Op::CoerceToString => 2,
 
 					Op::Closure | Op::ThunkClosure | Op::ThunkSuspended => {
-						let mut len = 1;
-
-						let (_, size) = self.read_uvarint(idx + len);
-						len += size;
-
-						let (packed_count, size) = self.read_uvarint(idx + len);
-						len += size;
-
-						let count = packed_count >> 1;
-
-						for _ in 0..count {
-							let (_, size) = self.read_uvarint(idx + len);
-							len += size;
-						}
-
-						len
+						let (_, size) = self.read_uvarint(idx + 1);
+						let (header, list) = self.read_capture_header(idx + 1 + size);
+						list + header.size() - idx
 					}
 					_ => panic!("noxi bug: arg_type returned Custom for wrong Op"),
 				},
@@ -483,6 +529,27 @@ mod tests {
 		let next = chunk.take_finished();
 		assert_eq!(next.code, [Op::Return as u8]);
 		assert_eq!(next.first_span(), dummy_span());
+	}
+
+	#[test]
+	fn op_count_skips_capture_lists() {
+		use crate::opcode::{StackIdx, UpvalueIdx};
+
+		for last in [1, 100, 70_000] {
+			let mut chunk = Chunk::default();
+			chunk.push_op(Op::ThunkSuspended, dummy_span());
+			chunk.push_uvarint(0);
+			let positions = [
+				Position::stack_index(StackIdx(0)),
+				Position::upvalue_index(UpvalueIdx(last)),
+			];
+			chunk.push_captures(&positions, false);
+			chunk.push_op(Op::Return, dummy_span());
+
+			assert_eq!(chunk.op_count(), 2);
+			let (header, list) = chunk.read_capture_header(2);
+			assert_eq!(header.position(&chunk.code[list..], 1).0, positions[1].0);
+		}
 	}
 
 	#[test]

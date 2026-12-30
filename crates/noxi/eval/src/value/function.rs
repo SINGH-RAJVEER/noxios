@@ -76,6 +76,26 @@ pub struct Lambda {
 	pub(crate) generated_call_position: bool,
 	pub(crate) omit_call_position: bool,
 	pub(crate) synthetic_call: bool,
+	/// Whether the VM can try to finish this body without a frame.
+	pub(crate) leaf: Leaf,
+}
+
+/// Bodies the VM can often finish where they are demanded, without copying
+/// captures or entering a frame. They run no code of their own and cannot
+/// fail, so nothing can observe that the frame is missing. A body is only
+/// *recognised* here: the VM falls back to an ordinary frame whenever finishing
+/// it would need a thunk to be forced or an error to be raised.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Leaf {
+	/// Any other body.
+	#[default]
+	None,
+	/// A constant, or attributes selected from or looked up in a capture.
+	Selection,
+	/// A function in a lazy position: the body only constructs the closure.
+	Closure,
+	/// The outer function of `a: b: ...`, which only returns the inner one.
+	Curried,
 }
 
 // A compiled lambda lives as long as any thunk or closure made from it, and
@@ -219,18 +239,20 @@ impl Lambda {
 #[derive(/* do not add Clone here */ Debug)]
 pub struct Closure {
 	pub lambda: Rc<Lambda>,
-	pub upvalues: Rc<Upvalues>,
+	/// Stored here rather than behind a pointer of their own: a frame that
+	/// runs the function shares the whole closure.
+	pub upvalues: Upvalues,
 }
 
 impl Closure {
 	pub fn new(lambda: Rc<Lambda>) -> Self {
 		Self::new_with_upvalues(
-			Rc::new(Upvalues::with_capacity(lambda.upvalue_count as usize)),
+			Upvalues::with_capacity(lambda.upvalue_count as usize),
 			lambda,
 		)
 	}
 
-	pub fn new_with_upvalues(upvalues: Rc<Upvalues>, lambda: Rc<Lambda>) -> Self {
+	pub fn new_with_upvalues(upvalues: Upvalues, lambda: Rc<Lambda>) -> Self {
 		Closure { upvalues, lambda }
 	}
 
@@ -242,7 +264,7 @@ impl Closure {
 		self.lambda.clone()
 	}
 
-	pub fn upvalues(&self) -> Rc<Upvalues> {
-		self.upvalues.clone()
+	pub fn upvalues(&self) -> &Upvalues {
+		&self.upvalues
 	}
 }

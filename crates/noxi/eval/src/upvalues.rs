@@ -8,48 +8,87 @@
 //! "Upvalue" is a term taken from Lua.
 
 use std::{
+	mem::MaybeUninit,
 	ops::{Deref, Index},
 	rc::Rc,
 	slice,
 };
 
-use crate::{Value, opcode::UpvalueIdx, value::NixString};
+use crate::{
+	Value,
+	opcode::{Position, UpvalueIdx},
+	value::{Closure, NixString},
+};
 
-/// Wrapper type to assist with assembling [Upvalues].
-/// The first bit is used to signify that data for a `with` scope is
-/// being used, the other 63 bits define the upvalue count.
-pub struct UpvalueData(u64);
+/// The operand that precedes the capture list of a thunk or closure: how many
+/// captures follow, how wide each is, and whether the `with` scopes are
+/// captured too.
+///
+/// All entries of a list have the same width, the narrowest of one, two and
+/// four bytes that holds each [`Position`]. The VM reads a list for every thunk
+/// it creates, so entries must not need decoding, and one byte suffices for
+/// nearly every list.
+#[derive(Clone, Copy)]
+pub(crate) struct CaptureHeader(u64);
 
-impl UpvalueData {
-	#[inline]
-	pub fn new(count: usize, captures_with: bool) -> Self {
-		debug_assert!(
-			count < (i64::MAX as usize),
-			"upvalue count exceeds storage size"
-		);
+impl CaptureHeader {
+	pub(crate) fn new(positions: &[Position], captures_with: bool) -> Self {
+		let largest = positions.iter().map(|position| position.0).max();
+		let width_log2 = match largest.unwrap_or_default() {
+			0..=0xff => 0,
+			0x100..=0xffff => 1,
+			_ => 2,
+		};
+		Self(((positions.len() as u64) << 3) | (width_log2 << 1) | u64::from(captures_with))
+	}
 
-		let raw = ((count as u64) << 1) | (if captures_with { 1 } else { 0 });
+	#[inline(always)]
+	pub(crate) fn from_raw(raw: u64) -> Self {
 		Self(raw)
 	}
 
-	#[inline]
-	pub fn from_raw(value: u64) -> Self {
-		Self(value)
-	}
-
-	#[inline]
-	pub fn count(&self) -> usize {
-		(self.0 as usize) >> 1
-	}
-
-	#[inline]
-	pub fn captures_with(&self) -> bool {
-		self.0 & 0b1 == 1
-	}
-
-	#[inline]
-	pub fn into_raw(self) -> u64 {
+	#[inline(always)]
+	pub(crate) fn into_raw(self) -> u64 {
 		self.0
+	}
+
+	#[inline(always)]
+	pub(crate) fn count(self) -> usize {
+		(self.0 >> 3) as usize
+	}
+
+	#[inline(always)]
+	pub(crate) fn captures_with(self) -> bool {
+		self.0 & 1 == 1
+	}
+
+	/// The bytes of one entry.
+	#[inline(always)]
+	pub(crate) fn width(self) -> usize {
+		1 << ((self.0 >> 1) & 0b11)
+	}
+
+	/// The bytes of the list.
+	#[inline(always)]
+	pub(crate) fn size(self) -> usize {
+		self.count() * self.width()
+	}
+
+	/// The entry at `index` of `list`, the bytes after this operand.
+	#[inline(always)]
+	pub(crate) fn position(self, list: &[u8], index: usize) -> Position {
+		if self.width() == 1 {
+			return Position(list[index].into());
+		}
+		self.wide_position(list, index)
+	}
+
+	#[inline(never)]
+	fn wide_position(self, list: &[u8], index: usize) -> Position {
+		let mut raw = [0; 8];
+		let width = self.width();
+		raw[..width].copy_from_slice(&list[index * width..][..width]);
+		Position(u64::from_le_bytes(raw))
 	}
 }
 
@@ -106,7 +145,7 @@ struct DynamicCaptures {
 #[derive(Debug)]
 pub enum FrameUpvalues {
 	Owned(Upvalues),
-	Shared(Rc<Upvalues>),
+	Shared(Rc<Closure>),
 }
 
 impl From<Upvalues> for FrameUpvalues {
@@ -115,9 +154,9 @@ impl From<Upvalues> for FrameUpvalues {
 	}
 }
 
-impl From<Rc<Upvalues>> for FrameUpvalues {
-	fn from(upvalues: Rc<Upvalues>) -> Self {
-		Self::Shared(upvalues)
+impl From<Rc<Closure>> for FrameUpvalues {
+	fn from(closure: Rc<Closure>) -> Self {
+		Self::Shared(closure)
 	}
 }
 
@@ -127,7 +166,7 @@ impl Deref for FrameUpvalues {
 	fn deref(&self) -> &Self::Target {
 		match self {
 			Self::Owned(upvalues) => upvalues,
-			Self::Shared(upvalues) => upvalues,
+			Self::Shared(closure) => &closure.upvalues,
 		}
 	}
 }
@@ -144,26 +183,38 @@ const POOL_DEPTH: usize = 32;
 /// after it is built, so a buffer is usually reused before the pool fills.
 #[derive(Default)]
 pub(crate) struct CapturePool {
-	free: [Vec<Box<[Value]>>; POOLED_COUNTS],
+	free: [Vec<Box<[MaybeUninit<Value>]>>; POOLED_COUNTS],
 }
 
 impl CapturePool {
-	/// A buffer of `count` captures, each `Value::Null`, if one is kept.
+	/// An uninitialised buffer for `count` captures.
 	#[inline]
-	pub(crate) fn take(&mut self, count: usize) -> Option<Box<[Value]>> {
-		self.free.get_mut(count.wrapping_sub(2))?.pop()
+	pub(crate) fn take(&mut self, count: usize) -> Box<[MaybeUninit<Value>]> {
+		if let Some(free) = self.free.get_mut(count.wrapping_sub(2))
+			&& let Some(buffer) = free.pop()
+		{
+			return buffer;
+		}
+		Box::new_uninit_slice(count)
 	}
 
 	/// Keep the static capture buffer of `upvalues`, owned by a frame that
 	/// has returned, unless the pool for its count is full.
 	#[inline]
 	pub(crate) fn give(&mut self, upvalues: Upvalues) {
-		if let Captures::Static(mut values) = upvalues.0
+		if let Captures::Static(values) = upvalues.0
 			&& let Some(free) = self.free.get_mut(values.len().wrapping_sub(2))
 			&& free.len() < POOL_DEPTH
 		{
-			values.fill(Value::Null);
-			free.push(values);
+			let values = Box::into_raw(values);
+			// SAFETY: the pointer owns initialised values, which are dropped
+			// once here. `MaybeUninit<Value>` has the layout of `Value` and
+			// needs no drop, so the box keeps only the allocation. If a drop
+			// unwinds, the allocation leaks.
+			free.push(unsafe {
+				std::ptr::drop_in_place(values);
+				Box::from_raw(values as *mut [MaybeUninit<Value>])
+			});
 		}
 	}
 }
@@ -245,7 +296,8 @@ impl Upvalues {
 		self.static_upvalues().len()
 	}
 
-	fn static_upvalues(&self) -> &[Value] {
+	#[inline]
+	pub(crate) fn static_upvalues(&self) -> &[Value] {
 		match &self.0 {
 			Captures::Single(value) | Captures::Keyed { value, .. } => slice::from_ref(value),
 			Captures::Static(values) => values,
@@ -310,28 +362,30 @@ impl Index<UpvalueIdx> for Upvalues {
 
 #[cfg(test)]
 mod tests {
-	use super::UpvalueData;
+	use super::CaptureHeader;
+	use crate::opcode::{Position, StackIdx, UpvalueIdx};
+
 	#[test]
-	fn test_upvalue() {
-		assert_eq!(
-			std::mem::size_of::<UpvalueData>(),
-			std::mem::size_of::<usize>(),
-			"The size of the UpvalueData should match the size of usize/u64."
-		);
-		let value = UpvalueData::new(456, false);
-		assert!(!value.captures_with());
-		assert_eq!(value.count(), 456);
+	fn capture_lists_use_the_narrowest_width() {
+		for (index, width) in [(0, 1), (63, 1), (64, 2), (16_383, 2), (16_384, 4)] {
+			let positions = [
+				Position::stack_index(StackIdx(1)),
+				Position::upvalue_index(UpvalueIdx(index)),
+			];
+			let header = CaptureHeader::new(&positions, index == 64);
+			let header = CaptureHeader::from_raw(header.into_raw());
+			assert_eq!(header.count(), 2);
+			assert_eq!(header.width(), width);
+			assert_eq!(header.size(), 2 * width);
+			assert_eq!(header.captures_with(), index == 64);
 
-		let value = UpvalueData::from_raw(value.into_raw());
-		assert!(!value.captures_with());
-		assert_eq!(value.count(), 456);
-
-		let value = UpvalueData::new(1024, true);
-		assert!(value.captures_with());
-		assert_eq!(value.count(), 1024);
-
-		let value = UpvalueData::from_raw(value.into_raw());
-		assert!(value.captures_with());
-		assert_eq!(value.count(), 1024);
+			let list: Vec<u8> = positions
+				.iter()
+				.flat_map(|position| position.0.to_le_bytes()[..width].to_vec())
+				.collect();
+			for (index, position) in positions.iter().enumerate() {
+				assert_eq!(header.position(&list, index).0, position.0);
+			}
+		}
 	}
 }

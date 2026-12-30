@@ -23,6 +23,7 @@ use serde_json::json;
 use std::{
 	cmp::Ordering,
 	ffi::OsStr,
+	mem::MaybeUninit,
 	path::{Path, PathBuf},
 	rc::Rc,
 };
@@ -38,9 +39,9 @@ use crate::{
 	nix_search_path::NixSearchPath,
 	observer::{OptionalRuntimeObserver, RuntimeObserver},
 	opcode::{CodeIdx, Op, Position, UpvalueIdx},
-	upvalues::{CapturePool, FrameUpvalues, UpvalueData, Upvalues},
+	upvalues::{CaptureHeader, CapturePool, FrameUpvalues, Upvalues},
 	value::{
-		Builtin, BuiltinResult, Closure, CoercionKind, Lambda, NixAttrs, NixContext, NixList,
+		Builtin, BuiltinResult, Closure, CoercionKind, Lambda, Leaf, NixAttrs, NixContext, NixList,
 		PointerEquality, PrintOptions, Thunk, Value, ValuePrinter, canon_path,
 	},
 	vm::generators::GenCo,
@@ -217,17 +218,20 @@ struct BytecodeFrame {
 
 impl BytecodeFrame {
 	/// Retrieve an upvalue from this frame at the given index.
+	#[inline(always)]
 	fn upvalue(&self, idx: UpvalueIdx) -> &Value {
 		&self.upvalues[idx]
 	}
 
 	/// Borrow the chunk of this frame's lambda.
+	#[inline(always)]
 	fn chunk(&self) -> &Chunk {
 		&self.lambda.chunk
 	}
 
 	/// Increment this frame's instruction pointer and return the operation that
 	/// the pointer moved past.
+	#[inline(always)]
 	fn inc_ip(&mut self) -> Op {
 		debug_assert!(
 			self.ip.0 < self.chunk().code.len(),
@@ -236,9 +240,22 @@ impl BytecodeFrame {
 			self.lambda
 		);
 
-		let op = self.chunk().code[self.ip.0];
-		self.ip += 1;
+		let op = self.code_byte();
+		self.ip.0 += 1;
 		op.into()
+	}
+
+	/// The byte of code at the instruction pointer.
+	#[inline(always)]
+	fn code_byte(&self) -> u8 {
+		let code = &self.chunk().code;
+		debug_assert!(self.ip.0 < code.len());
+		// SAFETY: only this crate writes code. The compiler and the generated
+		// applications write every operand of an operation, end code with
+		// `Op::Return`, and jump only to operations before it. The pointer
+		// starts at the first operation and moves by whole operations and
+		// their operands, so it never passes that `Return`.
+		unsafe { *code.get_unchecked(self.ip.0) }
 	}
 
 	/// Read a varint-encoded operand and return it. The frame pointer is
@@ -246,7 +263,7 @@ impl BytecodeFrame {
 	#[inline]
 	fn read_uvarint(&mut self) -> u64 {
 		// Most operands fit in vu128's single-byte representation.
-		let first = self.chunk().code[self.ip.0];
+		let first = self.code_byte();
 		if first < 0x80 {
 			self.ip.0 += 1;
 			return first.into();
@@ -257,6 +274,7 @@ impl BytecodeFrame {
 	}
 
 	/// Read a fixed-size u16 and increment the frame pointer.
+	#[inline(always)]
 	fn read_u16(&mut self) -> u16 {
 		let arg = self.chunk().read_u16(self.ip.0);
 		self.ip += 2;
@@ -738,6 +756,12 @@ where
 	/// suspended thunk is entered directly, under a [`Frame::Force`] that
 	/// stands in for the generator: the same frames, spans and blackhole.
 	fn enqueue_force(&mut self, span: Span, thunk: Thunk) {
+		if self.direct_frames
+			&& let Some(value) = self.force_leaf(&thunk)
+		{
+			self.stack.push(value);
+			return;
+		}
 		if let Some((lambda, upvalues, suspended_at)) = self.begin_force(span, thunk) {
 			let frame = self.deferred_frame(lambda, upvalues);
 			self.push_bytecode_frame(suspended_at, frame);
@@ -1281,9 +1305,18 @@ where
 					let idx = frame.read_uvarint() as usize;
 
 					let blueprint = match &frame.chunk().constants[idx] {
-						Value::Blueprint(lambda) => lambda.clone(),
+						Value::Blueprint(lambda) => lambda,
 						_ => panic!("compiler bug: non-blueprint in blueprint slot"),
 					};
+					if blueprint.leaf == Leaf::Selection
+						&& self.direct_frames
+						&& let Some((value, next)) = self.select_in_place(&frame, blueprint)
+					{
+						frame.ip.0 = next;
+						self.stack.push(value);
+						continue;
+					}
+					let blueprint = blueprint.clone();
 
 					let mut deferred = false;
 					let upvalues = self.populate_upvalues(&mut frame, &mut deferred)?;
@@ -1381,6 +1414,12 @@ where
 							}
 							Err(thunk) => thunk,
 						};
+						if self.direct_frames
+							&& let Some(value) = self.force_leaf(&thunk)
+						{
+							self.stack.push(value);
+							continue;
+						}
 
 						let gen_span = frame.current_span();
 
@@ -1413,8 +1452,7 @@ where
 						self.stack.push(value);
 						continue;
 					}
-					let value = frame.upvalue(idx).clone();
-					self.stack.push(value);
+					push_shared(&mut self.stack, frame.upvalue(idx));
 				}
 
 				// Discard the current frame.
@@ -1451,7 +1489,11 @@ where
 						frame.lambda
 					);
 
-					let c = frame.chunk().constants[idx].clone();
+					if self.direct_frames && self.select_constant(&mut frame, idx) {
+						continue;
+					}
+					let c = &frame.lambda.chunk.constants[idx];
+					push_shared(&mut self.stack, c);
 					// Forcing a constant that is not a thunk changes nothing.
 					if self.observer.0.is_none()
 						&& frame.next_is(Op::Force)
@@ -1459,7 +1501,6 @@ where
 					{
 						frame.skip_fused();
 					}
-					self.stack.push(c);
 				}
 
 				Op::Call => {
@@ -1487,6 +1528,12 @@ where
 						}
 						continue;
 					}
+					if self.direct_frames
+						&& let Value::Closure(closure) = &callable
+						&& self.call_leaf(closure)
+					{
+						continue;
+					}
 					let call_span = frame.current_span();
 					let callable = match callable {
 						// Enter the closure's frame at once, as the outer loop would
@@ -1502,7 +1549,7 @@ where
 							// also leads to more useful error traces.
 							self.push_bytecode_frame(span, frame);
 							span = call_span;
-							frame = self.closure_frame(&closure, lambda, call_site);
+							frame = self.closure_frame(closure, lambda, call_site);
 							self.enter_built_frame(span, &frame);
 							continue;
 						}
@@ -1553,8 +1600,7 @@ where
 
 					self.stack
 						.push(Value::Closure(Rc::new(Closure::new_with_upvalues(
-							Rc::new(upvalues),
-							blueprint,
+							upvalues, blueprint,
 						))));
 				}
 
@@ -1584,7 +1630,7 @@ where
 								if forced.is_some() {
 									frame.skip_fused();
 								}
-								self.stack.push(forced.unwrap_or_else(|| clone_capture(value)));
+								self.stack.push(forced.unwrap_or_else(|| value.share()));
 								frame.record_selection(attrs, key);
 							}
 
@@ -1692,7 +1738,17 @@ where
 						self.stack.push(value);
 						continue;
 					}
-					self.stack.push(self.stack[idx].clone());
+					self.stack.reserve(1);
+					let end = self.stack.len();
+					assert!(idx < end);
+					let values = self.stack.as_mut_ptr();
+					// SAFETY: there is room for one more value. `idx` is below
+					// `end`, so the value read and the slot written are apart,
+					// and the slot is initialised before it is counted.
+					unsafe {
+						(*values.add(idx)).share_into(&mut *values.add(end).cast());
+						self.stack.set_len(end + 1);
+					}
 				}
 
 				Op::JumpIfNotFound => {
@@ -1939,7 +1995,7 @@ where
 					// has to be copied into its local slot.
 					let value = args
 						.select_name(&formal.name)
-						.map_or(Value::AttrNotFound, clone_capture);
+						.map_or(Value::AttrNotFound, Value::share);
 					self.stack.push(value);
 				}
 
@@ -2134,6 +2190,7 @@ impl<IO> VM<'_, IO>
 where
 	IO: AsRef<dyn EvalIO> + 'static,
 {
+	#[inline(always)]
 	pub(crate) fn stack_pop(&mut self) -> Value {
 		self.stack.pop().expect("runtime stack empty")
 	}
@@ -2147,6 +2204,7 @@ where
 			.extend(std::iter::once_with(move || Value::Thunk(thunk)));
 	}
 
+	#[inline(always)]
 	fn stack_peek(&self, offset: usize) -> &Value {
 		&self.stack[self.stack.len() - 1 - offset]
 	}
@@ -2676,7 +2734,7 @@ where
 	#[inline(always)]
 	fn closure_frame(
 		&self,
-		closure: &Closure,
+		closure: Rc<Closure>,
 		lambda: Rc<Lambda>,
 		call_site: Option<Span>,
 	) -> BytecodeFrame {
@@ -2689,7 +2747,7 @@ where
 				call_site,
 			},
 			lambda,
-			upvalues: closure.upvalues().into(),
+			upvalues: closure.into(),
 			ip: CodeIdx(0),
 			// The stack offset is always `stack.len() - arg_count`, and
 			// since this handles native Nix functions (which always take
@@ -2732,7 +2790,10 @@ where
 				if let Some((parent_span, parent_frame)) = parent {
 					self.push_bytecode_frame(parent_span, parent_frame);
 				}
-				let frame = self.closure_frame(&closure, lambda, call_site);
+				if self.direct_frames && self.call_leaf(&closure) {
+					return Ok(());
+				}
+				let frame = self.closure_frame(closure, lambda, call_site);
 				self.push_bytecode_frame(span, frame);
 				Ok(())
 			}
@@ -2806,93 +2867,292 @@ where
 		}
 	}
 
+	/// Run the selection or lookup that follows if the constant at `index` is
+	/// the name it takes and the value on top of the stack is a set, reading
+	/// both where they are. Returns whether it did. Everything else, such as
+	/// reporting a missing attribute, is left to that operation.
+	#[inline(always)]
+	fn select_constant(&mut self, frame: &mut BytecodeFrame, index: usize) -> bool {
+		let op = frame.code_byte();
+		let selects = op == Op::AttrsSelect as u8 || op == Op::AttrsTrySelect as u8;
+		if !selects && op != Op::HasAttr as u8 {
+			return false;
+		}
+		let Value::String(name) = &frame.lambda.chunk.constants[index] else {
+			return false;
+		};
+		let Some(set) = self.stack.last_mut() else {
+			return false;
+		};
+		let Value::Attrs(attrs) = &*set else {
+			return false;
+		};
+		if name.has_context() {
+			return false;
+		}
+		let Some(value) = attrs.select(name) else {
+			if op == Op::AttrsSelect as u8 {
+				return false;
+			}
+			*set = if selects {
+				Value::AttrNotFound
+			} else {
+				Value::Bool(false)
+			};
+			frame.skip_fused();
+			return true;
+		};
+		if !selects {
+			*set = Value::Bool(true);
+			frame.skip_fused();
+			return true;
+		}
+
+		// As for `Op::GetUpvalue`, read a memoized value at once if it is
+		// forced next.
+		let code = &frame.lambda.chunk.code[frame.ip.0 + 1..];
+		let forced = if code[0] == Op::Force as u8 {
+			value_if_forced(value)
+		} else {
+			None
+		};
+		// The trace of the selection is for errors of later operations, and
+		// returning a value cannot fail.
+		let key = (forced.is_none() || code[1] != Op::Return as u8).then(|| name.clone());
+		let skipped = 1 + usize::from(forced.is_some());
+		let selected = forced.unwrap_or_else(|| value.share());
+		let Value::Attrs(attrs) = std::mem::replace(set, selected) else {
+			unreachable!("the value was just matched")
+		};
+		for _ in 0..skipped {
+			frame.skip_fused();
+		}
+		if let Some(key) = key {
+			frame.record_selection(attrs, key);
+		}
+		true
+	}
+
+	/// Finish the expression under construction in `frame`, whose blueprint is a
+	/// [`Leaf::Selection`], if the next operation forces it and every value it
+	/// reads is evaluated. Returns its value and the position after that
+	/// operation. The captures are read where they are instead of being copied.
+	#[inline]
+	fn select_in_place(&self, frame: &BytecodeFrame, blueprint: &Lambda) -> Option<(Value, usize)> {
+		let chunk = frame.chunk();
+		let (header, start) = chunk.read_capture_header(frame.ip.0);
+		let end = start + header.size();
+		if chunk.code[end] != Op::Force as u8 {
+			return None;
+		}
+		let list = &chunk.code[start..end];
+		let captured = frame.upvalues.static_upvalues();
+		let value = leaf_selection(blueprint, |index| {
+			let position = header.position(list, index);
+			match position.runtime_upvalue_index() {
+				Some(index) => captured.get(index.0),
+				None => self
+					.stack
+					.get(frame.stack_offset + position.runtime_stack_index()?.0),
+			}
+		})?;
+		#[cfg(feature = "eval-diagnostics")]
+		crate::perf_counters::frame_transition("leaf_selection_fused");
+		Some((value, end + 1))
+	}
+
+	/// Force a thunk suspended on a [`Leaf`] body without a frame, if that needs
+	/// nothing else to be evaluated. The thunk memoizes the value as usual. No
+	/// blackhole is needed meanwhile, because no other code runs.
+	#[inline]
+	fn force_leaf(&mut self, thunk: &Thunk) -> Option<Value> {
+		let value = thunk.read_leaf(|lambda, upvalues| match lambda.leaf {
+			Leaf::Selection => {
+				let captured = upvalues.static_upvalues();
+				leaf_selection(lambda, |index| captured.get(index))
+			}
+			Leaf::Closure => self.leaf_closure(lambda, upvalues, self.stack.len()),
+			Leaf::Curried | Leaf::None => None,
+		})?;
+		#[cfg(feature = "eval-diagnostics")]
+		crate::perf_counters::frame_transition("leaf_force");
+		if let Some(upvalues) = thunk.finish_leaf(&value) {
+			self.capture_pool.give(upvalues);
+		}
+		Some(value)
+	}
+
+	/// Call a function with a [`Leaf::Curried`] body: replace the argument on
+	/// the stack with the function it returns. Returns whether it did. A call
+	/// nested too deeply is left to fail in [`VM::begin_call`].
+	#[inline]
+	fn call_leaf(&mut self, closure: &Closure) -> bool {
+		if closure.lambda.leaf != Leaf::Curried || self.call_depth > self.max_call_depth {
+			return false;
+		}
+		let argument = self.stack.len() - 1;
+		let Some(value) = self.leaf_closure(&closure.lambda, &closure.upvalues, argument) else {
+			return false;
+		};
+		#[cfg(feature = "eval-diagnostics")]
+		crate::perf_counters::frame_transition("leaf_call");
+		self.pending_call_site = None;
+		self.stack[argument] = value;
+		true
+	}
+
+	/// The closure constructed by the first operation of `lambda`, whose values
+	/// start at `stack_offset` and which captured `upvalues`.
+	fn leaf_closure(
+		&mut self,
+		lambda: &Lambda,
+		upvalues: &Upvalues,
+		stack_offset: usize,
+	) -> Option<Value> {
+		let chunk = &lambda.chunk;
+		let (index, size) = chunk.read_uvarint(1);
+		let Value::Blueprint(blueprint) = &chunk.constants[index as usize] else {
+			panic!("compiler bug: non-blueprint in blueprint slot")
+		};
+		let (header, start) = chunk.read_capture_header(1 + size);
+		let mut notes = CaptureNotes::default();
+		let captures = self.read_captures(
+			header,
+			&chunk.code[start..],
+			stack_offset,
+			upvalues,
+			&mut notes,
+		);
+		// An ordinary frame reports the missing capture.
+		if notes.missing.is_some() {
+			return None;
+		}
+		Some(Value::Closure(Rc::new(Closure::new_with_upvalues(
+			captures,
+			blueprint.clone(),
+		))))
+	}
+
 	/// Populate the upvalue fields of a thunk or closure under construction.
 	///
 	/// See the closely tied function `emit_upvalue_data` in the compiler
 	/// implementation for details on the argument processing.
 	/// Sets `deferred` if a capture is a recursive one that `Op::Finalise`
 	/// resolves later.
+	#[inline(always)]
 	fn populate_upvalues(
 		&mut self,
 		frame: &mut BytecodeFrame,
 		deferred: &mut bool,
 	) -> EvalResult<Upvalues> {
-		let data = UpvalueData::from_raw(frame.read_uvarint());
-		let count = data.count();
-		let capture_with = data.captures_with();
-
-		let with_stack = if !capture_with {
-			None
-		} else if self.with_stack.is_empty() {
-			// No `with` was entered since the frame's own captures, so share them.
-			frame.upvalues.shared_with_stack().cloned()
-		} else {
-			// Start the captured with_stack off of the
-			// current bytecode frame's captured with_stack, ...
-			let captured = frame.upvalues.with_stack();
-			let mut captured_with_stack =
-				Vec::with_capacity(captured.len() + self.with_stack.len());
-			captured_with_stack.extend_from_slice(captured);
-
-			// and extend it with the current with_stack
-			for idx in &self.with_stack {
-				captured_with_stack.push(self.stack[*idx].clone());
-			}
-
-			Some(captured_with_stack.into())
-		};
-
-		if count == 0 && with_stack.is_none() {
-			return Ok(Upvalues::from_raw_parts(Vec::new(), None));
+		let mut notes = CaptureNotes::default();
+		let header = CaptureHeader::from_raw(frame.read_uvarint());
+		let start = frame.ip.0;
+		frame.ip.0 += header.size();
+		let upvalues = self.read_captures(
+			header,
+			&frame.chunk().code[start..],
+			frame.stack_offset,
+			&frame.upvalues,
+			&mut notes,
+		);
+		if let Some(relative) = notes.missing {
+			return self.missing_capture(frame, relative);
 		}
-		if count == 1 && with_stack.is_none() {
-			return match self.read_capture(frame, deferred) {
-				Ok(value) => Ok(Upvalues::from_single(value)),
-				Err(relative) => self.missing_capture(frame, relative),
-			};
-		}
-		if with_stack.is_none()
-			&& let Some(mut values) = self.capture_pool.take(count)
-		{
-			for slot in values.iter_mut() {
-				match self.read_capture(frame, deferred) {
-					Ok(value) => *slot = value,
-					Err(relative) => return self.missing_capture(frame, relative),
-				}
-			}
-			return Ok(Upvalues::from_static(values));
-		}
-		let mut static_upvalues = Vec::with_capacity(count);
-		for _ in 0..count {
-			match self.read_capture(frame, deferred) {
-				Ok(value) => static_upvalues.push(value),
-				Err(relative) => return self.missing_capture(frame, relative),
-			}
-		}
-
-		Ok(Upvalues::from_raw_parts(static_upvalues, with_stack))
+		*deferred = notes.deferred;
+		Ok(upvalues)
 	}
 
-	/// Read one capture: its value, or the frame-relative stack slot it names
-	/// when that slot is missing. Unlike an `EvalResult`, the result fits in
-	/// two registers, so the capture loop does not move it through memory.
-	#[inline(always)]
-	fn read_capture(&self, frame: &mut BytecodeFrame, deferred: &mut bool) -> Result<Value, usize> {
-		let pos = Position(frame.read_uvarint());
-		if let Some(stack_idx) = pos.runtime_stack_index() {
-			return match self.stack.get(frame.stack_offset + stack_idx.0) {
-				Some(value) => Ok(clone_capture(value)),
-				None => Err(stack_idx.0),
-			};
+	/// Read the capture list at the start of `code`, for a body whose values
+	/// start at `stack_offset` and which captured `upvalues` itself. This runs
+	/// for every thunk, so the places captures come from are looked up once and
+	/// the values are written straight into the buffer that keeps them.
+	#[inline(never)]
+	fn read_captures(
+		&mut self,
+		header: CaptureHeader,
+		code: &[u8],
+		stack_offset: usize,
+		upvalues: &Upvalues,
+		notes: &mut CaptureNotes,
+	) -> Upvalues {
+		let list = &code[..header.size()];
+		let locals = &self.stack[stack_offset..];
+		let captured = upvalues.static_upvalues();
+		let count = header.count();
+
+		if header.captures_with() {
+			return self.read_captures_with(header, list, stack_offset, upvalues, notes);
 		}
-		if let Some(idx) = pos.runtime_deferred_local() {
-			*deferred = true;
-			return Ok(Value::DeferredUpvalue(idx));
+		match count {
+			0 => return Upvalues::with_capacity(0),
+			1 => {
+				let position = header.position(list, 0);
+				let mut value = MaybeUninit::uninit();
+				read_capture(&mut value, position, locals, captured, notes);
+				// SAFETY: `read_capture` always writes a value.
+				return Upvalues::from_single(unsafe { value.assume_init() });
+			}
+			_ => {}
 		}
-		if let Some(idx) = pos.runtime_upvalue_index() {
-			return Ok(clone_capture(frame.upvalue(idx)));
+		let mut values = self.capture_pool.take(count);
+		assert_eq!(values.len(), count);
+		if list.len() == count {
+			for (slot, position) in values.iter_mut().zip(list) {
+				let position = Position((*position).into());
+				read_capture(slot, position, locals, captured, notes);
+			}
+		} else {
+			for (index, slot) in values.iter_mut().enumerate() {
+				let position = header.position(list, index);
+				read_capture(slot, position, locals, captured, notes);
+			}
 		}
-		panic!("noxi bug: invalid capture position emitted");
+		// SAFETY: the buffer has `count` slots, and either loop wrote each.
+		Upvalues::from_static(unsafe { values.assume_init() })
+	}
+
+	/// [`VM::read_captures`] for a list that includes the `with` scopes.
+	#[inline(never)]
+	fn read_captures_with(
+		&self,
+		header: CaptureHeader,
+		list: &[u8],
+		stack_offset: usize,
+		upvalues: &Upvalues,
+		notes: &mut CaptureNotes,
+	) -> Upvalues {
+		let locals = &self.stack[stack_offset..];
+		let captured = upvalues.static_upvalues();
+		let mut values = Vec::with_capacity(header.count());
+		for index in 0..header.count() {
+			let position = header.position(list, index);
+			let slot = &mut values.spare_capacity_mut()[0];
+			read_capture(slot, position, locals, captured, notes);
+			// SAFETY: `read_capture` wrote the slot after the last value.
+			unsafe { values.set_len(index + 1) };
+		}
+		Upvalues::from_raw_parts(values, self.capture_with_stack(upvalues))
+	}
+
+	/// The `with` scopes captured by a thunk or closure created in a body that
+	/// captured `upvalues`.
+	fn capture_with_stack(&self, upvalues: &Upvalues) -> Option<Rc<[Value]>> {
+		if self.with_stack.is_empty() {
+			// No `with` was entered since the frame's own captures, so share them.
+			return upvalues.shared_with_stack().cloned();
+		}
+		// Start with the scopes the current bytecode frame captured, and
+		// extend them with the ones entered since.
+		let captured = upvalues.with_stack();
+		let mut with_stack = Vec::with_capacity(captured.len() + self.with_stack.len());
+		with_stack.extend_from_slice(captured);
+		with_stack.extend(
+			self.with_stack
+				.iter()
+				.map(|index| self.stack[*index].clone()),
+		);
+		Some(with_stack.into())
 	}
 
 	#[cold]
@@ -2912,7 +3172,127 @@ where
 	}
 }
 
-const _: () = assert!(std::mem::size_of::<Result<Value, usize>>() == 16);
+/// The forced value of a [`Leaf::Selection`] body with these captures. `None`
+/// if finding it needs anything beyond reading evaluated values: a thunk to be
+/// forced, an error to be raised or copied, or another kind of operation, such
+/// as in a default. Nothing has changed then, so the body can run as usual.
+fn leaf_selection<'v>(
+	lambda: &'v Lambda,
+	capture: impl Fn(usize) -> Option<&'v Value>,
+) -> Option<Value> {
+	/// The value forcing `value` yields without running any code.
+	#[inline(always)]
+	fn forced(value: &Value) -> Option<&Value> {
+		match value {
+			// SAFETY: this function and its caller only read values until the
+			// result is copied. Nothing is forced or dropped before that.
+			Value::Thunk(thunk) => unsafe { thunk.memoized() },
+			Value::Catchable(_) => None,
+			value => Some(value),
+		}
+	}
+
+	let chunk = &lambda.chunk;
+	let mut ip = 0;
+	// The top of the frame's stack, which holds nothing else between these
+	// operations. `None` stands for `Value::AttrNotFound`.
+	let mut top = None;
+	loop {
+		let op: Op = chunk.code[ip].into();
+		ip += 1;
+		match op {
+			Op::GetUpvalue => {
+				let (index, size) = chunk.read_uvarint(ip);
+				ip += size;
+				top = Some(capture(index as usize)?);
+			}
+			Op::Constant => {
+				let (index, size) = chunk.read_uvarint(ip);
+				ip += size;
+				let constant = &chunk.constants[index as usize];
+				let op: Op = chunk.code[ip].into();
+				if !matches!(op, Op::AttrsSelect | Op::AttrsTrySelect | Op::HasAttr) {
+					top = Some(constant);
+					continue;
+				}
+				ip += 1;
+				let (Value::Attrs(attrs), Value::String(name)) = (top?, constant) else {
+					return None;
+				};
+				if name.has_context() {
+					return None;
+				}
+				top = attrs.select(name);
+				match op {
+					Op::AttrsSelect if top.is_none() => return None,
+					Op::HasAttr => {
+						return (chunk.code[ip] == Op::Return as u8)
+							.then_some(Value::Bool(top.is_some()));
+					}
+					_ => {}
+				}
+			}
+			Op::Force => top = Some(forced(top?)?),
+			Op::JumpIfNotFound => {
+				let offset = chunk.read_u16(ip) as usize;
+				ip += 2;
+				if top.is_none() {
+					ip += offset;
+				}
+			}
+			Op::Jump => ip += 2 + chunk.read_u16(ip) as usize,
+			Op::Return => return Some(forced(top?)?.share()),
+			_ => return None,
+		}
+	}
+}
+
+/// What [`VM::read_captures`] found besides the values.
+#[derive(Default)]
+struct CaptureNotes {
+	/// A capture is a recursive one that `Op::Finalise` resolves later.
+	deferred: bool,
+	/// The frame-relative stack slot of a capture that does not exist.
+	missing: Option<usize>,
+}
+
+/// Read one capture into `slot`, from the frame's `locals` or the values it
+/// `captured`. Always writes the slot.
+#[inline(always)]
+fn read_capture(
+	slot: &mut MaybeUninit<Value>,
+	position: Position,
+	locals: &[Value],
+	captured: &[Value],
+	notes: &mut CaptureNotes,
+) {
+	let value = if let Some(index) = position.runtime_upvalue_index() {
+		&captured[index.0]
+	} else if let Some(index) = position.runtime_stack_index() {
+		let Some(value) = locals.get(index.0) else {
+			notes.missing = Some(index.0);
+			slot.write(Value::Null);
+			return;
+		};
+		value
+	} else if let Some(index) = position.runtime_deferred_local() {
+		notes.deferred = true;
+		slot.write(Value::DeferredUpvalue(index));
+		return;
+	} else {
+		panic!("noxi bug: invalid capture position emitted")
+	};
+	value.share_into(slot);
+}
+
+/// Push a clone of `value`, made in its stack slot.
+#[inline(always)]
+fn push_shared(stack: &mut Vec<Value>, value: &Value) {
+	stack.reserve(1);
+	value.share_into(&mut stack.spare_capacity_mut()[0]);
+	// SAFETY: the slot after the last value was just written.
+	unsafe { stack.set_len(stack.len() + 1) };
+}
 
 /// The value forcing `value` yields without running any code, if it is
 /// evaluated. A memoized thunk is read in place, without cloning the thunk.
@@ -2920,17 +3300,7 @@ const _: () = assert!(std::mem::size_of::<Result<Value, usize>>() == 16);
 fn value_if_forced(value: &Value) -> Option<Value> {
 	match value {
 		Value::Thunk(thunk) => thunk.value_if_evaluated(),
-		value => Some(value.clone()),
-	}
-}
-
-/// Clone a captured value. Most captures are thunks, cloned here inline
-/// instead of through `Value`'s out-of-line clone.
-#[inline(always)]
-fn clone_capture(value: &Value) -> Value {
-	match value {
-		Value::Thunk(thunk) => Value::Thunk(thunk.clone()),
-		value => value.clone(),
+		value => Some(value.share()),
 	}
 }
 
@@ -3255,6 +3625,27 @@ mod tests {
 	)]
 	#[case("builtins.genList (throw \"function\") (1 + 1)")]
 	#[case("builtins.removeAttrs { a = 1; b = 2; } [ (\"a\" + \"\") (1 + 1) ]")]
+	// Bodies finished without a frame, and the same ones when they cannot be:
+	// selections, defaults and lookups on evaluated, suspended, missing,
+	// failing and mistyped operands.
+	#[case(
+		"let s = { a.b = 1; }; in builtins.seq s.a.b [ s.a.b (s.a ? b) (s.a.c or 2) (s ? a.c) ]"
+	)]
+	#[case("let s = { a = 1; }; in builtins.seq s (toString s.a + toString (s.b or s.a))")]
+	#[case("let s = { a = 1; }; in builtins.seq s [ (1 + s.a) s.b ]")]
+	#[case("let s = 1; in builtins.seq s [ (s.a or 2) (s ? a) s.a ]")]
+	#[case("let s.a = throw \"no\"; t = builtins.tryEval s.a; in builtins.seq t [ t (s.a or 1) ]")]
+	#[case("let s = throw \"no\"; in builtins.seq (builtins.tryEval s) [ (s.a or 1) ]")]
+	#[case("let s = { a = s.a; }; in builtins.seq s (1 + s.a)")]
+	#[case("let s = { a = { b }: b; }; in builtins.seq s.a ((s.a) { c = 1; })")]
+	// Functions that only return another one, called directly and by builtins.
+	#[case("let f = a: b: [ a b ]; g = f 1; in [ (g 2) (g 3) (f 4 5) (g == g) ]")]
+	#[case(
+		"let f = a: b: a - b; in builtins.foldl' f 10 [ 1 2 3 ] + builtins.head (map f [ 1 ]) 2"
+	)]
+	#[case("let f = a: b: a.x + b; in f { } 1")]
+	#[case("let f = a: b: f a; in f 1 2 3 4")]
+	#[case("let s = { f = x: y: x + y; }; in map (s.f 1) [ 1 2 ]")]
 	fn direct_execution_matches_observed_execution(#[case] expression: &str) {
 		// Deep forcing reads every element rather than leaving thunks.
 		let expression = format!("let v = ({expression}); in builtins.deepSeq v v");

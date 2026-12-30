@@ -8,6 +8,7 @@ use std::cell::RefCell;
 use std::cmp::Ordering;
 use std::fmt::Display;
 use std::io::Write;
+use std::mem::MaybeUninit;
 use std::num::{NonZeroI32, NonZeroUsize};
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -35,9 +36,9 @@ pub use attrs::NixAttrs;
 pub(crate) use attrs::cppnix_attribute_order;
 pub(crate) use builtin::PendingBuiltin;
 pub use builtin::{Builtin, BuiltinResult};
-pub(crate) use function::LambdaName;
 pub use function::{Closure, Lambda};
 pub(crate) use function::{Formal, Formals};
+pub(crate) use function::{LambdaName, Leaf};
 pub use list::NixList;
 pub use path::canon_path;
 pub use print::{Ambiguous, AmbiguousUnshared, PrintOptions, ValuePrinter};
@@ -47,7 +48,7 @@ pub use thunk::Thunk;
 pub use self::thunk::ThunkSet;
 
 #[warn(variant_size_differences)]
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Debug, Deserialize)]
 #[serde(untagged)]
 pub enum Value {
 	Null,
@@ -90,6 +91,82 @@ pub enum Value {
 
 	#[serde(skip)]
 	Catchable(Box<CatchableErrorKind>),
+}
+
+impl Clone for Value {
+	fn clone(&self) -> Self {
+		self.share()
+	}
+}
+
+impl Value {
+	/// Clone the value, inline unless it is a string or boxed. For the VM's
+	/// most frequent copies; everything else uses `clone`.
+	#[inline(always)]
+	pub(crate) fn share(&self) -> Self {
+		let mut clone = MaybeUninit::uninit();
+		self.share_into(&mut clone);
+		// SAFETY: `share_into` always writes a value.
+		unsafe { clone.assume_init() }
+	}
+
+	/// Clone the value into `slot`, as [`share`](Self::share) does.
+	///
+	/// Cloning a shared value only counts another owner, so the value itself
+	/// can be copied whole. Building a new one instead would store its tag and
+	/// its pointer separately, and the next load of all 16 bytes, which usually
+	/// follows at once, would stall until both stores have reached the cache.
+	/// Returned values are split up in the same way when they are moved on, so
+	/// values that go to memory are cloned right where they are kept.
+	#[inline(always)]
+	pub(crate) fn share_into(&self, slot: &mut MaybeUninit<Value>) {
+		match self {
+			Value::Null
+			| Value::Bool(_)
+			| Value::Integer(_)
+			| Value::Float(_)
+			| Value::AttrNotFound
+			| Value::DeferredUpvalue(_)
+			| Value::FinaliseRequest(_) => {}
+			Value::Thunk(thunk) => std::mem::forget(thunk.clone()),
+			Value::Attrs(attrs) => std::mem::forget(attrs.clone()),
+			Value::List(list) => std::mem::forget(list.clone()),
+			Value::Closure(closure) => std::mem::forget(closure.clone()),
+			Value::Builtin(builtin) => std::mem::forget(builtin.clone()),
+			Value::Blueprint(lambda) => std::mem::forget(lambda.clone()),
+			Value::String(_) | Value::Path(_) | Value::UnresolvedPath(_) | Value::Catchable(_) => {
+				slot.write(self.clone_owned());
+				return;
+			}
+		}
+		// SAFETY: scalars own nothing. The other variants handled above hold
+		// one counted pointer; the clone forgotten there is the owner that the
+		// copy made here takes over. `slot` is borrowed exclusively, so it
+		// does not overlap `self`.
+		unsafe { std::ptr::copy_nonoverlapping(self, slot.as_mut_ptr(), 1) }
+	}
+
+	/// The part of [`share`](Self::share) for values that may own their
+	/// allocation alone.
+	#[inline(never)]
+	fn clone_owned(&self) -> Self {
+		match self {
+			Value::String(string) => {
+				let clone = string.clone();
+				if clone.ptr_eq(string) {
+					std::mem::forget(clone);
+					// SAFETY: the forgotten clone is an owner of the same
+					// allocation, which the copy takes over.
+					return unsafe { std::ptr::read(self) };
+				}
+				Value::String(clone)
+			}
+			Value::Path(path) => Value::Path(path.clone()),
+			Value::UnresolvedPath(path) => Value::UnresolvedPath(path.clone()),
+			Value::Catchable(kind) => Value::Catchable(kind.clone()),
+			_ => unreachable!("only strings and boxed values are cloned here"),
+		}
+	}
 }
 
 impl From<CatchableErrorKind> for Value {
@@ -161,6 +238,7 @@ macro_rules! gen_cast_mut {
 /// Generate an `is_*` type-checking method.
 macro_rules! gen_is {
 	( $name:ident, $variant:pat ) => {
+		#[inline]
 		pub fn $name(&self) -> bool {
 			match self {
 				$variant => true,
