@@ -1,6 +1,6 @@
 [package]
 name = "noxi-store"
-version = "0.0.6"
+version = "0.0.7"
 rust-version.workspace = true
 edition = "2024"
 description = "A local Nix store compatible with CppNix's on-disk format"
@@ -22,7 +22,7 @@ libc.workspace = true
 memchr = "2.8"
 ml-dsa = { version = "0.1.2", features = ["zeroize"] }
 lzma-rust2 = { version = "0.15", default-features = false, features = ["std", "xz"] }
-nix-compat = { package = "noxi-compat", path = "../noxi/nix-compat", version = "0.0.6", features = ["serde"] }
+nix-compat = { package = "noxi-compat", path = "../noxi/nix-compat", version = "0.0.7", features = ["serde"] }
 path-clean.workspace = true
 rusqlite = { version = "0.40.2", features = ["bundled"] }
 serde_json.workspace = true

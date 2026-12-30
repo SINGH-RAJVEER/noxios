@@ -1,6 +1,6 @@
 [package]
 name = "noxi-commands"
-version = "0.0.6"
+version = "0.0.7"
 rust-version.workspace = true
 edition = "2024"
 description = "CppNix-compatible command implementations for noxi"
@@ -59,14 +59,14 @@ bstr.workspace = true
 # direct compaction, which fails on fragmented memory and still faults 4 KiB pages.
 mimalloc = { workspace = true, features = ["no_thp"] }
 libmimalloc-sys = "0.1.49"
-nix-compat = { package = "noxi-compat", path = "../noxi/nix-compat", version = "0.0.6" }
-noxi-eval = { path = "../noxi/eval", version = "0.0.6", default-features = false, features = ["impure"] }
-noxi-build = { path = "../noxi-build", version = "0.0.5" }
-noxi-daemon = { path = "../noxi-daemon", version = "0.0.6" }
-noxi-flakeref = { path = "../noxi-flakeref", version = "0.0.4" }
-noxi-flake = { path = "../noxi-flake", version = "0.0.5" }
-noxi-glue = { path = "../noxi-glue", version = "0.0.5" }
-noxi-store = { path = "../noxi-store", version = "0.0.6" }
+nix-compat = { package = "noxi-compat", path = "../noxi/nix-compat", version = "0.0.7" }
+noxi-eval = { path = "../noxi/eval", version = "0.0.7", default-features = false, features = ["impure"] }
+noxi-build = { path = "../noxi-build", version = "0.0.6" }
+noxi-daemon = { path = "../noxi-daemon", version = "0.0.7" }
+noxi-flakeref = { path = "../noxi-flakeref", version = "0.0.5" }
+noxi-flake = { path = "../noxi-flake", version = "0.0.6" }
+noxi-glue = { path = "../noxi-glue", version = "0.0.6" }
+noxi-store = { path = "../noxi-store", version = "0.0.7" }
 regex.workspace = true
 rnix.workspace = true
 rowan.workspace = true # pinned by rnix

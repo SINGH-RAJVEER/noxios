@@ -8,7 +8,7 @@ license = "GPL-3.0-or-later"
 description = "Differential tests that check vendored and first-party crates against the upstream CppNix fixtures in tests/nix"
 
 [dependencies]
-nix-compat = { version = "0.0.6", package = "noxi-compat", path = "../noxi/nix-compat", features = ["serde", "daemon"] }
+nix-compat = { version = "0.0.7", package = "noxi-compat", path = "../noxi/nix-compat", features = ["serde", "daemon"] }
 rusqlite = { version = "0.40.2", features = ["bundled"] }
 serde_json.workspace = true
 sha2.workspace = true
@@ -17,11 +17,11 @@ tempfile.workspace = true
 [dev-dependencies]
 noxi-test-support = { path = "../noxi-test-support" }
 libc.workspace = true
-noxi-eval = { version = "0.0.6", path = "../noxi/eval", default-features = false, features = ["impure"] }
-noxi-commands = { version = "0.0.6", path = "../noxi-commands" }
-noxi-store = { version = "0.0.6", path = "../noxi-store" }
-noxi-build = { version = "0.0.5", path = "../noxi-build" }
-noxi-daemon = { version = "0.0.6", path = "../noxi-daemon" }
+noxi-eval = { version = "0.0.7", path = "../noxi/eval", default-features = false, features = ["impure"] }
+noxi-commands = { version = "0.0.7", path = "../noxi-commands" }
+noxi-store = { version = "0.0.7", path = "../noxi-store" }
+noxi-build = { version = "0.0.6", path = "../noxi-build" }
+noxi-daemon = { version = "0.0.7", path = "../noxi-daemon" }
 bstr.workspace = true
 data-encoding.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "rt"] }

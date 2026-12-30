@@ -1,6 +1,6 @@
 [package]
 name = "noxi-hash"
-version = "0.0.4"
+version = "0.0.5"
 rust-version.workspace = true
 edition = "2024"
 description = "Nix hash formats and Nix base32 encoding"

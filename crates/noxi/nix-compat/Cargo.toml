@@ -1,6 +1,6 @@
 [package]
 name = "noxi-compat"
-version = "0.0.6"
+version = "0.0.7"
 edition = "2024"
 rust-version.workspace = true
 description = "Nix formats and protocol codecs for noxi, derived from Snix nix-compat"
@@ -28,8 +28,8 @@ test = []
 default = ["async", "hashbrown", "wire"]
 
 [dependencies]
-noxi-hash = { path = "../../noxi-hash", version = "0.0.4" }
-noxi-flakeref = { path = "../../noxi-flakeref", version = "0.0.4", optional = true }
+noxi-hash = { path = "../../noxi-hash", version = "0.0.5" }
+noxi-flakeref = { path = "../../noxi-flakeref", version = "0.0.5", optional = true }
 bitflags.workspace = true
 bstr = { workspace = true, features = ["alloc", "unicode", "serde"] }
 data-encoding.workspace = true

@@ -4,6 +4,41 @@ Changes to each crate in this workspace, grouped by crate and version, newest fi
 
 Changes that have not reached a version yet go under an `Unreleased` heading for that crate.
 
+## Workspace release of 2026-12-30
+
+Publishes 15 crates at their next patch version: `noxi` 0.0.6, the crates described below, and every crate that requires one of them. Those without an entry changed only the versions they require: `noxi-commands` 0.0.7, `noxi-build` 0.0.6, `noxi-store` 0.0.7, `noxi-daemon` 0.0.7, `noxi-flake` 0.0.6, `noxi-flakeref` 0.0.5, `noxi-system` 0.0.6 and `noxi-locate` 0.0.2.
+
+## noxi 0.0.6 - 2026-12-30
+
+- Evaluation takes about a third fewer instructions than the source before this work on two Nixpkgs evaluations, with the same output. See [performance](docs/performance.md).
+- The package builds of this and later releases are pinned in the `noxios` cache, which keeps the last 10.
+
+## noxi-eval 0.0.7 - 2026-12-30
+
+- A closed function or thunk gets its own identity each time its code runs, as in CppNix. Function comparisons and repeated `builtins.trace` calls could differ before. Importing Nixpkgs with a literal system inside a loop no longer shares one instance, so such a query is slower; bind the package set outside the loop to share it.
+- Common builtins run without a generator, frames no longer store their error traces, captures are read without decoding, and attribute sets, strings, parsing and derivation serialization copy and hash less.
+- Strings belong to one thread.
+
+## noxi-eval-builtin-macros 0.0.6 - 2026-12-30
+
+- Generates builtins that run without a generator when they never suspend.
+
+## noxi-compat 0.0.7 - 2026-12-30
+
+- Derivations are serialized and hashed with fewer copies.
+
+## noxi-hash 0.0.5 - 2026-12-30
+
+- Faster Nix base32 encoding.
+
+## noxi-glue 0.0.6 - 2026-12-30
+
+- Reuses the hash already computed for a derivation when it records it.
+
+## noxi-analysis 0.0.2 - 2026-12-30
+
+- Follows the evaluator's changed interfaces; its checks are unchanged.
+
 ## Workspace release of 2026-12-29
 
 Publishes 22 crates: the 13 below at their next patch version, `noxi-system` 0.0.5, which an earlier release prepared and never uploaded, and eight names that are new on crates.io: `noxi` 0.0.5, which replaces `noxi-cli`, and `noxi-analysis`, `noxi-locate`, `noxi-telemetry`, `noxi-types-ast`, `noxi-types-check`, `noxi-types-comment` and `noxi-types-ty` at 0.0.1. Every crate is GPL-3.0-or-later. Older entries that this file still calls *pending publication* were published as part of later versions or are contained in this release.

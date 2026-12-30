@@ -1,6 +1,6 @@
 [package]
 name = "noxi-system"
-version = "0.0.5"
+version = "0.0.6"
 rust-version.workspace = true
 edition = "2024"
 description = "Native noxi flake update, system rebuild and snapshot operations"
@@ -11,15 +11,15 @@ exclude = ["tests/"]
 
 [dependencies]
 noxi-telemetry = { version = "0.0.1", path = "../noxi-telemetry" }
-nix-compat = { package = "noxi-compat", path = "../noxi/nix-compat", version = "0.0.6" }
-noxi-build = { path = "../noxi-build", version = "0.0.5" }
-noxi-commands = { path = "../noxi-commands", version = "0.0.6" }
-noxi-eval = { path = "../noxi/eval", version = "0.0.6", default-features = false, features = ["impure"] }
-noxi-flake = { path = "../noxi-flake", version = "0.0.5" }
-noxi-flakeref = { path = "../noxi-flakeref", version = "0.0.4" }
-noxi-glue = { path = "../noxi-glue", version = "0.0.5" }
+nix-compat = { package = "noxi-compat", path = "../noxi/nix-compat", version = "0.0.7" }
+noxi-build = { path = "../noxi-build", version = "0.0.6" }
+noxi-commands = { path = "../noxi-commands", version = "0.0.7" }
+noxi-eval = { path = "../noxi/eval", version = "0.0.7", default-features = false, features = ["impure"] }
+noxi-flake = { path = "../noxi-flake", version = "0.0.6" }
+noxi-flakeref = { path = "../noxi-flakeref", version = "0.0.5" }
+noxi-glue = { path = "../noxi-glue", version = "0.0.6" }
 noxi-events = { path = "../noxi-events", version = "0.0.2" }
-noxi-store = { path = "../noxi-store", version = "0.0.6" }
+noxi-store = { path = "../noxi-store", version = "0.0.7" }
 rnix.workspace = true
 bstr.workspace = true
 serde_json.workspace = true
