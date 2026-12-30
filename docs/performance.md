@@ -1346,4 +1346,17 @@ Three defects appeared only after the merge. A jump stored its distance in 16 bi
 
 Before the two `noxi why` fixes, which do not affect ordinary evaluation, 13,631 differential runs compared stdout, stderr and the exit status of the merged binary with those of the previous one. None differed, and 9,572 of them end in an error.
 
+On 2026-12-31 the replacement package built by CI from `71f60cd0`, with its own training profile, ran against pinned CppNix 2.35.2 in seven shuffled rounds of fresh processes, on mains power in the performance profile. Host validation passed and every output matched. The table gives medians. Each ratio divides Noxi by CppNix and uses the paired geometric mean with a 95% bootstrap interval.
+
+| Workload and measure | CppNix | Noxi | Noxi / CppNix [95% interval] | Previous release build |
+| --- | ---: | ---: | ---: | ---: |
+| Packages, elapsed | 330.1 ms | 420.6 ms | 1.28 [1.17, 1.38] | 1.78 |
+| Packages, peak RSS | 150.9 MiB | 168.3 MiB | 1.10 [1.08, 1.13] | 1.04 |
+| System, elapsed | 3.299 s | 6.256 s | 1.88 [1.84, 1.92] | 2.69 |
+| System, peak RSS | 974.3 MiB | 1,511.2 MiB | 1.55 [1.54, 1.56] | 1.58 |
+
+The previous column divides the medians of an earlier session, so compare ratios between the columns and not seconds. CppNix varied between 287 and 396 ms on packages, which makes that interval wide. The run is exploratory: qualification needs 30 pairs. Command: `just eval-perf` without its build step, with `--samples 7`.
+
+Two later changes are not in that table. A mapped callback that takes its arguments one by one no longer builds the function between them, which saves 0.62% of the instructions of the system workload and 0.15% of those of packages in comparison builds without a training profile. [Evaluation reuse](evaluation-reuse.md), off by default, writes the output of an unchanged evaluation without evaluating it.
+
 A separate study of what is left found no credible way to make a cold evaluation five times faster than CppNix: it would have to remove a further 85% and 88% of the instructions above. On EVAL-08, functions in the module system's `lib/modules.nix` account for 55.9% of the calls CppNix counts, which is a share of calls and not of time.

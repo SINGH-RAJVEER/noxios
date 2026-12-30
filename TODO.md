@@ -537,10 +537,15 @@ The [performance plan](docs/performance.md) defines 32 hypotheses and the [catal
 - [ ] Add standard shell and remote workloads as their compatibility support lands; add equivalent native environment/service comparisons after that extension exists.
 - [ ] Investigate evaluator caching/representation, sandbox reuse, allocators/LTO/PGO, filesystem copies, and GC improvements from measured profiles; keep cold/warm and memory regressions visible.
 - [x] Give each execution of a closed thunk or closure its own identity, as CppNix does. The earlier 6.7 times lead on a bulk package query depended on the shared instances and is withdrawn.
-- [ ] Reduce the work per evaluator operation, in four parallel lanes that are merged and reviewed together:
+- [x] Reduce the work per evaluator operation, in four parallel lanes that are merged and reviewed together:
 	- [x] Frames, calls and forces: smaller frames with fewer moves, and error contexts that cost nothing until an error is reported.
 	- [x] Native builtins and comparisons: no resumable generator where the work finishes without suspending.
 	- [x] Captures, operands and value copies: cheaper capture construction and bytecode operand decoding.
 	- [x] Attribute sets, strings, the front end and derivation serialization.
 - [x] Research which execution, memory and caching designs could reach five times the speed of CppNix at lower memory use, with estimates, soundness limits and a first experiment for each.
+- [x] Second research round on the same goal: check the first round's conclusions, look for approaches it missed, and write briefs for the top two.
+- [ ] Second round of evaluator speed work, in three parallel lanes that are merged and reviewed together:
+	- [x] Reuse of finished results: record what an evaluation reads, time the check of those inputs in a fresh process, and build a restricted cache only if it fits.
+	- [x] Mapped callbacks: enter `mapAttrs` and curried callbacks without a temporary capture buffer or closure.
+	- [ ] Peak memory of the system workload: break down what fills it, then shrink the largest part.
 - [ ] Evaluate chunked storage, lazy materialization, delta/metadata protocols, and fleet reuse in separate opt-in research lanes with first-use/full-use, offline, recovery, and compatibility import/export evidence.
