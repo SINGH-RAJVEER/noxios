@@ -56,6 +56,10 @@ fn compare(expressions: &[&str]) {
 fn ordered_builtin_type_checks_and_forcing_match_reference() {
 	compare(&[
 		"let x = 1; in x.y",
+		r#"let f = x: x.z or 7; in f (throw "arg")"#,
+		r#"builtins.tryEval ({ x = throw "nested"; }.x.y or 7)"#,
+		r#"builtins.tryEval ({}.${throw "key"} or 7)"#,
+		r#"builtins.tryEval ({ x = throw "nested"; } ? x.y.z)"#,
 		"let a = throw \"bad\"; in builtins.seq (builtins.tryEval a) a",
 		"builtins.tryEval (builtins.addErrorContext \"outer\" (abort \"trap\"))",
 		"builtins.tryEval (builtins.throw (builtins.throw \"inner\"))",

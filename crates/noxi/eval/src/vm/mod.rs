@@ -1600,24 +1600,25 @@ where
 					self.stack.pop();
 				}
 
-				Op::AttrsTrySelect => {
-					let key = attribute_name(self.stack_pop(), || frame.current_span())
-						.with_span(&frame, self)?;
-					let value = match self.stack_pop() {
-						Value::Attrs(attrs) => match attrs.select(&key) {
-							Some(value) => {
-								let value = value.clone();
-								frame.record_selection(attrs, key);
-								value
-							}
-							None => Value::AttrNotFound,
-						},
-
-						_ => Value::AttrNotFound,
-					};
-
-					self.stack.push(value);
-				}
+				// A failed evaluation is not a missing binding. Propagate it
+				// through nested selections instead of taking the default.
+				Op::AttrsTrySelect => lifted_pop! {
+					self(key, attrs) => {
+						let key = attribute_name(key, || frame.current_span()).with_span(&frame, self)?;
+						let value = match attrs {
+							Value::Attrs(attrs) => match attrs.select(&key) {
+								Some(value) => {
+									let value = value.clone();
+									frame.record_selection(attrs, key);
+									value
+								}
+								None => Value::AttrNotFound,
+							},
+							_ => Value::AttrNotFound,
+						};
+						self.stack.push(value);
+					}
+				},
 
 				Op::GetLocal => {
 					let local_idx = frame.read_uvarint() as usize;
