@@ -1088,6 +1088,59 @@ fn inherit_froms_count(node: &ast::Expr) -> usize {
 		.map_or(1, |inherit| inherit.attrs().count())
 }
 
+/// Whether the names that the bindings of a set or `let` start with differ, as
+/// far as they are known. Paths can only meet in a set where they start with
+/// the same name, so nothing is defined twice if this holds for every set.
+fn has_distinct_names(node: ast::AnyNode<'_>) -> bool {
+	let mut names: SmallNames<'_> = SmallNames::default();
+	node.child_nodes().all(|child| {
+		let mut attrs = match child.kind() {
+			SyntaxKind::NODE_ATTRPATH_VALUE => {
+				let attrpath = child.cast::<ast::AttrpathValue>().unwrap().attrpath();
+				let first = attrpath.unwrap().attrs().next();
+				return first.is_none_or(|attr| names.insert(attr));
+			}
+			SyntaxKind::NODE_INHERIT => child.cast::<ast::Inherit>().unwrap().attrs(),
+			_ => return true,
+		};
+		attrs.all(|attr| names.insert(attr))
+	})
+}
+
+/// A set of names that compares the first few without hashing them.
+#[derive(Default)]
+struct SmallNames<'a> {
+	few: Vec<Cow<'a, str>>,
+	many: FxHashSet<Cow<'a, str>>,
+}
+
+impl<'a> SmallNames<'a> {
+	const FEW: usize = 8;
+
+	/// Add the name of `attr`, if it is known. Returns whether it is new.
+	fn insert(&mut self, attr: ast::Attr<'a>) -> bool {
+		let name = match attr {
+			ast::Attr::Ident(ident) => Cow::Borrowed(ident.text()),
+			ast::Attr::Str(string) if let Some(text) = string.plain_text() => Cow::Borrowed(text),
+			_ => match expr_static_attr_str(&attr) {
+				Some(name) => Cow::Owned(name.into()),
+				None => return true,
+			},
+		};
+		if self.many.is_empty() {
+			if self.few.contains(&name) {
+				return false;
+			}
+			if self.few.len() < Self::FEW {
+				self.few.push(name);
+				return true;
+			}
+			self.many.extend(self.few.drain(..));
+		}
+		self.many.insert(name)
+	}
+}
+
 /// Check duplicate definitions before lowering attribute paths into nested sets.
 pub(super) fn check_duplicates(
 	expr: &ast::Expr,
@@ -1191,13 +1244,18 @@ pub(super) fn check_duplicates(
 		}
 		Ok(())
 	}
+	let tree = expr.tree();
+	let (first, last) = (expr.first_token_index(), expr.last_token_index());
+	let nodes = tree.facts.binding_nodes.iter().filter_map(|&id| {
+		let node = tree.node(id);
+		(first <= node.first && node.last <= last).then(|| expr.any().at(id))
+	});
+	if nodes.clone().all(has_distinct_names) {
+		return Ok(());
+	}
 	let mut visited = FxHashSet::default();
-	for syntax in expr.descendants() {
-		if matches!(
-			syntax.kind(),
-			SyntaxKind::NODE_ATTR_SET | SyntaxKind::NODE_LET_IN
-		) && !visited.remove(&syntax.id())
-		{
+	for syntax in nodes {
+		if !visited.remove(&syntax.id()) {
 			entries(
 				syntax,
 				&mut Node::default(),

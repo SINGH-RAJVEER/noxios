@@ -199,7 +199,7 @@ pub fn static_attr(attr: &ast::Attr<'_>) -> Option<String> {
 	fn string(s: &ast::Str<'_>) -> Option<String> {
 		let mut parts = s.normalized_parts();
 		match (parts.len(), parts.pop()) {
-			(1, Some(InterpolPart::Literal(text))) => Some(text),
+			(1, Some(InterpolPart::Literal(text))) => Some(text.into_owned()),
 			(0, _) => Some(String::new()),
 			_ => None,
 		}

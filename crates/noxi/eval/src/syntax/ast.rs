@@ -2,6 +2,7 @@
 //! AST. Each view is a copyable reference to the tree and a node index, so
 //! moving through the tree allocates nothing.
 
+use std::borrow::Cow;
 use std::fmt;
 
 use rnix::SyntaxKind::{self, *};
@@ -242,6 +243,14 @@ node! {
 }
 
 impl<'a> AnyNode<'a> {
+	/// Another node of the same tree.
+	pub(crate) fn at(self, id: NodeId) -> Self {
+		Self {
+			tree: self.tree,
+			id,
+		}
+	}
+
 	pub fn cast<T: Cast<'a>>(self) -> Option<T> {
 		T::cast(self.tree, self.id)
 	}
@@ -675,9 +684,22 @@ impl<'a> Str<'a> {
 		parts(self, |kind| kind == TOKEN_STRING_CONTENT).into_iter()
 	}
 
+	/// The text of a `"` string without interpolations or escapes, which is
+	/// its value.
+	pub fn plain_text(&self) -> Option<&'a str> {
+		let (first, last) = (self.first_token_index(), self.last_token_index());
+		let content = self.tree.token(first + 1);
+		if last != first + 2 || content.kind != TOKEN_STRING_CONTENT || self.is_multiline() {
+			return None;
+		}
+		let text = self.tree.token_text(first + 1);
+		(!text.contains('\\') && !(self.tree.facts.carriage_return && text.contains('\r')))
+			.then_some(text)
+	}
+
 	/// The parts with indentation stripped and escapes interpreted, as
 	/// rnix's `Str::normalized_parts`.
-	pub fn normalized_parts(&self) -> Vec<InterpolPart<'a, String>> {
+	pub fn normalized_parts(&self) -> Vec<InterpolPart<'a, Cow<'a, str>>> {
 		let multiline = self.is_multiline();
 		let mut is_first_literal = true;
 		let mut at_start_of_line = true;
@@ -710,17 +732,20 @@ impl<'a> Str<'a> {
 								token_text = &token_text[p + 1..]
 							}
 						}
-						for c in token_text.chars() {
+						for line in token_text.split_inclusive('\n') {
+							let (text, ends) = match line.strip_suffix('\n') {
+								Some(text) => (text, true),
+								None => (line, false),
+							};
 							if at_start_of_line {
-								if c == ' ' {
-									cur_indent += 1;
-								} else if c == '\n' {
-									cur_indent = 0;
-								} else {
+								let indent = text.len() - text.trim_start_matches(' ').len();
+								cur_indent += indent;
+								if indent < text.len() {
 									at_start_of_line = false;
 									min_indent = min_indent.min(cur_indent);
 								}
-							} else if c == '\n' {
+							}
+							if ends {
 								at_start_of_line = true;
 								cur_indent = 0;
 							}
@@ -759,27 +784,25 @@ impl<'a> Str<'a> {
 								}
 							}
 						}
-						let mut str = String::new();
-						for c in token_text.chars() {
+						let mut str = String::with_capacity(token_text.len());
+						for line in token_text.split_inclusive('\n') {
+							let mut kept = line;
 							if at_start_of_line {
-								if c == ' ' {
-									if cur_dropped >= min_indent {
-										str.push(c);
-									}
-									cur_dropped += 1;
-								} else if c == '\n' {
-									cur_dropped = 0;
-									str.push(c);
-								} else {
+								let text = line.trim_start_matches(' ');
+								let indent = line.len() - text.len();
+								// The spaces up to the common indentation go.
+								let dropped = indent.min(min_indent.saturating_sub(cur_dropped));
+								kept = &line[dropped..];
+								cur_dropped += indent;
+								if !text.is_empty() {
 									at_start_of_line = false;
 									cur_dropped = 0;
-									str.push(c);
 								}
-							} else {
-								str.push(c);
-								if c == '\n' {
-									at_start_of_line = true;
-								}
+							}
+							str.push_str(kept);
+							if line.ends_with('\n') {
+								at_start_of_line = true;
+								cur_dropped = 0;
 							}
 						}
 						if i == n - 1
@@ -788,7 +811,11 @@ impl<'a> Str<'a> {
 						{
 							str.truncate(p + 1);
 						}
-						normalized_parts.push(InterpolPart::Literal(unescape(&str, multiline)));
+						let value = match unescape(&str, multiline) {
+							Cow::Borrowed(_) => str,
+							Cow::Owned(value) => value,
+						};
+						normalized_parts.push(InterpolPart::Literal(value.into()));
 						i += 1;
 					} else {
 						normalized_parts
@@ -822,8 +849,12 @@ impl<'a> PathSearch<'a> {
 }
 
 /// Interpret the escape sequences of a string part, as rnix's `unescape`.
-fn unescape(input: &str, multiline: bool) -> String {
-	let mut output = String::new();
+fn unescape(input: &str, multiline: bool) -> Cow<'_, str> {
+	let special = if multiline { &['\''][..] } else { &['"', '\\'] };
+	if !input.contains(special) {
+		return Cow::Borrowed(input);
+	}
+	let mut output = String::with_capacity(input.len());
 	let mut input = input.chars().peekable();
 	loop {
 		match input.next() {
@@ -869,7 +900,7 @@ fn unescape(input: &str, multiline: bool) -> String {
 			Some(c) => output.push(c),
 		}
 	}
-	output
+	Cow::Owned(output)
 }
 
 impl fmt::Display for Expr<'_> {

@@ -375,7 +375,7 @@ impl Graph {
 				|| Pending::Thunk(thunk.0.clone()),
 			),
 			Value::Attrs(attrs) => {
-				self.link(&attrs.0, || ATTRS, || Pending::Attrs(Rc::clone(&attrs.0)))
+				self.link(&*attrs.0, || ATTRS, || Pending::Attrs(Rc::clone(&attrs.0)))
 			}
 			Value::List(list) => {
 				let storage = list.shared_storage();
@@ -446,7 +446,7 @@ impl Graph {
 				}
 				AttrsRep::Layered { base, top, .. } => {
 					for attrs in [base, top] {
-						self.link(&attrs.0, || ATTRS, || Pending::Attrs(Rc::clone(&attrs.0)));
+						self.link(&*attrs.0, || ATTRS, || Pending::Attrs(Rc::clone(&attrs.0)));
 					}
 				}
 			},

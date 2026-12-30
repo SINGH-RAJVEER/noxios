@@ -5,13 +5,18 @@
 
 use crate::aterm::write_escaped;
 use crate::derivation::{DerivationBuilder, OutputName, Outputs, OutputsBuilder};
-use crate::nixhash::Sha256;
-use crate::store_path::{StorePath, StorePathRef};
+use crate::nixbase32;
+use crate::nixhash::{Sha256, Sha256Digester};
+use crate::store_path::{StorePath, StorePathRef, store_dir_with_slash};
 use bstr::BString;
 use data_encoding::HEXLOWER;
-use smol_str::format_smolstr;
 
-use std::{collections::BTreeSet, io, io::Error, io::Write};
+use std::{
+	collections::{BTreeMap, BTreeSet},
+	io,
+	io::Error,
+	io::Write,
+};
 
 pub const DERIVATION_PREFIX: &str = "Derive";
 pub const PAREN_OPEN: char = '(';
@@ -38,9 +43,11 @@ impl<F: AtermWriteable> AtermWriteable for &F {
 impl<'a> AtermWriteable for StorePathRef<'a> {
 	fn aterm_write(&self, writer: &mut impl Write) -> std::io::Result<()> {
 		write_char(writer, QUOTE)?;
-		write!(writer, "{}", self.as_absolute_path_fmt())?;
-		write_char(writer, QUOTE)?;
-		Ok(())
+		writer.write_all(store_dir_with_slash().as_bytes())?;
+		writer.write_all(nixbase32::encode(self.digest()).as_bytes())?;
+		write_char(writer, '-')?;
+		writer.write_all(self.name().as_bytes())?;
+		write_char(writer, QUOTE)
 	}
 }
 
@@ -76,7 +83,9 @@ impl AtermWriteable for [u8] {
 
 impl AtermWriteable for Sha256 {
 	fn aterm_write(&self, writer: &mut impl Write) -> std::io::Result<()> {
-		write_field(writer, format_smolstr!("{self:x}").as_bytes(), false)
+		let mut digits = [0; 64];
+		HEXLOWER.encode_mut(self.as_bytes(), &mut digits);
+		write_field(writer, digits, false)
 	}
 }
 
@@ -238,6 +247,14 @@ impl DerivationBuilder {
 		write_char(writer, COMMA)?;
 
 		write_input_derivations(writer, input_derivations_sorted)?;
+		self.write_before_environment(writer)?;
+		write_environment(writer, environment)?;
+		write_char(writer, PAREN_CLOSE)
+	}
+
+	/// The part of the serialization between the input derivations and the
+	/// environment.
+	fn write_before_environment(&self, writer: &mut impl std::io::Write) -> Result<(), io::Error> {
 		write_char(writer, COMMA)?;
 
 		write_input_sources(writer, &self.input_sources)?;
@@ -250,14 +267,128 @@ impl DerivationBuilder {
 		write_char(writer, COMMA)?;
 
 		write_arguments(writer, &self.arguments)?;
-		write_char(writer, COMMA)?;
-
-		write_environment(writer, environment)?;
-
-		write_char(writer, PAREN_CLOSE)?;
-
-		Ok(())
+		write_char(writer, COMMA)
 	}
+}
+
+/// The serialization of a derivation in the parts that its hashes share. An
+/// input-addressed derivation is hashed three times: with blank outputs for
+/// its output paths, then with those paths for its hash modulo and for its own
+/// path. Only the outputs, their environment variables and the form of the
+/// input derivations differ between them.
+pub(super) struct SharedParts {
+	/// The input derivations by their hashes.
+	inputs: Vec<u8>,
+	/// Everything after the input derivations, with blank outputs.
+	tail: Vec<u8>,
+	/// Where the value of each output's variable belongs in `tail`, in order.
+	blanks: Vec<(usize, OutputName)>,
+}
+
+const INFALLIBLE: &str = "writing to memory succeeds";
+
+impl SharedParts {
+	/// Every output gets an environment variable, which hides one of the same
+	/// name in `builder`.
+	pub(super) fn new<'a>(
+		builder: &DerivationBuilder,
+		output_names: &BTreeSet<OutputName>,
+		hashed_inputs: impl Iterator<Item = (&'a Sha256, &'a BTreeSet<OutputName>)>,
+	) -> Self {
+		let mut inputs = Vec::new();
+		write_input_derivations(&mut inputs, hashed_inputs).expect(INFALLIBLE);
+
+		let environment = shadow(
+			(builder.environment.iter()).map(|(k, v)| (k.as_slice(), Variable::Given(v))),
+			(output_names.iter()).map(|name| (name.as_bytes(), Variable::Output(name))),
+		);
+		let mut tail = Vec::with_capacity(1024);
+		let mut blanks = Vec::with_capacity(output_names.len());
+		(|| {
+			builder.write_before_environment(&mut tail)?;
+			write_char(&mut tail, BRACKET_OPEN)?;
+			for (index, (key, value)) in environment.enumerate() {
+				if index > 0 {
+					write_char(&mut tail, COMMA)?;
+				}
+				write_char(&mut tail, PAREN_OPEN)?;
+				write_field(&mut tail, key, false)?;
+				write_char(&mut tail, COMMA)?;
+				match value {
+					Variable::Given(value) => write_field(&mut tail, value, true)?,
+					Variable::Output(name) => {
+						write_char(&mut tail, QUOTE)?;
+						blanks.push((tail.len(), name.clone()));
+						write_char(&mut tail, QUOTE)?;
+					}
+				}
+				write_char(&mut tail, PAREN_CLOSE)?;
+			}
+			write_char(&mut tail, BRACKET_CLOSE)?;
+			write_char(&mut tail, PAREN_CLOSE)
+		})()
+		.expect(INFALLIBLE);
+		Self {
+			inputs,
+			tail,
+			blanks,
+		}
+	}
+
+	fn head(outputs: &impl AtermWriteable) -> Vec<u8> {
+		let mut head = Vec::with_capacity(256);
+		head.extend_from_slice(DERIVATION_PREFIX.as_bytes());
+		write_char(&mut head, PAREN_OPEN)
+			.and_then(|()| outputs.aterm_write(&mut head))
+			.and_then(|()| write_char(&mut head, COMMA))
+			.expect(INFALLIBLE);
+		head
+	}
+
+	/// The hash that the output paths are computed from.
+	pub(super) fn masked_hash(&self, outputs: &OutputsBuilder) -> Sha256 {
+		let mut hasher = Sha256Digester::new();
+		hasher.update(Self::head(outputs));
+		hasher.update(&self.inputs);
+		hasher.update(&self.tail);
+		hasher.finalize()
+	}
+
+	/// The hash modulo with the output paths filled in, and the hash of the
+	/// whole serialization, which has `input_derivations` by their paths.
+	pub(super) fn filled_hashes(
+		&self,
+		outputs: &Outputs,
+		input_derivations: &BTreeMap<StorePath, BTreeSet<OutputName>>,
+	) -> (Sha256, Sha256) {
+		let head = Self::head(outputs);
+		let mut paths = Vec::with_capacity(input_derivations.len() * 96 + 2);
+		write_input_derivations(&mut paths, input_derivations.iter()).expect(INFALLIBLE);
+		let mut tail = Vec::with_capacity(self.tail.len() + self.blanks.len() * 128);
+		let mut written = 0;
+		for (at, name) in &self.blanks {
+			tail.extend_from_slice(&self.tail[written..*at]);
+			let path = outputs.get(name).expect("every output has a path");
+			tail.extend_from_slice(path.to_absolute_path().as_bytes());
+			written = *at;
+		}
+		tail.extend_from_slice(&self.tail[written..]);
+
+		let [modulo, whole] = [&self.inputs, &paths].map(|inputs| {
+			let mut hasher = Sha256Digester::new();
+			hasher.update(&head);
+			hasher.update(inputs);
+			hasher.update(&tail);
+			hasher.finalize()
+		});
+		(modulo, whole)
+	}
+}
+
+/// The value of an environment variable in [`SharedParts`].
+enum Variable<'a> {
+	Given(&'a BString),
+	Output(&'a OutputName),
 }
 
 /// Writes a character to the writer.

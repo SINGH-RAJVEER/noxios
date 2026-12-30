@@ -351,7 +351,7 @@ impl Printer<'_> {
 			return Name::Static(String::new());
 		}
 		if let [InterpolPart::Literal(value)] = parts.as_slice() {
-			return Name::Static(value.clone());
+			return Name::Static(value.to_string());
 		}
 		Name::Dynamic(self.str(s))
 	}

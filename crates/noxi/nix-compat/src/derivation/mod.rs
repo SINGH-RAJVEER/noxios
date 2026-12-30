@@ -307,6 +307,15 @@ impl UnverifiedDerivation {
 	/// [`input_sources`]: UnverifiedDerivation::input_sources
 	/// [`input_derivations`]: UnverifiedDerivation::input_derivations
 	pub fn calculate_derivation_path(&self, name: &str) -> Result<StorePath, DerivationError> {
+		self.derivation_path_from_hash(name, Sha256::digest_bytes(self.to_aterm_bytes()))
+	}
+
+	/// [`Self::calculate_derivation_path`], given the hash of the ATerm string.
+	fn derivation_path_from_hash(
+		&self,
+		name: &str,
+		hash: Sha256,
+	) -> Result<StorePath, DerivationError> {
 		// collect the list of paths from input_sources AND input_derivations
 		// into a sorted list of references.
 		let mut references: BTreeSet<StorePathRef> = self
@@ -318,11 +327,9 @@ impl UnverifiedDerivation {
 		references.extend(self.builder.input_sources.iter().map(StorePath::as_ref));
 
 		let drv_name = format!("{}.drv", name);
-		store_path::build_text_path(
+		store_path::build_text_path_from_content_digest(
 			// append .drv to the name
-			&drv_name,
-			self.to_aterm_bytes(),
-			references,
+			&drv_name, hash, references,
 		)
 		.map_err(|err| DerivationError::InvalidDerivationName(drv_name.to_string(), err))
 		.map(|sp| sp.to_owned())
@@ -340,6 +347,18 @@ impl UnverifiedDerivation {
 		))
 	}
 
+	/// The hash derivation modulo of a fixed-output derivation, which exposes
+	/// the hash under its output name.
+	fn fixed_hash_modulo(&self) -> Option<DrvHashModulo> {
+		let hdm = self.fod_digest()?;
+		let name = self
+			.outputs
+			.names()
+			.next()
+			.expect("fixed output has a name");
+		Some(DrvHashModulo::Fixed(BTreeMap::from([(name.clone(), hdm)])))
+	}
+
 	/// Calculates the [hash derivation modulo] of this `UnverifiedDerivation`.
 	///
 	/// [hash derivation modulo]: nix_compat::derivation#hash-derivation-modulo
@@ -347,14 +366,8 @@ impl UnverifiedDerivation {
 	where
 		L: HashDerivationModuloLookup,
 	{
-		// Fixed-output derivations expose the hash under their output name.
-		if let Some(hdm) = self.fod_digest() {
-			let name = self
-				.outputs
-				.names()
-				.next()
-				.expect("fixed output has a name");
-			return Ok(DrvHashModulo::Fixed(BTreeMap::from([(name.clone(), hdm)])));
+		if let Some(modulo) = self.fixed_hash_modulo() {
+			return Ok(modulo);
 		}
 
 		// Like CppNix's `hashInput`, a derivation whose outputs are deferred

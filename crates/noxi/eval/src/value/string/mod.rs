@@ -8,11 +8,12 @@ use std::alloc::dealloc;
 use std::alloc::{Layout, alloc, handle_alloc_error};
 use std::borrow::{Borrow, Cow};
 use std::cell::RefCell;
-use std::ffi::c_void;
 use std::fmt::{self, Debug, Display};
 use std::hash::{Hash, Hasher};
+use std::num::NonZeroUsize;
 use std::ops::Deref;
-use std::ptr::{self, NonNull};
+use std::ptr::NonNull;
+use std::rc::Rc;
 use std::slice;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -23,43 +24,46 @@ mod context;
 
 pub use context::{NixContext, NixContextElement};
 
-/// This type is never instantiated, but serves to document the memory layout of the actual heap
-/// allocation for Nix strings.
-#[allow(dead_code)]
-struct NixStringInner {
-	/// The string context, if any.  Note that this is boxed to take advantage of the null pointer
-	/// niche, otherwise this field ends up being very large:
-	///
-	/// ```notrust
-	/// >> std::mem::size_of::<Option<HashSet<String>>>()
-	/// 48
-	///
-	/// >> std::mem::size_of::<Option<Box<HashSet<String>>>>()
-	/// 8
-	/// ```
-	context: Option<Box<NixContext>>,
-	/// The length of the data, stored *inline in the allocation*. The top bit is
-	/// [`COUNTED_FLAG`]: when set, the allocation is preceded by an [`AtomicUsize`]
-	/// reference count (see [`NixStringInner::refcount`]) and is reclaimed once the last
-	/// owner drops. When clear, the allocation follows the historical ownership rules:
-	/// context-free strings are shared by pointer and never freed.
+/// The start of every string allocation; the bytes of the string follow it.
+///
+/// A [`NixString`] is a thin pointer to this header, so the length lives in the
+/// allocation. Rust would rather keep it in the pointer, hence the manual
+/// layout below.
+#[repr(C)]
+struct Header {
+	/// The number of owners of a counted string. Interned strings live forever
+	/// and keep the hash of their bytes here instead.
+	word: AtomicUsize,
+	/// The string context, if any, which is never empty. It is shared, since a
+	/// string usually passes its context on unchanged.
+	context: Option<Rc<NixContext>>,
+	/// The number of bytes in the string.
 	length: usize,
-	/// The actual data for the string itself. Will always be `length` bytes long
-	data: [u8],
 }
 
-/// Length-word flag marking a reference-counted allocation. Allocation sizes never
-/// exceed `isize::MAX`, so the top bit of a real length is always clear.
-const COUNTED_FLAG: usize = 1 << (usize::BITS - 1);
+/// Pointer tag of the strings in this thread's interner. Two of them are equal
+/// only if they are the same string: [`NixString`] is neither `Send` nor
+/// `Sync`, so strings of different interners never meet.
+const INTERNED: usize = 1;
+
+/// Pointer tag of the other strings that are never freed.
+const LEAKED: usize = 2;
+
+const TAGS: usize = INTERNED | LEAKED;
+
+/// Every allocation has room for this many bytes, and zeros fill what a shorter
+/// string leaves of them, so that comparisons can read them as one integer.
+const PREFIX: usize = size_of::<u64>();
+
+const _: () = assert!(align_of::<Header>() > TAGS && size_of::<Header>().is_multiple_of(PREFIX));
 
 /// Process-wide setting for reclaiming context-free string storage.
 ///
 /// Enabled unless `NOXI_RECLAIM_STRINGS=0` restores the original policy, which
 /// shares uninterned context-free strings by pointer and never frees them.
-/// Read once. The decision only affects *new*
-/// allocations: every allocation records its own ownership mode in its length word,
-/// so strings created under either mode stay valid regardless of when the setting
-/// was first read. Interned strings are never counted and stay immortal.
+/// Read once. The decision only affects *new* allocations: every pointer
+/// records its own ownership mode in its tag. Interned strings are never
+/// counted and stay immortal.
 fn string_reclaim_enabled() -> bool {
 	// 0: unread, 1: disabled, 2: enabled
 	static MODE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
@@ -74,277 +78,39 @@ fn string_reclaim_enabled() -> bool {
 	}
 }
 
-#[allow(clippy::zst_offset)]
-impl NixStringInner {
-	/// Construct a [`Layout`] for a nix string allocation with the given length.
-	///
-	/// Returns a tuple of:
-	/// 1. The layout itself.
-	/// 2. The offset of [`Self::length`] within the allocation, assuming the allocation starts at 0
-	/// 3. The offset of the data array within the allocation, assuming the allocation starts at 0
-	fn layout(len: usize) -> (Layout, usize, usize) {
-		let layout = Layout::new::<Option<Box<NixContext>>>();
-		let (layout, len_offset) = layout.extend(Layout::new::<usize>()).unwrap();
-		let (layout, data_offset) = layout.extend(Layout::array::<u8>(len).unwrap()).unwrap();
-		(layout, len_offset, data_offset)
+impl Header {
+	/// The layout of a string of `length` bytes.
+	fn layout(length: usize) -> Layout {
+		size_of::<Header>()
+			.checked_add(length.max(PREFIX))
+			.and_then(|size| Layout::from_size_align(size, align_of::<Header>()).ok())
+			.expect("string length overflow")
 	}
 
-	/// Returns the [`Layout`] for an *already-allocated* nix string, loading the length from the
-	/// pointer.
-	///
-	/// Returns a tuple of:
-	/// 1. The layout itself.
-	/// 2. The offset of [`Self::length`] within the allocation, assuming the allocation starts at 0
-	/// 3. The offset of the data array within the allocation, assuming the allocation starts at 0
-	///
-	/// # Safety
-	///
-	/// This function must only be called on a pointer that has been properly initialized with
-	/// [`Self::alloc`]. The data buffer may not necessarily be initialized
-	unsafe fn layout_of(this: NonNull<c_void>) -> (Layout, usize, usize) {
+	/// Allocate a string of `length` bytes. `fill` has to initialize all of the
+	/// bytes at the pointer it receives.
+	fn allocate(
+		length: usize,
+		word: usize,
+		context: Option<Rc<NixContext>>,
+		fill: impl FnOnce(*mut u8),
+	) -> NonNull<Header> {
+		let layout = Self::layout(length);
+		// SAFETY: the layout is not empty, it has room for the header, `PREFIX`
+		// bytes and the `length` bytes `fill` writes after the header.
 		unsafe {
-			let layout = Layout::new::<Option<Box<NixContext>>>();
-			let (_, len_offset) = layout.extend(Layout::new::<usize>()).unwrap();
-			// SAFETY: Layouts are linear, so even though we haven't involved data at all yet, we know
-			// the len_offset is a valid offset into the second field of the allocation
-			let len = *(this.as_ptr().add(len_offset) as *const usize) & !COUNTED_FLAG;
-			Self::layout(len)
-		}
-	}
-
-	/// Layout of a counted allocation: an [`AtomicUsize`] reference count followed by
-	/// the regular string layout. Returns the combined layout and the offset of the
-	/// string pointer (the context field) from the start of the allocation.
-	fn counted_layout(len: usize) -> (Layout, usize) {
-		Layout::new::<AtomicUsize>()
-			.extend(Self::layout(len).0)
-			.unwrap()
-	}
-
-	/// Allocate an *uninitialized* nix string with the given length. Writes the length to the
-	/// length value in the pointer, but leaves both context and data uninitialized
-	///
-	/// When `counted` is true, the allocation is prefixed by a reference count
-	/// initialized to one, and the length word carries [`COUNTED_FLAG`].
-	///
-	/// This function is safe to call (as constructing pointers of any sort of validity is always
-	/// safe in Rust) but it is unsafe to use the resulting pointer to do anything other than
-	///
-	/// 1. Read the length
-	/// 2. Write the context
-	/// 3. Write the data
-	///
-	/// until the string is fully initialized
-	fn alloc(len: usize, counted: bool) -> NonNull<c_void> {
-		assert!(len & COUNTED_FLAG == 0, "string length overflow");
-		let (layout, len_offset, _data_offset) = Self::layout(len);
-		debug_assert_ne!(layout.size(), 0);
-		let (alloc_layout, prefix) = if counted {
-			Self::counted_layout(len)
-		} else {
-			(layout, 0)
-		};
-		unsafe {
-			// SAFETY: Layout has non-zero size, since the layout of the context and the
-			// layout of the len both have non-zero size
-			let base = alloc(alloc_layout);
-			if base.is_null() {
-				handle_alloc_error(alloc_layout);
-			}
-			if counted {
-				// SAFETY: the counted layout starts with an aligned AtomicUsize
-				(base as *mut AtomicUsize).write(AtomicUsize::new(1));
-			}
-			// SAFETY: `prefix` is in bounds of the allocation and the result is non-null
-			let this = NonNull::new_unchecked(base.add(prefix) as *mut c_void);
-			// SAFETY: We've allocated with a layout that causes the len_offset to be in-bounds
-			// and writeable, and if the allocation succeeded it won't wrap
-			((this.as_ptr() as *mut u8).add(len_offset) as *mut usize).write(if counted {
-				len | COUNTED_FLAG
-			} else {
-				len
+			let Some(header) = NonNull::new(alloc(layout).cast::<Header>()) else {
+				handle_alloc_error(layout)
+			};
+			header.write(Header {
+				word: AtomicUsize::new(word),
+				context,
+				length,
 			});
-			debug_assert_eq!(Self::len(this), len);
-			debug_assert_eq!(Self::is_counted(this), counted);
-			this
-		}
-	}
-
-	/// Whether the allocation at the given pointer is reference counted.
-	///
-	/// # Safety
-	///
-	/// This function must only be called with a pointer that has been properly initialized with
-	/// [`Self::alloc`]
-	unsafe fn is_counted(this: NonNull<c_void>) -> bool {
-		unsafe {
-			let (_, len_offset, _) = Self::layout(0);
-			*(this.as_ptr().add(len_offset) as *const usize) & COUNTED_FLAG != 0
-		}
-	}
-
-	/// The reference count of a counted allocation.
-	///
-	/// # Safety
-	///
-	/// `this` must be a live allocation from [`Self::alloc`] with `counted == true`.
-	unsafe fn refcount<'a>(this: NonNull<c_void>) -> &'a AtomicUsize {
-		unsafe {
-			debug_assert!(Self::is_counted(this));
-			let (_, prefix) = Self::counted_layout(0);
-			// SAFETY: counted allocations place an initialized AtomicUsize `prefix` bytes
-			// before the string pointer, and it lives as long as the allocation
-			&*((this.as_ptr() as *const u8).sub(prefix) as *const AtomicUsize)
-		}
-	}
-
-	/// Deallocate the Nix string at the given pointer
-	///
-	/// # Safety
-	///
-	/// This function must only be called with a pointer that has been properly initialized with
-	/// [`Self::alloc`]
-	unsafe fn dealloc(this: NonNull<c_void>) {
-		unsafe {
-			let len = Self::len(this);
-			Self::context_ptr(this).drop_in_place();
-			if Self::is_counted(this) {
-				let (layout, prefix) = Self::counted_layout(len);
-				// SAFETY: counted allocations start `prefix` bytes before the string pointer
-				dealloc((this.as_ptr() as *mut u8).sub(prefix), layout)
-			} else {
-				let (layout, _, _) = Self::layout(len);
-				// SAFETY: okay because of the safety guarantees of this method
-				dealloc(this.as_ptr() as *mut u8, layout)
-			}
-		}
-	}
-
-	/// Return the length of the Nix string at the given pointer
-	///
-	/// # Safety
-	///
-	/// This function must only be called with a pointer that has been properly initialized with
-	/// [`Self::alloc`]
-	unsafe fn len(this: NonNull<c_void>) -> usize {
-		unsafe {
-			let (_, len_offset, _) = Self::layout_of(this);
-			// SAFETY: As long as the safety guarantees of this method are upheld, we've allocated with
-			// a layout that causes the len_offset to be in-bounds and writeable, and if the allocation
-			// succeeded it won't wrap
-			*(this.as_ptr().add(len_offset) as *const usize) & !COUNTED_FLAG
-		}
-	}
-
-	/// Return a pointer to the context value within the given Nix string pointer
-	///
-	/// # Safety
-	///
-	/// This function must only be called with a pointer that has been properly initialized with
-	/// [`Self::alloc`]
-	unsafe fn context_ptr(this: NonNull<c_void>) -> *mut Option<Box<NixContext>> {
-		// SAFETY: The context is the first field in the layout of the allocation
-		this.as_ptr() as *mut Option<Box<NixContext>>
-	}
-
-	/// Construct a shared reference to the context value within the given Nix string pointer
-	///
-	/// # Safety
-	///
-	/// This function must only be called with a pointer that has been properly initialized with
-	/// [`Self::alloc`], and where the context has been properly initialized (by writing to the
-	/// pointer returned from [`Self::context_ptr`]).
-	///
-	/// Also, all the normal Rust rules about pointer-to-reference conversion apply. See
-	/// [`NonNull::as_ref`] for more.
-	unsafe fn context_ref<'a>(this: NonNull<c_void>) -> &'a Option<Box<NixContext>> {
-		unsafe { Self::context_ptr(this).as_ref().unwrap() }
-	}
-
-	/// Construct a mutable reference to the context value within the given Nix string pointer
-	///
-	/// # Safety
-	///
-	/// This function must only be called with a pointer that has been properly initialized with
-	/// [`Self::alloc`], and where the context has been properly initialized (by writing to the
-	/// pointer returned from [`Self::context_ptr`]).
-	///
-	/// Also, all the normal Rust rules about pointer-to-reference conversion apply. See
-	/// [`NonNull::as_mut`] for more.
-	unsafe fn context_mut<'a>(this: NonNull<c_void>) -> &'a mut Option<Box<NixContext>> {
-		unsafe { Self::context_ptr(this).as_mut().unwrap() }
-	}
-
-	/// Return a pointer to the data array within the given Nix string pointer
-	///
-	/// # Safety
-	///
-	/// This function must only be called with a pointer that has been properly initialized with
-	/// [`Self::alloc`]
-	unsafe fn data_ptr(this: NonNull<c_void>) -> *mut u8 {
-		unsafe {
-			let (_, _, data_offset) = Self::layout_of(this);
-			// SAFETY: data is the third field in the layout of the allocation
-			this.as_ptr().add(data_offset) as *mut u8
-		}
-	}
-
-	/// Construct a shared reference to the data slice within the given Nix string pointer
-	///
-	/// # Safety
-	///
-	/// This function must only be called with a pointer that has been properly initialized with
-	/// [`Self::alloc`], and where the data array has been properly initialized (by writing to the
-	/// pointer returned from [`Self::data_ptr`]).
-	///
-	/// Also, all the normal Rust rules about pointer-to-reference conversion apply. See
-	/// [`slice::from_raw_parts`] for more.
-	unsafe fn data_slice<'a>(this: NonNull<c_void>) -> &'a [u8] {
-		unsafe {
-			let len = Self::len(this);
-			let data = Self::data_ptr(this);
-			slice::from_raw_parts(data, len)
-		}
-	}
-
-	/// Construct a mutable reference to the data slice within the given Nix string pointer
-	///
-	/// # Safety
-	///
-	/// This function must only be called with a pointer that has been properly initialized with
-	/// [`Self::alloc`], and where the data array has been properly initialized (by writing to the
-	/// pointer returned from [`Self::data_ptr`]).
-	///
-	/// Also, all the normal Rust rules about pointer-to-reference conversion apply. See
-	/// [`slice::from_raw_parts_mut`] for more.
-	#[allow(dead_code)]
-	unsafe fn data_slice_mut<'a>(this: NonNull<c_void>) -> &'a mut [u8] {
-		unsafe {
-			let len = Self::len(this);
-			let data = Self::data_ptr(this);
-			slice::from_raw_parts_mut(data, len)
-		}
-	}
-
-	/// Clone the Nix string pointed to by this pointer, and return a pointer to a new Nix string
-	/// containing the same data and context.
-	///
-	/// # Safety
-	///
-	/// This function must only be called with a pointer that has been properly initialized with
-	/// [`Self::alloc`], and where the context has been properly initialized (by writing to the
-	/// pointer returned from [`Self::context_ptr`]), and the data array has been properly
-	/// initialized (by writing to the pointer returned from [`Self::data_ptr`]).
-	///
-	/// The copy keeps the source's ownership mode; a counted copy starts with a reference
-	/// count of one.
-	unsafe fn clone(this: NonNull<c_void>) -> NonNull<c_void> {
-		unsafe {
-			let len = Self::len(this);
-			let new = Self::alloc(len, Self::is_counted(this));
-			Self::context_ptr(new).write(Self::context_ref(this).clone());
-			ptr::copy_nonoverlapping(Self::data_ptr(this), Self::data_ptr(new), len);
-			new
+			let data = header.add(1).cast::<u8>().as_ptr();
+			data.cast::<u64>().write(0);
+			fill(data);
+			header
 		}
 	}
 }
@@ -352,40 +118,35 @@ impl NixStringInner {
 #[derive(Default)]
 struct InternerInner {
 	/// Each interned string with the order in which it was first interned.
-	map: hashbrown::HashTable<(NonNull<c_void>, u32)>,
+	map: hashbrown::HashTable<(NixString, u32)>,
 	/// Whether each string gets an allocation of its own all the same: see
 	/// [`NixString::share_short`].
 	separate: bool,
 }
 
-unsafe impl Send for InternerInner {}
-
-fn hash<T>(s: T) -> u64
-where
-	T: Hash,
-{
+/// The hash of a string's bytes, as `BStr` and `[u8]` keys hash.
+fn hash(contents: &[u8]) -> u64 {
 	let mut hasher = FxHasher::default();
-	s.hash(&mut hasher);
+	contents.hash(&mut hasher);
 	hasher.finish()
 }
 
 impl InternerInner {
 	pub fn intern(&mut self, contents: &[u8]) -> NixString {
 		let hashed = hash(contents);
-		if let Some((s, _)) = self.map.find(hashed, |(m, _)| NixString(*m) == contents) {
+		if let Some((string, _)) = self.map.find(hashed, |(s, _)| s.as_bytes() == contents) {
 			if self.separate {
 				return NixString::new_inner(contents, None);
 			}
-			return NixString(*s);
+			return string.clone();
 		}
 
 		// Interned strings are never counted: they stay immortal and shared by pointer.
-		let string = NixString::new_allocation(contents, None, false);
+		let string = NixString::new_interned(contents, hashed);
 		let order = u32::try_from(self.map.len()).unwrap_or(u32::MAX);
 		self.map
-			.insert_unique(hashed, (string.0, order), |(entry, _)| {
-				// SAFETY: Table entries point to initialized, permanently allocated strings.
-				hash(unsafe { NixStringInner::data_slice(*entry) })
+			.insert_unique(hashed, (string.clone(), order), |(entry, _)| {
+				entry.content_hash()
 			});
 		if self.separate {
 			return NixString::new_inner(contents, None);
@@ -395,7 +156,7 @@ impl InternerInner {
 
 	fn order(&self, contents: &[u8]) -> Option<u32> {
 		self.map
-			.find(hash(contents), |(m, _)| NixString(*m) == contents)
+			.find(hash(contents), |(s, _)| s.as_bytes() == contents)
 			.map(|(_, order)| *order)
 	}
 }
@@ -421,66 +182,35 @@ thread_local! {
 ///
 /// # Internals
 ///
-/// For performance reasons (to keep allocations small, and to avoid indirections), [`NixString`] is
-/// represented as a single *thin* pointer to a packed data structure containing the
-/// the string data (which is a raw byte array, to match the Nix
-/// string semantics that allow any array of bytes to be represented by a string) and optionally a [context][NixContext].
+/// To keep values small and to avoid indirections, a [`NixString`] is a single
+/// *thin* pointer to an allocation with a [`Header`] and the bytes of the
+/// string, which need not be UTF-8. The string may have a
+/// [context][NixContext].
 ///
-/// This memory representation is documented in [`NixStringInner`], but since Rust prefers to deal
-/// with slices via *fat pointers* (pointers that include the length in the *pointer*, not in the
-/// heap allocation), we have to do mostly manual layout management and allocation for this
-/// representation. See the documentation for the methods of [`NixStringInner`] for more information
-pub struct NixString(NonNull<c_void>);
-
-unsafe impl Send for NixString {}
-unsafe impl Sync for NixString {}
+/// The low bits of the pointer say who owns the allocation: without a tag it is
+/// counted and freed by its last owner, with one it lives forever. Copying and
+/// dropping a tagged string, as most attribute names are, touches no memory.
+pub struct NixString(NonNull<Header>);
 
 impl Drop for NixString {
+	#[inline]
 	fn drop(&mut self) {
-		// SAFETY: every NixString points at a fully initialized allocation
-		if unsafe { NixStringInner::is_counted(self.0) } {
-			// Counted strings are reclaimed by the last owner, as in `Arc`. Strings with
-			// context are counted too but always uniquely owned (see `Clone`).
-			// SAFETY: counted allocations carry a live reference count
-			if unsafe { NixStringInner::refcount(self.0) }.fetch_sub(1, Ordering::Release) != 1 {
-				return;
-			}
-			std::sync::atomic::fence(Ordering::Acquire);
-			// SAFETY: this was the last owner of the allocation
-			unsafe {
-				NixStringInner::dealloc(self.0);
-			}
-		} else if self.has_context() {
-			// SAFETY: There's no way to construct a NixString that doesn't leave the allocation correct
-			// according to the rules of dealloc
-			unsafe {
-				NixStringInner::dealloc(self.0);
-			}
+		if self.tags() == 0 {
+			self.release();
 		}
 	}
 }
 
 impl Clone for NixString {
+	#[inline]
 	fn clone(&self) -> Self {
-		if self.has_context() {
-			// SAFETY: There's no way to construct a NixString that doesn't leave the allocation correct
-			// according to the rules of clone
-			unsafe { Self(NixStringInner::clone(self.0)) }
-		} else if unsafe { NixStringInner::is_counted(self.0) } {
-			// SAFETY: counted allocations carry a live reference count, and this owner
-			// keeps it alive for the duration of the increment
-			let old = unsafe { NixStringInner::refcount(self.0) }.fetch_add(1, Ordering::Relaxed);
+		if self.tags() == 0 {
+			let old = self.header().word.fetch_add(1, Ordering::Relaxed);
 			if old > isize::MAX as usize {
 				std::process::abort();
 			}
-			Self(self.0)
-		} else {
-			// SAFETY:
-			//
-			// - Context-free NixStrings are never mutated while shared
-			// - Uncounted context-free NixStrings are never freed
-			Self(self.0)
 		}
+		Self(self.0)
 	}
 }
 
@@ -498,8 +228,16 @@ impl Debug for NixString {
 }
 
 impl PartialEq for NixString {
+	#[inline]
 	fn eq(&self, other: &Self) -> bool {
-		self.0 == other.0 || self.as_bstr() == other.as_bstr()
+		if self.0 == other.0 {
+			return true;
+		}
+		if self.is_interned() && other.is_interned() {
+			debug_assert_ne!(self.as_bytes(), other.as_bytes());
+			return false;
+		}
+		self.as_bytes() == other.as_bytes()
 	}
 }
 
@@ -528,61 +266,40 @@ impl Ord for NixString {
 		if self.0 == other.0 {
 			return std::cmp::Ordering::Equal;
 		}
-		self.as_bstr().cmp(other.as_bstr())
+		// Zeros fill the prefix of a short string, and no byte sorts before
+		// them, so different prefixes already have the order of the strings.
+		let (left, right) = (self.prefix(), other.prefix());
+		if left != right {
+			return left.cmp(&right);
+		}
+		self.as_bytes().cmp(other.as_bytes())
 	}
 }
 
-impl From<Box<BStr>> for NixString {
-	fn from(value: Box<BStr>) -> Self {
-		Self::new(&value, None)
-	}
+macro_rules! from_bytes {
+	($($source:ty),* $(,)?) => {$(
+		impl From<$source> for NixString {
+			fn from(value: $source) -> Self {
+				Self::new(value.as_ref(), None)
+			}
+		}
+	)*};
 }
 
-impl From<BString> for NixString {
-	fn from(value: BString) -> Self {
-		Self::new(&value, None)
-	}
-}
-
-impl From<&BStr> for NixString {
-	fn from(value: &BStr) -> Self {
-		value.to_owned().into()
-	}
-}
-
-impl From<&[u8]> for NixString {
-	fn from(value: &[u8]) -> Self {
-		Self::from(value.to_owned())
-	}
-}
-
-impl From<Vec<u8>> for NixString {
-	fn from(value: Vec<u8>) -> Self {
-		value.into_boxed_slice().into()
-	}
-}
-
-impl From<Box<[u8]>> for NixString {
-	fn from(value: Box<[u8]>) -> Self {
-		Self::new(&value, None)
-	}
-}
-
-impl From<&str> for NixString {
-	fn from(s: &str) -> Self {
-		s.as_bytes().into()
-	}
-}
-
-impl From<String> for NixString {
-	fn from(s: String) -> Self {
-		s.into_bytes().into()
-	}
-}
+from_bytes!(
+	Box<BStr>,
+	BString,
+	&BStr,
+	&[u8],
+	Vec<u8>,
+	Box<[u8]>,
+	&str,
+	String,
+);
 
 impl From<Box<str>> for NixString {
-	fn from(s: Box<str>) -> Self {
-		s.into_boxed_bytes().into()
+	fn from(value: Box<str>) -> Self {
+		Self::new(value.as_bytes(), None)
 	}
 }
 
@@ -680,7 +397,84 @@ mod arbitrary {
 const INTERN_THRESHOLD: usize = 32;
 
 impl NixString {
-	fn new(contents: &[u8], context: Option<Box<NixContext>>) -> Self {
+	#[inline]
+	fn tags(&self) -> usize {
+		self.0.addr().get() & TAGS
+	}
+
+	/// Whether this is the interner's own string for its bytes.
+	#[inline]
+	pub(crate) fn is_interned(&self) -> bool {
+		self.0.addr().get() & INTERNED != 0
+	}
+
+	/// Whether both are the same allocation.
+	#[inline]
+	pub(crate) fn ptr_eq(&self, other: &Self) -> bool {
+		self.0 == other.0
+	}
+
+	#[inline]
+	fn header_ptr(&self) -> NonNull<Header> {
+		// SAFETY: the address of an allocation is not zero without its tag.
+		self.0
+			.map_addr(|addr| unsafe { NonZeroUsize::new_unchecked(addr.get() & !TAGS) })
+	}
+
+	#[inline]
+	fn header(&self) -> &Header {
+		// SAFETY: every string points at an initialized header, which lives at
+		// least as long as this owner. It is only written to through
+		// `header_mut`.
+		unsafe { self.header_ptr().as_ref() }
+	}
+
+	/// The header of a string without other owners.
+	fn header_mut(&mut self) -> &mut Header {
+		debug_assert!(self.is_unique());
+		// SAFETY: as for `header`, and no other owner can read it meanwhile.
+		unsafe { self.header_ptr().as_mut() }
+	}
+
+	fn tagged(header: NonNull<Header>, tag: usize) -> Self {
+		Self(header.map_addr(|addr| addr | tag))
+	}
+
+	/// The first bytes as an integer that orders like them.
+	#[inline]
+	fn prefix(&self) -> u64 {
+		// SAFETY: `Header::allocate` initializes `PREFIX` bytes after the header,
+		// which has the alignment of an integer and a size that keeps it.
+		u64::from_be(unsafe { self.header_ptr().add(1).cast::<u64>().read() })
+	}
+
+	/// The hash of the bytes, which interned strings have at hand.
+	#[inline]
+	pub(crate) fn content_hash(&self) -> u64 {
+		if self.is_interned() {
+			return self.header().word.load(Ordering::Relaxed) as u64;
+		}
+		hash(self.as_bytes())
+	}
+
+	/// Give up one owner of a counted string.
+	#[inline(never)]
+	fn release(&mut self) {
+		if self.header().word.fetch_sub(1, Ordering::Release) != 1 {
+			return;
+		}
+		std::sync::atomic::fence(Ordering::Acquire);
+		let header = self.header_ptr();
+		// SAFETY: this was the last owner of the allocation, which
+		// `Header::allocate` made with the layout for this length.
+		unsafe {
+			let layout = Header::layout(header.as_ref().length);
+			header.drop_in_place();
+			dealloc(header.as_ptr().cast(), layout);
+		}
+	}
+
+	fn new(contents: &[u8], context: Option<Rc<NixContext>>) -> Self {
 		debug_assert!(
 			!context.as_deref().is_some_and(NixContext::is_empty),
 			"BUG: initialized with empty context"
@@ -693,6 +487,34 @@ impl NixString {
 		Self::new_inner(contents, context)
 	}
 
+	/// The concatenation of `parts`, which have `length` bytes together.
+	pub(crate) fn from_parts<'a>(
+		parts: impl Iterator<Item = &'a [u8]>,
+		length: usize,
+		context: Option<Rc<NixContext>>,
+	) -> Self {
+		let fill = |data: *mut u8| {
+			let mut end = 0;
+			for part in parts {
+				assert!(part.len() <= length - end, "BUG: parts exceed their length");
+				// SAFETY: the callers below provide `length` bytes, and the
+				// assertion keeps the part within them.
+				unsafe {
+					data.add(end)
+						.copy_from_nonoverlapping(part.as_ptr(), part.len())
+				};
+				end += part.len();
+			}
+			assert_eq!(end, length, "BUG: parts fall short of their length");
+		};
+		if length <= INTERN_THRESHOLD && context.is_none() {
+			let mut buffer = [0; INTERN_THRESHOLD];
+			fill(buffer.as_mut_ptr());
+			return Self::new(&buffer[..length], None);
+		}
+		Self::new_filled(length, context, string_reclaim_enabled(), fill)
+	}
+
 	/// The position of `contents` in this thread's order of first interning,
 	/// or `None` for contents never interned. Attribute names are interned
 	/// when they are parsed or created, so this approximates the creation
@@ -701,39 +523,50 @@ impl NixString {
 		INTERNER.with(|i| i.order(contents))
 	}
 
-	fn new_inner(contents: &[u8], context: Option<Box<NixContext>>) -> Self {
+	fn new_inner(contents: &[u8], context: Option<Rc<NixContext>>) -> Self {
 		Self::new_allocation(contents, context, string_reclaim_enabled())
 	}
 
-	/// Allocate a string with an explicit ownership mode. `counted` allocations are
-	/// reference counted and reclaimed; uncounted ones keep the historical behaviour.
-	fn new_allocation(contents: &[u8], context: Option<Box<NixContext>>, counted: bool) -> Self {
+	/// Allocate a string with an explicit ownership mode. `counted` allocations
+	/// are reference counted and reclaimed; others are never freed. Strings with
+	/// context are always counted.
+	fn new_allocation(contents: &[u8], context: Option<Rc<NixContext>>, counted: bool) -> Self {
+		Self::new_filled(contents.len(), context, counted, |data| {
+			// SAFETY: `data` has room for the bytes, in a new allocation.
+			unsafe { data.copy_from_nonoverlapping(contents.as_ptr(), contents.len()) }
+		})
+	}
+
+	fn new_filled(
+		length: usize,
+		context: Option<Rc<NixContext>>,
+		counted: bool,
+		fill: impl FnOnce(*mut u8),
+	) -> Self {
+		Self::record_allocation(length, context.is_some());
+		let counted = counted || context.is_some();
+		let header = Header::allocate(length, 1, context, fill);
+		Self::tagged(header, if counted { 0 } else { LEAKED })
+	}
+
+	/// Allocate a string for the interner, given the hash of its bytes.
+	fn new_interned(contents: &[u8], hash: u64) -> Self {
+		Self::record_allocation(contents.len(), false);
+		let header = Header::allocate(contents.len(), hash as usize, None, |data| {
+			// SAFETY: `data` has room for the bytes, in a new allocation.
+			unsafe { data.copy_from_nonoverlapping(contents.as_ptr(), contents.len()) }
+		});
+		Self::tagged(header, INTERNED)
+	}
+
+	#[cfg_attr(not(feature = "eval-diagnostics"), allow(unused_variables))]
+	fn record_allocation(length: usize, has_context: bool) {
 		#[cfg(feature = "eval-diagnostics")]
-		if context.is_none() {
+		if !has_context {
 			crate::perf_counters::allocation(
 				"string_allocated_without_context",
-				if counted {
-					NixStringInner::counted_layout(contents.len()).0.size()
-				} else {
-					NixStringInner::layout(contents.len()).0.size()
-				},
+				Header::layout(length).size(),
 			);
-		}
-		// SAFETY: We're always fully initializing a NixString here:
-		//
-		// 1. NixStringInner::alloc sets up the len for us
-		// 2. We set the context, using ptr::write to make sure that the uninitialized memory isn't
-		//    read or dropped
-		// 3. We set the data, using copy_from_nonoverlapping to make sure that the uninitialized
-		//    memory isn't read or dropped
-		//
-		// Only *then* can we construct a NixString
-		unsafe {
-			let inner = NixStringInner::alloc(contents.len(), counted);
-			NixStringInner::context_ptr(inner).write(context);
-			NixStringInner::data_ptr(inner)
-				.copy_from_nonoverlapping(contents.as_ptr(), contents.len());
-			Self(inner)
 		}
 	}
 
@@ -741,29 +574,51 @@ impl NixString {
 	where
 		NixString: From<T>,
 	{
-		Self::new(
-			Self::from(new_contents).as_ref(),
-			other.context().map(|c| Box::new(c.clone())),
-		)
+		Self::from(new_contents).with_context(other.header().context.clone())
 	}
 
 	pub fn new_context_from<T>(context: NixContext, contents: T) -> Self
 	where
 		NixString: From<T>,
 	{
-		Self::from_bytes_with_context(context, Self::from(contents).as_bytes())
+		Self::from(contents).with_context(Self::shared_context(context))
+	}
+
+	/// This string with `context` in place of its own.
+	fn with_context(mut self, context: Option<Rc<NixContext>>) -> Self {
+		if self.is_unique() {
+			self.header_mut().context = context;
+			return self;
+		}
+		Self::new(self.as_bytes(), context)
+	}
+
+	fn shared_context(context: NixContext) -> Option<Rc<NixContext>> {
+		(!context.is_empty()).then(|| Rc::new(context))
 	}
 
 	/// Construct a string from bytes with the supplied dependency context.
 	pub(crate) fn from_bytes_with_context(context: NixContext, contents: &[u8]) -> Self {
-		Self::new(
-			contents,
-			if context.is_empty() {
-				None
-			} else {
-				Some(Box::new(context))
-			},
-		)
+		Self::new(contents, Self::shared_context(context))
+	}
+
+	/// The union of the contexts of `strings`. It is shared with the first
+	/// string that has a context if the others add nothing to it.
+	pub(crate) fn union_context<'a>(
+		strings: impl Iterator<Item = &'a NixString>,
+	) -> Option<Rc<NixContext>> {
+		let mut union: Option<Rc<NixContext>> = None;
+		for context in strings.filter_map(|string| string.header().context.as_ref()) {
+			match &mut union {
+				None => union = Some(context.clone()),
+				Some(union) => {
+					if !Rc::ptr_eq(union, context) && !union.includes(context) {
+						Rc::make_mut(union).merge(context);
+					}
+				}
+			}
+		}
+		union
 	}
 
 	pub fn as_bstr(&self) -> &BStr {
@@ -780,13 +635,17 @@ impl NixString {
 	/// The address of the allocation. A string without context is shared
 	/// rather than copied, so while it is alive this identifies it.
 	pub(crate) fn address(&self) -> usize {
-		self.0.as_ptr() as usize
+		self.header_ptr().addr().get()
 	}
 
+	#[inline]
 	pub fn as_bytes(&self) -> &[u8] {
-		// SAFETY: There's no way to construct an uninitialized NixString (see the SAFETY comment in
-		// `new`)
-		unsafe { NixStringInner::data_slice(self.0) }
+		let header = self.header_ptr();
+		// SAFETY: `length` initialized bytes follow the header, and they are not
+		// written to while the string has an owner.
+		unsafe {
+			slice::from_raw_parts(header.add(1).cast::<u8>().as_ptr(), header.as_ref().length)
+		}
 	}
 
 	/// Returns a &str if the NixString is a valid UTF-8 string.
@@ -823,75 +682,31 @@ impl NixString {
 	}
 
 	pub fn concat(&self, other: &Self) -> Self {
-		let mut s = self.to_vec();
-		s.extend(&(***other));
-
-		let context = [self.context(), other.context()]
-			.into_iter()
-			.flatten()
-			.fold(NixContext::new(), |mut acc_ctx, new_ctx| {
-				// TODO: consume new_ctx?
-				acc_ctx.extend(new_ctx.iter().cloned());
-				acc_ctx
-			});
-		Self::from_bytes_with_context(context, &s)
+		Self::from_parts(
+			[self.as_bytes(), other.as_bytes()].into_iter(),
+			self.len() + other.len(),
+			Self::union_context([self, other].into_iter()),
+		)
 	}
 
+	#[inline]
 	pub(crate) fn context(&self) -> Option<&NixContext> {
-		// SAFETY: There's no way to construct an uninitialized or invalid NixString (see the SAFETY
-		// comment in `new`).
-		//
-		// Also, we're using the same lifetime and mutability as self, to fit the
-		// pointer-to-reference conversion rules
-		let context = unsafe { NixStringInner::context_ref(self.0).as_deref() };
-
-		debug_assert!(
-			!context.is_some_and(NixContext::is_empty),
-			"BUG: empty context"
-		);
-
-		context
+		self.header().context.as_deref()
 	}
 
 	/// Whether this handle is the only owner of its allocation.
 	fn is_unique(&self) -> bool {
-		// SAFETY: every NixString points at a fully initialized allocation, and counted
-		// allocations carry a live reference count
-		unsafe {
-			NixStringInner::is_counted(self.0)
-				&& NixStringInner::refcount(self.0).load(Ordering::Acquire) == 1
-		}
+		self.tags() == 0 && self.header().word.load(Ordering::Acquire) == 1
 	}
 
-	/// Mutable access to the context slot.
-	///
-	/// With string reclamation enabled, a context-free string that shares its allocation
-	/// (a counted string with other owners, or an interned string) is first replaced by a
-	/// uniquely owned copy, so writing a context never becomes visible through aliases or
-	/// the interner. Strings with context are always uniquely owned already.
-	pub(crate) fn context_mut(&mut self) -> &mut Option<Box<NixContext>> {
-		if string_reclaim_enabled() && !self.has_context() && !self.is_unique() {
-			*self = Self::new_allocation(self.as_bytes(), None, true);
+	/// Mutable access to the context, if there is one. What other owners of the
+	/// string or of the context see stays as it is.
+	pub(crate) fn context_mut(&mut self) -> Option<&mut NixContext> {
+		self.context()?;
+		if !self.is_unique() {
+			*self = Self::new_inner(self.as_bytes(), self.header().context.clone());
 		}
-		self.context_slot_mut()
-	}
-
-	/// Mutable access to the context slot without copy-on-write. Callers may only
-	/// remove a context through it, never install one.
-	fn context_slot_mut(&mut self) -> &mut Option<Box<NixContext>> {
-		// SAFETY: There's no way to construct an uninitialized or invalid NixString (see the SAFETY
-		// comment in `new`).
-		//
-		// Also, we're using the same lifetime and mutability as self, to fit the
-		// pointer-to-reference conversion rules
-		let context = unsafe { NixStringInner::context_mut(self.0) };
-
-		debug_assert!(
-			!context.as_deref().is_some_and(NixContext::is_empty),
-			"BUG: empty context"
-		);
-
-		context
+		self.header_mut().context.as_mut().map(Rc::make_mut)
 	}
 
 	/// Iterates over all context elements.
@@ -927,6 +742,7 @@ impl NixString {
 	/// CppNix's `forceStringNoCtx` failure for a string with context: the
 	/// error names the context element its sorted context lists first.
 	pub fn context_not_allowed(&self) -> Option<String> {
+		self.context()?;
 		let first = self
 			.iter_context()
 			.flat_map(|context| context.iter())
@@ -956,22 +772,20 @@ impl NixString {
 	/// This clears the context of the string, returning
 	/// the removed dependency tracking information.
 	pub fn take_context(&mut self) -> Option<Box<NixContext>> {
-		// Removing a context never needs a private copy: a string with context is
-		// uniquely owned. A context-free allocation may be shared across threads, so
-		// its slot is never written, not even with `None`.
-		let context = if self.has_context() {
-			self.context_slot_mut().take()
-		} else {
-			None
-		};
+		self.context()?;
 		#[cfg(feature = "eval-diagnostics")]
-		if context.is_some() {
-			crate::perf_counters::allocation(
-				"string_cleared_context",
-				NixStringInner::layout(self.len()).0.size(),
-			);
-		}
-		context
+		crate::perf_counters::allocation(
+			"string_cleared_context",
+			Header::layout(self.len()).size(),
+		);
+		let context = if self.is_unique() {
+			self.header_mut().context.take()
+		} else {
+			let context = self.header().context.clone();
+			*self = Self::new_allocation(self.as_bytes(), None, true);
+			context
+		};
+		context.map(|context| Box::new(Rc::unwrap_or_clone(context)))
 	}
 
 	/// This clears the context of that string, losing
@@ -1095,11 +909,11 @@ mod tests {
 	}
 
 	fn refcount(s: &NixString) -> usize {
-		unsafe { NixStringInner::refcount(s.0) }.load(Ordering::Relaxed)
+		s.header().word.load(Ordering::Relaxed)
 	}
 
-	fn plain_context() -> Box<NixContext> {
-		Box::new(NixContextElement::Plain("/nix/store/x".into()).into())
+	fn plain_context() -> Rc<NixContext> {
+		Rc::new(NixContextElement::Plain("/nix/store/x".into()).into())
 	}
 
 	#[test]
@@ -1119,18 +933,43 @@ mod tests {
 	fn interned_strings_are_never_counted() {
 		let mut interner = InternerInner::default();
 		let s = interner.intern(b"short");
-		assert!(!unsafe { NixStringInner::is_counted(s.0) });
+		assert!(s.is_interned());
+		assert_eq!(s.content_hash(), hash(b"short"));
 		assert_eq!(s.clone().0, s.0);
 	}
 
 	#[test]
-	fn counted_context_strings_clone_deeply() {
-		let s = NixString::new_allocation(b"with context", Some(plain_context()), true);
-		let copy = s.clone();
-		assert_ne!(copy.0, s.0);
-		assert_eq!(refcount(&copy), 1);
-		assert!(copy.has_context());
+	fn strings_with_context_share_until_one_changes() {
+		let mut s = NixString::new_allocation(b"with context", Some(plain_context()), true);
+		let mut copy = s.clone();
+		assert_eq!(copy.0, s.0);
+		assert_eq!(refcount(&copy), 2);
+		copy.context_mut()
+			.unwrap()
+			.extend([NixContextElement::Plain("/nix/store/y".into())]);
+		assert_eq!(copy.iter_ctx_plain().count(), 2);
+		assert_eq!(s.iter_ctx_plain().count(), 1);
+		let other = s.clone();
+		assert_eq!(s.take_context().unwrap().iter_plain().count(), 1);
+		assert!(!s.has_context());
+		assert!(other.has_context());
 		assert_eq!(copy, s);
+	}
+
+	#[proptest]
+	fn order_is_that_of_the_bytes(a: Vec<u8>, b: Vec<u8>) {
+		let (left, right) = (NixString::from(&a[..]), NixString::from(&b[..]));
+		assert_eq!(left.cmp(&right), a.cmp(&b));
+		assert_eq!(left == right, a == b);
+	}
+
+	#[test]
+	fn zero_bytes_order_after_the_end_of_a_string() {
+		let strings: Vec<NixString> = [&b""[..], b"\0", b"a", b"a\0", b"a\0\x01", b"a\x01"]
+			.into_iter()
+			.map(NixString::from)
+			.collect();
+		assert!(strings.is_sorted_by(|a, b| a < b));
 	}
 
 	#[test]

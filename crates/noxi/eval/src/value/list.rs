@@ -73,6 +73,26 @@ impl NixList {
 		&self.0
 	}
 
+	/// The elements of this list followed by those of `other`, as a new list.
+	pub(crate) fn concat(self, other: Self) -> Self {
+		let mut elements = match Rc::try_unwrap(self.0) {
+			Ok(mut elements) => {
+				elements.reserve(other.len());
+				elements
+			}
+			Err(shared) => {
+				let mut elements = Vec::with_capacity(shared.len() + other.len());
+				elements.extend_from_slice(&shared);
+				elements
+			}
+		};
+		match Rc::try_unwrap(other.0) {
+			Ok(mut others) => elements.append(&mut others),
+			Err(shared) => elements.extend_from_slice(&shared),
+		}
+		elements.into()
+	}
+
 	pub fn into_inner(self) -> Vec<Value> {
 		Rc::try_unwrap(self.0).unwrap_or_else(|rc| (*rc).clone())
 	}

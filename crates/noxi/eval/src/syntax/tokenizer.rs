@@ -6,6 +6,7 @@
 //! `String` to look for paths and URIs; every character that matters is ASCII,
 //! so this reads bytes. Debug builds compare the tokens with rnix's.
 
+use bstr::ByteSlice;
 use rnix::SyntaxKind::{self, *};
 
 use super::Token;
@@ -18,6 +19,8 @@ const DIGIT: u8 = 1 << 3;
 const SPACE: u8 = 1 << 4;
 /// A path character other than `/`.
 const WORD: u8 = 1 << 5;
+/// A byte that may end or escape something in a string.
+const STRING: u8 = 1 << 6;
 
 static CLASS: [u8; 256] = {
 	let mut table = [0; 256];
@@ -33,6 +36,9 @@ static CLASS: [u8; 256] = {
 			b'\t'..=b'\r' | b' ' => SPACE,
 			_ => 0,
 		};
+		if matches!(byte as u8, b'"' | b'\\' | b'\'' | b'$') {
+			table[byte] |= STRING;
+		}
 		byte += 1;
 	}
 	table
@@ -145,7 +151,7 @@ impl Tokenizer<'_> {
 			b'\t'..=b'\r' | b' ' => self.skip(SPACE),
 			b'#' => {
 				let rest = &self.bytes[start..];
-				self.pos += rest.iter().position(|&b| b == b'\n').unwrap_or(rest.len());
+				self.pos += rest.find_byte(b'\n').unwrap_or(rest.len());
 			}
 			b'a'..=b'z' | b'A'..=b'Z' | b'_' | b'0'..=b'9' | b'.' | b'+' | b'-' => {
 				self.word(byte, next)?;
@@ -376,6 +382,8 @@ impl Tokenizer<'_> {
 	fn string(&mut self, multiline: bool) -> Option<()> {
 		let start = self.pos;
 		loop {
+			let rest = &self.bytes[self.pos..];
+			self.pos += rest.iter().position(|&b| CLASS[b as usize] & STRING != 0)?;
 			let byte = self.peek()?;
 			let next = self.at(self.pos + 1);
 			match byte {

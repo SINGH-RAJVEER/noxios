@@ -515,15 +515,23 @@ pub(crate) mod derivation_builtins {
 			None => false,
 		};
 
-		for (arg_name, arg_value) in input.iter_sorted() {
+		for (arg_name, arg_value, position) in input.iter_with_positions() {
 			let arg_name = arg_name.to_str()?;
 			generators::request_builtin_context(
 				&co,
 				vec![
 					outer.clone(),
 					noxi_eval::Trace::new(
-						input.get_attr_pos(arg_name),
-						format!("while evaluating attribute '{arg_name}' of derivation '{name}'"),
+						position,
+						// Every attribute sets this, so it is built without `format!`.
+						[
+							"while evaluating attribute '",
+							arg_name,
+							"' of derivation '",
+							&name,
+							"'",
+						]
+						.concat(),
 					),
 				],
 			)
@@ -1024,8 +1032,8 @@ pub(crate) mod derivation_builtins {
 			return Ok(out);
 		}
 
-		let drv = drv
-			.build(&name, &*known_paths)
+		let (drv, modulo) = drv
+			.build_with_hash_modulo(&name, &*known_paths)
 			.map_err(DerivationError::InvalidDerivation)?;
 		let drv_path = drv.drv_path().to_absolute_path();
 
@@ -1061,9 +1069,7 @@ pub(crate) mod derivation_builtins {
 				path: Some(drv_path.into()),
 				error: Rc::new(error),
 			})?;
-		known_paths
-			.add_verified_derivation(drv)
-			.map_err(DerivationError::InvalidDerivation)?;
+		known_paths.add_verified_derivation(drv, modulo);
 
 		Ok(out)
 	}

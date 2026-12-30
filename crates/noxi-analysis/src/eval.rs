@@ -1294,7 +1294,7 @@ impl<'a, 'd> Eval<'a, 'd> {
 				match (parts.len(), parts.pop()) {
 					(0, _) => Value::Str(Some(Rc::from(""))),
 					(1, Some(ast::InterpolPart::Literal(text))) => {
-						Value::Str(Some(Rc::from(text.as_str())))
+						Value::Str(Some(Rc::from(text.as_ref())))
 					}
 					_ => Value::Str(None),
 				}

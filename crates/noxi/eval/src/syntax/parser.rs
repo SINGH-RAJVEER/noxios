@@ -9,7 +9,7 @@
 
 use rnix::SyntaxKind::{self, *};
 
-use super::{Node, NodeId, Token, Tree};
+use super::{Facts, Node, NodeId, Token, Tree};
 
 /// Thrown by every step that rnix would report an error at.
 struct Rejected;
@@ -40,6 +40,7 @@ struct Parser<'s> {
 	done: Vec<NodeId>,
 	open: Vec<Open>,
 	depth: u32,
+	facts: Facts,
 }
 
 pub(super) fn parse(src: &str) -> Option<Tree<'_>> {
@@ -55,6 +56,11 @@ pub(super) fn parse(src: &str) -> Option<Tree<'_>> {
 		done: Vec::new(),
 		open: Vec::new(),
 		depth: 0,
+		facts: Facts {
+			carriage_return: src.contains('\r'),
+			nul: src.contains('\0'),
+			..Default::default()
+		},
 	};
 	parser.parse_expr().ok()?;
 	if parser.peek().is_some() {
@@ -71,6 +77,11 @@ pub(super) fn parse(src: &str) -> Option<Tree<'_>> {
 			parents[child as usize] = id as NodeId;
 		}
 	}
+	// Nodes finish after those inside them. No two of these share a token.
+	let mut facts = parser.facts;
+	facts
+		.binding_nodes
+		.sort_unstable_by_key(|id| parser.nodes[*id as usize].first);
 	Some(Tree {
 		src,
 		tokens: parser.tokens,
@@ -78,6 +89,7 @@ pub(super) fn parse(src: &str) -> Option<Tree<'_>> {
 		children: parser.children,
 		parents,
 		root,
+		facts,
 	})
 }
 
@@ -138,6 +150,13 @@ impl Parser<'_> {
 			children: (start, self.children.len() as u32 - start),
 		});
 		self.done.push(id);
+		match open.kind {
+			NODE_IDENT => {
+				self.facts.or_ident |= self.tokens[open.first as usize].kind == TOKEN_OR;
+			}
+			NODE_ATTR_SET | NODE_LET_IN => self.facts.binding_nodes.push(id),
+			_ => {}
+		}
 		Ok(())
 	}
 

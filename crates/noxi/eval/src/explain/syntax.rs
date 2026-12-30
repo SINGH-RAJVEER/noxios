@@ -549,7 +549,7 @@ pub(super) fn static_name(attr: ast::Attr<'_>) -> Option<String> {
 fn text(string: ast::Str<'_>) -> Option<String> {
 	match string.normalized_parts().as_slice() {
 		[] => Some(String::new()),
-		[ast::InterpolPart::Literal(text)] => Some(text.clone()),
+		[ast::InterpolPart::Literal(text)] => Some(text.to_string()),
 		_ => None,
 	}
 }

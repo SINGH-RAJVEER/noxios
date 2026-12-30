@@ -25,6 +25,7 @@ use rustc_hash::FxHashMap;
 use scope::ScopeGuard;
 use smol_str::SmolStr;
 
+use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 use std::rc::{Rc, Weak};
 
@@ -602,7 +603,7 @@ impl Compiler<'_, '_> {
 		&mut self,
 		slot: LocalIdx,
 		parent_node: &ast::Str,
-		parts: Vec<ast::InterpolPart<String>>,
+		parts: Vec<ast::InterpolPart<'_, Cow<'_, str>>>,
 	) {
 		// The string parts are produced in literal order, however
 		// they need to be reversed on the stack in order to
@@ -642,6 +643,10 @@ impl Compiler<'_, '_> {
 
 	fn compile_str(&mut self, slot: LocalIdx, node: &ast::Str) {
 		self.check_str_nul(node);
+		if let Some(text) = node.plain_text() {
+			self.emit_constant(self.source_string(text), node);
+			return;
+		}
 		let parts = normalized_str_parts(node);
 
 		// We need to thunk string expressions if they are the result of
@@ -2035,6 +2040,9 @@ impl Compiler<'_, '_> {
 	/// CppNix's lexer rejects a string literal with a NUL byte, showing the
 	/// unescaped text of a `"` string or the raw text of an indented string.
 	fn check_str_nul(&mut self, node: &ast::Str) {
+		if !node.tree().facts.nul {
+			return;
+		}
 		let multiline = node.is_multiline();
 		for (index, part) in node.parts().enumerate() {
 			if let ast::InterpolPart::Literal(literal) = part {
@@ -2076,17 +2084,19 @@ impl Compiler<'_, '_> {
 /// The parts of a string literal with escapes interpreted. In a `"` string,
 /// CppNix's `unescapeStr` reads an unescaped carriage return, alone or
 /// followed by a line feed, as a line feed; `rnix` keeps it.
-pub(crate) fn normalized_str_parts<'a>(node: &ast::Str<'a>) -> Vec<ast::InterpolPart<'a, String>> {
+pub(crate) fn normalized_str_parts<'a>(
+	node: &ast::Str<'a>,
+) -> Vec<ast::InterpolPart<'a, Cow<'a, str>>> {
 	let mut parts = node.normalized_parts();
 	let multiline = node.is_multiline();
-	if multiline {
+	if multiline || !node.tree().facts.carriage_return {
 		return parts;
 	}
 	for (part, raw) in parts.iter_mut().zip(node.parts()) {
 		if let (ast::InterpolPart::Literal(value), ast::InterpolPart::Literal(raw)) = (part, raw) {
 			let raw = raw.text();
 			if raw.contains('\r') {
-				*value = unescape_str(raw);
+				*value = unescape_str(raw).into();
 			}
 		}
 	}
@@ -2118,6 +2128,9 @@ pub(crate) fn unescape_str(raw: &str) -> String {
 
 /// Convert a non-dynamic string expression to a string if possible.
 fn expr_static_str(node: &ast::Str) -> Option<SmolStr> {
+	if let Some(text) = node.plain_text() {
+		return Some(SmolStr::new(text));
+	}
 	let mut parts = normalized_str_parts(node);
 
 	if parts.len() != 1 {

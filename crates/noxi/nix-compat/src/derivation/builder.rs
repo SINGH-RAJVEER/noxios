@@ -5,13 +5,13 @@ use bstr::BString;
 use tracing::warn;
 
 use crate::derivation::outputs::OutputsBuilder;
-use crate::derivation::write::{AtermWriteable, shadow};
+use crate::derivation::write::{AtermWriteable, SharedParts, shadow};
 use crate::derivation::{Derivation, UnverifiedDerivation};
 use crate::derivation::{
 	DerivationError, DrvHashModulo, HashDerivationModuloLookup, OutputHashMode, OutputName,
 	Outputs, outputs::OutputsError,
 };
-use crate::nixhash::{Sha256, Sha256Digester};
+use crate::nixhash::Sha256;
 use crate::store_path::{self, StorePath};
 
 /// Builder for [`Derivation`] and [`UnverifiedDerivation`].
@@ -92,20 +92,43 @@ impl DerivationBuilder {
 		O: AtermWriteable,
 		L: HashDerivationModuloLookup,
 	{
+		let fixed_names = BTreeSet::from([OutputName::out()]);
+		let replacements = self.hashed_inputs(lookup, &fixed_names)?;
+		let mut content = Vec::new();
+		let _ = self.serialize_with_replacements(
+			&mut content,
+			environment,
+			outputs,
+			replacements.iter().map(|(hdm, names)| (hdm, *names)),
+		);
+		Ok(Sha256::digest_bytes(content))
+	}
+
+	/// The input derivations by their hash derivation modulo. An output of a
+	/// fixed-output derivation has a hash of its own and `fixed_names`, which
+	/// is `out`, for its output names.
+	fn hashed_inputs<'a, L>(
+		&'a self,
+		lookup: L,
+		fixed_names: &'a BTreeSet<OutputName>,
+	) -> Result<BTreeMap<Sha256, &'a BTreeSet<OutputName>>, DerivationError>
+	where
+		L: HashDerivationModuloLookup,
+	{
 		// For each input_derivation, look up the hash derivation modulo,
 		// and replace the derivation path with the hash_derivation_modulo.
 		//
 		// Like CppNix 2.35.2's `insert_or_assign`, when two inputs have the same
 		// hash, the output names of the later one in path order replace those of
 		// the earlier one instead of being merged with them.
-		let mut replacements = BTreeMap::<Sha256, BTreeSet<OutputName>>::new();
+		let mut replacements = BTreeMap::<Sha256, &BTreeSet<OutputName>>::new();
 		for (drv_path, output_names) in &self.input_derivations {
 			let hdm = lookup
 				.lookup_hdm(&drv_path.as_ref())
 				.ok_or_else(|| DerivationError::MissingInputDerivation(drv_path.clone()))?;
 			match hdm {
 				DrvHashModulo::Regular(hash) => {
-					replacements.insert(hash, output_names.clone());
+					replacements.insert(hash, output_names);
 				}
 				DrvHashModulo::Fixed(output_hashes) => {
 					for output_name in output_names {
@@ -115,23 +138,13 @@ impl DerivationBuilder {
 								output_name.clone(),
 							)
 						})?;
-						replacements.insert(*hash, BTreeSet::from([OutputName::out()]));
+						replacements.insert(*hash, fixed_names);
 					}
 				}
 			}
 		}
 
-		let mut hasher = Sha256Digester::new();
-		let _ = self.serialize_with_replacements(
-			&mut hasher,
-			environment,
-			outputs,
-			replacements
-				.iter()
-				.map(|(hdm, output_names)| (hdm, output_names)),
-		);
-
-		Ok(hasher.finalize())
+		Ok(replacements)
 	}
 
 	/// The masked hash that input-addressed output paths are computed from.
@@ -217,40 +230,9 @@ impl DerivationBuilder {
 				Err(OutputsError::NoOutputs().into())
 			}
 			OutputsBuilder::InputAddressed(output_names) => {
-				for output_name in output_names {
-					output_name.validate().map_err(|_| {
-						DerivationError::InvalidOutputs(OutputsError::InvalidOutputName(
-							output_name.to_string(),
-						))
-					})?;
-				}
+				validate_output_names(output_names)?;
 				let hash_derivation_modulo = self.masked_hash(lookup, mask)?;
-				let mut outputs = BTreeMap::new();
-				for output_name in output_names.iter() {
-					// Assemble the name, which is either the drv-name suffixed `-{output_name}`,
-					// except in the `out` case, where it's omitted.
-					let name = {
-						let mut name = name.to_string();
-						if output_name != &OutputName::out() {
-							write!(name, "-{output_name}").unwrap();
-						}
-						name
-					};
-
-					// use [build_output_path] with [hash_derivation_modulo].
-					let store_path =
-						store_path::build_output_path(&name, &hash_derivation_modulo, output_name)
-							.map_err(|e| {
-								OutputsError::InvalidOutputDerivationPath(name.to_string(), e)
-							})?;
-					if outputs
-						.insert(output_name.clone(), store_path.to_owned())
-						.is_some()
-					{
-						return Err(OutputsError::DuplicateOutputName(output_name.clone()).into());
-					}
-				}
-				Outputs::input_addressed_from_iter(outputs).map_err(From::from)
+				input_addressed_outputs(name, output_names, &hash_derivation_modulo)
 			}
 		}
 	}
@@ -271,6 +253,49 @@ impl DerivationBuilder {
 		let inner = self.build_unverified(outputs)?;
 		let drv_path = inner.calculate_derivation_path(name)?;
 		Ok(Derivation { drv_path, inner })
+	}
+
+	/// Like [`Self::build`], and also return the [hash derivation modulo] of the
+	/// derivation, as [`UnverifiedDerivation::hash_derivation_modulo`] computes
+	/// it. This serializes the derivation and looks up its inputs only once.
+	///
+	/// [hash derivation modulo]: nix_compat::derivation#hash-derivation-modulo
+	pub fn build_with_hash_modulo<L>(
+		self,
+		name: &str,
+		lookup: L,
+	) -> Result<(Derivation, DrvHashModulo), DerivationError>
+	where
+		L: HashDerivationModuloLookup,
+	{
+		let output_names = match &self.outputs {
+			OutputsBuilder::InputAddressed(names) if !names.is_empty() => names,
+			_ => {
+				let derivation = self.build(name, lookup)?;
+				let modulo = derivation
+					.fixed_hash_modulo()
+					.expect("a built derivation without output names is fixed");
+				return Ok((derivation, modulo));
+			}
+		};
+		validate_output_names(output_names)?;
+		let fixed_names = BTreeSet::from([OutputName::out()]);
+		let hashed_inputs = self.hashed_inputs(lookup, &fixed_names)?;
+		let parts = SharedParts::new(
+			&self,
+			output_names,
+			hashed_inputs.iter().map(|(hash, names)| (hash, *names)),
+		);
+		let masked = parts.masked_hash(&self.outputs);
+		let outputs = input_addressed_outputs(name, output_names, &masked)?;
+
+		let inner = self.build_unverified(outputs)?;
+		let (modulo, whole) = parts.filled_hashes(inner.outputs(), inner.input_derivations());
+		let drv_path = inner.derivation_path_from_hash(name, whole)?;
+		Ok((
+			Derivation { drv_path, inner },
+			DrvHashModulo::Regular(modulo),
+		))
 	}
 
 	/// Consume this builder and return a [`UnverifiedDerivation`] with the provided `outputs`.
@@ -401,4 +426,47 @@ pub(super) enum OutputEnvMask {
 	AllOutputs,
 	/// Only outputs whose variable exists, as when validating one.
 	ExistingOnly,
+}
+
+fn validate_output_names(output_names: &BTreeSet<OutputName>) -> Result<(), DerivationError> {
+	for output_name in output_names {
+		output_name.validate().map_err(|_| {
+			DerivationError::InvalidOutputs(OutputsError::InvalidOutputName(
+				output_name.to_string(),
+			))
+		})?;
+	}
+	Ok(())
+}
+
+/// The outputs of the input-addressed derivation `name`, given the hash
+/// derivation modulo with blank outputs.
+fn input_addressed_outputs(
+	name: &str,
+	output_names: &BTreeSet<OutputName>,
+	hash_derivation_modulo: &Sha256,
+) -> Result<Outputs, DerivationError> {
+	let mut outputs = BTreeMap::new();
+	for output_name in output_names.iter() {
+		// Assemble the name, which is either the drv-name suffixed `-{output_name}`,
+		// except in the `out` case, where it's omitted.
+		let name = {
+			let mut name = name.to_string();
+			if output_name != &OutputName::out() {
+				write!(name, "-{output_name}").unwrap();
+			}
+			name
+		};
+
+		// use [build_output_path] with [hash_derivation_modulo].
+		let store_path = store_path::build_output_path(&name, hash_derivation_modulo, output_name)
+			.map_err(|e| OutputsError::InvalidOutputDerivationPath(name.to_string(), e))?;
+		if outputs
+			.insert(output_name.clone(), store_path.to_owned())
+			.is_some()
+		{
+			return Err(OutputsError::DuplicateOutputName(output_name.clone()).into());
+		}
+	}
+	Outputs::input_addressed_from_iter(outputs).map_err(From::from)
 }

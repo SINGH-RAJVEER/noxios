@@ -87,8 +87,22 @@ impl NixContext {
 	/// in this context.
 	pub fn mimic(&mut self, other: &NixString) {
 		if let Some(context) = other.context() {
-			self.extend(context.iter().cloned());
+			self.merge(context);
 		}
+	}
+
+	/// Add the elements of `other`, copying only the new ones.
+	pub(super) fn merge(&mut self, other: &NixContext) {
+		for element in &other.0 {
+			if !self.0.contains(element) {
+				self.0.insert(element.clone());
+			}
+		}
+	}
+
+	/// Whether every element of `other` is present.
+	pub(super) fn includes(&self, other: &NixContext) -> bool {
+		other.0.is_subset(&self.0)
 	}
 
 	/// Iterates over "plain" context elements, e.g. sources imported

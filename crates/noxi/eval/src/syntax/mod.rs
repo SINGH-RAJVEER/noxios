@@ -50,6 +50,20 @@ pub struct Tree<'s> {
 	/// The parent of each node; the root is its own parent.
 	pub(crate) parents: Vec<NodeId>,
 	root: NodeId,
+	pub(crate) facts: Facts,
+}
+
+/// What the parser notices about a source, so that checks for rare constructs
+/// need not walk the tree or read the text again.
+#[derive(Default)]
+pub(crate) struct Facts {
+	/// Whether an identifier is spelled `or`.
+	pub(crate) or_ident: bool,
+	/// Whether the text has a carriage return or a NUL byte.
+	pub(crate) carriage_return: bool,
+	pub(crate) nul: bool,
+	/// The attribute sets and `let`s, in the order they start in.
+	pub(crate) binding_nodes: Vec<NodeId>,
 }
 
 /// The syntax errors of `src`, which [`parse`] rejected: those rnix reports,
@@ -145,6 +159,7 @@ impl<'s> Tree<'s> {
 			children: self.children,
 			parents: self.parents,
 			root: self.root,
+			facts: self.facts,
 		}
 	}
 
@@ -259,8 +274,76 @@ mod tests {
 		}
 	}
 
+	/// The parts of each string in `src`, with `None` for an interpolation.
+	fn strings(src: &str) -> Option<Vec<Vec<Option<String>>>> {
+		use super::ast::{AstNode, InterpolPart, Str};
+		let tree = super::parse(src)?;
+		let mut strings = Vec::new();
+		for string in tree.expr().descendants().filter_map(|n| n.cast::<Str>()) {
+			let mut values = Vec::new();
+			for part in string.normalized_parts() {
+				values.push(match part {
+					InterpolPart::Literal(text) => Some(text.into_owned()),
+					InterpolPart::Interpolation(_) => None,
+				});
+			}
+			strings.push(values);
+		}
+		Some(strings)
+	}
+
+	fn rnix_strings(src: &str) -> Vec<Vec<Option<String>>> {
+		use rnix::ast::{InterpolPart, Str};
+		use rowan::ast::AstNode;
+		let mut strings = Vec::new();
+		let root = rnix::Root::parse(src).tree();
+		for string in root.syntax().descendants().filter_map(Str::cast) {
+			let mut values = Vec::new();
+			for part in string.normalized_parts() {
+				values.push(match part {
+					InterpolPart::Literal(text) => Some(text),
+					InterpolPart::Interpolation(_) => None,
+				});
+			}
+			strings.push(values);
+		}
+		strings
+	}
+
+	#[test]
+	fn string_values_match_rnix() {
+		for src in [
+			"\"\"",
+			"\"a\\nb\\\"c\\${d}$${e} ${\"f\"} \\r\"",
+			"\"line\n  next\"",
+			"''''",
+			"''  ''",
+			"''\n''",
+			"''\n    a\n      b\n\n  \n    c\n  ''",
+			"''  a\n    b''",
+			"''\n  a\n ${\"x\"}\n    b ${\"y\"} c\n  ''",
+			"''\n    ${\"x\"}  a\n   ${\"y\"}\n''",
+			"''\n\ta\n  \tb\n''",
+			"''\n   ''${a} ''' ''\\n ' $${b}\n    c''",
+			"''\r\n  a\r\n    b\r\n''",
+		] {
+			assert_eq!(strings(src), Some(rnix_strings(src)), "{src:?}");
+		}
+	}
+
+	#[test]
+	fn unfinished_strings_are_errors() {
+		for src in [
+			"\"", "\"\\", "\"a\\", "\"$", "\"$$", "\"${", "''", "''a'", "''a'''", "''a''\\",
+			"''a''$", "''$",
+		] {
+			assert!(super::parse(src).is_none(), "{src:?}");
+		}
+	}
+
 	/// Parse every file named in `NOXI_SYNTAX_CORPUS`, one path per line,
-	/// and compare the trees with rnix's. Debug builds compare each parse.
+	/// and compare the strings and trees with rnix's. Debug builds compare the
+	/// tree of each parse.
 	#[test]
 	#[ignore = "needs a corpus of Nix files"]
 	fn corpus_matches_rnix() {
@@ -271,11 +354,18 @@ mod tests {
 				continue;
 			};
 			let accepted = rnix::Root::parse(&src).errors().is_empty();
-			match std::panic::catch_unwind(|| super::parse(&src).is_some()) {
+			let parse = || match strings(&src) {
+				Some(strings) => {
+					assert!(strings == rnix_strings(&src), "strings differ");
+					true
+				}
+				None => false,
+			};
+			match std::panic::catch_unwind(parse) {
 				Ok(true) => parsed += 1,
 				Ok(false) if !accepted => rejected += 1,
 				Ok(false) => disagreed.push(format!("{path}: rejected a source rnix accepts")),
-				Err(_) => disagreed.push(format!("{path}: tree differs")),
+				Err(_) => disagreed.push(format!("{path}: tree or strings differ")),
 			}
 		}
 		eprintln!("{parsed} parsed, {rejected} rejected like rnix");

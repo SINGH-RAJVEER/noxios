@@ -1580,12 +1580,18 @@ where
 				Op::AttrsSelect => lifted_pop! {
 					self(key, attrs) => {
 						let key = attribute_name(key, || frame.current_span()).with_span(&frame, self)?;
-						let selection = frame.lambda.selection_span().unwrap_or_else(|| frame.current_span());
-						let attrs = attrs.to_attrs()
-							.trace(Some(selection), "while selecting an attribute")
-							.with_span(&frame, self)?;
+						let attrs = match attrs {
+							Value::Attrs(attrs) => attrs,
+							// The span takes a search, so only an error looks it up.
+							other => other.to_attrs()
+								.map_err(|kind| {
+									let selection = frame.lambda.selection_span().unwrap_or_else(|| frame.current_span());
+									kind.trace(Some(selection), "while selecting an attribute")
+								})
+								.with_span(&frame, self)?,
+						};
 
-						match attrs.select(&key) {
+						match attrs.select_name(&key) {
 							Some(value) => {
 								// A selection forced right away reads a memoized
 								// value directly, as `Op::GetUpvalue` does.
@@ -1680,7 +1686,7 @@ where
 					self(key, attrs) => {
 						let key = attribute_name(key, || frame.current_span()).with_span(&frame, self)?;
 						let value = match attrs {
-							Value::Attrs(attrs) => match attrs.select(&key) {
+							Value::Attrs(attrs) => match attrs.select_name(&key) {
 								Some(value) => {
 									let value = value.clone();
 									frame.record_selection(attrs, key);
@@ -1826,7 +1832,7 @@ where
 					self(key, attrs) => {
 						let key = key.to_str().with_span(&frame, self)?;
 						let result = match attrs {
-							Value::Attrs(attrs) => attrs.contains(&key),
+							Value::Attrs(attrs) => attrs.select_name(&key).is_some(),
 
 							// Nix allows use of `?` on non-set types, but
 							// always returns false in those cases.
@@ -1840,10 +1846,12 @@ where
 				Op::Concat => lifted_pop! {
 					self(rhs, lhs) => {
 						let context = "while evaluating one of the elements to concatenate";
-						let mut lhs = lhs.to_list().trace(Some(frame.current_span()), context).with_span(&frame, self)?.into_inner();
-						let rhs = rhs.to_list().trace(Some(frame.current_span()), context).with_span(&frame, self)?.into_inner();
-						lhs.extend(rhs.into_iter());
-						self.stack.push(Value::List(lhs.into()))
+						let list = |value: Value| {
+							value.to_list().map_err(|kind| kind.trace(Some(frame.current_span()), context))
+						};
+						let lhs = list(lhs).with_span(&frame, self)?;
+						let rhs = list(rhs).with_span(&frame, self)?;
+						self.stack.push(Value::List(lhs.concat(rhs)))
 					}
 				},
 
@@ -1916,7 +1924,7 @@ where
 						unreachable!("AssertAttrs validated the argument set")
 					};
 					for arg in &formals.arguments {
-						if !arg.has_default && args.select(&arg.name).is_none() {
+						if !arg.has_default && args.select_name(&arg.name).is_none() {
 							return frame.error(
 								self,
 								ErrorKind::MissingArgument {
@@ -1955,7 +1963,7 @@ where
 					// Borrow the argument set and key. Only the selected lazy value
 					// has to be copied into its local slot.
 					let value = args
-						.select(&formal.name)
+						.select_name(&formal.name)
 						.map_or(Value::AttrNotFound, clone_capture);
 					self.stack.push(value);
 				}
@@ -2169,11 +2177,11 @@ where
 	}
 
 	fn run_attrset(&mut self, count: usize, frame: &BytecodeFrame) -> EvalResult<()> {
-		let attrs = NixAttrs::construct_with_positions(
+		let attrs = NixAttrs::construct_from_stack(
 			count,
-			self.stack.split_off(self.stack.len() - count * 2),
+			&mut self.stack,
 			frame.chunk().attrsets_pos_spans(),
-			Some(&frame.chunk().attrset_positions),
+			&frame.chunk().attrset_positions,
 		)
 		.with_span(frame, self)?
 		.map(Value::attrs)
@@ -2443,6 +2451,27 @@ where
 	/// fragments of the stack, evaluating them to strings, and pushing
 	/// the concatenated result string back on the stack.
 	fn run_interpolate(&mut self, count: u64, frame: &BytecodeFrame) -> EvalResult<()> {
+		// Fragments are usually strings by now: join them without copies.
+		let start = self.stack.len() - count as usize;
+		let fragments = &self.stack[start..];
+		if fragments
+			.iter()
+			.all(|value| matches!(value, Value::String(_)))
+		{
+			let strings = fragments.iter().rev().filter_map(|value| match value {
+				Value::String(string) => Some(string),
+				_ => None,
+			});
+			let joined = NixString::from_parts(
+				strings.clone().map(NixString::as_bytes),
+				strings.clone().map(|string| string.len()).sum(),
+				NixString::union_context(strings),
+			);
+			self.stack.truncate(start);
+			self.stack.push(Value::String(joined));
+			return Ok(());
+		}
+
 		let mut out = BString::default();
 		// Interpolation propagates the context and union them.
 		let mut context: NixContext = NixContext::new();

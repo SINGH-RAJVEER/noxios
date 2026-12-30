@@ -10,6 +10,7 @@ use std::cell::{Cell, OnceCell};
 use std::collections::BTreeMap;
 use std::hash::BuildHasher as _;
 use std::iter::FromIterator;
+use std::mem::ManuallyDrop;
 use std::ops::Range;
 use std::rc::Rc;
 use std::sync::LazyLock;
@@ -41,16 +42,37 @@ struct LiteralLayout {
 	bindings: Box<[(NixString, usize)]>,
 	spans: Box<[Span]>,
 	index: OnceCell<Rc<hashbrown::HashTable<u32>>>,
+	/// The spans in binding order, once a set derived from the literal copies
+	/// them, unless one is too long to pack.
+	packed: OnceCell<Option<PackedPositions>>,
 }
+
+impl LiteralLayout {
+	fn packed(&self) -> Option<&PackedPositions> {
+		self.packed
+			.get_or_init(|| {
+				let mut enclosing = *EMPTY_SPAN;
+				let entries = self
+					.bindings
+					.iter()
+					.map(|(_, offset)| PackedSpan::pack(Some(self.spans[*offset]), &mut enclosing))
+					.collect::<Option<_>>()?;
+				Some(PackedPositions { enclosing, entries })
+			})
+			.as_ref()
+	}
+}
+
+/// Sets of up to this many bindings are searched for an interned name one
+/// pointer after another, which reads no strings and needs no index.
+const SCANNED: usize = 16;
 
 fn binding_index<T>(bindings: &[(NixString, T)]) -> Rc<hashbrown::HashTable<u32>> {
 	let mut index = hashbrown::HashTable::with_capacity(bindings.len());
 	for (offset, (name, _)) in bindings.iter().enumerate() {
-		index.insert_unique(
-			rustc_hash::FxBuildHasher.hash_one(name.as_bstr()),
-			offset as u32,
-			|offset| rustc_hash::FxBuildHasher.hash_one(bindings[*offset as usize].0.as_bstr()),
-		);
+		index.insert_unique(name.content_hash(), offset as u32, |offset| {
+			bindings[*offset as usize].0.content_hash()
+		});
 	}
 	Rc::new(index)
 }
@@ -69,90 +91,198 @@ fn sort_bindings(attrs: &mut Vec<(NixString, Value)>) {
 	});
 }
 
+type Binding = (NixString, Value);
+
+/// The bindings of an operand of a merge. Those of a set nothing else owns are
+/// moved into the result, which saves counting an owner up for the copy and
+/// down for the original.
+enum Operand {
+	Owned(ManuallyDrop<Box<[Binding]>>),
+	Shared(Rc<AttrsRep>),
+}
+
+impl Operand {
+	/// The bindings of a flat, nonempty set, and its other fields.
+	fn new(set: NixAttrs) -> (Self, Option<SetPositions>, Option<LookupIndex>) {
+		match Rc::try_unwrap(set.into_rep()) {
+			Ok(AttrsRep::Map {
+				attrs, index, pos, ..
+			}) => (
+				Self::Owned(ManuallyDrop::new(attrs)),
+				pos,
+				index.into_inner(),
+			),
+			Ok(AttrsRep::KV { name, value }) => (Self::pair(name, value), None, None),
+			Ok(_) => unreachable!("empty and layered updates are handled separately"),
+			Err(rep) => match rep.as_ref() {
+				AttrsRep::KV { name, value } => {
+					(Self::pair(name.clone(), value.clone()), None, None)
+				}
+				_ => {
+					let (pos, index) = (rep.positions().cloned(), rep.index().cloned());
+					(Self::Shared(rep), pos, index)
+				}
+			},
+		}
+	}
+
+	fn pair(name: Value, value: Value) -> Self {
+		Self::Owned(ManuallyDrop::new(Box::new([
+			(name_key().clone(), name),
+			(value_key().clone(), value),
+		])))
+	}
+
+	fn bindings(&self) -> &[Binding] {
+		match self {
+			Self::Owned(attrs) => attrs,
+			Self::Shared(rep) => rep.bindings(),
+		}
+	}
+
+	/// Append the bindings at `offsets` to `out`.
+	///
+	/// # Safety
+	///
+	/// Each binding may be passed to `take` or `skip` only once.
+	unsafe fn take(&self, offsets: Range<usize>, out: &mut Vec<Binding>) {
+		let bindings = &self.bindings()[offsets];
+		if let Self::Shared(_) = self {
+			out.extend_from_slice(bindings);
+			return;
+		}
+		out.reserve(bindings.len());
+		// SAFETY: there is room for the bindings. The caller uses each only
+		// once and `free` does not drop them, so `out` is their only owner.
+		unsafe {
+			out.as_mut_ptr()
+				.add(out.len())
+				.copy_from_nonoverlapping(bindings.as_ptr(), bindings.len());
+			out.set_len(out.len() + bindings.len());
+		}
+	}
+
+	/// Release a binding that does not reach the result.
+	///
+	/// # Safety
+	///
+	/// As for [`Self::take`].
+	unsafe fn skip(&mut self, offset: usize) {
+		if let Self::Owned(attrs) = self {
+			// SAFETY: the caller does not use the binding again.
+			unsafe { std::ptr::drop_in_place(&mut attrs[offset]) };
+		}
+	}
+
+	/// Free the storage once every binding was passed to `take` or `skip`.
+	/// Without this call the storage leaks, but no binding is dropped twice.
+	fn free(self) {
+		if let Self::Owned(attrs) = self {
+			let mut attrs = ManuallyDrop::into_inner(attrs).into_vec();
+			// SAFETY: zero elements need no initialization.
+			unsafe { attrs.set_len(0) };
+		}
+	}
+}
+
+/// The merge of two operands in lexical order, `right` taking precedence.
 fn merge_bindings(
-	out: &mut Vec<(NixString, Value)>,
-	left: &[(NixString, Value)],
-	right: &[(NixString, Value)],
+	mut left: Operand,
+	right: Operand,
 	// Called for every run of bindings pushed: whether it came from `right`,
 	// and its offsets there.
 	mut origin: impl FnMut(bool, Range<usize>),
-) {
+) -> Vec<Binding> {
+	let (lefts, rights) = (left.bindings().len(), right.bindings().len());
+	let mut out = Vec::with_capacity(lefts + rights);
+	// The bindings already merged. Both offsets only grow, and each step passes
+	// the bindings it moves over to `take` or `skip`, so each is used once.
 	let (mut l, mut r) = (0, 0);
-	if left.len() > right.len().saturating_mul(8) {
-		// A few overrides must not compare against every key of a large set.
-		for (offset, entry) in right.iter().enumerate() {
-			let split = l + left[l..].partition_point(|(key, _)| key < &entry.0);
-			out.extend_from_slice(&left[l..split]);
-			origin(false, l..split);
-			l = split;
-			if left.get(l).is_some_and(|(key, _)| key == &entry.0) {
-				l += 1;
-			}
-			out.push(entry.clone());
-			origin(true, offset..offset + 1);
-		}
-		out.extend_from_slice(&left[l..]);
-		origin(false, l..left.len());
-		return;
-	}
-	if right.len() > left.len().saturating_mul(8) {
-		for (offset, entry) in left.iter().enumerate() {
-			let split = r + right[r..].partition_point(|(key, _)| key < &entry.0);
-			out.extend_from_slice(&right[r..split]);
-			origin(true, r..split);
-			r = split;
-			if right.get(r).is_some_and(|(key, _)| key == &entry.0) {
-				out.push(right[r].clone());
-				origin(true, r..r + 1);
-				r += 1;
-			} else {
-				out.push(entry.clone());
-				origin(false, offset..offset + 1);
-			}
-		}
-		out.extend_from_slice(&right[r..]);
-		origin(true, r..right.len());
-		return;
-	}
-	while let (Some(a), Some(b)) = (left.get(l), right.get(r)) {
-		match a.0.cmp(&b.0) {
+	// With a few overrides of a large set, or a large set over a few names,
+	// not every key of the large one may be compared.
+	let search_left = lefts > rights.saturating_mul(8);
+	let search_right = rights > lefts.saturating_mul(8);
+	while l < lefts && r < rights {
+		let (a, b) = (left.bindings(), right.bindings());
+		match a[l].0.cmp(&b[r].0) {
 			std::cmp::Ordering::Less => {
 				let start = l;
 				l += 1;
-				while left.get(l).is_some_and(|(key, _)| key < &b.0) {
-					l += 1;
+				let below = |(key, _): &Binding| key < &b[r].0;
+				if search_left {
+					l += a[l..].partition_point(below);
+				} else {
+					while a.get(l).is_some_and(below) {
+						l += 1;
+					}
 				}
-				out.extend_from_slice(&left[start..l]);
+				// SAFETY: these bindings were not used before.
+				unsafe { left.take(start..l, &mut out) };
 				origin(false, start..l);
 			}
 			std::cmp::Ordering::Greater => {
 				let start = r;
 				r += 1;
-				while right.get(r).is_some_and(|(key, _)| key < &a.0) {
-					r += 1;
+				let below = |(key, _): &Binding| key < &a[l].0;
+				if search_right {
+					r += b[r..].partition_point(below);
+				} else {
+					while b.get(r).is_some_and(below) {
+						r += 1;
+					}
 				}
-				out.extend_from_slice(&right[start..r]);
+				// SAFETY: as above.
+				unsafe { right.take(start..r, &mut out) };
 				origin(true, start..r);
 			}
 			std::cmp::Ordering::Equal => {
-				out.push(b.clone());
+				// SAFETY: as above.
+				unsafe {
+					left.skip(l);
+					right.take(r..r + 1, &mut out);
+				}
 				origin(true, r..r + 1);
 				l += 1;
 				r += 1;
 			}
 		}
 	}
-	out.extend_from_slice(&left[l..]);
-	origin(false, l..left.len());
-	out.extend_from_slice(&right[r..]);
-	origin(true, r..right.len());
+	if l < lefts {
+		// SAFETY: as above.
+		unsafe { left.take(l..lefts, &mut out) };
+		origin(false, l..lefts);
+	}
+	if r < rights {
+		// SAFETY: as above.
+		unsafe { right.take(r..rights, &mut out) };
+		origin(true, r..rights);
+	}
+	left.free();
+	right.free();
+	out
 }
 
-static NAME: LazyLock<NixString> = LazyLock::new(|| "name".into());
-static VALUE: LazyLock<NixString> = LazyLock::new(|| "value".into());
+thread_local! {
+	// Interned names belong to one thread. These are leaked, as every interned
+	// string is, so that iterators can lend them for any lifetime.
+	static KV_NAMES: [&'static NixString; 2] =
+		["name", "value"].map(|name| &*Box::leak(Box::new(name.into())));
+}
+
+/// The first key of a [`AttrsRep::KV`] set.
+fn name_key() -> &'static NixString {
+	KV_NAMES.with(|names| names[0])
+}
+
+/// The second key of a [`AttrsRep::KV`] set.
+fn value_key() -> &'static NixString {
+	KV_NAMES.with(|names| names[1])
+}
 
 #[cfg(test)]
 mod tests;
+
+type LookupIndex = Rc<hashbrown::HashTable<u32>>;
 
 /// Where the attributes of a set were defined.
 #[derive(Clone, Debug)]
@@ -229,10 +359,17 @@ struct PositionList {
 	wide: Option<Vec<Option<Span>>>,
 }
 
+thread_local! {
+	/// The buffer of a finished list for the next one to fill.
+	static SPARE_POSITIONS: Cell<Vec<PackedSpan>> = const { Cell::new(Vec::new()) };
+}
+
 impl PositionList {
 	fn with_capacity(capacity: usize) -> Self {
+		let mut packed = SPARE_POSITIONS.take();
+		packed.reserve(capacity);
 		Self {
-			packed: Vec::with_capacity(capacity),
+			packed,
 			enclosing: *EMPTY_SPAN,
 			wide: None,
 		}
@@ -269,22 +406,26 @@ impl PositionList {
 	}
 
 	/// The positions by binding offset, unless every one is absent.
-	fn finish(self) -> Option<SetPositions> {
+	fn finish(mut self) -> Option<SetPositions> {
 		if let Some(wide) = self.wide {
 			// Only a present position is too long to pack.
 			return Some(SetPositions::Wide(wide.into()));
 		}
-		if self
+		let positions = self
 			.packed
 			.iter()
-			.all(|span| span.len == PackedSpan::ABSENT)
-		{
-			return None;
+			.any(|span| span.len != PackedSpan::ABSENT)
+			.then(|| {
+				SetPositions::Packed(Rc::new(PackedPositions {
+					enclosing: self.enclosing,
+					entries: self.packed.as_slice().into(),
+				}))
+			});
+		if self.packed.capacity() <= 1 << 12 {
+			self.packed.clear();
+			SPARE_POSITIONS.set(self.packed);
 		}
-		Some(SetPositions::Packed(Rc::new(PackedPositions {
-			enclosing: self.enclosing,
-			entries: self.packed.into_boxed_slice(),
-		})))
+		positions
 	}
 }
 
@@ -298,6 +439,37 @@ fn into_exact(mut attrs: Vec<(NixString, Value)>) -> Box<[(NixString, Value)]> {
 		return exact.into_boxed_slice();
 	}
 	attrs.into_boxed_slice()
+}
+
+impl SetPositions {
+	/// Append the positions of the bindings at `offsets`. `len` is the number
+	/// of bindings in the set, and `name` gives the name of one.
+	fn extend_into<'a>(
+		&self,
+		offsets: Range<usize>,
+		len: usize,
+		name: impl Fn(usize) -> &'a NixString,
+		out: &mut PositionList,
+	) {
+		match self {
+			SetPositions::Packed(pos) => out.extend_packed(pos, offsets),
+			SetPositions::Wide(pos) => pos[offsets].iter().for_each(|span| out.push(*span)),
+			SetPositions::Named(pos) => {
+				if let Some(layout) = pos.layout.as_ref().filter(|l| l.bindings.len() == len) {
+					if let Some(packed) = layout.packed() {
+						return out.extend_packed(packed, offsets);
+					}
+					for (_, offset) in &layout.bindings[offsets] {
+						out.push(Some(layout.spans[*offset]));
+					}
+					return;
+				}
+				for offset in offsets {
+					out.push(pos.positions.get(name(offset).as_bstr()).copied());
+				}
+			}
+		}
+	}
 }
 
 #[derive(Clone, Debug, Deserialize, Default)]
@@ -386,9 +558,59 @@ impl AttrsRep {
 		}
 	}
 
+	/// [`select`](Self::select) by a string, which is faster if it is interned.
+	#[inline]
+	fn select_name(&self, key: &NixString) -> Option<&Value> {
+		match self {
+			AttrsRep::Map { attrs, .. } => self.offset_of(key).map(|offset| &attrs[offset].1),
+			AttrsRep::Layered { base, top, .. } => {
+				top.0.select_name(key).or_else(|| base.0.select_name(key))
+			}
+			_ => self.select(key.as_bstr()),
+		}
+	}
+
 	/// The offset of `key` among the bindings of a `Map`.
 	#[inline]
+	fn offset_of(&self, key: &NixString) -> Option<usize> {
+		let attrs = self.bindings();
+		if attrs.len() <= SCANNED && key.is_interned() {
+			let mut all_interned = true;
+			for (offset, (name, _)) in attrs.iter().enumerate() {
+				if name.ptr_eq(key) {
+					return Some(offset);
+				}
+				all_interned &= name.is_interned();
+			}
+			if all_interned {
+				return None;
+			}
+		}
+		self.search(
+			|name| name == key,
+			|name| name.cmp(key),
+			|| key.content_hash(),
+		)
+	}
+
+	/// The offset of `key` among the bindings of a `Map`.
 	fn offset(&self, key: &BStr) -> Option<usize> {
+		self.search(
+			|name| name.as_bstr() == key,
+			|name| name.as_bstr().cmp(key),
+			|| rustc_hash::FxBuildHasher.hash_one(key),
+		)
+	}
+
+	/// The offset of the binding of a `Map` whose name is equal to a key, given
+	/// how names compare with the key and the hash of its bytes.
+	#[inline]
+	fn search(
+		&self,
+		equal: impl Fn(&NixString) -> bool,
+		compare: impl Fn(&NixString) -> std::cmp::Ordering,
+		hash: impl FnOnce() -> u64,
+	) -> Option<usize> {
 		let AttrsRep::Map {
 			attrs,
 			index,
@@ -399,12 +621,10 @@ impl AttrsRep {
 			return None;
 		};
 		if attrs.len() < 4 {
-			return attrs.iter().position(|(name, _)| name.as_bstr() == key);
+			return attrs.iter().position(|(name, _)| equal(name));
 		}
 		if u32::try_from(attrs.len()).is_err() {
-			return attrs
-				.binary_search_by(|(name, _)| name.as_bstr().cmp(key))
-				.ok();
+			return attrs.binary_search_by(|(name, _)| compare(name)).ok();
 		}
 		// An update often produces a wide set from which just one or two
 		// bindings are selected. Binary search avoids building a full hash
@@ -415,9 +635,7 @@ impl AttrsRep {
 			&& lookups.get() < 4
 		{
 			lookups.set(lookups.get() + 1);
-			return attrs
-				.binary_search_by(|(name, _)| name.as_bstr().cmp(key))
-				.ok();
+			return attrs.binary_search_by(|(name, _)| compare(name)).ok();
 		}
 		let index = index.get_or_init(|| {
 			// Cached positions cover every name in a literal layout. Equal
@@ -434,9 +652,7 @@ impl AttrsRep {
 			binding_index(attrs)
 		});
 		index
-			.find(rustc_hash::FxBuildHasher.hash_one(key), |offset| {
-				attrs[*offset as usize].0.as_bstr() == key
-			})
+			.find(hash(), |offset| equal(&attrs[*offset as usize].0))
 			.map(|offset| *offset as usize)
 	}
 
@@ -469,17 +685,6 @@ impl AttrsRep {
 		}
 	}
 
-	/// Append the positions of the bindings at `offsets`.
-	fn extend_positions(&self, offsets: Range<usize>, out: &mut PositionList) {
-		if let Some(SetPositions::Packed(pos)) = self.positions() {
-			out.extend_packed(pos, offsets);
-			return;
-		}
-		for offset in offsets {
-			out.push(self.position_at(offset));
-		}
-	}
-
 	/// The positions of a flat set.
 	fn positions(&self) -> Option<&SetPositions> {
 		match self {
@@ -507,45 +712,50 @@ impl AttrsRep {
 
 #[repr(transparent)]
 #[derive(Clone, Debug, Default)]
-pub struct NixAttrs(pub(super) Rc<AttrsRep>);
+pub struct NixAttrs(pub(super) ManuallyDrop<Rc<AttrsRep>>);
 
 thread_local! {
+	/// Whether a set is being released, and the sets found in it meanwhile.
 	static ATTR_DROP_QUEUE: std::cell::RefCell<(bool, Vec<Rc<AttrsRep>>)> = const { std::cell::RefCell::new((false, Vec::new())) };
 }
 
-impl Drop for NixAttrs {
-	fn drop(&mut self) {
-		if Rc::strong_count(&self.0) != 1 || matches!(*self.0, AttrsRep::Empty) {
-			return;
+/// Release a set nothing else owns. Releasing a forced linked list must not
+/// recurse through every tail, so the outermost release takes the sets nested
+/// ones leave in the queue.
+#[inline(never)]
+fn release_attrs(rep: Rc<AttrsRep>) {
+	let mut rep = Some(rep);
+	let _ = ATTR_DROP_QUEUE.try_with(|queue| {
+		{
+			let mut queue = queue.borrow_mut();
+			if queue.0 {
+				queue.1.extend(rep.take());
+				return;
+			}
+			queue.0 = true;
 		}
-		// Releasing a forced linked list must not recurse through every tail.
-		// Nested attribute drops enqueue their backing store for this loop.
-		let rep = std::mem::take(&mut self.0);
-		let mut rep = Some(rep);
-		let _ = ATTR_DROP_QUEUE.try_with(|queue| {
-			{
-				let mut queue = queue.borrow_mut();
-				queue.1.push(rep.take().expect("attribute backing store"));
-				if queue.0 {
-					return;
-				}
-				queue.0 = true;
-			}
-			loop {
-				let item = queue.borrow_mut().1.pop();
-				match item {
-					Some(item) => drop(item),
-					None => break,
-				}
-			}
-			queue.borrow_mut().0 = false;
-		});
+		while let Some(item) = rep.take() {
+			drop(item);
+			rep = queue.borrow_mut().1.pop();
+		}
+		queue.borrow_mut().0 = false;
+	});
+}
+
+impl Drop for NixAttrs {
+	#[inline]
+	fn drop(&mut self) {
+		// SAFETY: the field is not used again.
+		let rep = unsafe { ManuallyDrop::take(&mut self.0) };
+		if Rc::strong_count(&rep) == 1 && !matches!(*rep, AttrsRep::Empty) {
+			release_attrs(rep);
+		}
 	}
 }
 
 impl From<AttrsRep> for NixAttrs {
 	fn from(rep: AttrsRep) -> Self {
-		NixAttrs(Rc::new(rep))
+		NixAttrs(ManuallyDrop::new(Rc::new(rep)))
 	}
 }
 
@@ -644,8 +854,11 @@ impl<'de> Deserialize<'de> for NixAttrs {
 }
 
 impl NixAttrs {
-	fn into_rep(mut self) -> Rc<AttrsRep> {
-		std::mem::take(&mut self.0)
+	fn into_rep(self) -> Rc<AttrsRep> {
+		let mut set = ManuallyDrop::new(self);
+		// SAFETY: neither the field nor its set, which is not dropped, is used
+		// again.
+		unsafe { ManuallyDrop::take(&mut set.0) }
 	}
 
 	pub fn empty() -> Self {
@@ -703,11 +916,11 @@ impl NixAttrs {
 			{
 				return Self::layered(self, other);
 			}
-			(AttrsRep::Layered { base, top, .. }, AttrsRep::Map { .. } | AttrsRep::KV { .. }) => {
+			(AttrsRep::Layered { .. }, AttrsRep::Map { .. } | AttrsRep::KV { .. }) => {
 				// Layers stay one deep: the new top merges the old one with
 				// `other`, while it stays small enough.
-				let base = base.clone();
-				let top = top.clone().update_flat(other);
+				let (base, top) = self.into_layers();
+				let top = top.update_flat(other);
 				if layers_over(base.len(), top.len()) {
 					return Self::layered(base, top);
 				}
@@ -738,52 +951,62 @@ impl NixAttrs {
 		}
 	}
 
-	/// This set with any layers merged into one flat set.
-	fn flatten(self) -> NixAttrs {
-		match self.0.as_ref() {
-			AttrsRep::Layered { base, top, .. } => base.clone().update_flat(top.clone()),
-			_ => self,
+	/// The base and top of a layered set, moved out if nothing else owns it.
+	fn into_layers(self) -> (NixAttrs, NixAttrs) {
+		match Rc::unwrap_or_clone(self.into_rep()) {
+			AttrsRep::Layered { base, top, .. } => (base, top),
+			_ => unreachable!("only layered sets have layers"),
 		}
 	}
 
-	/// Merge two sets that are not layered into one flat set.
-	fn update_flat(self, other: Self) -> Self {
-		let len = self.len() + other.len();
-		let mut attrs = Vec::with_capacity(len);
-		// Each binding keeps the position it has in the operand it came from.
-		let mut spans = (self.any_positions() || other.any_positions())
-			.then(|| PositionList::with_capacity(len));
-		let origin = |from_right: bool, offsets: Range<usize>| {
-			if let Some(spans) = &mut spans {
-				let side = if from_right { &other } else { &self };
-				side.0.extend_positions(offsets, spans);
-			}
-		};
-		match (self.0.as_ref(), other.0.as_ref()) {
-			(AttrsRep::Map { attrs: left, .. }, AttrsRep::Map { attrs: right, .. }) => {
-				merge_bindings(&mut attrs, left, right, origin);
-			}
-			(AttrsRep::Map { attrs: left, .. }, AttrsRep::KV { name, value }) => {
-				let right = [(NAME.clone(), name.clone()), (VALUE.clone(), value.clone())];
-				merge_bindings(&mut attrs, left, &right, origin);
-			}
-			(AttrsRep::KV { name, value }, AttrsRep::Map { attrs: right, .. }) => {
-				let left = [(NAME.clone(), name.clone()), (VALUE.clone(), value.clone())];
-				merge_bindings(&mut attrs, &left, right, origin);
-			}
-			_ => unreachable!("empty and KV updates handled above"),
+	/// This set with any layers merged into one flat set.
+	fn flatten(self) -> NixAttrs {
+		if !matches!(self.0.as_ref(), AttrsRep::Layered { .. }) {
+			return self;
 		}
+		let (base, top) = self.into_layers();
+		base.update_flat(top)
+	}
+
+	/// Merge two sets that are neither empty nor layered into one flat set.
+	fn update_flat(self, other: Self) -> Self {
+		let (lefts, rights) = (self.len(), other.len());
+		// Named positions of a set that lacks a name of its literal go by name.
+		// They are resolved first, since merging moves the bindings.
+		let (left_spans, right_spans) = (self.offset_positions(), other.offset_positions());
+		let (left, left_pos, left_index) = Operand::new(self);
+		let (right, right_pos, right_index) = Operand::new(other);
+		let (left_pos, right_pos) = (left_spans.or(left_pos), right_spans.or(right_pos));
+		// Each binding keeps the position it has in the operand it came from.
+		let mut spans = (left_pos.is_some() || right_pos.is_some())
+			.then(|| PositionList::with_capacity(lefts + rights));
+		let attrs = merge_bindings(left, right, |from_right, offsets| {
+			let Some(spans) = &mut spans else { return };
+			let (pos, len) = if from_right {
+				(&right_pos, rights)
+			} else {
+				(&left_pos, lefts)
+			};
+			match pos {
+				Some(pos) => pos.extend_into(
+					offsets,
+					len,
+					|_| unreachable!("positions by name were resolved"),
+					spans,
+				),
+				None => offsets.for_each(|_| spans.push(None)),
+			}
+		});
 		// As many bindings as an operand has means the same names at the same
 		// offsets, so its lookup index applies here too. On the right, each
 		// binding also has the position it has there.
-		let index = [&other, &self]
-			.into_iter()
-			.filter(|side| side.len() == attrs.len())
-			.find_map(|side| side.0.index().cloned())
+		let index = right_index
+			.filter(|_| rights == attrs.len())
+			.or_else(|| left_index.filter(|_| lefts == attrs.len()))
 			.map(OnceCell::from)
 			.unwrap_or_default();
-		let pos = if attrs.len() == other.len() {
-			other.0.positions().cloned()
+		let pos = if attrs.len() == rights {
+			right_pos
 		} else {
 			spans.and_then(PositionList::finish)
 		};
@@ -794,6 +1017,24 @@ impl NixAttrs {
 			pos,
 		}
 		.into()
+	}
+
+	/// The positions of this set by offset, if it has them by name only.
+	fn offset_positions(&self) -> Option<SetPositions> {
+		let AttrsRep::Map {
+			attrs,
+			pos: Some(pos @ SetPositions::Named(named)),
+			..
+		} = self.0.as_ref()
+		else {
+			return None;
+		};
+		if matches!(&named.layout, Some(layout) if layout.bindings.len() == attrs.len()) {
+			return None;
+		}
+		let mut spans = PositionList::with_capacity(attrs.len());
+		pos.extend_into(0..attrs.len(), attrs.len(), |i| &attrs[i].0, &mut spans);
+		spans.finish()
 	}
 
 	/// Return the number of key-value entries in an attrset.
@@ -820,6 +1061,13 @@ impl NixAttrs {
 		K: Borrow<BStr> + ?Sized,
 	{
 		self.0.select(key.borrow())
+	}
+
+	/// [`select`](Self::select) by a string. This compares no bytes in a small
+	/// set if the string is interned, as attribute names in source code are.
+	#[inline]
+	pub fn select_name(&self, key: &NixString) -> Option<&Value> {
+		self.0.select_name(key)
 	}
 
 	/// Select a required value from an attribute set by key, return
@@ -867,6 +1115,18 @@ impl NixAttrs {
 	/// iteration being lexicographic.
 	pub fn iter_sorted(&self) -> Iter<KeyValue<'_>> {
 		self.iter()
+	}
+
+	/// [`iter_sorted`](Self::iter_sorted) with the position of each binding,
+	/// as [`get_attr_pos`](Self::get_attr_pos) finds it.
+	pub fn iter_with_positions(&self) -> impl Iterator<Item = (&NixString, &Value, Option<Span>)> {
+		self.iter().enumerate().map(|(offset, (key, value))| {
+			let position = match self.0.as_ref() {
+				rep @ AttrsRep::Map { .. } => rep.position_at(offset),
+				_ => self.get_attr_pos(key),
+			};
+			(key, value, position)
+		})
 	}
 
 	/// Same as [IntoIterator::into_iter], marking lexicographic iteration.
@@ -1034,6 +1294,7 @@ impl NixAttrs {
 						bindings: keys.into_boxed_slice(),
 						spans: layout_spans.expect("cached literal spans"),
 						index: OnceCell::new(),
+						packed: OnceCell::new(),
 					})
 				});
 			let pos: AttrPositions = Rc::new(LiteralAttrs {
@@ -1064,6 +1325,42 @@ impl NixAttrs {
 		Ok(Ok(Self::from_sorted(attrs_map, pos)))
 	}
 
+	/// Construct a set from the names and values of a literal at the end of
+	/// `stack`, and remove them. `cache` belongs to the chunk of the literal, as
+	/// `spans` do; see [`construct_with_positions`](Self::construct_with_positions).
+	pub(crate) fn construct_from_stack(
+		count: usize,
+		stack: &mut Vec<Value>,
+		spans: &[Span],
+		cache: &OnceCell<AttrPositions>,
+	) -> Result<Result<Self, CatchableErrorKind>, ErrorKind> {
+		let start = stack.len() - count * 2;
+		let entries = &stack[start..];
+		if let Some(cached) = cache.get()
+			&& let Some(layout) = &cached.layout
+			&& layout.bindings.len() == count
+			&& layout.bindings.iter().all(
+				|(key, offset)| matches!(&entries[offset * 2], Value::String(name) if name == key),
+			) {
+			debug_assert_eq!(layout.spans.as_ref(), spans);
+			let mut attrs = Vec::with_capacity(count);
+			for (_, offset) in &layout.bindings {
+				let [key, value] = [offset * 2, offset * 2 + 1]
+					.map(|entry| std::mem::replace(&mut stack[start + entry], Value::Null));
+				let Value::String(key) = key else {
+					unreachable!("validated literal key");
+				};
+				attrs.push((key, value));
+			}
+			// Only `null`s are left there, which need no drop.
+			debug_assert!(stack[start..].iter().all(|v| matches!(v, Value::Null)));
+			// SAFETY: the length shrinks, and `count * 2` elements are initialized.
+			unsafe { stack.set_len(start) };
+			return Ok(Ok(Self::from_sorted(attrs, Some(cached.clone()))));
+		}
+		Self::construct_with_positions(count, stack.split_off(start), spans, Some(cache))
+	}
+
 	/// Construct an optimized "KV"-style attribute set given the value for the
 	/// `"name"` key, and the value for the `"value"` key
 	pub(crate) fn from_kv(name: Value, value: Value) -> Self {
@@ -1082,7 +1379,7 @@ impl NixAttrs {
 		let mut spans = PositionList::with_capacity(if positions { attrs.capacity() } else { 0 });
 		if self.len() < other.len() {
 			for key in self.keys() {
-				if let Some((value, span)) = other.select_with_position(key.as_bstr()) {
+				if let Some((value, span)) = other.select_with_position(key) {
 					attrs.push((key.clone(), value.clone()));
 					if positions {
 						spans.push(span);
@@ -1091,7 +1388,7 @@ impl NixAttrs {
 			}
 		} else {
 			other.each_with_position(|key, value, span| {
-				if self.contains(key.as_bstr()) {
+				if self.select_name(key).is_some() {
 					attrs.push((key.clone(), value.clone()));
 					if positions {
 						spans.push(span);
@@ -1151,15 +1448,15 @@ impl NixAttrs {
 	}
 
 	/// The value of `key` and its position, read by offset.
-	fn select_with_position(&self, key: &BStr) -> Option<(&Value, Option<Span>)> {
+	fn select_with_position(&self, key: &NixString) -> Option<(&Value, Option<Span>)> {
 		match self.0.as_ref() {
 			rep @ AttrsRep::Map { attrs, .. } => rep
-				.offset(key)
+				.offset_of(key)
 				.map(|offset| (&attrs[offset].1, rep.position_at(offset))),
 			AttrsRep::Layered { base, top, .. } => top
 				.select_with_position(key)
 				.or_else(|| base.select_with_position(key)),
-			_ => self.select(key).map(|value| (value, None)),
+			_ => self.select_name(key).map(|value| (value, None)),
 		}
 	}
 
@@ -1290,7 +1587,7 @@ impl NixAttrs {
 		let index = pos
 			.as_ref()
 			.and_then(|pos| pos.layout.as_ref())
-			.filter(|layout| layout.bindings.len() == attrs.len())
+			.filter(|layout| attrs.len() > SCANNED && layout.bindings.len() == attrs.len())
 			.and_then(|layout| layout.index.get())
 			.cloned()
 			.map(OnceCell::from)
@@ -1335,7 +1632,7 @@ impl IntoIterator for NixAttrs {
 		match Rc::unwrap_or_clone(self.into_rep()) {
 			AttrsRep::Empty => OwnedAttrsIterator(IntoIterRepr::Empty),
 			AttrsRep::KV { name, value } => OwnedAttrsIterator(IntoIterRepr::Finite(
-				vec![(NAME.clone(), name), (VALUE.clone(), value)].into_iter(),
+				vec![(name_key().clone(), name), (value_key().clone(), value)].into_iter(),
 			)),
 			AttrsRep::Map { attrs, .. } => {
 				OwnedAttrsIterator(IntoIterRepr::Finite(attrs.into_vec().into_iter()))
@@ -1367,8 +1664,12 @@ impl IntoIterator for NixAttrs {
 fn attempt_optimise_kv(slice: &mut [Value]) -> Option<NixAttrs> {
 	let (name_idx, value_idx) = {
 		match (&slice[2], &slice[0]) {
-			(Value::String(s1), Value::String(s2)) if (*s1 == *NAME && *s2 == *VALUE) => (3, 1),
-			(Value::String(s1), Value::String(s2)) if (*s1 == *VALUE && *s2 == *NAME) => (1, 3),
+			(Value::String(s1), Value::String(s2)) if (s1 == name_key() && s2 == value_key()) => {
+				(3, 1)
+			}
+			(Value::String(s1), Value::String(s2)) if (s1 == value_key() && s2 == name_key()) => {
+				(1, 3)
+			}
 
 			// Technically this branch lets type errors pass,
 			// but they will be caught during normal attribute
@@ -1493,12 +1794,12 @@ impl<'a> Iterator for Iter<KeyValue<'a>> {
 			KeyValue::KV { name, value, at } => match at {
 				IterKV::Name => {
 					at.next();
-					Some((&NAME, name))
+					Some((name_key(), name))
 				}
 
 				IterKV::Value => {
 					at.next();
-					Some((&VALUE, value))
+					Some((value_key(), value))
 				}
 
 				IterKV::Done => None,
@@ -1566,11 +1867,11 @@ impl<'a> Iterator for Keys<'a> {
 			KeysInner::Empty => None,
 			KeysInner::KV(at @ IterKV::Name) => {
 				at.next();
-				Some(&NAME)
+				Some(name_key())
 			}
 			KeysInner::KV(at @ IterKV::Value) => {
 				at.next();
-				Some(&VALUE)
+				Some(value_key())
 			}
 			KeysInner::KV(IterKV::Done) => None,
 			KeysInner::Map(m) => m.next().map(|(key, _)| key),

@@ -89,7 +89,7 @@ impl Settings {
 		if self.absolute_paths == Severity::Ignore
 			&& self.short_paths == Severity::Ignore
 			&& self.urls == Severity::Ignore
-			&& !has_or_ident(expr)
+			&& !expr.tree().facts.or_ident
 		{
 			return Vec::new();
 		}
@@ -198,9 +198,4 @@ impl Settings {
 			excerpt: true,
 		})
 	}
-}
-
-fn has_or_ident(expr: &ast::Expr) -> bool {
-	expr.descendants()
-		.any(|node| node.kind() == NODE_IDENT && node.text() == "or")
 }

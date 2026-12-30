@@ -4,12 +4,33 @@
 //! Derived from Snix's `build-glue/src/known_paths.rs`, without its fetch
 //! tracking.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::BTreeSet;
+use std::hash::{BuildHasherDefault, Hasher};
 
 use nix_compat::derivation::{
 	Derivation, DerivationError, DrvHashModulo, HashDerivationModuloLookup, UnverifiedDerivation,
 };
 use nix_compat::store_path::{StorePath, StorePathRef};
+
+type HashMap<K, V> = std::collections::HashMap<K, V, BuildHasherDefault<StorePathHasher>>;
+
+/// Hashes a [`StorePath`]. Its digest is a cryptographic hash already, so this
+/// takes the start of each part instead of hashing them again.
+#[derive(Default)]
+struct StorePathHasher(u64);
+
+impl Hasher for StorePathHasher {
+	fn write(&mut self, bytes: &[u8]) {
+		let mut start = [0; 8];
+		let len = bytes.len().min(8);
+		start[..len].copy_from_slice(&bytes[..len]);
+		self.0 = self.0.rotate_left(5) ^ u64::from_le_bytes(start);
+	}
+
+	fn finish(&self) -> u64 {
+		self.0
+	}
+}
 
 /// Every derivation and text file created during one evaluation.
 #[derive(Debug, Default)]
@@ -69,6 +90,11 @@ impl KnownPaths {
 	}
 
 	pub fn has_deferred_input(&self, path: &StorePath) -> bool {
+		// The other derivations have a hash derivation modulo, which one with
+		// deferred outputs lacks.
+		if self.deferred_derivations.is_empty() {
+			return false;
+		}
 		self.deferred_derivations
 			.get(path)
 			.is_some_and(|drv| drv.basic.outputs().is_deferred())
@@ -89,12 +115,10 @@ impl KnownPaths {
 		Ok(())
 	}
 
-	/// Insert a derivation whose inputs are all already known.
-	pub fn add_verified_derivation(&mut self, drv: Derivation) -> Result<(), DerivationError> {
-		let hash_derivation_modulo = drv.hash_derivation_modulo(&*self)?;
+	/// Insert a derivation with its hash derivation modulo.
+	pub fn add_verified_derivation(&mut self, drv: Derivation, modulo: DrvHashModulo) {
 		self.derivations
-			.insert(drv.drv_path().to_owned(), (hash_derivation_modulo, drv));
-		Ok(())
+			.insert(drv.drv_path().to_owned(), (modulo, drv));
 	}
 
 	/// Record the references of a text file created by `builtins.toFile`.

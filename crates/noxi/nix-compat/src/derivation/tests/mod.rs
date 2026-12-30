@@ -515,3 +515,57 @@ fn output_path_construction() {
 		foo_drv.recalculate_derivation_path().expect("must succeed")
 	);
 }
+
+/// The shared serialization has to give what separate ones do, with escapes, a
+/// variable an output hides and outputs before, between and after others.
+#[test]
+fn build_with_hash_modulo_matches_separate_hashes() {
+	let regular = StorePath::from_str("4wvvbi4jwn0prsdxb7vs673qa5h9gr7x-foo.drv").unwrap();
+	let fixed = StorePath::from_str("0hm2f1psjpcwg8fijsmr4wwxrx59s092-bar.drv").unwrap();
+	let lookup = |path: &StorePathRef<'_>| {
+		Some(if path.name() == "bar.drv" {
+			DrvHashModulo::Fixed(BTreeMap::from([(OutputName::out(), Sha256::new([1; 32]))]))
+		} else {
+			DrvHashModulo::Regular(Sha256::new([2; 32]))
+		})
+	};
+	let names = ["a", "dev", "out", "zz"].map(|name| OutputName::from_static(name).unwrap());
+	let env = [
+		("builder", ":"),
+		("dev", "hidden"),
+		("text", "a \"quoted\"\n\tline\\"),
+	];
+	for outputs in [
+		OutputsBuilder::InputAddressed(names.iter().cloned().collect()),
+		OutputsBuilder::InputAddressed(BTreeSet::from([OutputName::out()])),
+		OutputsBuilder::Fixed(crate::derivation::OutputHash {
+			mode: crate::derivation::OutputHashMode::Flat,
+			hash: crate::nixhash::NixHash::Sha256([3; 32]),
+		}),
+	] {
+		let builder = DerivationBuilder {
+			arguments: vec!["-c".into(), "echo \"$out\"".into()],
+			command: ":".into(),
+			system: "x86_64-linux".into(),
+			environment: env.map(|(k, v)| (k.into(), v.into())).into_iter().collect(),
+			input_derivations: BTreeMap::from([
+				(regular.clone(), names[1..3].iter().cloned().collect()),
+				(fixed.clone(), BTreeSet::from([OutputName::out()])),
+			]),
+			input_sources: BTreeSet::from([StorePath::from_str(
+				"4wvvbi4jwn0prsdxb7vs673qa5h9gr7x-source",
+			)
+			.unwrap()]),
+			outputs,
+		};
+		let expected = builder.clone().build("name", lookup_fn(lookup)).unwrap();
+		let (actual, modulo) = builder
+			.build_with_hash_modulo("name", lookup_fn(lookup))
+			.unwrap();
+		assert_eq!(actual, expected);
+		assert_eq!(
+			modulo,
+			expected.hash_derivation_modulo(lookup_fn(lookup)).unwrap()
+		);
+	}
+}

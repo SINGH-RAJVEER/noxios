@@ -7,8 +7,6 @@
 //! This is also the main reason why we can't use `data_encoding::Encoding` -
 //! it gets things wrong if there normally would be a need for padding.
 
-use std::fmt::Write;
-
 use data_encoding::{DecodeError, DecodeKind};
 
 const ALPHABET: &[u8; 32] = b"0123456789abcdfghijklmnpqrsvwxyz";
@@ -16,28 +14,22 @@ const ALPHABET: &[u8; 32] = b"0123456789abcdfghijklmnpqrsvwxyz";
 /// Returns encoded input
 pub fn encode(input: &[u8]) -> String {
 	let output_len = encode_len(input.len());
-	let mut output = String::with_capacity(output_len);
+	let mut output = vec![0; output_len];
+	let mut places = output.iter_mut().rev();
 
-	for n in (0..output_len).rev() {
-		let b = n * 5; // bit offset within the entire input
-		let i = b / 8; // input byte index
-		let j = b % 8; // bit offset within that input byte
-
-		// 5-bit words aren't aligned to bytes
-		// we can only read byte-aligned units
-		// read 16 bits then shift and mask to 5
-		let c = {
-			let mut word = input[i] as u16;
-			if let Some(&msb) = input.get(i + 1) {
-				word |= (msb as u16) << 8;
-			}
-			(word >> j) & 0x1f
-		};
-
-		output.write_char(ALPHABET[c as usize] as char).unwrap();
+	// The first characters come from the last bits. Five bytes hold eight
+	// 5-bit words exactly, so each group is read as one integer.
+	for group in input.chunks(5) {
+		let mut bytes = [0; 8];
+		bytes[..group.len()].copy_from_slice(group);
+		let mut word = u64::from_le_bytes(bytes);
+		for place in places.by_ref().take(encode_len(group.len())) {
+			*place = ALPHABET[(word & 0x1f) as usize];
+			word >>= 5;
+		}
 	}
 
-	output
+	String::from_utf8(output).expect("the alphabet is ASCII")
 }
 
 /// This maps a nixbase32-encoded character to its binary representation, which
