@@ -745,7 +745,9 @@ The small-attribute-set trial used binary search for sets with four through fift
 
 The trial was rejected. Three exact-output rounds against the capture-inlining control gave a paired speed ratio of 0.993 (0.984 to 1.001) on EVAL-08 and 0.972 (0.953 to 0.983) on the package projection. The production lookup is unchanged. Reports are under `target/perf-continuation/small-attrs-eval08` and `target/perf-continuation/small-attrs-packages`.
 
-Setting `NOXI_EVAL_OWNERSHIP_CENSUS=1` alongside `NOXI_EVAL_DIAGNOSTICS` adds a read-only `ownership_census` object to the report. Starting from every surviving sample, it records each reachable thunk cell, attribute set, list, closure, shared capture set and `with` stack as a node, together with its strong count and the references found inside the explored graph. Unexplained references come from owners the census cannot traverse, such as the VM, evaluator caches, builtin partial applications, native thunks and lambdas. Those nodes and everything they reach are live. The rest are owned only by one another and are reported as collectible, by type, sharing, connecting edge kinds and component size, including how many collectible thunks lie in components beyond the bounded trial: more than 32 thunks, more than 256 internal references, or a shared container. Opaque owners and limits can only make a node look live, so the counts are lower bounds. The census defaults to 28,000,000 nodes and 112,000,000 edges, adjustable with `NOXI_EVAL_OWNERSHIP_CENSUS_MAX_NODES` and `NOXI_EVAL_OWNERSHIP_CENSUS_MAX_EDGES`. It reports its own memory as `estimated_peak_bytes` and its running time as `explore_ms` and `analyze_ms`. It does not force, mutate or release values, and its runtime and memory are excluded from production timings.
+Setting `NOXI_EVAL_OWNERSHIP_CENSUS=1` alongside `NOXI_EVAL_DIAGNOSTICS` adds a read-only `ownership_census` object to the report. Starting from every surviving sample, it records each reachable thunk cell, attribute set, list, closure, shared capture set, `with` stack, lambda and partially applied builtin. Each node has a strong count and a list of references found inside the explored graph. Any unexplained reference keeps the node and everything it reaches live. Examples include the VM, evaluator caches, native thunk bodies and Rust closures. The remainder are owned only by one another. Opaque owners and limits make the collectible counts lower bounds. The census defaults to 28,000,000 nodes and 112,000,000 edges, adjustable with `NOXI_EVAL_OWNERSHIP_CENSUS_MAX_NODES` and `NOXI_EVAL_OWNERSHIP_CENSUS_MAX_EDGES`. Its own memory estimate is `estimated_peak_bytes` and its running times are `explore_ms` and `analyze_ms`. The census never forces, mutates or releases values. Exclude its runtime and memory from production measurements.
+
+Earlier reports treated lambda constants and builtin arguments as opaque. The current census follows each allocation once, including nested blueprints and callees held by generated mapping lambdas. Components exclude edges through code, so unrelated cycles sharing the same code remain separate. This can also split a cycle that passes through code. `thunks_held_by_code` counts thunks in components referenced by collectible lambda constants or partial arguments. Such a component may close a cycle or simply be released with its owner. Unless it exceeds a known trial limit (32 thunks, 256 internal references or a shared container), its trial status remains unknown. The counts within and beyond the trial therefore need not add up to the total.
 
 The same run counted 332,878,208 requested backing bytes for strings allocated without context and another 12,128,140 bytes for strings that lost their context. These paths deliberately retain backing allocations under the default string policy. The combined 329 MiB excludes allocator overhead and captures only the instrumented evaluator thread. The separate report is under `target/perf-continuation/retention-eval08`; its runtime is excluded from production timings.
 
@@ -1100,7 +1102,7 @@ This lane follows the custom thunk cell plan from the heap footprint section abo
 - A suspended thunk no longer stores its span. It reads it from its lambda through `Lambda::thunk_span`, which falls back to the first span of the chunk. VM blueprints already recorded the span in `Lambda::suspended_span`. This change also records it for constant thunks without captures in the compiler, for imports and derivation builtins through `Thunk::new_suspended`, and for the shared lazy-call lambdas of builtins, whose span is the first span of their chunk. `Thunk::new_suspended` sets the span on a lambda it owns alone. A shared lambda must already record it: debug builds assert this, and release builds keep the lambda's span. No current caller passes a shared lambda.
 - The `Debug` form of a thunk keeps its `RefCell { value: .. }` wrapper. The suspended state no longer shows a `span` field, and the blackhole shows `origin`.
 - A blackhole stores its forcing span and one optional pair of origin spans instead of two independent optional spans.
-- `Captures` in `upvalues.rs` is `#[repr(u8)]`. Without it, rustc encodes the capture tag in the `Value` tag of the single-capture variant at offset 8, and the blackhole cannot be placed around that niche, so `ThunkRepr` stays 40 bytes. With an explicit tag at offset 0, the other states fit after it.
+- This version of `Captures` in `upvalues.rs` used `#[repr(u8)]`. Without it, rustc encodes the capture tag in the `Value` tag of the single-capture variant at offset 8, and the blackhole cannot be placed around that niche, so `ThunkRepr` stays 40 bytes. With an explicit tag at offset 0, the other states fit after it.
 
 A compile-time assertion keeps `ThunkRepr` at 32 bytes and the release cell header at one word.
 
@@ -1241,3 +1243,69 @@ Rejected:
 - Non-atomic reference counts for `NixString` added 0.2% instructions on both workloads.
 - Running `map`, `all` and similar list builtins without a generator changed nothing measurable.
 - `Lambda` in 112 bytes, with 32-bit vector lengths and boxed formals, cut peak RSS by 3.2% on EVAL-08 and 4.5% on EVAL-PKG-PATHS. It cost 4.4% and 3.6% more cycles at an almost equal instruction count, and a second layout with one less pointer to follow per call did not recover them.
+
+## Evaluator memory and execution, 2026-12-30
+
+The package workload (EVAL-07) evaluates six locked Nixpkgs paths. The system workload (EVAL-08) evaluates four NixOS and Home Manager paths. Both require the expected paths and exact output. The baseline is the replacement package built before these evaluator changes from the working copy based on `bb1fcb33`.
+
+### Changes and tradeoffs
+
+- The compiler reuses temporary bytecode, constant, span and scope buffers within one compilation. Small completed chunks receive exact allocations. Buffers over 16 KiB transfer to the finished chunk and shrink. Repeated context messages share their string within a compilation. Parsing and binding checks remain eager.
+- A suspended mapped attribute stores its string key alongside its value. Forcing expands the pair into indexable slots on both the direct and generator paths. With the pinned compiler the new variant fits in 24 bytes without an explicit capture tag, and the thunk state stays at 32 bytes. The static buffer estimate counts buffers allocated on capture creation. Add `instrumented_allocations.keyed_capture_buffer` for the buffers allocated on force.
+- The VM builds child frames in the running loop and avoids returning complete frames through several helpers. Direct returns memoize ordinary values. Thunks and catchable errors still use the full completion path. Common loads and selections followed by a force, and boolean checks followed by a branch and pop, can run together. Observers retain the separate steps. Diagnostics count each logical instruction.
+- Derived attribute sets store a position in five bytes when the span fits. Lengths from zero through 254 are exact, 255 denotes absence, and longer spans switch the list to full positions. Each packed list owns its enclosing range. A right-hand override can remove a position. Equal name layouts can share a lookup index, and a right operand covering every name can supply all positions. Merges with more than one eighth unused capacity copy into an exact allocation.
+- Review also found that a failed selection could take the default in `x.z or 7` when forcing `x` threw. Optional selection now propagates catchable errors from the set or key, including intermediate selections.
+
+### Cumulative diagnostic builds
+
+Each row adds the indicated change to the preceding one. These single runs used the optimized `settings` profile without PGO or LTO and measured user instructions with `perf stat`. They precede the selection error fix. They isolate mechanisms and carry no timing verdict.
+
+| Included through | Package instructions, billions | Package RSS, MiB | System instructions, billions | System RSS, MiB |
+| --- | ---: | ---: | ---: | ---: |
+| Baseline | 5.153 | 199.9 | 103.232 | 1,677.2 |
+| Compiler buffers | 5.070 | 198.2 | 102.480 | 1,651.3 |
+| Mapped captures | 5.070 | 184.4 | 102.796 | 1,594.1 |
+| VM | 5.023 | 184.9 | 100.745 | 1,590.1 |
+| Attribute positions and storage | 5.062 | 176.7 | 101.178 | 1,532.3 |
+
+Mapped captures and attribute storage reduced peak RSS while adding some system instructions. Keeping the enclosing span with each list cost about 9.5 MiB on the system compared with a trial using mutable thread-local state. The self-contained lists keep decoding independent of evaluation order and thread state.
+
+The separate instrumented runs had identical logical opcode counts, opcode pairs, frame transitions, thunk creation and force counts on both workloads. After accounting for buffers allocated on force, the package workload avoided 324,054 two-value buffers. The system avoided 1,915,466. Multiplying by 32 gives cumulative requested bytes avoided, which differ from live bytes at peak.
+
+### Retention during evaluation
+
+A diagnostic copy sampled the ownership graph at fixed counts of all thunk creations, then again after VM teardown. Counts below include surviving thunks originally created suspended, including those since evaluated. No census hit its limits or reported a reference count mismatch. Each run returned the expected paths.
+
+| Workload | Thunks created at checkpoint | Surviving | Provably collectible |
+| --- | ---: | ---: | ---: |
+| Packages | 200,000 | 186,476 | 3,369 |
+| Packages | 400,000 | 333,717 | 10,277 |
+| Packages | 600,000 | 481,325 | 13,628 |
+| Packages | 800,000 | 611,534 | 18,557 |
+| Packages | After teardown | 617,580 | 617,579 |
+| System | 4,000,000 | 2,211,984 | 84,240 |
+| System | 8,000,000 | 3,656,040 | 526,623 |
+| System | 12,000,000 | 5,350,362 | 1,026,073 |
+| System | 16,000,000 | 6,943,763 | 5,648,302 |
+| System | After teardown | 7,317,239 | 7,317,238 |
+
+Following code raised the post-teardown lower bounds from 18,573 and 298,149. Those increases reflect better accounting. At the last system checkpoint one component contained 5,195,697 thunks, far above the bounded trial's limit. The graph itself needed an estimated 766 MiB at that checkpoint. Allocation checkpoints do not locate the exact RSS peak. A production collector would have to show that it can release enough memory early enough to pay for its own metadata and traversal. These changes leave production collection policy unchanged.
+
+### Profile-guided release comparison
+
+Both Noxi builds used the replacement package with their own training profiles. The harness ran seven shuffled rounds against the preserved baseline and pinned CppNix 2.35.2 in fresh processes. Each engine passed both preflights and all 14 measured samples. Host validation passed. The table gives medians. Each ratio divides the previous Noxi result by the new one and uses the paired geometric mean with a 95% bootstrap interval.
+
+| Workload and measure | CppNix | Noxi before | Noxi after | Before / after [95% interval] |
+| --- | ---: | ---: | ---: | ---: |
+| Packages, elapsed | 270.40 ms | 506.16 ms | 480.50 ms | 1.060 [1.045, 1.080] |
+| Packages, peak RSS | 165.7 MiB | 196.3 MiB | 172.1 MiB | 1.145 [1.139, 1.152] |
+| System, elapsed | 3.229 s | 9.146 s | 8.686 s | 1.057 [1.051, 1.063] |
+| System, peak RSS | 969.2 MiB | 1,674.0 MiB | 1,529.3 MiB | 1.095 [1.095, 1.096] |
+
+Median time fell about 5% on both workloads. The new evaluator still takes 1.78 times as long as CppNix for packages and 2.69 times as long for the system. The remaining peak RSS gaps are about 6 MiB and 560 MiB. This run is exploratory. Qualification requires 30 pairs and a lower confidence bound above one against CppNix on each measure and workload. The run and raw samples are under `target/eval-fixes/paired`. To repeat with a preserved baseline, use `devenv shell -- just eval-perf 7 --baseline-bin /path/to/baseline/bin`.
+
+The default and all-feature evaluator suites passed 621 and 641 tests respectively. The five counter tests and 48 enabled command tests passed. The upstream suite matched all 466 enabled fixtures against live CppNix, with one fixture disabled. A separate set of 324 expressions run with and without traces improved from 627 to 629 exact matches out of 648. All exit statuses and stdout matched. The remaining 19 stderr differences involve branch and `with` error contexts or traces through `mapAttrs` and `zipAttrsWith`. None were new.
+
+Separate hardware counter runs on the same two profile-guided binaries returned exact output. Across three runs per binary, median user instructions fell from 3.774 to 3.679 billion for packages and from 74.384 to 72.554 billion for the system. Median user cycles fell 5.1% and 7.1% respectively. Five runs on each smaller diagnostic fixture also reduced median user instructions, from 122.04 to 120.49 million for sorting and folding 10,000 items and from 5.13 to 5.05 million for 100 imports. These probes are separate from the timed comparison.
+
+The NixOS VM ran the replacement package's `noxi` command alongside pinned CppNix. The evaluator scenarios covered conditional jumps, reuse of a lazy mapped value, attribute positions after updates, zipped attributes and failures during optional selection. Store and home file evaluation passed. Evaluation with the daemon stopped left the store and persistent database contents unchanged. The VM definition and log are under `target/eval-fixes/vm.nix` and `target/eval-fixes/vm2.log`. This check covers evaluator behavior only.
