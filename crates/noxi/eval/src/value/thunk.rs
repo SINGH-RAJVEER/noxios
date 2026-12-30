@@ -403,6 +403,43 @@ impl Thunk {
 		Rc::new(lambda)
 	}
 
+	/// Count the entry of code made by [`Thunk::mapped_lambda`]. Other code is
+	/// not counted.
+	#[cfg(feature = "eval-diagnostics")]
+	pub(crate) fn count_mapped_entry(lambda: &Lambda, route: &str) {
+		if !lambda.synthetic_call {
+			return;
+		}
+		let form = match (lambda.upvalue_count, lambda.generated_call_position) {
+			(1, _) => "unary",
+			(_, false) => "keyed",
+			(_, true) => "zip",
+		};
+		// Read the function without counting a force.
+		let mut callee = lambda.chunk.constants[0].clone();
+		while let Value::Thunk(thunk) = &callee
+			&& thunk.is_evaluated()
+		{
+			let value = thunk.value().clone();
+			callee = value;
+		}
+		let kind = match &callee {
+			Value::Thunk(_) => "unevaluated",
+			Value::Closure(closure) => match closure.lambda.leaf {
+				Leaf::Curried => "curried",
+				_ if closure.lambda.formals.is_some() => "formals",
+				_ => "function",
+			},
+			Value::Builtin(_) => "builtin",
+			Value::Attrs(_) => "functor",
+			_ => "other",
+		};
+		crate::perf_counters::grouped(
+			crate::perf_counters::Group::MappedEntries,
+			format!("{route}/{form}/{kind}"),
+		);
+	}
+
 	pub(crate) fn mapped_value(lambda: Rc<Lambda>, value: Value) -> Self {
 		Self::new_suspended_with_upvalues(lambda, Upvalues::from_single(value))
 	}
@@ -504,6 +541,8 @@ impl Thunk {
 					// TODO(amjoseph): use #[tailcall::mutual] here.  This can
 					// be turned into a tailcall to vm::execute_bytecode() by
 					// passing `also_update` to it.
+					#[cfg(feature = "eval-diagnostics")]
+					Self::count_mapped_entry(&lambda, "generator");
 					let span = lambda.thunk_span();
 					let recording = crate::explain::recording();
 					if recording {
@@ -635,7 +674,10 @@ impl Thunk {
 			match self.0.replace(self.prepare_blackhole(forced_at)) {
 				ThunkRepr::Suspended { lambda, upvalues } => {
 					#[cfg(feature = "eval-diagnostics")]
-					crate::perf_counters::thunk_force(true);
+					{
+						crate::perf_counters::thunk_force(true);
+						Self::count_mapped_entry(&lambda, "alias");
+					}
 					return Followed::Enter(lambda, upvalues.into_frame());
 				}
 				ThunkRepr::Evaluated(Value::Thunk(inner)) => match RcCell::try_unwrap(inner.0) {

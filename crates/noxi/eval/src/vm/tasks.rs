@@ -647,6 +647,8 @@ where
 				}
 				Action::Enter(thunk) => match thunk.begin_direct_force(span) {
 					Some((lambda, upvalues, _)) => {
+						#[cfg(feature = "eval-diagnostics")]
+						Thunk::count_mapped_entry(&lambda, "builtin");
 						suspend!();
 						let frame = self.deferred_frame(lambda, upvalues);
 						self.push_bytecode_frame(frame);

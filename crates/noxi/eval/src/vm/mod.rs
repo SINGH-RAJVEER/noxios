@@ -406,6 +406,15 @@ impl BytecodeFrame {
 		self.code_byte() == op as u8
 	}
 
+	/// Whether the next instructions call the value on top of the stack, once
+	/// it is forced. Not for use after [`Op::Return`].
+	#[inline(always)]
+	fn calls_result(&self) -> bool {
+		// SAFETY: `Op::Force` is not the last instruction of any code, so if
+		// the pointer is at one, the next byte is inside the code too.
+		self.next_is(Op::Force) && unsafe { *self.ip.0.wrapping_add(1) } == Op::Call as u8
+	}
+
 	/// Move past the next instruction, whose effect the running one has
 	/// already had. Only for frames no observer watches.
 	#[inline(always)]
@@ -1024,6 +1033,15 @@ where
 		crate::perf_counters::frame_transition("force_schedule");
 		match thunk.begin_direct_force(span) {
 			Some((lambda, upvalues, suspended_at)) => {
+				#[cfg(feature = "eval-diagnostics")]
+				Thunk::count_mapped_entry(
+					&lambda,
+					if self.follows_aliases() {
+						"direct"
+					} else {
+						"observed"
+					},
+				);
 				self.frames.push(Frame::Force {
 					thunk: Some(thunk),
 					span: suspended_at,
@@ -1844,10 +1862,51 @@ where
 						}
 						continue;
 					}
+					// The function a curried one returns is often called at once.
+					// Nothing else can then own it, so its frame takes the captures
+					// and the closure is never built.
+					if !OBSERVED
+						&& let Value::Closure(closure) = &callable
+						&& closure.lambda.leaf == Leaf::Curried
+						&& frame.calls_result()
+						&& let Some((lambda, upvalues)) = self.call_curried(closure, &mut frame)
+					{
+						// The instruction pointer is after the last call made. If
+						// that only returns yet another function, no frame is needed.
+						let argument = self.stack.len() - 1;
+						if lambda.leaf == Leaf::Curried
+							&& let Some(value) = self.leaf_closure(&lambda, &upvalues, argument)
+						{
+							#[cfg(feature = "eval-diagnostics")]
+							if let Value::Closure(inner) = &value {
+								crate::perf_counters::frame_transition("leaf_call");
+								Self::count_curried_call(&frame, &inner.lambda, &inner.upvalues);
+							}
+							self.stack[argument] = value;
+							self.capture_pool.give(upvalues);
+							continue;
+						}
+						self.push_bytecode_frame(frame);
+						let depth = self.call_depth + usize::from(lambda.counts_as_call);
+						let formals = lambda.formals.is_some();
+						frame = BytecodeFrame::new(
+							lambda,
+							upvalues.into(),
+							Entry::Call { formals },
+							argument,
+							depth,
+						);
+						self.enter_built_frame(&frame);
+						continue;
+					}
 					if self.direct_frames
 						&& let Value::Closure(closure) = &callable
 						&& self.call_leaf(closure)
 					{
+						#[cfg(feature = "eval-diagnostics")]
+						if let Some(Value::Closure(inner)) = self.stack.last() {
+							Self::count_curried_call(&frame, &inner.lambda, &inner.upvalues);
+						}
 						continue;
 					}
 					// Only a generator gives a call a position, and `call_value`
@@ -3344,6 +3403,111 @@ where
 		true
 	}
 
+	/// Count a call by `frame`, whose instruction pointer is after it, of a
+	/// function with a [`Leaf::Curried`] body. `lambda` and `upvalues` are those
+	/// of the function it returned.
+	#[cfg(feature = "eval-diagnostics")]
+	fn count_curried_call(frame: &BytecodeFrame, lambda: &Lambda, upvalues: &Upvalues) {
+		let use_of_result = if frame.calls_result() {
+			"called"
+		} else {
+			"kept"
+		};
+		let caller = match frame.lambda.synthetic_call {
+			true => "mapped",
+			false => "code",
+		};
+		let body = match lambda.leaf {
+			Leaf::Curried => "curried",
+			_ if lambda.formals.is_some() => "formals",
+			_ => "body",
+		};
+		let captures = match (upvalues.with_stack_len(), upvalues.len()) {
+			(0, 0..=1) => "inline",
+			(0, 2..=9) => "pooled",
+			(0, _) => "large",
+			_ => "with",
+		};
+		crate::perf_counters::grouped(
+			crate::perf_counters::Group::CurriedCalls,
+			format!("{use_of_result}/{caller}/{body}/{captures}"),
+		);
+	}
+
+	/// Call a function with a [`Leaf::Curried`] body whose result `frame` calls
+	/// next, and that result if it is such a function again. This takes their
+	/// arguments from the stack and moves `frame` past the calls, up to the last
+	/// one, whose function is returned as its code and captures. Its argument is
+	/// on top of the stack.
+	///
+	/// `None`, with nothing changed, if the first result needs a closure: it
+	/// captures `with` scopes or values that are not there yet, the call is
+	/// nested too deeply, or the evaluation is recorded.
+	#[inline(never)]
+	fn call_curried(
+		&mut self,
+		closure: &Closure,
+		frame: &mut BytecodeFrame,
+	) -> Option<(Rc<Lambda>, Upvalues)> {
+		if self.recording || self.call_depth > self.max_call_depth {
+			return None;
+		}
+		let mut inner = self.returned_function(&closure.lambda, &closure.upvalues)?;
+		loop {
+			#[cfg(feature = "eval-diagnostics")]
+			{
+				Self::count_curried_call(frame, &inner.0, &inner.1);
+				crate::perf_counters::frame_transition("curried_call_fused");
+			}
+			// The argument was captured if the returned function needs it. Move
+			// past the force of that function and the call of it.
+			drop(self.stack_pop());
+			frame.skip_fused();
+			frame.skip_fused();
+			if inner.0.leaf != Leaf::Curried || !frame.calls_result() {
+				return Some(inner);
+			}
+			let Some(next) = self.returned_function(&inner.0, &inner.1) else {
+				return Some(inner);
+			};
+			let (_, upvalues) = std::mem::replace(&mut inner, next);
+			self.capture_pool.give(upvalues);
+		}
+	}
+
+	/// The code and captures of the function that `lambda`, with a
+	/// [`Leaf::Curried`] body and captures `upvalues`, returns for the argument
+	/// on top of the stack. `None` if [`VM::call_curried`] cannot enter it.
+	#[inline]
+	fn returned_function(
+		&mut self,
+		lambda: &Lambda,
+		upvalues: &Upvalues,
+	) -> Option<(Rc<Lambda>, Upvalues)> {
+		let chunk = &lambda.chunk;
+		let (index, size) = chunk.read_uvarint(1);
+		let Value::Blueprint(blueprint) = &chunk.constants[index as usize] else {
+			panic!("compiler bug: non-blueprint in blueprint slot")
+		};
+		let (header, start) = chunk.read_capture_header(1 + size);
+		if header.captures_with() {
+			return None;
+		}
+		let mut notes = CaptureNotes::default();
+		let captures = self.read_captures(
+			header,
+			&chunk.code[start..],
+			self.stack.len() - 1,
+			upvalues,
+			&mut notes,
+		);
+		if notes.deferred || notes.missing.is_some() {
+			self.capture_pool.give(captures);
+			return None;
+		}
+		Some((blueprint.clone(), captures))
+	}
+
 	/// The closure constructed by the first operation of `lambda`, whose values
 	/// start at `stack_offset` and which captured `upvalues`.
 	fn leaf_closure(
@@ -3997,6 +4161,44 @@ mod tests {
 	#[case(
 		r#"(builtins.foldl' (a: _: { v = a.v; }) { v = 7; } (builtins.genList (x: x) 100000)).v"#
 	)]
+	// Mapped attributes: forced twice, unused, failing, calling themselves, and
+	// applying every kind of function or something that is not one.
+	#[case("let s = builtins.mapAttrs (n: v: [ n v ]) { a = 1; b = 2; }; in [ s.a s.a s.b ]")]
+	#[case("builtins.attrNames (builtins.mapAttrs (n: v: throw n) { a = 1; })")]
+	#[case(
+		"let s = builtins.mapAttrs (n: v: throw n) { a = 1; }; in [ (builtins.tryEval s.a) (builtins.tryEval s.a) ]"
+	)]
+	#[case("(builtins.mapAttrs (n: v: v.missing) { a = { }; }).a")]
+	#[case("(builtins.mapAttrs (n: v: n + 1) { a = { }; }).a")]
+	#[case("(builtins.mapAttrs (n: 1) { a = 2; }).a")]
+	#[case("(builtins.mapAttrs 1 { a = 2; }).a")]
+	#[case("(builtins.mapAttrs (throw \"function\") { a = 2; }).a")]
+	#[case("let s = builtins.mapAttrs (n: v: s.b + v) { a = 1; b = 2; }; in s.a")]
+	#[case("let s = builtins.mapAttrs (n: v: v) { a = s.b; b = s.a; }; in s.a")]
+	#[case("let x = y; y = 1 + 2; s = builtins.mapAttrs (n: v: v) { a = x; }; in [ s.a x y ]")]
+	#[case("builtins.mapAttrs builtins.hasAttr { a = { a = 1; }; b = { }; }")]
+	#[case("builtins.mapAttrs (builtins.foldl' (a: b: a + b)) { a = [ \"b\" \"c\" ]; }")]
+	#[case("builtins.mapAttrs { __functor = self: n: v: n + v; } { a = \"b\"; }")]
+	#[case("builtins.mapAttrs (n: { x, y ? n }: x + y) { a = { x = \"b\"; }; }")]
+	#[case("(builtins.mapAttrs (n: { x }: x) { a = { x = 1; y = 2; }; }).a")]
+	#[case("(builtins.mapAttrs (n: { x }: x) { a = { }; }).a")]
+	#[case("builtins.mapAttrs (n: v: with v; x) { a = { x = 1; }; }")]
+	#[case("with { x = 1; }; builtins.mapAttrs (n: v: v + x) { a = 1; }")]
+	#[case("(builtins.zipAttrsWith (n: vs: [ n vs ]) [ { a = 1; } { a = 2; b = 3; } ])")]
+	#[case("(builtins.zipAttrsWith (n: vs: throw n) [ { a = 1; } ]).a")]
+	#[case("(builtins.zipAttrsWith (n: 1) [ { a = 1; } ]).a")]
+	// Curried functions called with all, some and too many arguments.
+	#[case("let f = a: b: c: d: [ a b c d ]; g = f 1 2; in [ (g 3 4) (f 1 2 3 4) (f 1 2 3 5) ]")]
+	#[case("let f = a: b: c: a.x; in f { } 1 2")]
+	#[case("let f = a: b: c: a; in f 1 2 3 4")]
+	#[case("let f = a: b: b; in f (throw \"unused\") 1")]
+	#[case("let f = a: { b }: c: a + b + c; in [ (f 1 { b = 2; } 3) (f 1 { c = 2; } 3) ]")]
+	#[case("let f = a: b: if a == 0 then b else f (a - 1) (b + a); in f 1000 0")]
+	#[case("let f = a: b: f b a; in f 1 2")]
+	#[case("let f = a: b: with a; c: x + b + c; in f { x = 1; } 2 3")]
+	#[case("with { x = 1; }; let f = a: b: c: a + b + c + x; in f 1 2 3")]
+	#[case("let f = a: b: c: with a; x + b + c; in f { x = 1; } 2 3")]
+	#[case("let f = a: g: g a; in f 1 (x: y: x + y) 2")]
 	// Contexts around a failure, and one that a selection has replaced.
 	#[case(r#"let f = x: { } // x; in true && !(f 1)"#)]
 	#[case(r#"let s = { a.b = true; }; in (s.a.b && s.c) && true"#)]

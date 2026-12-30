@@ -140,8 +140,9 @@ struct DynamicCaptures {
 	with_stack: Rc<[Value]>,
 }
 
-/// A thunk transfers its captures to the frame that evaluates it. Closures
-/// keep sharing their captures across calls.
+/// A thunk transfers its captures to the frame that evaluates it, and so does
+/// a function that was called as soon as another one returned it. Closures keep
+/// sharing their captures across calls.
 #[derive(Debug)]
 pub enum FrameUpvalues {
 	Owned(Upvalues),
@@ -193,15 +194,39 @@ impl CapturePool {
 		if let Some(free) = self.free.get_mut(count.wrapping_sub(2))
 			&& let Some(buffer) = free.pop()
 		{
+			#[cfg(feature = "eval-diagnostics")]
+			Self::count("reused", count);
 			return buffer;
 		}
+		#[cfg(feature = "eval-diagnostics")]
+		Self::count("allocated", count);
 		Box::new_uninit_slice(count)
+	}
+
+	#[cfg(feature = "eval-diagnostics")]
+	fn count(event: &str, count: usize) {
+		let limit = POOLED_COUNTS + 2;
+		let more = if count >= limit { "+" } else { "" };
+		crate::perf_counters::grouped(
+			crate::perf_counters::Group::CapturePool,
+			format!("{event}/{}{more}", count.min(limit)),
+		);
 	}
 
 	/// Keep the static capture buffer of `upvalues`, owned by a frame that
 	/// has returned, unless the pool for its count is full.
 	#[inline]
 	pub(crate) fn give(&mut self, upvalues: Upvalues) {
+		#[cfg(feature = "eval-diagnostics")]
+		if let Captures::Static(values) = &upvalues.0
+			&& !values.is_empty()
+		{
+			let kept = self
+				.free
+				.get(values.len().wrapping_sub(2))
+				.is_some_and(|free| free.len() < POOL_DEPTH);
+			Self::count(if kept { "kept" } else { "freed" }, values.len());
+		}
 		if let Captures::Static(values) = upvalues.0
 			&& let Some(free) = self.free.get_mut(values.len().wrapping_sub(2))
 			&& free.len() < POOL_DEPTH

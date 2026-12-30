@@ -61,6 +61,16 @@ pub struct Snapshot {
 	pub capture_static_buffer_estimated_events: u64,
 	pub capture_static_buffer_estimated_payload_bytes: u64,
 	pub instrumented_allocations: BTreeMap<&'static str, Allocation>,
+	/// Entries of the code that applies a mapped function, by the route that
+	/// forced the thunk, the form of the application and the function's kind.
+	pub mapped_entries: BTreeMap<String, u64>,
+	/// Calls in bytecode of functions that only return another one, by whether
+	/// the result is called at once, the code that calls it, the body of that
+	/// function and its captures.
+	pub curried_calls: BTreeMap<String, u64>,
+	/// Requests for a capture buffer and buffers of returned frames, by whether
+	/// the pool could serve or keep them and by the number of captures.
+	pub capture_pool: BTreeMap<String, u64>,
 	pub layouts: BTreeMap<&'static str, usize>,
 	pub dropped_labels: u64,
 }
@@ -85,6 +95,9 @@ impl Default for Snapshot {
 			capture_static_buffer_estimated_events: 0,
 			capture_static_buffer_estimated_payload_bytes: 0,
 			instrumented_allocations: BTreeMap::new(),
+			mapped_entries: BTreeMap::new(),
+			curried_calls: BTreeMap::new(),
+			capture_pool: BTreeMap::new(),
 			layouts: BTreeMap::new(),
 			dropped_labels: 0,
 		}
@@ -216,6 +229,30 @@ pub fn allocation(kind: &'static str, payload_bytes: usize) {
 		allocation.payload_bytes = allocation
 			.payload_bytes
 			.saturating_add(payload_bytes as u64);
+	});
+}
+
+/// Which map of the snapshot a [`grouped`] count belongs to.
+#[derive(Clone, Copy)]
+pub(crate) enum Group {
+	MappedEntries,
+	CurriedCalls,
+	CapturePool,
+}
+
+/// Count one event under a label made of several properties. Unlike
+/// [`frame_transition`] this does not break opcode adjacency. Callers only use
+/// labels from small fixed sets.
+pub(crate) fn grouped(group: Group, label: String) {
+	COUNTERS.with(|c| {
+		let data = &mut c.borrow_mut().data;
+		let map = match group {
+			Group::MappedEntries => &mut data.mapped_entries,
+			Group::CurriedCalls => &mut data.curried_calls,
+			Group::CapturePool => &mut data.capture_pool,
+		};
+		let count = map.entry(label).or_default();
+		*count = count.saturating_add(1);
 	});
 }
 
