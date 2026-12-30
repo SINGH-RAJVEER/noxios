@@ -937,9 +937,11 @@ impl Compiler<'_, '_> {
 			self.emit_constant(OVERRIDES.into(), node);
 			self.push_op(Op::AttrsSelect, node);
 			self.emit_force(node);
-			self.push_context("\0while evaluating the `__overrides` attribute", node);
+			self.context_mut()
+				.lambda
+				.begin_context(&"while evaluating the `__overrides` attribute", None);
 			self.push_op(Op::AssertAttrs, node);
-			self.push_op(Op::PopContext, node);
+			self.end_context();
 			self.push_op(Op::AttrsUpdate, node);
 		}
 

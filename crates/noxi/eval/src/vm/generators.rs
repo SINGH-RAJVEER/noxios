@@ -390,7 +390,7 @@ where
 			generator,
 			span,
 			state,
-			depth: self.call_depth,
+			depth: self.call_depth as u32,
 			// The generator was running, so the running trace is its own; once it
 			// is back on the frame stack, `traces` no longer reads it.
 			trace: std::mem::take(&mut self.current.1),
@@ -418,7 +418,7 @@ where
 			span,
 			state: GeneratorState::Running,
 			generator: Gen::new(|co| pin_generator(r#gen(co))),
-			depth: self.call_depth,
+			depth: self.call_depth as u32,
 			trace: FrameTrace::None,
 		});
 	}
@@ -674,17 +674,13 @@ where
 						} => {
 							self.reenqueue_generator(name, span, generator);
 
-							self.frames.push(Frame::BytecodeFrame {
-								span,
-								bytecode_frame: BytecodeFrame {
-									trace: FrameTrace::None,
-									lambda,
-									upvalues,
-									ip: CodeIdx(0),
-									stack_offset: self.stack.len(),
-									depth: self.call_depth,
-								},
-							});
+							self.frames.push(Frame::Bytecode(BytecodeFrame::new(
+								lambda,
+								upvalues,
+								Entry::At { span, call: None },
+								self.stack.len(),
+								self.call_depth,
+							)));
 
 							return Ok(false);
 						}

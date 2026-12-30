@@ -8,7 +8,7 @@
 
 use codemap::Span;
 
-use super::{BytecodeFrame, Frame, FrameTrace, VM};
+use super::{BytecodeFrame, Frame, FrameTrace, Running, TraceEntry, VM};
 use crate::explain::{self, Capture, Captured, Code};
 use crate::opcode::UpvalueIdx;
 
@@ -23,7 +23,7 @@ impl BytecodeFrame {
 	/// The span of the instruction the frame is suspended at.
 	fn waiting_at(&self) -> Span {
 		self.chunk()
-			.get_span(crate::opcode::CodeIdx(self.ip.0.saturating_sub(1)))
+			.get_span(crate::opcode::CodeIdx(self.offset().saturating_sub(1)))
 	}
 }
 
@@ -32,21 +32,19 @@ fn builtin(trace: &FrameTrace) -> Option<(&'static str, Option<Span>)> {
 		FrameTrace::Builtin {
 			name, call_site, ..
 		} => Some((name, *call_site)),
-		FrameTrace::Scoped { parent, .. } => builtin(parent),
 		_ => None,
 	}
 }
 
-fn call(trace: &FrameTrace) -> Option<Captured> {
+fn call(trace: &TraceEntry<'_>) -> Option<Captured> {
 	match trace {
-		FrameTrace::Lambda {
+		TraceEntry::Call {
 			lambda, call_site, ..
 		} => Some(Captured::Call {
 			name: lambda.name.as_deref().map(str::to_owned),
 			function: lambda.span,
 			call_site: *call_site,
 		}),
-		FrameTrace::Scoped { parent, .. } => call(parent),
 		_ => None,
 	}
 }
@@ -57,23 +55,19 @@ impl<IO> VM<'_, IO> {
 	/// running frame, if that is not on the frame stack.
 	#[cold]
 	#[inline(never)]
-	pub(super) fn capture_fatal(
-		&self,
-		frame: Option<&BytecodeFrame>,
-		running: Option<&FrameTrace>,
-	) {
+	pub(super) fn capture_fatal(&self, frame: Option<&BytecodeFrame>) {
 		if !explain::recording() {
 			return;
 		}
 		let span = frame
 			.or_else(|| {
 				self.frames.iter().rev().find_map(|frame| match frame {
-					Frame::BytecodeFrame { bytecode_frame, .. } => Some(bytecode_frame),
+					Frame::Bytecode(frame) => Some(frame),
 					_ => None,
 				})
 			})
 			.map(BytecodeFrame::waiting_at);
-		self.record(span, running, None, true, frame);
+		self.record(span, frame, None, true, frame);
 	}
 
 	/// The code of `frame` and the values it can use, `end` being where the
@@ -96,7 +90,7 @@ impl<IO> VM<'_, IO> {
 			with,
 			locals: self
 				.stack
-				.get(frame.stack_offset..end)
+				.get(frame.stack_offset.get()..end)
 				.unwrap_or_default()
 				.iter()
 				.take(MAX_LOCALS)
@@ -106,8 +100,8 @@ impl<IO> VM<'_, IO> {
 	}
 
 	/// Record the frame stack for a catchable error at `span`, or where the
-	/// running frame is if no span is at hand. `running` is that frame's
-	/// trace if it is newer than the VM's copy. `earlier` is the record of
+	/// running frame is if no span is at hand. `running` is that frame if it
+	/// is bytecode. `earlier` is the record of
 	/// the same error from when it was first raised, if `tryEval` remembered
 	/// it.
 	#[cold]
@@ -115,7 +109,7 @@ impl<IO> VM<'_, IO> {
 	pub(super) fn capture(
 		&self,
 		span: Option<Span>,
-		running: Option<&FrameTrace>,
+		running: Option<&BytecodeFrame>,
 		earlier: Option<u32>,
 	) -> Option<u32> {
 		if !explain::recording() {
@@ -127,7 +121,7 @@ impl<IO> VM<'_, IO> {
 	fn record(
 		&self,
 		span: Option<Span>,
-		running: Option<&FrameTrace>,
+		running: Option<&BytecodeFrame>,
 		earlier: Option<u32>,
 		fatal: bool,
 		in_code: Option<&BytecodeFrame>,
@@ -151,19 +145,19 @@ impl<IO> VM<'_, IO> {
 		// Where the stack of the bytecode frame after each frame starts.
 		let mut ends = vec![];
 		if fatal {
-			let mut end = in_code.map_or(self.stack.len(), |frame| frame.stack_offset);
+			let mut end = in_code.map_or(self.stack.len(), |frame| frame.stack_offset.get());
 			ends = vec![end; self.frames.len()];
 			for (index, frame) in self.frames.iter().enumerate().rev() {
 				ends[index] = end;
-				if let Frame::BytecodeFrame { bytecode_frame, .. } = frame {
-					end = bytecode_frame.stack_offset;
+				if let Frame::Bytecode(frame) = frame {
+					end = frame.stack_offset.get();
 				}
 			}
 		}
 		let last = self
 			.frames
 			.iter()
-			.rposition(|frame| matches!(frame, Frame::BytecodeFrame { .. }))
+			.rposition(|frame| matches!(frame, Frame::Bytecode(_)))
 			.filter(|_| in_code.is_none());
 		let mut frames = Vec::new();
 		for (index, frame) in self.frames.iter().enumerate().skip(skipped) {
@@ -183,7 +177,7 @@ impl<IO> VM<'_, IO> {
 						forced_at: forced_at.filter(|_| {
 							matches!(
 								index.checked_sub(1).map(|below| &self.frames[below]),
-								Some(Frame::BytecodeFrame { .. })
+								Some(Frame::Bytecode(_))
 							)
 						}),
 						deferred: thunk.is_some(),
@@ -191,23 +185,19 @@ impl<IO> VM<'_, IO> {
 						aliases: vec![],
 					},
 				)),
-				Frame::BytecodeFrame {
-					span,
-					bytecode_frame,
-				} => {
-					if let Some(call) = call(&bytecode_frame.trace) {
+				Frame::Bytecode(bytecode_frame) => {
+					let below = self.frame_below(index);
+					if let Some(call) = call(&bytecode_frame.own_trace(below)) {
 						frames.push((index, call));
-					} else if matches!(
-						index.checked_sub(1).map(|below| &self.frames[below]),
-						Some(Frame::Generator { .. })
-					) {
+					} else if matches!(below, Some(Frame::Generator { .. })) {
 						// A builtin, or the `force` generator, entered the code of
 						// a deferred value itself.
-						let (id, aliases) = known(*span);
+						let written = self.entry_span(bytecode_frame, index);
+						let (id, aliases) = known(written);
 						frames.push((
 							index,
 							Captured::Force {
-								written: *span,
+								written,
 								forced_at: None,
 								deferred: true,
 								id,
@@ -237,14 +227,21 @@ impl<IO> VM<'_, IO> {
 			}
 		}
 		let index = self.frames.len();
-		let running = running.or_else(|| (index <= self.current.0).then_some(&self.current.1));
+		let running = self.running(running);
 		// Whether the innermost generator entered the code that failed, rather
 		// than failed itself. A fatal error comes with the frame of its code.
 		let inside = match self.frames.last() {
 			Some(Frame::Generator { name, .. }) => in_code.is_some() || !fatal && *name == "force",
 			_ => false,
 		};
-		if inside && running.is_none_or(|trace| matches!(trace, FrameTrace::None)) {
+		if inside
+			&& running.as_ref().is_none_or(|running| match running {
+				Running::Native(trace) => matches!(trace, FrameTrace::None),
+				Running::Bytecode(frame) => {
+					matches!(frame.own_trace(self.frames.last()), TraceEntry::Empty)
+						&& frame.contexts().next().is_none()
+				}
+			}) {
 			// That code runs at the span it was entered with.
 			let (id, aliases) = known(self.reasonable_span);
 			frames.push((
@@ -258,13 +255,23 @@ impl<IO> VM<'_, IO> {
 				},
 			));
 		}
-		if let Some(trace) = running {
-			if let Some(call) = call(trace) {
-				frames.push((index, call));
+		match running {
+			None => {}
+			Some(Running::Native(trace)) => {
+				if let Some((name, call_site)) = builtin(trace) {
+					frames.push((index, Captured::Builtin { name, call_site }));
+				}
 			}
-			if let Some((name, call_site)) = builtin(trace) {
-				frames.push((index, Captured::Builtin { name, call_site }));
-			}
+			Some(Running::Bytecode(frame)) => match frame.own_trace(self.frames.last()) {
+				TraceEntry::FindFile(call_site) => frames.push((
+					index,
+					Captured::Builtin {
+						name: "findFile",
+						call_site: Some(call_site),
+					},
+				)),
+				trace => frames.extend(call(&trace).map(|call| (index, call))),
+			},
 		}
 		if let Some(frame) = in_code {
 			frames.push((

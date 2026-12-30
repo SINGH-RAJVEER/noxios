@@ -131,6 +131,16 @@ impl PendingBuiltin {
 		})
 	}
 
+	/// The name of a builtin whose frame has no trace of its own to give it.
+	pub(crate) fn name(&self) -> &'static str {
+		match &self.0 {
+			Work::Arguments { builtin, .. } => builtin.name(),
+			Work::Coercion(_) => "coerce_to_string",
+			Work::Result => "addErrorContext",
+			Work::Loop(_) => "builtin",
+		}
+	}
+
 	pub(crate) fn awaiting_value(&self) -> bool {
 		!matches!(
 			self.0,

@@ -41,8 +41,9 @@ use crate::{
 	opcode::{CodeIdx, Op, Position, UpvalueIdx},
 	upvalues::{CaptureHeader, CapturePool, FrameUpvalues, Upvalues},
 	value::{
-		Builtin, BuiltinResult, Closure, CoercionKind, Lambda, Leaf, NixAttrs, NixContext, NixList,
-		PointerEquality, PrintOptions, Thunk, Value, ValuePrinter, canon_path,
+		Aliases, Builtin, BuiltinResult, Closure, CodeContext, CoercionKind, Followed, Lambda, Leaf,
+		NixAttrs, NixContext, NixList, PointerEquality, PrintOptions, Thunk, Value, ValuePrinter,
+		canon_path,
 	},
 	vm::generators::GenCo,
 	warnings::{EvalWarning, WarningKind},
@@ -54,13 +55,8 @@ use self::generators::{VMRequest, VMResponse};
 
 /// Internal helper trait for taking a span from a variety of types, to make use
 /// of `WithSpan` (defined below) more ergonomic at call sites.
-trait GetSpan {
+trait GetSpan: Copy {
 	fn get_span(self) -> Span;
-
-	/// The trace of the running frame, if this is it.
-	fn frame_trace(&self) -> Option<FrameTrace> {
-		None
-	}
 
 	/// The running frame, if this is it.
 	fn frame(&self) -> Option<&BytecodeFrame> {
@@ -79,10 +75,6 @@ impl GetSpan for &BytecodeFrame {
 		self.current_span()
 	}
 
-	fn frame_trace(&self) -> Option<FrameTrace> {
-		Some(self.trace.clone())
-	}
-
 	fn frame(&self) -> Option<&BytecodeFrame> {
 		Some(self)
 	}
@@ -92,10 +84,6 @@ impl GetSpan for &BytecodeFrame {
 impl GetSpan for (Span, &BytecodeFrame) {
 	fn get_span(self) -> Span {
 		self.0
-	}
-
-	fn frame_trace(&self) -> Option<FrameTrace> {
-		Some(self.1.trace.clone())
 	}
 
 	fn frame(&self) -> Option<&BytecodeFrame> {
@@ -134,21 +122,21 @@ impl<T, S: GetSpan, IO> WithSpan<T, S, IO> for Result<T, ErrorKind> {
 		match self {
 			Ok(something) => Ok(something),
 			Err(kind) => {
-				let running = top_span.frame_trace();
-				vm.capture_fatal(top_span.frame(), running.as_ref());
+				let running = top_span.frame();
+				vm.capture_fatal(running);
 				let mut error = Error::new(kind, top_span.get_span(), vm.source.clone());
-				let traces = vm.traces(Some(&error), running.as_ref());
+				let traces = vm.traces(Some(&error), running);
 
 				// Wrap the top-level error in chaining errors for each element
 				// of the frame stack. Recursion can leave many thousands of
 				// frames, and so many nested errors would overflow the stack
 				// when dropped or printed, so only the innermost are kept.
-				for frame in vm.frames.iter().rev().take(MAX_TRACE_FRAMES) {
+				for (index, frame) in vm.frames.iter().enumerate().rev().take(MAX_TRACE_FRAMES) {
 					match frame {
-						Frame::BytecodeFrame { span, .. } => {
+						Frame::Bytecode(frame) => {
 							error = Error::new(
 								ErrorKind::BytecodeError(Box::new(error)),
-								*span,
+								vm.entry_span(frame, index),
 								vm.source.clone(),
 							);
 						}
@@ -162,11 +150,16 @@ impl<T, S: GetSpan, IO> WithSpan<T, S, IO> for Result<T, ErrorKind> {
 								vm.source.clone(),
 							);
 						}
-						Frame::Builtin { name, span, .. } => {
+						Frame::Builtin {
+							pending,
+							trace,
+							span,
+							..
+						} => {
 							error = Error::new(
 								ErrorKind::NativeError {
 									err: Box::new(error),
-									gen_type: name,
+									gen_type: trace.builtin_name().unwrap_or_else(|| pending.name()),
 								},
 								*span,
 								vm.source.clone(),
@@ -193,30 +186,134 @@ impl<T, S: GetSpan, IO> WithSpan<T, S, IO> for Result<T, ErrorKind> {
 	}
 }
 
+/// An instruction pointer into the code of a frame's lambda.
+///
+/// It always points at a byte of that code: each instruction and operand is
+/// followed by another one until [`Op::Return`], which ends the frame, and
+/// jumps lead to instructions. The frame keeps the lambda, and with it the
+/// code, alive, and finished code never changes.
+#[derive(Clone, Copy)]
+struct CodePointer(*const u8);
+
+impl std::ops::AddAssign<usize> for CodePointer {
+	#[inline(always)]
+	fn add_assign(&mut self, bytes: usize) {
+		self.0 = self.0.wrapping_add(bytes);
+	}
+}
+
+/// Where a frame's part of the value stack starts.
+#[derive(Clone, Copy)]
+struct StackOffset(u32);
+
+impl StackOffset {
+	#[inline(always)]
+	fn new(offset: usize) -> Self {
+		// Four billion values would take 64 GiB.
+		debug_assert!(u32::try_from(offset).is_ok());
+		Self(offset as u32)
+	}
+
+	#[inline(always)]
+	fn get(self) -> usize {
+		self.0 as usize
+	}
+}
+
+impl std::ops::Add<usize> for StackOffset {
+	type Output = usize;
+
+	#[inline(always)]
+	fn add(self, index: usize) -> usize {
+		self.get() + index
+	}
+}
+
+/// What entered a frame. It tells the span the frame was entered at and the
+/// call it runs, both of which only errors need.
+#[derive(Clone, Copy)]
+enum Entry {
+	/// A force of a suspended thunk, at the thunk's own span.
+	Thunk,
+
+	/// The `Op::Call` that the bytecode frame directly below is suspended at.
+	Call {
+		/// Whether the argument is still being checked against the formals.
+		formals: bool,
+	},
+
+	/// Anything else, which gives the span.
+	At { span: Span, call: Option<CallEntry> },
+}
+
+/// The call of a function that [`Entry::At`] runs.
+#[derive(Clone, Copy)]
+struct CallEntry {
+	/// Whether the function was called at the span of the entry, or by a
+	/// builtin, which has no position.
+	positioned: bool,
+	/// Whether the argument is still being checked against the formals.
+	formals: bool,
+}
+
+/// The state of running bytecode. Frames are copied on every call, force and
+/// return, so this only holds what running the code needs. The trace of a frame
+/// is worked out from it when an error is reported: see
+/// [`BytecodeFrame::own_trace`].
 struct BytecodeFrame {
 	/// The lambda currently being executed.
 	lambda: Rc<Lambda>,
-
-	/// The CppNix trace frames this frame contributes to errors.
-	trace: FrameTrace,
 
 	/// Optional captured upvalues of this frame (if a thunk or
 	/// closure if being evaluated).
 	upvalues: FrameUpvalues,
 
-	/// Instruction pointer to the instruction currently being
-	/// executed.
-	ip: CodeIdx,
+	/// The attribute an attribute selection found last, for its trace frame.
+	selected: Option<(NixAttrs, NixString)>,
+
+	/// The next instruction or operand to read.
+	ip: CodePointer,
+
+	/// How the frame was entered.
+	entry: Entry,
+
+	/// The code offset after the instruction that replaced the frame's trace:
+	/// a selection, or `findFile` if nothing is `selected`. Zero if none did.
+	replaced_at: u32,
 
 	/// Stack offset, i.e. the frames "view" into the VM's full stack.
-	stack_offset: usize,
+	stack_offset: StackOffset,
 
 	/// The function calls active when this frame runs, itself included if
 	/// it is one; see [`VM::call_depth`].
-	depth: usize,
+	depth: u32,
 }
 
+const _: () = assert!(std::mem::size_of::<BytecodeFrame>() == 80);
+
 impl BytecodeFrame {
+	/// A frame at the start of `lambda`.
+	#[inline(always)]
+	fn new(
+		lambda: Rc<Lambda>,
+		upvalues: FrameUpvalues,
+		entry: Entry,
+		stack_offset: usize,
+		depth: usize,
+	) -> Self {
+		debug_assert!(!lambda.chunk.code.is_empty());
+		Self {
+			ip: CodePointer(lambda.chunk.code.as_ptr()),
+			lambda,
+			upvalues,
+			selected: None,
+			entry,
+			replaced_at: 0,
+			stack_offset: StackOffset::new(stack_offset),
+			depth: depth as u32,
+		}
+	}
+
 	/// Retrieve an upvalue from this frame at the given index.
 	#[inline(always)]
 	fn upvalue(&self, idx: UpvalueIdx) -> &Value {
@@ -229,46 +326,62 @@ impl BytecodeFrame {
 		&self.lambda.chunk
 	}
 
+	/// The offset of the instruction pointer in the frame's code.
+	#[inline]
+	fn offset(&self) -> usize {
+		self.ip.0 as usize - self.chunk().code.as_ptr() as usize
+	}
+
+	/// The byte the instruction pointer is at.
+	#[inline(always)]
+	fn code_byte(&self) -> u8 {
+		debug_assert!(
+			self.offset() < self.chunk().code.len(),
+			"out of bounds code at IP {} in {:p}",
+			self.offset(),
+			self.lambda
+		);
+		// SAFETY: the pointer is inside the code, as `CodePointer` requires.
+		unsafe { *self.ip.0 }
+	}
+
 	/// Increment this frame's instruction pointer and return the operation that
 	/// the pointer moved past.
 	#[inline(always)]
 	fn inc_ip(&mut self) -> Op {
-		debug_assert!(
-			self.ip.0 < self.chunk().code.len(),
-			"out of bounds code at IP {} in {:p}",
-			self.ip.0,
-			self.lambda
-		);
-
 		let op = self.code_byte();
-		self.ip.0 += 1;
-		op.into()
+		self.ip += 1;
+		debug_assert!(op < Op::Invalid as u8);
+		// SAFETY: instructions are only ever written as an `Op`, and the
+		// pointer is at one. Checking for invalid values, as `Op::from` does,
+		// would cost two machine instructions for each one executed.
+		unsafe { std::mem::transmute::<u8, Op>(op) }
 	}
 
-	/// The byte of code at the instruction pointer.
+	/// Read a one-byte operand and return it.
 	#[inline(always)]
-	fn code_byte(&self) -> u8 {
-		let code = &self.chunk().code;
-		debug_assert!(self.ip.0 < code.len());
-		// SAFETY: only this crate writes code. The compiler and the generated
-		// applications write every operand of an operation, end code with
-		// `Op::Return`, and jump only to operations before it. The pointer
-		// starts at the first operation and moves by whole operations and
-		// their operands, so it never passes that `Return`.
-		unsafe { *code.get_unchecked(self.ip.0) }
+	fn read_u8(&mut self) -> u8 {
+		let arg = self.code_byte();
+		self.ip += 1;
+		arg
 	}
 
 	/// Read a varint-encoded operand and return it. The frame pointer is
 	/// incremented internally.
-	#[inline]
+	#[inline(always)]
 	fn read_uvarint(&mut self) -> u64 {
 		// Most operands fit in vu128's single-byte representation.
 		let first = self.code_byte();
 		if first < 0x80 {
-			self.ip.0 += 1;
+			self.ip += 1;
 			return first.into();
 		}
-		let (arg, size) = self.chunk().read_uvarint(self.ip.0);
+		self.read_long_uvarint()
+	}
+
+	#[inline(never)]
+	fn read_long_uvarint(&mut self) -> u64 {
+		let (arg, size) = self.chunk().read_uvarint(self.offset());
 		self.ip += size;
 		arg
 	}
@@ -276,15 +389,14 @@ impl BytecodeFrame {
 	/// Read a fixed-size u16 and increment the frame pointer.
 	#[inline(always)]
 	fn read_u16(&mut self) -> u16 {
-		let arg = self.chunk().read_u16(self.ip.0);
-		self.ip += 2;
-		arg
+		u16::from_le_bytes([self.read_u8(), self.read_u8()])
 	}
 
-	/// Whether the next instruction is `op`.
+	/// Whether the next instruction is `op`. Not for use after
+	/// [`Op::Return`], which nothing follows.
 	#[inline(always)]
 	fn next_is(&self, op: Op) -> bool {
-		self.chunk().code.get(self.ip.0) == Some(&(op as u8))
+		self.code_byte() == op as u8
 	}
 
 	/// Move past the next instruction, whose effect the running one has
@@ -292,8 +404,8 @@ impl BytecodeFrame {
 	#[inline(always)]
 	fn skip_fused(&mut self) {
 		#[cfg(feature = "eval-diagnostics")]
-		crate::perf_counters::opcode(self.chunk().code[self.ip.0]);
-		self.ip.0 += 1;
+		crate::perf_counters::opcode(self.code_byte());
+		self.ip += 1;
 	}
 
 	/// Take the conditional jump that follows a [`Op::JumpIfCatchable`] which
@@ -330,20 +442,99 @@ impl BytecodeFrame {
 
 	/// Record the attribute a selection found, for CppNix's trace frame of
 	/// the selection.
+	#[inline(always)]
 	fn record_selection(&mut self, attrs: NixAttrs, key: NixString) {
-		if let Some(path) = self.lambda.selection_path() {
-			self.trace = FrameTrace::Select {
-				path: path.clone(),
-				attrs,
-				key,
+		if self.lambda.selection_path().is_some() {
+			self.selected = Some((attrs, key));
+			self.replaced_at = self.offset() as u32;
+		}
+	}
+
+	/// Whether the argument of the function this frame runs is still being
+	/// checked against its formals.
+	fn checks_formals(&self) -> bool {
+		self.replaced_at == 0
+			&& match self.entry {
+				Entry::Thunk => false,
+				Entry::Call { formals } => formals,
+				Entry::At { call, .. } => call.is_some_and(|call| call.formals),
+			}
+	}
+
+	/// The argument passed the check, so the function's body begins.
+	#[inline(always)]
+	fn finish_formals(&mut self) {
+		match &mut self.entry {
+			Entry::Call { formals }
+			| Entry::At {
+				call: Some(CallEntry { formals, .. }),
+				..
+			} => *formals = false,
+			Entry::Thunk | Entry::At { call: None, .. } => {}
+		}
+	}
+
+	/// The trace frame of this frame itself, before those of the contexts
+	/// around its current instruction. `below` is the frame under this one.
+	fn own_trace<'f>(&'f self, below: Option<&'f Frame>) -> TraceEntry<'f> {
+		if self.replaced_at != 0 {
+			// The replacement also took the place of the contexts around it, and
+			// the end of the innermost one removed it.
+			let (at, ip) = (self.replaced_at as usize, self.offset());
+			let contexts = self.lambda.contexts();
+			if contexts
+				.iter()
+				.any(|context| context.encloses(at) && context.ended(ip))
+			{
+				return TraceEntry::Empty;
+			}
+			return match (&self.selected, self.lambda.selection_path()) {
+				(Some((attrs, key)), Some(path)) => TraceEntry::Select { path, attrs, key },
+				_ => TraceEntry::FindFile(self.chunk().get_span(CodeIdx(at - 1))),
 			};
 		}
+		let (call_site, formals) = match self.entry {
+			Entry::Thunk | Entry::At { call: None, .. } => return TraceEntry::Empty,
+			Entry::Call { formals } => {
+				let caller = caller_frame(below);
+				let positioned = !caller.lambda.omit_call_position;
+				(positioned.then(|| caller.current_span()), formals)
+			}
+			Entry::At {
+				span,
+				call: Some(call),
+			} => (call.positioned.then_some(span), call.formals),
+		};
+		TraceEntry::Call {
+			lambda: &self.lambda,
+			call_site,
+			formals,
+		}
+	}
+
+	/// The contexts around the current instruction, outermost first.
+	fn contexts(&self) -> impl Iterator<Item = &CodeContext> {
+		let ip = self.offset();
+		// A selection replaces the contexts around it: see `own_trace`.
+		let since = self.replaced_at;
+		self.lambda
+			.contexts()
+			.iter()
+			.filter(move |context| context.start >= since && context.encloses(ip))
 	}
 
 	/// Returns the current span. This is potentially expensive and should only
 	/// be used when actually constructing an error or warning.
 	pub fn current_span(&self) -> Span {
-		self.chunk().get_span(self.ip - 1)
+		self.chunk().get_span(CodeIdx(self.offset() - 1))
+	}
+}
+
+/// The bytecode frame whose `Op::Call` entered the frame above it.
+fn caller_frame(below: Option<&Frame>) -> &BytecodeFrame {
+	match below {
+		Some(Frame::Bytecode(frame)) => frame,
+		_ => unreachable!("a called frame lies above its caller"),
 	}
 }
 
@@ -376,22 +567,15 @@ enum Frame {
 	},
 	/// A synchronous builtin awaiting its next strict argument.
 	Builtin {
-		name: &'static str,
 		pending: crate::value::PendingBuiltin,
 		span: Span,
-		depth: usize,
+		depth: u32,
+		/// Usually [`FrameTrace::Builtin`], which holds the name. Without it,
+		/// `pending` knows the name.
 		trace: FrameTrace,
 	},
-	/// BytecodeFrame represents the execution of noxi bytecode within a thunk,
-	/// function or closure.
-	BytecodeFrame {
-		/// The bytecode frame itself, separated out into another type to pass it
-		/// around easily.
-		bytecode_frame: BytecodeFrame,
-
-		/// Span from which the bytecode frame was launched.
-		span: Span,
-	},
+	/// The execution of noxi bytecode within a thunk, function or closure.
+	Bytecode(BytecodeFrame),
 
 	/// Generator represents a frame that can yield further
 	/// instructions to the VM while its execution is being driven.
@@ -412,7 +596,7 @@ enum Frame {
 		generator: Generator,
 
 		/// The function calls active when this frame runs.
-		depth: usize,
+		depth: u32,
 
 		/// The CppNix trace frames this frame contributes to errors.
 		trace: FrameTrace,
@@ -437,53 +621,41 @@ enum Frame {
 		forced_at: Option<Span>,
 
 		/// The function calls active when this frame runs.
-		depth: usize,
+		depth: u32,
+
+		/// Whether the force went through a thunk whose value was another
+		/// thunk. The frame then stands for the generator that follows those,
+		/// which does not mark a failure as memoized.
+		followed: bool,
+
+		/// The thunks it went through that also get the value.
+		aliases: Aliases,
 	},
 }
 
-/// What a frame contributes to a CppNix-style error trace.
+const _: () = assert!(std::mem::size_of::<Frame>() <= 104);
+
+/// What a native frame contributes to a CppNix-style error trace. Bytecode
+/// frames work theirs out when needed: see [`BytecodeFrame::own_trace`].
 #[derive(Clone, Debug, Default)]
 pub(crate) enum FrameTrace {
 	/// Thunks, internal generators and the top level add nothing.
 	#[default]
 	None,
-	Scoped {
-		parent: Box<FrameTrace>,
-		context: Box<FrameTrace>,
-	},
 
 	/// A builtin applied to all its arguments: `while calling the 'NAME'
 	/// builtin`, at the call unless another builtin made it.
 	Builtin {
 		name: &'static str,
 		call_site: Option<Span>,
-		// Boxed: usually absent, and a bytecode frame holds a `FrameTrace`, so
-		// its size decides whether frames move with an inline copy.
+		// Boxed: usually absent, and it would make every frame larger.
 		contexts: Option<Box<BuiltinContexts>>,
 		path: Option<Rc<std::cell::RefCell<Vec<Trace>>>>,
-	},
-
-	/// The body of a function: `from call site` for a call in Nix code,
-	/// then `while calling 'NAME'`, both only with `--show-trace`.
-	Lambda {
-		lambda: Rc<Lambda>,
-		call_site: Option<Span>,
-		/// Whether the argument is still being checked against the
-		/// formals, where CppNix shows only `from call site`.
-		formals: bool,
 	},
 
 	/// Frames a generator maintains as it runs, such as the path of the
 	/// element a deep force is forcing.
 	Dynamic(Rc<std::cell::RefCell<Vec<Trace>>>),
-
-	/// The thunk of an attribute selection that found an attribute: `while
-	/// evaluating the attribute 'PATH'` at that attribute's definition.
-	Select {
-		path: Rc<str>,
-		attrs: NixAttrs,
-		key: NixString,
-	},
 
 	/// A fixed frame without a position, such as the context of a string
 	/// coercion a builtin requested.
@@ -513,28 +685,68 @@ pub(crate) enum BuiltinContexts {
 	Repeated(&'static str, usize),
 }
 
-/// The trace of frames that contribute none.
-const NO_TRACE: &FrameTrace = &FrameTrace::None;
+impl FrameTrace {
+	/// The name of the builtin whose frame has this trace.
+	fn builtin_name(&self) -> Option<&'static str> {
+		match self {
+			FrameTrace::Builtin { name, .. } => Some(name),
+			_ => None,
+		}
+	}
+}
+
+/// The frame that is running, which is not on the frame stack.
+enum Running<'f> {
+	Bytecode(&'f BytecodeFrame),
+	Native(&'f FrameTrace),
+}
+
+/// One entry of the trace of a frame, before it is turned into the [`Trace`]
+/// frames an error shows.
+enum TraceEntry<'f> {
+	/// Thunks and the top level add nothing.
+	Empty,
+
+	/// What a native frame adds.
+	Native(&'f FrameTrace),
+
+	/// The body of a function: `from call site` for a call in Nix code,
+	/// then `while calling 'NAME'`, both only with `--show-trace`.
+	Call {
+		lambda: &'f Lambda,
+		call_site: Option<Span>,
+		/// Whether the argument is still being checked against the
+		/// formals, where CppNix shows only `from call site`.
+		formals: bool,
+	},
+
+	/// The thunk of an attribute selection that found an attribute: `while
+	/// evaluating the attribute 'PATH'` at that attribute's definition.
+	Select {
+		path: &'f str,
+		attrs: &'f NixAttrs,
+		key: &'f NixString,
+	},
+
+	/// A failed lookup of `<...>`, which CppNix makes with `findFile`.
+	FindFile(Span),
+
+	/// The context of the code that is running.
+	Context(&'f CodeContext),
+}
 
 impl Frame {
-	pub fn span(&self) -> Span {
+	/// The span a native frame was launched from. That of a bytecode frame can
+	/// depend on the frame below it: see [`VM::entry_span`].
+	#[inline(always)]
+	fn native_span(&self) -> Option<Span> {
 		match self {
-			Frame::BytecodeFrame { span, .. }
-			| Frame::Generator { span, .. }
+			Frame::Bytecode(_) => None,
+			Frame::Generator { span, .. }
 			| Frame::Builtin { span, .. }
 			| Frame::Force { span, .. }
 			| Frame::ErrorContext { span, .. }
-			| Frame::ContextMessage { span, .. } => *span,
-		}
-	}
-
-	fn trace(&self) -> &FrameTrace {
-		match self {
-			Frame::BytecodeFrame { bytecode_frame, .. } => &bytecode_frame.trace,
-			Frame::Generator { trace, .. } | Frame::Builtin { trace, .. } => trace,
-			Frame::Force { .. } | Frame::ErrorContext { .. } | Frame::ContextMessage { .. } => {
-				NO_TRACE
-			}
+			| Frame::ContextMessage { span, .. } => Some(*span),
 		}
 	}
 }
@@ -629,8 +841,13 @@ struct VM<'o, IO> {
 	/// execution situation.
 	///
 	/// The VM should update this whenever control flow changes take place (i.e.
-	/// entering or exiting a frame to yield control somewhere).
+	/// entering or exiting a frame to yield control somewhere). Only a
+	/// recording for [`explain`](crate::explain) reads it while bytecode runs,
+	/// so bytecode frames set it only then.
 	reasonable_span: Span,
+
+	/// Whether the evaluation is recorded for [`explain`](crate::explain).
+	recording: bool,
 
 	/// This field is responsible for handling `builtins.tryEval`. When that
 	/// builtin is encountered, it sends a special message to the VM which
@@ -669,8 +886,9 @@ struct VM<'o, IO> {
 	/// Static capture buffers of returned frames, reused for new captures.
 	capture_pool: CapturePool,
 
-	/// The frame the outer loop is running: its index in the frame stack and
-	/// its trace, for errors raised before it is pushed back.
+	/// The native frame the outer loop is running: its index in the frame stack
+	/// and its trace, for errors raised before it is pushed back. Errors in
+	/// bytecode borrow the running frame instead.
 	current: (usize, FrameTrace),
 
 	/// The position a generator gives the next call it requests, as CppNix
@@ -724,6 +942,7 @@ where
 			observer,
 			globals,
 			reasonable_span,
+			recording: crate::explain::recording(),
 			source,
 			frames: vec![],
 			stack: vec![],
@@ -743,13 +962,29 @@ where
 	}
 
 	/// Push a bytecode frame onto the frame stack.
-	fn push_bytecode_frame(&mut self, span: Span, bytecode_frame: BytecodeFrame) {
+	#[inline(always)]
+	fn push_bytecode_frame(&mut self, bytecode_frame: BytecodeFrame) {
 		#[cfg(feature = "eval-diagnostics")]
 		crate::perf_counters::frame_transition("bytecode_schedule");
-		self.frames.push(Frame::BytecodeFrame {
-			span,
-			bytecode_frame,
-		})
+		self.frames.push(Frame::Bytecode(bytecode_frame))
+	}
+
+	/// Pop the bytecode frame on top of the frame stack. It is moved straight
+	/// to its destination: `Vec::pop` returns it inside a larger `Option` that
+	/// is copied once more.
+	#[inline(always)]
+	fn pop_bytecode_frame(&mut self) -> BytecodeFrame {
+		let Some(Frame::Bytecode(frame)) = self.frames.last() else {
+			unreachable!("a bytecode frame is on top of the stack")
+		};
+		let frame: *const BytecodeFrame = frame;
+		// SAFETY: the shorter length makes the vector forget the frame, which is
+		// all that its variant holds, and it is read out once before the vector
+		// is used again. Reading it last lets it go straight to its destination.
+		unsafe {
+			self.frames.set_len(self.frames.len() - 1);
+			std::ptr::read(frame)
+		}
 	}
 
 	/// Force a thunk as a `force` generator at `span` would. The code of a
@@ -762,22 +997,22 @@ where
 			self.stack.push(value);
 			return;
 		}
-		if let Some((lambda, upvalues, suspended_at)) = self.begin_force(span, thunk) {
+		if let Some((lambda, upvalues)) = self.begin_force(span, thunk) {
 			let frame = self.deferred_frame(lambda, upvalues);
-			self.push_bytecode_frame(suspended_at, frame);
+			self.push_bytecode_frame(frame);
 		}
 	}
 
 	/// Begin forcing a thunk as [`VM::enqueue_force`] does, but return the
-	/// code, captures and span of a suspended thunk instead of pushing its
+	/// code and captures of a suspended thunk instead of pushing its
 	/// [`deferred_frame`](Self::deferred_frame), for a caller that enters it
-	/// at once. Other thunks are left to the `force` generator, which is
-	/// pushed.
+	/// at once. Otherwise the value is on the stack, or the `force` generator
+	/// that will produce it was pushed.
 	///
 	/// The frame itself is left to the caller to build: returned from here in
 	/// an `Option`, it would be copied once more on its way.
 	#[inline]
-	fn begin_force(&mut self, span: Span, thunk: Thunk) -> Option<(Rc<Lambda>, Upvalues, Span)> {
+	fn begin_force(&mut self, span: Span, thunk: Thunk) -> Option<(Rc<Lambda>, Upvalues)> {
 		#[cfg(feature = "eval-diagnostics")]
 		crate::perf_counters::frame_transition("force_schedule");
 		match thunk.begin_direct_force(span) {
@@ -786,9 +1021,14 @@ where
 					thunk: Some(thunk),
 					span: suspended_at,
 					forced_at: Some(span),
-					depth: self.call_depth,
+					depth: self.call_depth as u32,
+					followed: false,
+					aliases: Aliases::default(),
 				});
-				Some((lambda, upvalues, suspended_at))
+				Some((lambda, upvalues))
+			}
+			None if self.follows_aliases() => {
+				self.follow_force(span, thunk, Aliases::default(), span)
 			}
 			None => {
 				self.enqueue_generator("force", span, |co| Thunk::force(thunk, co, span));
@@ -797,17 +1037,65 @@ where
 		}
 	}
 
+	/// Whether forces follow thunks that evaluated to other thunks without the
+	/// `force` generator. Observers see that generator, and a recording for
+	/// [`explain`](crate::explain) names the thunks it passes.
+	#[inline(always)]
+	fn follows_aliases(&self) -> bool {
+		self.direct_frames && !self.recording
+	}
+
+	/// Do what a `force` generator at `span` would for a thunk that is not
+	/// simply suspended. The frame for its code is returned as from
+	/// [`begin_force`](Self::begin_force), or its value is pushed, or the
+	/// generator is pushed for the states only it handles.
+	#[inline(never)]
+	fn follow_force(
+		&mut self,
+		span: Span,
+		mut thunk: Thunk,
+		mut aliases: Aliases,
+		forced_at: Span,
+	) -> Option<(Rc<Lambda>, Upvalues)> {
+		match thunk.follow_aliases(&mut aliases, forced_at) {
+			Followed::Enter(lambda, upvalues) => {
+				self.frames.push(Frame::Force {
+					thunk: Some(thunk),
+					// The generator goes on at the span of the code it entered
+					// last, where an infinite recursion is reported.
+					span: lambda.thunk_span(),
+					forced_at: Some(forced_at),
+					depth: self.call_depth as u32,
+					followed: true,
+					aliases,
+				});
+				Some((lambda, upvalues))
+			}
+			Followed::Value(value) => {
+				self.set_current_untraced(self.frames.len());
+				let value = self.trace_catchable(value, None, None);
+				self.stack.push(value);
+				None
+			}
+			Followed::Generator => {
+				self.enqueue_generator("force", span, |co| {
+					Thunk::force_followed(thunk, aliases, co, forced_at)
+				});
+				None
+			}
+		}
+	}
+
 	/// The frame that evaluates the code of a suspended thunk.
 	#[inline(always)]
 	fn deferred_frame(&self, lambda: Rc<Lambda>, upvalues: Upvalues) -> BytecodeFrame {
-		BytecodeFrame {
-			trace: FrameTrace::None,
+		BytecodeFrame::new(
 			lambda,
-			upvalues: upvalues.into(),
-			ip: CodeIdx(0),
-			stack_offset: self.stack.len(),
-			depth: self.call_depth,
-		}
+			upvalues.into(),
+			Entry::Thunk,
+			self.stack.len(),
+			self.call_depth,
+		)
 	}
 
 	/// Mark frame `id` as running, with no trace of its own at hand. The
@@ -825,7 +1113,7 @@ where
 	/// bookkeeping the outer loop performs when it pops a pushed frame: the
 	/// frame would have been pushed and popped straight back.
 	#[inline(always)]
-	fn enter_built_frame(&mut self, span: Span, frame: &BytecodeFrame) {
+	fn enter_built_frame(&mut self, frame: &BytecodeFrame) {
 		#[cfg(feature = "eval-diagnostics")]
 		{
 			crate::perf_counters::frame_transition("bytecode_schedule");
@@ -833,9 +1121,17 @@ where
 			crate::perf_counters::frame_transition("bytecode_enter_direct");
 		}
 		self.scheduler_tick();
-		self.reasonable_span = span;
-		self.set_current_untraced(self.frames.len());
-		self.call_depth = frame.depth;
+		self.enter_bytecode(frame);
+	}
+
+	/// Set the state of the VM that belongs to the running frame. `frame` is
+	/// not on the frame stack.
+	#[inline(always)]
+	fn enter_bytecode(&mut self, frame: &BytecodeFrame) {
+		if self.recording {
+			self.reasonable_span = self.entry_span(frame, self.frames.len());
+		}
+		self.call_depth = frame.depth as usize;
 	}
 
 	/// Force a value as a `force` generator at `span` would.
@@ -875,51 +1171,46 @@ where
 	/// frames on the way are finished as the outer loop would finish them.
 	///
 	/// If this returns true, the top of the frame stack is that bytecode
-	/// frame, and the caller pops it. It stays there until then because each
-	/// function a frame is returned through copies it again.
+	/// frame, and the caller pops it and passes it to
+	/// [`enter_bytecode`](Self::enter_bytecode). It stays there until then
+	/// because each function a frame is returned through copies it again.
 	///
 	/// The caller has already pushed back or dropped its own frame, so the
-	/// frame stack, `current`, `call_depth` and `reasonable_span` match what
-	/// the outer loop leaves for the entered frame.
+	/// frame stack and `call_depth` match what the outer loop leaves for the
+	/// entered frame.
 	#[inline]
 	fn prepare_direct_frame(&mut self) -> bool {
 		loop {
 			match self.frames.last_mut() {
-				Some(Frame::BytecodeFrame {
-					span,
-					bytecode_frame,
-				}) => {
-					let (span, depth) = (*span, bytecode_frame.depth);
+				Some(Frame::Bytecode(_)) => {
 					self.scheduler_tick();
 					#[cfg(feature = "eval-diagnostics")]
 					{
 						crate::perf_counters::boundary();
 						crate::perf_counters::frame_transition("bytecode_enter_direct");
 					}
-					self.reasonable_span = span;
-					self.set_current_untraced(self.frames.len() - 1);
-					self.call_depth = depth;
 					return true;
 				}
 				// The forced code produced an ordinary value, which needs no
 				// trace and no further forcing: memoize it if a thunk waits for
 				// it. The next frame taken sets `current` and `call_depth` anew.
-				Some(Frame::Force { thunk, span, .. })
-					if self.observer.0.is_none()
+				Some(Frame::Force { thunk, aliases, .. })
+					if aliases.is_empty()
 						&& !matches!(
 							self.stack.last(),
 							Some(Value::Thunk(_) | Value::Catchable(_)) | None
 						) =>
 				{
-					let (thunk, span) = (thunk.take(), *span);
+					let thunk = thunk.take();
 					self.scheduler_tick();
 					#[cfg(feature = "eval-diagnostics")]
 					{
 						crate::perf_counters::boundary();
 						crate::perf_counters::frame_transition("force_finish_direct");
 					}
-					self.reasonable_span = span;
-					self.frames.truncate(self.frames.len() - 1);
+					// SAFETY: the frame's thunk was taken and it has no aliases,
+					// so nothing in it needs dropping.
+					unsafe { self.frames.set_len(self.frames.len() - 1) };
 					if let Some(thunk) = thunk {
 						let value = self.stack_pop();
 						let value = thunk
@@ -935,6 +1226,8 @@ where
 						span,
 						forced_at,
 						depth,
+						followed,
+						aliases,
 					}) = self.frames.pop()
 					else {
 						unreachable!()
@@ -946,7 +1239,7 @@ where
 					}
 					self.reasonable_span = span;
 					let frame_id = self.frames.len();
-					self.finish_force(frame_id, thunk, span, forced_at, depth);
+					self.finish_force(frame_id, thunk, span, forced_at, depth, followed, aliases);
 				}
 				_ => return false,
 			}
@@ -957,21 +1250,28 @@ where
 	/// value on the stack. Kept out of line so the bytecode loop's direct
 	/// transitions stay small.
 	#[inline(never)]
+	#[allow(
+		clippy::too_many_arguments,
+		reason = "these are the fields of the finished frame"
+	)]
 	fn finish_force(
 		&mut self,
 		frame_id: usize,
 		thunk: Option<Thunk>,
 		span: Span,
 		forced_at: Option<Span>,
-		depth: usize,
+		depth: u32,
+		followed: bool,
+		mut aliases: Aliases,
 	) {
 		self.set_current_untraced(frame_id);
-		self.call_depth = depth;
+		self.call_depth = depth as usize;
 		self.observer
 			.observe_enter_generator(frame_id, "force", &self.stack);
 
 		let value = self.stack_pop();
-		if let Value::Catchable(kind) = &value
+		if !followed
+			&& let Value::Catchable(kind) = &value
 			&& let Some(info) = kind.trace()
 		{
 			if info.memoized_prefix.get().is_none() {
@@ -979,10 +1279,15 @@ where
 					.set(Some(self.traces(None, None).len()));
 			}
 		}
-		let (finished, pending) = match thunk {
-			Some(thunk) => (thunk.finish_direct_force(value), Some(thunk)),
-			None if matches!(value, Value::Thunk(_)) => (None, Some(Thunk::new_evaluated(value))),
-			None => (Some(value), None),
+		let (finished, pending) = match (thunk, value) {
+			(Some(thunk), value) => (thunk.finish_followed(&mut aliases, value), Some(thunk)),
+			// The unnamed thunk of an immediate force would only pass on the
+			// value of this one.
+			(None, Value::Thunk(inner)) if self.follows_aliases() => (None, Some(inner)),
+			(None, value) if matches!(value, Value::Thunk(_)) => {
+				(None, Some(Thunk::new_evaluated(value)))
+			}
+			(None, value) => (Some(value), None),
 		};
 		match finished {
 			Some(value) => {
@@ -999,11 +1304,19 @@ where
 					crate::explain::named(thunk.as_ptr() as usize, span);
 				}
 				let forced_at = forced_at.unwrap_or_else(|| match self.frames.last() {
-					Some(Frame::BytecodeFrame { bytecode_frame, .. }) => {
-						bytecode_frame.current_span()
-					}
+					Some(Frame::Bytecode(frame)) => frame.current_span(),
 					_ => unreachable!("an immediate force lies above its bytecode frame"),
 				});
+				if self.follows_aliases() {
+					if let Some((lambda, upvalues)) =
+						self.follow_force(span, thunk, aliases, forced_at)
+					{
+						let frame = self.deferred_frame(lambda, upvalues);
+						self.push_bytecode_frame(frame);
+					}
+					return;
+				}
+				debug_assert!(aliases.is_empty());
 				self.enqueue_generator("force", span, |co| Thunk::force(thunk, co, forced_at));
 				self.observer
 					.observe_suspend_generator(frame_id, "force", &self.stack);
@@ -1015,23 +1328,34 @@ where
 	fn execute_frames(&mut self) -> EvalResult<()> {
 		while !self.frames.is_empty() {
 			self.scheduler_tick();
-			let frame = self.frames.pop().expect("frame above boundary");
+			// Bytecode is taken from the stack by its own loop, which spares a
+			// copy of the frame.
+			let native = match self.frames.last() {
+				Some(Frame::Bytecode(_)) => None,
+				_ => self.frames.pop(),
+			};
 			#[cfg(feature = "eval-diagnostics")]
 			{
 				crate::perf_counters::boundary();
-				crate::perf_counters::frame_transition(match &frame {
-					Frame::ErrorContext { .. } => "context_enter",
-					Frame::ContextMessage { .. } => "context_message_enter",
-					Frame::Builtin { .. } => "builtin_enter",
-					Frame::BytecodeFrame { .. } => "bytecode_enter",
-					Frame::Generator { .. } => "generator_enter",
-					Frame::Force { .. } => "force_finish",
+				crate::perf_counters::frame_transition(match &native {
+					None | Some(Frame::Bytecode(_)) => "bytecode_enter",
+					Some(Frame::ErrorContext { .. }) => "context_enter",
+					Some(Frame::ContextMessage { .. }) => "context_message_enter",
+					Some(Frame::Builtin { .. }) => "builtin_enter",
+					Some(Frame::Generator { .. }) => "generator_enter",
+					Some(Frame::Force { .. }) => "force_finish",
 				});
 			}
-			self.reasonable_span = frame.span();
-			let frame_id = self.frames.len();
+			if let Some(span) = native.as_ref().and_then(Frame::native_span) {
+				self.reasonable_span = span;
+			}
 			let step = (|| -> EvalResult<()> {
+				let Some(frame) = native else {
+					return self.run_bytecode_frame();
+				};
+				let frame_id = self.frames.len();
 				match frame {
+					Frame::Bytecode(_) => unreachable!("bytecode is left on the stack"),
 					Frame::ErrorContext {
 						context,
 						span,
@@ -1111,14 +1435,14 @@ where
 						}
 					}
 					Frame::Builtin {
-						name,
 						mut pending,
 						span,
 						depth,
 						trace,
 					} => {
+						let name = trace.builtin_name().unwrap_or_else(|| pending.name());
 						self.current = (frame_id, trace);
-						self.call_depth = depth;
+						self.call_depth = depth as usize;
 						self.observer
 							.observe_enter_generator(frame_id, name, &self.stack);
 						let value = pending.awaiting_value().then(|| self.stack_pop());
@@ -1132,7 +1456,7 @@ where
 							*contexts = None;
 						}
 						let action = pending.advance(value, &|| span, &|| self.recursion_budget());
-						if self.run_builtin(name, pending, span, depth, action)? {
+						if self.run_builtin(name, pending, span, depth as usize, action)? {
 							self.observer
 								.observe_exit_generator(frame_id, name, &self.stack);
 						} else {
@@ -1140,33 +1464,6 @@ where
 								.observe_suspend_generator(frame_id, name, &self.stack);
 						}
 					}
-					Frame::BytecodeFrame {
-						bytecode_frame,
-						span,
-					} => {
-						// Bytecode errors borrow the running frame's trace. Suspensions
-						// put the frame itself back on the stack.
-						self.set_current_untraced(frame_id);
-						self.call_depth = bytecode_frame.depth;
-						self.observer.observe_enter_bytecode_frame(
-							0,
-							&bytecode_frame.lambda,
-							frame_id,
-						);
-
-						match self.execute_bytecode(span, bytecode_frame) {
-							Ok(true) => {
-								self.observer
-									.observe_exit_bytecode_frame(frame_id, &self.stack);
-							}
-							Ok(false) => {
-								self.observer
-									.observe_suspend_bytecode_frame(frame_id, &self.stack);
-							}
-							Err(err) => return Err(err),
-						};
-					}
-
 					// Handle generator frames, which can request thunk forcing
 					// during their execution.
 					Frame::Generator {
@@ -1180,7 +1477,7 @@ where
 						// A generator records its trace only while suspended, so the
 						// running trace takes it and re-enqueuing moves it back.
 						self.current = (frame_id, trace);
-						self.call_depth = depth;
+						self.call_depth = depth as usize;
 						self.observer
 							.observe_enter_generator(frame_id, name, &self.stack);
 
@@ -1204,8 +1501,12 @@ where
 						span,
 						forced_at,
 						depth,
+						followed,
+						aliases,
 					} => {
-						self.finish_force(frame_id, thunk, span, forced_at, depth);
+						self.finish_force(
+							frame_id, thunk, span, forced_at, depth, followed, aliases,
+						);
 					}
 				}
 				Ok(())
@@ -1236,6 +1537,29 @@ where
 		Ok(())
 	}
 
+	/// Run the bytecode frame on top of the frame stack.
+	fn run_bytecode_frame(&mut self) -> EvalResult<()> {
+		let frame_id = self.frames.len() - 1;
+		if let Some(observer) = &mut self.observer.0
+			&& let Some(Frame::Bytecode(frame)) = self.frames.last()
+		{
+			observer.observe_enter_bytecode_frame(0, &frame.lambda, frame_id);
+		}
+		let completed = if self.observer.0.is_some() {
+			self.execute_bytecode::<true>()?
+		} else {
+			self.execute_bytecode::<false>()?
+		};
+		if completed {
+			self.observer
+				.observe_exit_bytecode_frame(frame_id, &self.stack);
+		} else {
+			self.observer
+				.observe_suspend_bytecode_frame(frame_id, &self.stack);
+		}
+		Ok(())
+	}
+
 	fn enqueue_context_message(
 		&mut self,
 		context: Value,
@@ -1245,10 +1569,7 @@ where
 	) {
 		// The frames below the popped boundary are those it was pushed on.
 		let outer_traces = self
-			.frame_traces(
-				self.frames.iter().map(Frame::trace),
-				result.as_ref().err().map(|error| error.innermost()),
-			)
+			.frame_traces(None, result.as_ref().err().map(|error| error.innermost()))
 			.len();
 		self.call_depth = depth;
 		self.frames.push(Frame::ContextMessage {
@@ -1293,12 +1614,25 @@ where
 	///
 	/// The return value indicates whether the bytecode has been executed to
 	/// completion, or whether it has been suspended in favour of a generator.
-	fn execute_bytecode(&mut self, mut span: Span, mut frame: BytecodeFrame) -> EvalResult<bool> {
+	///
+	/// The frame to run is the one on top of the frame stack.
+	///
+	/// The loop is compiled once for runs with an observer, which sees every
+	/// instruction and frame transition, and once for all others, which then
+	/// need not check for one at each instruction. The second fuses
+	/// instructions and enters the next bytecode frame itself.
+	fn execute_bytecode<const OBSERVED: bool>(&mut self) -> EvalResult<bool> {
+		debug_assert_eq!(OBSERVED, self.observer.0.is_some());
+		let mut frame = self.pop_bytecode_frame();
+		self.enter_bytecode(&frame);
 		loop {
-			let op = frame.inc_ip();
 			#[cfg(feature = "eval-diagnostics")]
-			crate::perf_counters::opcode(frame.chunk().code[frame.ip.0 - 1]);
-			self.observer.observe_execute_op(frame.ip, &op, &self.stack);
+			crate::perf_counters::opcode(frame.code_byte());
+			let op = frame.inc_ip();
+			if OBSERVED {
+				self.observer
+					.observe_execute_op(CodeIdx(frame.offset()), &op, &self.stack);
+			}
 
 			match op {
 				Op::ThunkSuspended | Op::ThunkClosure => {
@@ -1310,9 +1644,9 @@ where
 					};
 					if blueprint.leaf == Leaf::Selection
 						&& self.direct_frames
-						&& let Some((value, next)) = self.select_in_place(&frame, blueprint)
+						&& let Some((value, size)) = self.select_in_place(&frame, blueprint)
 					{
-						frame.ip.0 = next;
+						frame.ip += size;
 						self.stack.push(value);
 						continue;
 					}
@@ -1330,34 +1664,30 @@ where
 					// the force continuation for identical error/context handling.
 					// Deferred recursive captures and observers retain the old path.
 					if op == Op::ThunkSuspended
-						&& self.observer.0.is_none()
+						&& !OBSERVED
 						&& frame.next_is(Op::Force)
 						&& !deferred
 					{
-						let suspended_at = blueprint
-							.suspended_span
-							.unwrap_or_else(|| frame.current_span());
+						debug_assert!(blueprint.suspended_span.is_some());
+						let suspended_at = blueprint.thunk_span();
 						frame.skip_fused();
 						#[cfg(feature = "eval-diagnostics")]
 						crate::perf_counters::frame_transition("immediate_force_fused");
-						self.push_bytecode_frame(span, frame);
+						self.push_bytecode_frame(frame);
 						// The span of the Force operation is looked up from the frame
 						// below only if the forced value is itself a thunk.
 						self.frames.push(Frame::Force {
 							thunk: None,
 							span: suspended_at,
 							forced_at: None,
-							depth: self.call_depth,
+							depth: self.call_depth as u32,
+							followed: false,
+							aliases: Aliases::default(),
 						});
-						if self.direct_frames {
-							span = suspended_at;
-							frame = self.deferred_frame(blueprint, upvalues);
-							self.enter_built_frame(span, &frame);
-							continue;
-						}
-						let child = self.deferred_frame(blueprint, upvalues);
-						self.push_bytecode_frame(suspended_at, child);
-						return Ok(false);
+						// There is no observer, so the frame is entered directly.
+						frame = self.deferred_frame(blueprint, upvalues);
+						self.enter_built_frame(&frame);
+						continue;
 					}
 
 					let thunk = if op == Op::ThunkClosure {
@@ -1377,30 +1707,6 @@ where
 					self.push_thunk(thunk);
 				}
 
-				Op::PushContext => {
-					let hint = self
-						.stack_pop()
-						.to_str()
-						.expect("compiler context string")
-						.to_str_lossy()
-						.into_owned();
-					frame.trace = FrameTrace::Scoped {
-						parent: Box::new(std::mem::take(&mut frame.trace)),
-						context: Box::new(FrameTrace::Frame(Trace::new(
-							if hint.starts_with('\0') {
-								None
-							} else {
-								Some(frame.current_span())
-							},
-							hint.trim_start_matches('\0'),
-						))),
-					};
-				}
-				Op::PopContext => {
-					if let FrameTrace::Scoped { parent, .. } = std::mem::take(&mut frame.trace) {
-						frame.trace = *parent;
-					}
-				}
 				Op::Force => {
 					if let Some(Value::Thunk(_)) = self.stack.last() {
 						let thunk = match self.stack_pop() {
@@ -1423,18 +1729,20 @@ where
 
 						let gen_span = frame.current_span();
 
-						self.push_bytecode_frame(span, frame);
-						if let Some((lambda, upvalues, child_span)) =
-							self.begin_force(gen_span, thunk)
-						{
-							if self.direct_frames {
-								span = child_span;
+						self.push_bytecode_frame(frame);
+						if let Some((lambda, upvalues)) = self.begin_force(gen_span, thunk) {
+							if !OBSERVED {
 								frame = self.deferred_frame(lambda, upvalues);
-								self.enter_built_frame(span, &frame);
+								self.enter_built_frame(&frame);
 								continue;
 							}
 							let child = self.deferred_frame(lambda, upvalues);
-							self.push_bytecode_frame(child_span, child);
+							self.push_bytecode_frame(child);
+						} else if !OBSERVED && self.prepare_direct_frame() {
+							// The value was at hand, so this frame goes on.
+							frame = self.pop_bytecode_frame();
+							self.enter_bytecode(&frame);
+							continue;
 						}
 						return Ok(false);
 					}
@@ -1444,7 +1752,7 @@ where
 					let idx = UpvalueIdx(frame.read_uvarint() as usize);
 					// A capture forced right away reads a memoized value directly,
 					// as the following Force would, without cloning the thunk.
-					if self.observer.0.is_none()
+					if !OBSERVED
 						&& frame.next_is(Op::Force)
 						&& let Some(value) = value_if_forced(frame.upvalue(idx))
 					{
@@ -1459,20 +1767,19 @@ where
 				Op::Return => {
 					// TODO(amjoseph): I think this should assert `==` rather
 					// than `<=` but it fails with the stricter condition.
-					debug_assert!(self.stack.len() - 1 <= frame.stack_offset);
-					if self.direct_frames {
+					debug_assert!(self.stack.len() - 1 <= frame.stack_offset.get());
+					if !OBSERVED {
 						// The outer loop drops the frame before it takes the next one.
-						self.recycle_captures(frame);
+						// It goes one field at a time, as moving it whole would
+						// copy it.
+						drop(frame.lambda);
+						drop(frame.selected);
+						if let FrameUpvalues::Owned(upvalues) = frame.upvalues {
+							self.capture_pool.give(upvalues);
+						}
 						if self.prepare_direct_frame() {
-							let Some(Frame::BytecodeFrame {
-								span: next_span,
-								bytecode_frame,
-							}) = self.frames.pop()
-							else {
-								unreachable!("a bytecode frame was prepared")
-							};
-							span = next_span;
-							frame = bytecode_frame;
+							frame = self.pop_bytecode_frame();
+							self.enter_bytecode(&frame);
 							continue;
 						}
 					}
@@ -1485,7 +1792,7 @@ where
 					debug_assert!(
 						idx < frame.chunk().constants.len(),
 						"out of bounds constant at IP {} in {:p}",
-						frame.ip.0,
+						frame.offset(),
 						frame.lambda
 					);
 
@@ -1495,10 +1802,7 @@ where
 					let c = &frame.lambda.chunk.constants[idx];
 					push_shared(&mut self.stack, c);
 					// Forcing a constant that is not a thunk changes nothing.
-					if self.observer.0.is_none()
-						&& frame.next_is(Op::Force)
-						&& !matches!(c, Value::Thunk(_))
-					{
+					if !OBSERVED && frame.next_is(Op::Force) && !matches!(c, Value::Thunk(_)) {
 						frame.skip_fused();
 					}
 				}
@@ -1521,7 +1825,7 @@ where
 								let call_site = (!frame.lambda.synthetic_call).then_some(call_span);
 								// Suspensions and errors retain the caller frame, including
 								// its original span for the ordinary trace construction.
-								self.push_bytecode_frame(span, frame);
+								self.push_bytecode_frame(frame);
 								self.finish_builtin(call_span, call_site, builtin_name, result)?;
 								return Ok(true);
 							}
@@ -1534,40 +1838,33 @@ where
 					{
 						continue;
 					}
-					let call_span = frame.current_span();
+					// Only a generator gives a call a position, and `call_value`
+					// takes it at once.
+					debug_assert!(self.pending_call_site.is_none());
 					let callable = match callable {
 						// Enter the closure's frame at once, as the outer loop would
-						// after `call_value` pushed it.
-						Value::Closure(closure) if self.direct_frames => {
-							let call_site = self
-								.pending_call_site
-								.take()
-								.or((!frame.lambda.omit_call_position).then_some(call_span));
+						// after `call_value` pushed it. Its span is looked up from
+						// the calling frame only when needed.
+						Value::Closure(closure) if !OBSERVED => {
 							let lambda = closure.lambda();
-							self.begin_call(call_span, Some(&frame), &lambda)?;
+							self.begin_call(|| frame.current_span(), Some(&frame), &lambda)?;
 							// The parent frame resumes after the call. Keeping it
 							// also leads to more useful error traces.
-							self.push_bytecode_frame(span, frame);
-							span = call_span;
-							frame = self.closure_frame(closure, lambda, call_site);
-							self.enter_built_frame(span, &frame);
+							self.push_bytecode_frame(frame);
+							let formals = lambda.formals.is_some();
+							frame = self.closure_frame(closure, lambda, Entry::Call { formals });
+							self.enter_built_frame(&frame);
 							continue;
 						}
 						callable => callable,
 					};
-					self.call_value(call_span, Some((span, frame)), callable)?;
+					let call_span = frame.current_span();
+					self.call_value(call_span, Some(frame), callable)?;
 
 					// Enter the new call, or resume this frame, as the outer loop would.
-					if self.direct_frames && self.prepare_direct_frame() {
-						let Some(Frame::BytecodeFrame {
-							span: next_span,
-							bytecode_frame,
-						}) = self.frames.pop()
-						else {
-							unreachable!("a bytecode frame was prepared")
-						};
-						span = next_span;
-						frame = bytecode_frame;
+					if !OBSERVED && self.prepare_direct_frame() {
+						frame = self.pop_bytecode_frame();
+						self.enter_bytecode(&frame);
 						continue;
 					}
 					return Ok(true);
@@ -1622,7 +1919,7 @@ where
 							Some(value) => {
 								// A selection forced right away reads a memoized
 								// value directly, as `Op::GetUpvalue` does.
-								let forced = if self.observer.0.is_none() && frame.next_is(Op::Force) {
+								let forced = if !OBSERVED && frame.next_is(Op::Force) {
 									value_if_forced(value)
 								} else {
 									None
@@ -1673,7 +1970,7 @@ where
 						// Nearly every condition is checked here first, so decide
 						// the branch on it at once. Any other value is left for
 						// the following instruction to reject.
-						Value::Bool(condition) if self.observer.0.is_none() => {
+						Value::Bool(condition) if !OBSERVED => {
 							if frame.branch_on(condition) {
 								self.stack.pop();
 							}
@@ -1730,7 +2027,7 @@ where
 				Op::GetLocal => {
 					let local_idx = frame.read_uvarint() as usize;
 					let idx = frame.stack_offset + local_idx;
-					if self.observer.0.is_none()
+					if !OBSERVED
 						&& frame.next_is(Op::Force)
 						&& let Some(value) = value_if_forced(&self.stack[idx])
 					{
@@ -1773,7 +2070,7 @@ where
 							continue;
 						}
 						let gen_span = frame.current_span();
-						self.push_bytecode_frame(span, frame);
+						self.push_bytecode_frame(frame);
 						self.enqueue_generator("nix_eq", gen_span, |co| {
 							a.nix_eq_owned_genco(b, co, PointerEquality::ForbidAll, gen_span)
 						});
@@ -1809,22 +2106,19 @@ where
 							actual: val.type_of(),
 							value: Some(Box::new(val.clone())),
 						};
-						let kind =
-							if matches!(frame.trace, FrameTrace::Lambda { formals: true, .. }) {
-								ErrorKind::WithContext {
-									context: LAMBDA_ARGUMENT_CONTEXT.into(),
-									span: frame.lambda.span,
-									underlying: Box::new(underlying),
-								}
-							} else {
-								underlying
-							};
+						let kind = if frame.checks_formals() {
+							ErrorKind::WithContext {
+								context: LAMBDA_ARGUMENT_CONTEXT.into(),
+								span: frame.lambda.span,
+								underlying: Box::new(underlying),
+							}
+						} else {
+							underlying
+						};
 						return frame.error(self, kind);
 					}
 					// The argument is a set: the body's evaluation begins.
-					if let FrameTrace::Lambda { formals, .. } = &mut frame.trace {
-						*formals = false;
-					}
+					frame.finish_formals();
 				}
 
 				Op::Attrs => self.run_attrset(frame.read_uvarint() as usize, &frame)?,
@@ -1897,7 +2191,7 @@ where
 
 					// Re-enqueue this frame.
 					let op_span = frame.current_span();
-					self.push_bytecode_frame(span, frame);
+					self.push_bytecode_frame(frame);
 
 					// Construct a generator frame doing the lookup in constant
 					// stack space.
@@ -1918,14 +2212,15 @@ where
 					let idx = frame.read_uvarint() as usize;
 					match &self.stack[frame.stack_offset + idx] {
 						Value::Closure(_) => panic!("attempted to finalise a closure"),
-						Value::Thunk(thunk) => thunk.finalise(&self.stack[frame.stack_offset..]),
+						Value::Thunk(thunk) => {
+							thunk.finalise(&self.stack[frame.stack_offset.get()..])
+						}
 						_ => panic!("attempted to finalise a non-thunk"),
 					}
 				}
 
 				Op::CoerceToString => {
-					let kind: CoercionKind = frame.chunk().code[frame.ip.0].into();
-					frame.ip.0 += 1;
+					let kind: CoercionKind = frame.read_u8().into();
 
 					let value = self.stack_pop();
 					if let Some(value) = native::coerce(&value, kind) {
@@ -1933,7 +2228,7 @@ where
 						continue;
 					}
 					let gen_span = frame.current_span();
-					self.push_bytecode_frame(span, frame);
+					self.push_bytecode_frame(frame);
 
 					self.enqueue_coercion(gen_span, value, kind, true, FrameTrace::None)?;
 					return Ok(false);
@@ -1988,7 +2283,7 @@ where
 				Op::GetFormal => {
 					let index = frame.read_uvarint() as usize;
 					let formal = &frame.lambda.formals.as_ref().unwrap().arguments[index];
-					let Value::Attrs(args) = &self.stack[frame.stack_offset] else {
+					let Value::Attrs(args) = &self.stack[frame.stack_offset.get()] else {
 						unreachable!("formal selection follows argument validation")
 					};
 					// Borrow the argument set and key. Only the selected lazy value
@@ -2006,9 +2301,9 @@ where
 							continue;
 						}
 						let gen_span = if !matches!(&a, Value::String(_) | Value::Path(_) | Value::Integer(_) | Value::Float(_)) {
-							frame.lambda.addition_left_spans().and_then(|positions| positions.iter().find(|(code, _)| *code == frame.ip.0 - 1).map(|(_, span)| *span)).unwrap_or_else(|| frame.current_span())
+							frame.lambda.addition_left_spans().and_then(|positions| positions.iter().find(|(code, _)| *code == frame.offset() - 1).map(|(_, span)| *span)).unwrap_or_else(|| frame.current_span())
 						} else { frame.current_span() };
-						self.push_bytecode_frame(span, frame);
+						self.push_bytecode_frame(frame);
 
 						// OpAdd can add not just numbers, but also string-like
 						// things, which requires more VM logic. This operation is
@@ -2068,10 +2363,10 @@ where
 					}
 				},
 
-				Op::Less => cmp_op!(self, frame, span, <),
-				Op::LessOrEq => cmp_op!(self, frame, span, <=),
-				Op::More => cmp_op!(self, frame, span, >),
-				Op::MoreOrEq => cmp_op!(self, frame, span, >=),
+				Op::Less => cmp_op!(self, frame, <),
+				Op::LessOrEq => cmp_op!(self, frame, <=),
+				Op::More => cmp_op!(self, frame, >),
+				Op::MoreOrEq => cmp_op!(self, frame, >=),
 
 				Op::FindFile => match self.stack_pop() {
 					Value::UnresolvedPath(path) => {
@@ -2080,18 +2375,14 @@ where
 							.resolve(&self.io_handle, &path.to_string_lossy());
 						// CppNix calls `findFile` for `<...>`, so failures show its frame.
 						if resolved.is_err() {
-							frame.trace = FrameTrace::Builtin {
-								name: "findFile",
-								call_site: Some(frame.current_span()),
-								contexts: None,
-								path: None,
-							};
+							frame.selected = None;
+							frame.replaced_at = frame.offset() as u32;
 						}
 						let value = match crate::nix_search_path::lookup_value(resolved) {
 							Ok(value) => value,
 							Err(kind) => return frame.error(self, kind),
 						};
-						let value = self.trace_catchable_in(value, Some(&frame.trace), None, None);
+						let value = self.trace_catchable_in(value, Some(&frame), None, None);
 						self.stack.push(value);
 					}
 
@@ -2148,7 +2439,7 @@ where
 					let failed = Value::from(CatchableErrorKind::AssertionFailed);
 					let failed = self.trace_catchable_in(
 						failed,
-						Some(&frame.trace),
+						Some(&frame),
 						Some(frame.current_span()),
 						Some(format!("assertion '{text}' failed")),
 					);
@@ -2164,7 +2455,7 @@ where
 					let rhs = self.stack_pop();
 					let lhs = self.stack_pop();
 					let gen_span = frame.current_span();
-					self.push_bytecode_frame(span, frame);
+					self.push_bytecode_frame(frame);
 					let hint = format!("while evaluating the condition of the assertion '{text}'");
 					self.enqueue_generator("assert_eq", gen_span, |co| {
 						assertions::assert_eq_failed(co, lhs, rhs, text)
@@ -2229,12 +2520,36 @@ impl<IO> VM<'_, IO> {
 	/// The CppNix trace of the running evaluation, outermost first: the
 	/// frames on the stack, then the running frame unless it was already
 	/// pushed back. `error` is the error being raised, if any.
-	/// `running` is the running frame's trace if the error has it at hand,
-	/// which is newer than the copy taken when the frame was entered.
-	fn traces(&self, error: Option<&Error>, running: Option<&FrameTrace>) -> Vec<Trace> {
-		let current =
-			(self.frames.len() <= self.current.0).then(|| running.unwrap_or(&self.current.1));
-		self.frame_traces(self.frames.iter().map(Frame::trace).chain(current), error)
+	/// `running` is the running frame if that is bytecode, which is then not
+	/// on the frame stack.
+	fn traces(&self, error: Option<&Error>, running: Option<&BytecodeFrame>) -> Vec<Trace> {
+		self.frame_traces(self.running(running), error)
+	}
+
+	/// The running frame, unless it was already pushed back. `bytecode` is that
+	/// frame if it is bytecode; otherwise the VM knows the native frame.
+	fn running<'f>(&'f self, bytecode: Option<&'f BytecodeFrame>) -> Option<Running<'f>> {
+		match bytecode {
+			Some(frame) => Some(Running::Bytecode(frame)),
+			None => (self.frames.len() <= self.current.0).then(|| Running::Native(&self.current.1)),
+		}
+	}
+
+	/// The span at which `frame` was entered. It is, or would be, at `index`
+	/// in the frame stack.
+	#[cold]
+	#[inline(never)]
+	fn entry_span(&self, frame: &BytecodeFrame, index: usize) -> Span {
+		match frame.entry {
+			Entry::Thunk => frame.lambda.thunk_span(),
+			Entry::Call { .. } => caller_frame(self.frame_below(index)).current_span(),
+			Entry::At { span, .. } => span,
+		}
+	}
+
+	/// The frame below `index` in the frame stack.
+	fn frame_below(&self, index: usize) -> Option<&Frame> {
+		index.checked_sub(1).map(|below| &self.frames[below])
 	}
 
 	/// A context frame of [`BuiltinContexts::Printed`], printed now.
@@ -2246,13 +2561,33 @@ impl<IO> VM<'_, IO> {
 		)
 	}
 
-	/// The trace entries `frames` contribute, oldest first.
-	fn frame_traces<'f>(
-		&self,
-		frames: impl Iterator<Item = &'f FrameTrace>,
-		error: Option<&Error>,
-	) -> Vec<Trace> {
-		let frames: Vec<&FrameTrace> = frames.collect();
+	/// The trace entries the frame stack and the `running` frame contribute,
+	/// oldest first.
+	fn frame_traces(&self, running: Option<Running<'_>>, error: Option<&Error>) -> Vec<Trace> {
+		let frame_count = self.frames.len() + usize::from(running.is_some());
+		let mut entries: Vec<TraceEntry<'_>> = Vec::with_capacity(frame_count);
+		for (index, frame) in self.frames.iter().enumerate() {
+			match frame {
+				Frame::Bytecode(frame) => {
+					entries.push(frame.own_trace(self.frame_below(index)));
+					entries.extend(frame.contexts().map(TraceEntry::Context));
+				}
+				Frame::Generator { trace, .. } | Frame::Builtin { trace, .. } => {
+					entries.push(TraceEntry::Native(trace))
+				}
+				Frame::Force { .. } | Frame::ErrorContext { .. } | Frame::ContextMessage { .. } => {
+					entries.push(TraceEntry::Empty)
+				}
+			}
+		}
+		match running {
+			Some(Running::Bytecode(frame)) => {
+				entries.push(frame.own_trace(self.frames.last()));
+				entries.extend(frame.contexts().map(TraceEntry::Context));
+			}
+			Some(Running::Native(trace)) => entries.push(TraceEntry::Native(trace)),
+			None => {}
+		}
 		// CppNix checks a call's arguments against the function's formals
 		// before it evaluates the body, so only `from call site` applies.
 		let formals_error = error.is_some_and(|error| {
@@ -2266,31 +2601,18 @@ impl<IO> VM<'_, IO> {
 		});
 		let hidden = |span: &Span| self.source.is_hidden(*span);
 		let mut traces = vec![];
-		fn flatten<'a>(frame: &'a FrameTrace, out: &mut Vec<&'a FrameTrace>) {
-			if let FrameTrace::Scoped { parent, context } = frame {
-				flatten(parent, out);
-				flatten(context, out);
-			} else {
-				out.push(frame);
-			}
-		}
-		let mut flat = vec![];
-		for frame in &frames {
-			flatten(frame, &mut flat);
-		}
-		for (i, frame) in flat.iter().enumerate() {
-			match frame {
-				FrameTrace::Scoped { .. } => unreachable!("scopes flattened"),
-				FrameTrace::None => {}
-				FrameTrace::Dynamic(frames) => traces.extend(frames.borrow().iter().cloned()),
-				FrameTrace::Context(hint) => traces.push(Trace::new(None, *hint)),
-				FrameTrace::Frame(trace) => {
-					if !trace.span.as_ref().is_some_and(hidden) {
-						traces.push(trace.clone());
+		for (i, entry) in entries.iter().enumerate() {
+			let native = match entry {
+				TraceEntry::Empty => continue,
+				TraceEntry::Native(trace) => trace,
+				TraceEntry::Context(context) => {
+					if !context.span.as_ref().is_some_and(hidden) {
+						traces.push(Trace::new(context.span, *context.hint));
 					}
+					continue;
 				}
-				FrameTrace::Select { path, attrs, key } => {
-					if let Some(span) = attrs.get_attr_pos(key)
+				TraceEntry::Select { path, attrs, key } => {
+					if let Some(span) = attrs.get_attr_pos(*key)
 						&& !hidden(&span)
 						// The derivation helper's generated output attributes do not
 						// add selection frames in the reference evaluator.
@@ -2300,6 +2622,59 @@ impl<IO> VM<'_, IO> {
 							Some(span),
 							format!("while evaluating the attribute '{path}'"),
 						));
+					}
+					continue;
+				}
+				TraceEntry::FindFile(call_site) => {
+					if !hidden(call_site) {
+						traces.push(Trace::new(
+							Some(*call_site),
+							"while calling the 'findFile' builtin",
+						));
+					}
+					continue;
+				}
+				TraceEntry::Call {
+					lambda,
+					call_site,
+					formals,
+				} => {
+					if lambda.span.as_ref().is_none_or(hidden)
+						|| lambda.span.is_some_and(|span| {
+							self.source
+								.get_file(span)
+								.name()
+								.starts_with("«nix-internal»/")
+						}) {
+						continue;
+					}
+					let checking_formals = *formals || (formals_error && i == frame_count - 1);
+					if let Some(call_site) = call_site.filter(|span| !hidden(span)) {
+						traces.push(Trace {
+							show_trace_only: !checking_formals,
+							..Trace::new(Some(call_site), "from call site")
+						});
+					}
+					if !checking_formals {
+						let name = match &lambda.name {
+							Some(name) => format!("'{name}'"),
+							None => "anonymous lambda".to_owned(),
+						};
+						traces.push(Trace {
+							show_trace_only: true,
+							..Trace::new(lambda.span, format!("while calling {name}"))
+						});
+					}
+					continue;
+				}
+			};
+			match native {
+				FrameTrace::None => {}
+				FrameTrace::Dynamic(frames) => traces.extend(frames.borrow().iter().cloned()),
+				FrameTrace::Context(hint) => traces.push(Trace::new(None, *hint)),
+				FrameTrace::Frame(trace) => {
+					if !trace.span.as_ref().is_some_and(hidden) {
+						traces.push(trace.clone());
 					}
 				}
 				FrameTrace::Builtin {
@@ -2340,39 +2715,6 @@ impl<IO> VM<'_, IO> {
 						traces.extend(path.borrow().iter().cloned());
 					}
 				}
-
-				FrameTrace::Lambda {
-					lambda,
-					call_site,
-					formals,
-				} => {
-					if lambda.span.as_ref().is_none_or(hidden)
-						|| lambda.span.is_some_and(|span| {
-							self.source
-								.get_file(span)
-								.name()
-								.starts_with("«nix-internal»/")
-						}) {
-						continue;
-					}
-					let checking_formals = *formals || (formals_error && i == frames.len() - 1);
-					if let Some(call_site) = call_site.filter(|span| !hidden(span)) {
-						traces.push(Trace {
-							show_trace_only: !checking_formals,
-							..Trace::new(Some(call_site), "from call site")
-						});
-					}
-					if !checking_formals {
-						let name = match &lambda.name {
-							Some(name) => format!("'{name}'"),
-							None => "anonymous lambda".to_owned(),
-						};
-						traces.push(Trace {
-							show_trace_only: true,
-							..Trace::new(lambda.span, format!("while calling {name}"))
-						});
-					}
-				}
 			}
 		}
 		traces
@@ -2395,14 +2737,14 @@ where
 		self.trace_catchable_in(value, None, span, message)
 	}
 
-	/// [`trace_catchable`](Self::trace_catchable) with the running frame's
-	/// trace, if it is at hand. A catchable error that carries only the
+	/// [`trace_catchable`](Self::trace_catchable) with the running frame, if
+	/// that is bytecode. A catchable error that carries only the
 	/// frames of the generator that raised it gets the others prepended.
 	#[inline]
 	fn trace_catchable_in(
 		&self,
 		value: Value,
-		running: Option<&FrameTrace>,
+		running: Option<&BytecodeFrame>,
 		span: Option<Span>,
 		message: Option<String>,
 	) -> Value {
@@ -2417,7 +2759,7 @@ where
 	fn trace_catchable_error(
 		&self,
 		value: Value,
-		running: Option<&FrameTrace>,
+		running: Option<&BytecodeFrame>,
 		span: Option<Span>,
 		message: Option<String>,
 	) -> Value {
@@ -2458,8 +2800,8 @@ where
 	/// Access the last bytecode frame present in the frame stack.
 	fn last_bytecode_frame(&self) -> Option<&BytecodeFrame> {
 		for frame in self.frames.iter().rev() {
-			if let Frame::BytecodeFrame { bytecode_frame, .. } = frame {
-				return Some(bytecode_frame);
+			if let Frame::Bytecode(frame) = frame {
+				return Some(frame);
 			}
 		}
 
@@ -2641,10 +2983,9 @@ where
 						self.run_builtin(name, pending, span, depth, action)?;
 					}
 					None => self.frames.push(Frame::Builtin {
-						name,
 						pending,
 						span,
-						depth,
+						depth: depth as u32,
 						trace,
 					}),
 				}
@@ -2679,7 +3020,7 @@ where
 				span,
 				name,
 				state: GeneratorState::Running,
-				depth: self.call_depth,
+				depth: self.call_depth as u32,
 				trace: FrameTrace::Builtin {
 					name: builtin_name,
 					call_site,
@@ -2709,7 +3050,7 @@ where
 	#[inline]
 	fn begin_call(
 		&mut self,
-		span: Span,
+		span: impl FnOnce() -> Span,
 		parent: Option<&BytecodeFrame>,
 		lambda: &Rc<Lambda>,
 	) -> EvalResult<()> {
@@ -2719,7 +3060,7 @@ where
 		// unbounded recursion fails instead of running forever.
 		if self.call_depth > self.max_call_depth {
 			return self.call_error(
-				span,
+				span(),
 				parent,
 				ErrorKind::Positioned(Box::new(ErrorKind::EvalError(
 					"stack overflow; max-call-depth exceeded".into(),
@@ -2732,36 +3073,25 @@ where
 	/// The frame that runs a closure whose argument is on top of the stack,
 	/// after [`VM::begin_call`] allowed the call. `lambda` is the closure's.
 	#[inline(always)]
-	fn closure_frame(
-		&self,
-		closure: Rc<Closure>,
-		lambda: Rc<Lambda>,
-		call_site: Option<Span>,
-	) -> BytecodeFrame {
-		let depth =
-			self.call_depth + usize::from(lambda.span.is_some_and(|s| !self.source.is_hidden(s)));
-		BytecodeFrame {
-			trace: FrameTrace::Lambda {
-				formals: lambda.formals.is_some(),
-				lambda: lambda.clone(),
-				call_site,
-			},
+	fn closure_frame(&self, closure: Rc<Closure>, lambda: Rc<Lambda>, entry: Entry) -> BytecodeFrame {
+		let depth = self.call_depth + usize::from(lambda.counts_as_call);
+		// The stack offset is always `stack.len() - arg_count`, and
+		// since this handles native Nix functions (which always take
+		// only a single argument and are curried), the offset is
+		// `stack_len - 1`.
+		BytecodeFrame::new(
 			lambda,
-			upvalues: closure.into(),
-			ip: CodeIdx(0),
-			// The stack offset is always `stack.len() - arg_count`, and
-			// since this handles native Nix functions (which always take
-			// only a single argument and are curried), the offset is
-			// `stack_len - 1`.
-			stack_offset: self.stack.len() - 1,
+			closure.into(),
+			entry,
+			self.stack.len() - 1,
 			depth,
-		}
+		)
 	}
 
 	fn call_value(
 		&mut self,
 		span: Span,
-		parent: Option<(Span, BytecodeFrame)>,
+		parent: Option<BytecodeFrame>,
 		callable: Value,
 	) -> EvalResult<()> {
 		let pending_call_site = self.pending_call_site.take();
@@ -2770,8 +3100,8 @@ where
 			// position of a conditional or `let` is followed by more code.
 			Value::Builtin(builtin) => {
 				let call_site = pending_call_site.or(parent.is_some().then_some(span));
-				if let Some((parent_span, parent_frame)) = parent {
-					self.push_bytecode_frame(parent_span, parent_frame);
+				if let Some(parent) = parent {
+					self.push_bytecode_frame(parent);
 				}
 				self.call_builtin(span, call_site, builtin)
 			}
@@ -2782,19 +3112,25 @@ where
 
 			Value::Closure(closure) => {
 				let lambda = closure.lambda();
-				let call_site = pending_call_site.or(parent
-					.as_ref()
-					.filter(|(_, f)| !f.lambda.omit_call_position)
-					.map(|_| span));
-				self.begin_call(span, parent.as_ref().map(|(_, frame)| frame), &lambda)?;
-				if let Some((parent_span, parent_frame)) = parent {
-					self.push_bytecode_frame(parent_span, parent_frame);
+				// A position a generator gives the call is also its `span`.
+				debug_assert!(pending_call_site.is_none_or(|site| site == span));
+				let positioned = pending_call_site.is_some()
+					|| parent
+						.as_ref()
+						.is_some_and(|parent| !parent.lambda.omit_call_position);
+				self.begin_call(|| span, parent.as_ref(), &lambda)?;
+				if let Some(parent) = parent {
+					self.push_bytecode_frame(parent);
 				}
 				if self.direct_frames && self.call_leaf(&closure) {
 					return Ok(());
 				}
-				let frame = self.closure_frame(closure, lambda, call_site);
-				self.push_bytecode_frame(span, frame);
+				let call = Some(CallEntry {
+					positioned,
+					formals: lambda.formals.is_some(),
+				});
+				let frame = self.closure_frame(closure, lambda, Entry::At { span, call });
+				self.push_bytecode_frame(frame);
 				Ok(())
 			}
 
@@ -2806,7 +3142,7 @@ where
 				if self.call_depth > self.max_call_depth {
 					return self.call_error(
 						span,
-						parent.as_ref().map(|(_, frame)| frame),
+						parent.as_ref(),
 						ErrorKind::Positioned(Box::new(ErrorKind::EvalError(
 							"stack overflow; max-call-depth exceeded".into(),
 						))),
@@ -2815,8 +3151,8 @@ where
 				let functor_site = attrs.get_attr_pos("__functor");
 				let val = callable;
 				let call_site = pending_call_site.or(parent.is_some().then_some(span));
-				if let Some((parent_span, parent_frame)) = parent {
-					self.push_bytecode_frame(parent_span, parent_frame);
+				if let Some(parent) = parent {
+					self.push_bytecode_frame(parent);
 				}
 
 				self.enqueue_generator("__functor call", span, move |co| {
@@ -2824,7 +3160,7 @@ where
 				});
 				let call_depth = self.call_depth + 1;
 				if let Some(Frame::Generator { trace, depth, .. }) = self.frames.last_mut() {
-					*depth = call_depth;
+					*depth = call_depth as u32;
 					*trace = FrameTrace::Frame(Trace::new(
 						call_site,
 						"while calling a functor (an attribute set with a '__functor' attribute)",
@@ -2839,16 +3175,16 @@ where
 				// applying a `throw` to anything is still a `throw`, so we just
 				// push it back on the stack.
 				self.stack.push(val);
-				if let Some((parent_span, parent_frame)) = parent {
-					self.push_bytecode_frame(parent_span, parent_frame);
+				if let Some(parent) = parent {
+					self.push_bytecode_frame(parent);
 				}
 				Ok(())
 			}
 
-			v => self.call_error(span, parent.as_ref().map(|(_, frame)| frame), {
+			v => self.call_error(span, parent.as_ref(), {
 				let kind = ErrorKind::NotCallable(v.type_of(), Some(Box::new(v)));
 				if pending_call_site.is_some()
-					|| parent.as_ref().is_some_and(|(_, frame)| {
+					|| parent.as_ref().is_some_and(|frame| {
 						!frame.lambda.synthetic_call || frame.lambda.generated_call_position
 					}) {
 					ErrorKind::Positioned(Box::new(kind))
@@ -2856,14 +3192,6 @@ where
 					kind
 				}
 			}),
-		}
-	}
-
-	/// Drop a returned frame, keeping the buffer of captures it owned.
-	#[inline(always)]
-	fn recycle_captures(&mut self, frame: BytecodeFrame) {
-		if let FrameUpvalues::Owned(upvalues) = frame.upvalues {
-			self.capture_pool.give(upvalues);
 		}
 	}
 
@@ -2910,7 +3238,7 @@ where
 
 		// As for `Op::GetUpvalue`, read a memoized value at once if it is
 		// forced next.
-		let code = &frame.lambda.chunk.code[frame.ip.0 + 1..];
+		let code = &frame.lambda.chunk.code[frame.offset() + 1..];
 		let forced = if code[0] == Op::Force as u8 {
 			value_if_forced(value)
 		} else {
@@ -2919,28 +3247,32 @@ where
 		// The trace of the selection is for errors of later operations, and
 		// returning a value cannot fail.
 		let key = (forced.is_none() || code[1] != Op::Return as u8).then(|| name.clone());
-		let skipped = 1 + usize::from(forced.is_some());
+		let forces = forced.is_some();
 		let selected = forced.unwrap_or_else(|| value.share());
 		let Value::Attrs(attrs) = std::mem::replace(set, selected) else {
 			unreachable!("the value was just matched")
 		};
-		for _ in 0..skipped {
-			frame.skip_fused();
-		}
+		frame.skip_fused();
+		// The recorded position is the one after the selection, where error
+		// contexts around the code that follows are told apart.
 		if let Some(key) = key {
 			frame.record_selection(attrs, key);
+		}
+		if forces {
+			frame.skip_fused();
 		}
 		true
 	}
 
 	/// Finish the expression under construction in `frame`, whose blueprint is a
 	/// [`Leaf::Selection`], if the next operation forces it and every value it
-	/// reads is evaluated. Returns its value and the position after that
-	/// operation. The captures are read where they are instead of being copied.
+	/// reads is evaluated. Returns its value and the size of the code up to the
+	/// end of that operation. The captures are read where they are instead of being copied.
 	#[inline]
 	fn select_in_place(&self, frame: &BytecodeFrame, blueprint: &Lambda) -> Option<(Value, usize)> {
 		let chunk = frame.chunk();
-		let (header, start) = chunk.read_capture_header(frame.ip.0);
+		let ip = frame.offset();
+		let (header, start) = chunk.read_capture_header(ip);
 		let end = start + header.size();
 		if chunk.code[end] != Op::Force as u8 {
 			return None;
@@ -2958,7 +3290,7 @@ where
 		})?;
 		#[cfg(feature = "eval-diagnostics")]
 		crate::perf_counters::frame_transition("leaf_selection_fused");
-		Some((value, end + 1))
+		Some((value, end + 1 - ip))
 	}
 
 	/// Force a thunk suspended on a [`Leaf`] body without a frame, if that needs
@@ -3047,12 +3379,12 @@ where
 	) -> EvalResult<Upvalues> {
 		let mut notes = CaptureNotes::default();
 		let header = CaptureHeader::from_raw(frame.read_uvarint());
-		let start = frame.ip.0;
-		frame.ip.0 += header.size();
+		let start = frame.offset();
+		frame.ip += header.size();
 		let upvalues = self.read_captures(
 			header,
 			&frame.chunk().code[start..],
-			frame.stack_offset,
+			frame.stack_offset.get(),
 			&frame.upvalues,
 			&mut notes,
 		);
@@ -3163,7 +3495,7 @@ where
 			ErrorKind::NoxiBug {
 				msg: "upvalue to be captured was missing on stack",
 				metadata: Some(Rc::new(json!({
-					"ip": format!("{:#x}", frame.ip.0 - 1),
+					"ip": format!("{:#x}", frame.offset() - 1),
 					"stack_idx(relative)": relative,
 					"stack_idx(absolute)": frame.stack_offset + relative,
 				}))),
@@ -3529,17 +3861,16 @@ where
 		}
 	}
 
-	vm.frames.push(Frame::BytecodeFrame {
-		span: root_span,
-		bytecode_frame: BytecodeFrame {
-			trace: FrameTrace::None,
-			lambda,
-			upvalues: Upvalues::with_capacity(0).into(),
-			ip: CodeIdx(0),
-			stack_offset: 0,
-			depth: 0,
+	vm.frames.push(Frame::Bytecode(BytecodeFrame::new(
+		lambda,
+		Upvalues::with_capacity(0).into(),
+		Entry::At {
+			span: root_span,
+			call: None,
 		},
-	});
+		0,
+		0,
+	)));
 
 	vm.execute()
 }
@@ -3646,6 +3977,16 @@ mod tests {
 	#[case("let f = a: b: a.x + b; in f { } 1")]
 	#[case("let f = a: b: f a; in f 1 2 3 4")]
 	#[case("let s = { f = x: y: x + y; }; in map (s.f 1) [ 1 2 ]")]
+	// Thunks that evaluate to other thunks: a value, a remembered failure, a
+	// loop, and a chain that must not use the native stack.
+	#[case(r#"let a = b; b = c; c = 1 + 2; in [ a b c ]"#)]
+	#[case(r#"let a = b; b = c; c = throw "no"; in [ (builtins.tryEval a) (builtins.tryEval a) (builtins.tryEval b) ]"#)]
+	#[case(r#"let a = b; b = c; c = throw "no"; in builtins.seq (builtins.tryEval a) b"#)]
+	#[case(r#"let a = b; b = c; c = 1 + a; in a"#)]
+	#[case(r#"(builtins.foldl' (a: _: { v = a.v; }) { v = 7; } (builtins.genList (x: x) 100000)).v"#)]
+	// Contexts around a failure, and one that a selection has replaced.
+	#[case(r#"let f = x: { } // x; in true && !(f 1)"#)]
+	#[case(r#"let s = { a.b = true; }; in (s.a.b && s.c) && true"#)]
 	fn direct_execution_matches_observed_execution(#[case] expression: &str) {
 		// Deep forcing reads every element rather than leaving thunks.
 		let expression = format!("let v = ({expression}); in builtins.deepSeq v v");

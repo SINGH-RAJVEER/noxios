@@ -37,13 +37,14 @@ pub(crate) use attrs::cppnix_attribute_order;
 pub(crate) use builtin::PendingBuiltin;
 pub use builtin::{Builtin, BuiltinResult};
 pub use function::{Closure, Lambda};
+pub(crate) use function::{CodeContext, LambdaName, Leaf};
 pub(crate) use function::{Formal, Formals};
-pub(crate) use function::{LambdaName, Leaf};
 pub use list::NixList;
 pub use path::canon_path;
 pub use print::{Ambiguous, AmbiguousUnshared, PrintOptions, ValuePrinter};
 pub use string::{NixContext, NixContextElement, NixString};
 pub use thunk::Thunk;
+pub(crate) use thunk::{Aliases, Followed};
 
 pub use self::thunk::ThunkSet;
 

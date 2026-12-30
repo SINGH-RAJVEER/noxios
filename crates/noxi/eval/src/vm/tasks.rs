@@ -604,7 +604,7 @@ where
 				span,
 				state: GeneratorState::Running,
 				generator: coercion_generator(value, kind, segment, span),
-				depth: self.call_depth,
+				depth: self.call_depth as u32,
 				trace,
 			});
 			return Ok(());
@@ -630,10 +630,9 @@ where
 		macro_rules! suspend {
 			() => {
 				self.frames.push(Frame::Builtin {
-					name,
 					pending,
 					span,
-					depth,
+					depth: depth as u32,
 					trace: std::mem::take(&mut self.current.1),
 				})
 			};
@@ -649,10 +648,10 @@ where
 					return Ok(false);
 				}
 				Action::Enter(thunk) => match thunk.begin_direct_force(span) {
-					Some((lambda, upvalues, suspended_at)) => {
+					Some((lambda, upvalues, _)) => {
 						suspend!();
 						let frame = self.deferred_frame(lambda, upvalues);
-						self.push_bytecode_frame(suspended_at, frame);
+						self.push_bytecode_frame(frame);
 						return Ok(false);
 					}
 					// An alias, a native thunk or a cycle.
@@ -715,7 +714,7 @@ where
 						name,
 						generator,
 						span,
-						depth,
+						depth: depth as u32,
 						state: GeneratorState::Running,
 						trace: std::mem::take(&mut self.current.1),
 					});

@@ -255,10 +255,6 @@ pub enum Op {
 
 	/// Push a copy of the value at the top of the stack.
 	Dup,
-	/// Begin an error context from the string on the stack.
-	PushContext,
-	/// End the innermost error context.
-	PopContext,
 
 	/// Select a validated pattern argument by its index in the function's
 	/// sorted formals, leaving AttrNotFound for an omitted optional argument.

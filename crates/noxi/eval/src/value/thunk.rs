@@ -93,6 +93,38 @@ pub(super) enum ThunkRepr {
 // takes a 48-byte allocator block; a 48-byte allocation would take 64.
 const _: () = assert!(std::mem::size_of::<ThunkRepr>() == 32);
 
+/// Thunks whose value is another thunk that is being forced, which get its
+/// value once it is known. Out of line, since few thunks are aliases.
+#[derive(Default)]
+#[allow(
+	clippy::box_collection,
+	reason = "a boxed vector keeps force continuations small"
+)]
+pub(crate) struct Aliases(Option<Box<Vec<RcCell<ThunkRepr>>>>);
+
+impl Aliases {
+	pub(crate) fn is_empty(&self) -> bool {
+		self.0.is_none()
+	}
+
+	/// Give every alias its value.
+	fn update(&mut self, value: &Value) {
+		for alias in self.0.take().into_iter().flat_map(|aliases| *aliases) {
+			alias.replace(ThunkRepr::Evaluated(value.clone()));
+		}
+	}
+}
+
+/// What [`Thunk::follow_aliases`] arrived at.
+pub(crate) enum Followed {
+	/// Code to run for the thunk, which is now a blackhole.
+	Enter(Rc<Lambda>, Upvalues),
+	/// The value, already stored.
+	Value(Value),
+	/// A state only the `force` generator handles.
+	Generator,
+}
+
 impl ThunkRepr {
 	fn debug_repr(&self) -> String {
 		match self {
@@ -401,11 +433,31 @@ impl Thunk {
 	pub async fn force(myself: Thunk, co: GenCo, span: Span) -> Result<Value, ErrorKind> {
 		Self::force_(myself, &co, span).await
 	}
-	pub async fn force_(mut myself: Thunk, co: &GenCo, span: Span) -> Result<Value, ErrorKind> {
+	pub async fn force_(myself: Thunk, co: &GenCo, span: Span) -> Result<Value, ErrorKind> {
+		Self::force_aliased(myself, Aliases::default(), co, span).await
+	}
+
+	/// Continue the force of a thunk that [`Thunk::follow_aliases`] began.
+	pub(crate) async fn force_followed(
+		myself: Thunk,
+		aliases: Aliases,
+		co: GenCo,
+		span: Span,
+	) -> Result<Value, ErrorKind> {
+		Self::force_aliased(myself, aliases, &co, span).await
+	}
+
+	async fn force_aliased(
+		mut myself: Thunk,
+		aliases: Aliases,
+		co: &GenCo,
+		span: Span,
+	) -> Result<Value, ErrorKind> {
 		// This vector of "thunks which point to the thunk-being-forced", to
 		// be updated along with it, is necessary in order to write this
 		// function in iterative (and later, mutual-tail-call) form.
-		let mut also_update: Vec<RcCell<ThunkRepr>> = vec![];
+		let mut also_update: Vec<RcCell<ThunkRepr>> =
+			aliases.0.map(|aliases| *aliases).unwrap_or_default();
 
 		loop {
 			// If the current thunk is already fully evaluated, return its evaluated
@@ -558,6 +610,64 @@ impl Thunk {
 		if RcCell::strong_count(&self.0) > 1 {
 			self.0.replace(ThunkRepr::Evaluated(value.clone()));
 		}
+		Some(value)
+	}
+
+	/// Force this thunk as the loop of [`Thunk::force_`] does, up to the point
+	/// where bytecode has to run. A thunk whose value is another thunk is
+	/// replaced by that one, and if it has other owners, joins `aliases` to be
+	/// updated once the value is known.
+	///
+	/// Native computations and thunks already being forced are left to the
+	/// generator, which continues from the same state.
+	pub(crate) fn follow_aliases(&mut self, aliases: &mut Aliases, forced_at: Span) -> Followed {
+		loop {
+			match &*self.0.borrow() {
+				ThunkRepr::Suspended { .. } => {}
+				ThunkRepr::Evaluated(Value::Thunk(_)) => {}
+				ThunkRepr::Evaluated(_) => {
+					#[cfg(feature = "eval-diagnostics")]
+					crate::perf_counters::thunk_force(false);
+					break;
+				}
+				ThunkRepr::Native(_) | ThunkRepr::Blackhole { .. } => return Followed::Generator,
+			}
+			match self.0.replace(self.prepare_blackhole(forced_at)) {
+				ThunkRepr::Suspended { lambda, upvalues } => {
+					#[cfg(feature = "eval-diagnostics")]
+					crate::perf_counters::thunk_force(true);
+					return Followed::Enter(lambda, upvalues.into_frame());
+				}
+				ThunkRepr::Evaluated(Value::Thunk(inner)) => match RcCell::try_unwrap(inner.0) {
+					Ok(repr) => {
+						self.0.replace(repr);
+					}
+					Err(shared) => {
+						let inner = Thunk(shared);
+						if inner.is_forced() {
+							let value = inner.value().clone();
+							self.0.replace(ThunkRepr::Evaluated(value));
+						} else {
+							let outer = std::mem::replace(self, inner);
+							aliases.0.get_or_insert_default().push(outer.0);
+						}
+					}
+				},
+				_ => unreachable!("the other states were just ruled out"),
+			}
+		}
+		let value = self.0.borrow().expect_ref().clone();
+		let value = Self::copy_memoized_error(value);
+		aliases.update(&value);
+		Followed::Value(value)
+	}
+
+	/// Store the result of code that [`Thunk::follow_aliases`] entered in the
+	/// thunk and its aliases. For a result that is itself a thunk, this thunk
+	/// is left pointing to it, to be followed again, and `None` returned.
+	pub(crate) fn finish_followed(&self, aliases: &mut Aliases, value: Value) -> Option<Value> {
+		let value = self.finish_direct_force(value)?;
+		aliases.update(&value);
 		Some(value)
 	}
 

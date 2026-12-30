@@ -78,6 +78,9 @@ pub struct Lambda {
 	pub(crate) synthetic_call: bool,
 	/// Whether the VM can try to finish this body without a frame.
 	pub(crate) leaf: Leaf,
+	/// Whether a call of this function counts towards `max-call-depth`: it has
+	/// a position, and not one in a file the caller generated.
+	pub(crate) counts_as_call: bool,
 }
 
 /// Bodies the VM can often finish where they are demanded, without copying
@@ -100,9 +103,9 @@ pub(crate) enum Leaf {
 
 // A compiled lambda lives as long as any thunk or closure made from it, and
 // evaluations keep about a million alive. With its two reference counts it
-// takes 176 bytes, which mimalloc places in a 192-byte block; at 192 bytes or
+// takes 184 bytes, which mimalloc places in a 192-byte block; at 192 bytes or
 // more it would take a 224-byte block.
-const _: () = assert!(std::mem::size_of::<Lambda>() <= 160);
+const _: () = assert!(std::mem::size_of::<Lambda>() <= 168);
 
 /// A function or parameter name. Names are identifiers, short enough to be
 /// interned, so lambdas share their storage instead of each holding a copy.
@@ -145,6 +148,33 @@ struct Selection {
 	span: Option<Span>,
 }
 
+/// Code whose errors CppNix reports with a context, such as `in the right
+/// operand of the update (//) operator`. The running code does nothing for it:
+/// an error looks up the contexts around the instruction it came from.
+#[derive(Debug)]
+pub(crate) struct CodeContext {
+	/// A thin reference, which keeps an entry at 32 bytes.
+	pub(crate) hint: &'static &'static str,
+	pub(crate) span: Option<Span>,
+	/// Offset of the first instruction of this code.
+	pub(crate) start: u32,
+	/// Offset of the first instruction after it.
+	end: u32,
+}
+
+impl CodeContext {
+	/// Whether a frame whose instruction pointer has moved past the current
+	/// instruction, to `ip`, is running this code.
+	pub(crate) fn encloses(&self, ip: usize) -> bool {
+		(self.start as usize) < ip && ip <= self.end as usize
+	}
+
+	/// Whether a frame at `ip` has left this code. Jumps only go forward.
+	pub(crate) fn ended(&self, ip: usize) -> bool {
+		(self.end as usize) < ip
+	}
+}
+
 #[derive(Debug, Default)]
 struct LambdaExtra {
 	/// For the thunk of an attribute selection, the selected path as CppNix
@@ -152,6 +182,13 @@ struct LambdaExtra {
 	selection: Option<Selection>,
 	/// The left operand of additions that can fall back to path coercion.
 	addition_left_spans: Option<Vec<(usize, Span)>>,
+	/// Outer contexts before the ones they enclose. Boxed to keep the common
+	/// case, a selection, small.
+	#[allow(
+		clippy::box_collection,
+		reason = "a boxed vector keeps the field one word"
+	)]
+	contexts: Option<Box<Vec<CodeContext>>>,
 }
 
 impl Lambda {
@@ -199,6 +236,41 @@ impl Lambda {
 			.addition_left_spans
 			.get_or_insert_with(Default::default)
 			.push((code, span));
+	}
+
+	/// The error contexts of this code, in the order they start.
+	pub(crate) fn contexts(&self) -> &[CodeContext] {
+		self.extra
+			.as_ref()
+			.and_then(|extra| extra.contexts.as_deref())
+			.map_or(&[], Vec::as_slice)
+	}
+
+	/// Give the instructions emitted until [`Lambda::end_context`] an error
+	/// context.
+	pub(crate) fn begin_context(&mut self, hint: &'static &'static str, span: Option<Span>) {
+		let start = u32::try_from(self.chunk.code.len()).expect("chunk code exceeds 4 GiB");
+		self.extra_mut()
+			.contexts
+			.get_or_insert_with(|| Box::new(Vec::with_capacity(1)))
+			.push(CodeContext {
+				hint,
+				span,
+				start,
+				end: u32::MAX,
+			});
+	}
+
+	/// End the innermost open context.
+	pub(crate) fn end_context(&mut self) {
+		let end = u32::try_from(self.chunk.code.len()).expect("chunk code exceeds 4 GiB");
+		self.extra_mut()
+			.contexts
+			.iter_mut()
+			.flat_map(|contexts| contexts.iter_mut())
+			.rfind(|context| context.end == u32::MAX)
+			.expect("compiler bug: no open context")
+			.end = end;
 	}
 
 	/// The parameter of a plain lambda; attribute-pattern lambdas return `None`.

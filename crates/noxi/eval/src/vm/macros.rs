@@ -62,7 +62,7 @@ macro_rules! arithmetic_op {
 /// This macro simplifies the implementation of comparison operations.
 #[macro_export]
 macro_rules! cmp_op {
-	( $vm:ident, $frame:ident, $span:ident, $op:tt ) => {{
+	( $vm:ident, $frame:ident, $op:tt ) => {{
 		lifted_pop! {
 			$vm(b, a) => {
 				if let Some(ordering) = $crate::vm::native::compare(&a, &b) {
@@ -81,7 +81,7 @@ macro_rules! cmp_op {
 				}
 
 				let gen_span = $frame.current_span();
-				$vm.push_bytecode_frame($span, $frame);
+				$vm.push_bytecode_frame($frame);
 				$vm.enqueue_generator("compare", gen_span, |co| compare(a, b, co));
 				return Ok(false);
 			}

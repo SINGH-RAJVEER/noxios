@@ -179,10 +179,6 @@ pub struct Compiler<'source, 'observer> {
 	/// as contexts were ever open at once.
 	spare_buffers: Vec<SpareBuffers>,
 
-	/// The strings [`Compiler::push_context`] has emitted. There are only a
-	/// few different ones, each longer than strings are interned.
-	context_hints: Vec<(&'static str, Value)>,
-
 	warnings: Vec<EvalWarning>,
 	errors: Vec<Error>,
 	root_dir: PathBuf,
@@ -260,7 +256,6 @@ impl<'source, 'observer> Compiler<'source, 'observer> {
 			globals,
 			contexts: vec![LambdaCtx::new()],
 			spare_buffers: vec![],
-			context_hints: vec![],
 			warnings: vec![],
 			errors: vec![],
 			dead_scope: 0,
@@ -664,18 +659,16 @@ impl Compiler<'_, '_> {
 		}
 	}
 
-	fn push_context<N: ToSpan>(&mut self, hint: &'static str, node: &N) {
-		let known = self.context_hints.iter().find(|(known, _)| *known == hint);
-		let value = match known {
-			Some((_, value)) => value.clone(),
-			None => {
-				let value = Value::from(hint);
-				self.context_hints.push((hint, value.clone()));
-				value
-			}
-		};
-		self.emit_constant(value, node);
-		self.push_op(Op::PushContext, node);
+	/// Report errors of the code emitted until [`Compiler::end_context`] with
+	/// `hint` at `node`.
+	fn begin_context<N: ToSpan>(&mut self, hint: &'static &'static str, node: &N) {
+		let span = self.span_for(node);
+		self.context_mut().lambda.begin_context(hint, Some(span));
+	}
+
+	/// End the innermost context.
+	fn end_context(&mut self) {
+		self.context_mut().lambda.end_context();
 	}
 
 	fn compile_unary_op(&mut self, slot: LocalIdx, op: &ast::UnaryOp) {
@@ -688,7 +681,7 @@ impl Compiler<'_, '_> {
 			while let ast::Expr::Paren(paren) = operand {
 				operand = paren.expr().unwrap();
 			}
-			self.push_context("in the argument of the not operator", &operand);
+			self.begin_context(&"in the argument of the not operator", &operand);
 		}
 		self.compile(slot, op.expr().unwrap());
 		self.emit_force(op);
@@ -700,7 +693,7 @@ impl Compiler<'_, '_> {
 
 		self.push_op(opcode, op);
 		if invert {
-			self.push_op(Op::PopContext, op);
+			self.end_context();
 		}
 	}
 
@@ -825,7 +818,7 @@ impl Compiler<'_, '_> {
 					Some(BinOpKind::LessOrEq | BinOpKind::MoreOrEq)
 				);
 				if inverted {
-					self.push_context("in the argument of the not operator", &token);
+					self.begin_context(&"in the argument of the not operator", &token);
 				}
 				let swap = matches!(op.operator(), Some(BinOpKind::LessOrEq | BinOpKind::More));
 				self.compile(
@@ -851,7 +844,7 @@ impl Compiler<'_, '_> {
 				self.push_op(Op::Call, &token);
 				if inverted {
 					self.push_op(Op::Invert, &token);
-					self.push_op(Op::PopContext, &token);
+					self.end_context();
 				}
 				return;
 			}
@@ -864,14 +857,14 @@ impl Compiler<'_, '_> {
 
 		let update = op.operator() == Some(BinOpKind::Update);
 		if update {
-			self.push_context(
-				"in the right operand of the update (//) operator",
+			self.begin_context(
+				&"in the right operand of the update (//) operator",
 				&op.rhs().unwrap(),
 			);
 		}
 		self.compile_forced(slot, op.rhs().unwrap());
 		if update {
-			self.push_op(Op::PopContext, op);
+			self.end_context();
 		}
 
 		match op.operator().unwrap() {
@@ -920,8 +913,8 @@ impl Compiler<'_, '_> {
 		);
 
 		// Leave left-hand side value on the stack.
-		self.push_context(
-			"in the left operand of the AND (&&) operator",
+		self.begin_context(
+			&"in the left operand of the AND (&&) operator",
 			&node
 				.own_tokens()
 				.find(|x| x.kind() == SyntaxKind::TOKEN_AND_AND)
@@ -945,9 +938,9 @@ impl Compiler<'_, '_> {
 		// Otherwise, remove the previous value and leave the
 		// right-hand side on the stack. Its result is now the value
 		// of the whole expression.
-		self.push_op(Op::PopContext, node);
-		self.push_context(
-			"in the right operand of the AND (&&) operator",
+		self.end_context();
+		self.begin_context(
+			&"in the right operand of the AND (&&) operator",
 			&node
 				.own_tokens()
 				.find(|x| x.kind() == SyntaxKind::TOKEN_AND_AND)
@@ -959,7 +952,7 @@ impl Compiler<'_, '_> {
 		self.patch_jump(end_idx);
 		self.push_op(Op::AssertBool, node);
 		self.patch_jump(throw_idx);
-		self.push_op(Op::PopContext, node);
+		self.end_context();
 	}
 
 	fn compile_or(&mut self, slot: LocalIdx, node: &ast::BinOp) {
@@ -1582,7 +1575,12 @@ impl Compiler<'_, '_> {
 	}
 
 	fn compile_lambda(&mut self, slot: LocalIdx, node: &ast::Lambda) -> Option<CodeIdx> {
-		self.context_mut().lambda.span = Some(self.span_for(node));
+		let span = self.span_for(node);
+		// Files are hidden before they are compiled, so this never changes.
+		let counts_as_call = !self.source.is_hidden(span);
+		let lambda = &mut self.context_mut().lambda;
+		lambda.span = Some(span);
+		lambda.counts_as_call = counts_as_call;
 		// Compile the function itself, recording its formal arguments (if any)
 		// for later use
 		let formals = match node.param().unwrap() {
