@@ -223,6 +223,12 @@ impl Builtin {
 		self.0.name
 	}
 
+	/// Count aliases of a partial application before following its arguments.
+	#[cfg(feature = "eval-diagnostics")]
+	pub(super) fn allocation(&self) -> &Rc<BuiltinRepr> {
+		&self.0
+	}
+
 	/// The arguments the builtin was applied to so far.
 	pub(crate) fn partials(&self) -> &[Value] {
 		&self.0.partials

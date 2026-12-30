@@ -2,13 +2,19 @@
 //!
 //! Each reference-counted allocation the census can enumerate becomes one
 //! node: thunk cells, attribute sets, lists, closures, shared closure
-//! captures and `with` stacks. A node's strong count is compared with the
-//! references found inside the explored graph. Any unexplained reference
+//! captures, `with` stacks, lambdas and partially applied builtins. The
+//! census compares each strong count with the number of references found
+//! inside the explored graph. Any unexplained reference
 //! belongs to an owner outside the graph, such as the VM, an evaluator cache,
-//! a builtin's partial application, a native thunk, a lambda, or a node the
-//! census did not expand. Such nodes, and everything they reach, are live.
-//! The remaining nodes are owned only by one another, so releasing any one
-//! of their cycles would release all of them.
+//! a native thunk, a builtin's Rust body, or a node the census did
+//! not expand. Such nodes, and everything they reach, are live. The remaining
+//! nodes are owned only by one another.
+//!
+//! A lambda owns the values in its constants: nested blueprints, constant
+//! thunks and closures, and the callee of a generated mapping lambda. Many
+//! thunks share one lambda, so it is a node of its own and each constant
+//! counts as one reference however many thunks run the code. The same rule
+//! applies to a partially applied builtin and its arguments.
 //!
 //! Every opaque owner can only make a node look live, never collectible, so
 //! truncation and unsupported value kinds keep the result conservative. The
@@ -27,7 +33,7 @@ use serde::Serialize;
 
 use crate::{
 	opcode::UpvalueIdx,
-	value::{Closure, attrs::AttrsRep},
+	value::{Builtin, Closure, Lambda, attrs::AttrsRep},
 };
 
 use super::{RcCell, ThunkRepr, Upvalues, Value};
@@ -38,7 +44,8 @@ type Cell = RcCell<ThunkRepr>;
 const TRIAL_THUNK_LIMIT: u64 = 32;
 /// Value slot budget of the same trial. Each census edge is one slot, but the
 /// trial also counts slots without reference-counted values, so census edges
-/// are a lower bound on the slots it would visit.
+/// are a lower bound on the slots it would visit. The trial never looks at
+/// code, so edges from or to lambdas and partials are not slots.
 const TRIAL_SLOT_LIMIT: u64 = 256;
 /// Stays below the 2^25-bucket capacity of the pointer index, so the index
 /// never doubles to about 1.1 GiB. Override with
@@ -58,7 +65,9 @@ const LIST: u8 = 6;
 const CLOSURE: u8 = 7;
 const UPVALUES: u8 = 8;
 const WITH_STACK: u8 = 9;
-const KINDS: [&str; 10] = [
+const LAMBDA: u8 = 10;
+const PARTIAL: u8 = 11;
+const KINDS: [&str; 12] = [
 	"thunk_suspended",
 	"thunk_evaluated",
 	"thunk_native",
@@ -69,6 +78,8 @@ const KINDS: [&str; 10] = [
 	"closure",
 	"upvalues",
 	"with_stack",
+	"lambda",
+	"builtin_partial",
 ];
 
 const STRONG_BUCKETS: [&str; 6] = ["1", "2", "3-4", "5-8", "9-64", "65+"];
@@ -126,13 +137,15 @@ struct TypeCensus {
 	strong_count_buckets: [u64; 6],
 	collectible: u64,
 	/// Collectible despite a strong count above one; the bounded trial
-	/// treats these containers as opaque.
+	/// treats these containers as opaque. It ignores lambdas and builtin partials.
 	collectible_shared: u64,
 }
 
 #[derive(Debug, Default, Serialize)]
 struct Components {
-	/// Weakly connected components of the collectible subgraph.
+	/// Weakly connected components containing a thunk. Exclude lambdas and
+	/// partial applications so sharing code cannot join unrelated cycles.
+	/// Cycles through code can therefore span several components.
 	count: u64,
 	/// Component counts per `size_bucket_labels` entry, by thunk nodes.
 	components_by_thunks: [u64; 6],
@@ -146,11 +159,16 @@ struct Components {
 	thunks_over_slot_limit: u64,
 	/// Collectible thunks in components that contain a shared container.
 	thunks_with_shared_container: u64,
-	/// Collectible thunks in components over any of the three limits above.
+	/// Thunks in components referenced by collectible lambda constants or
+	/// partial arguments. These may close a cycle or simply be released with
+	/// the code. Unless over a known limit, leave their trial status unknown.
+	thunks_held_by_code: u64,
+	/// Collectible thunks in components over any of those three limits.
 	/// The trial also stops at 128 thunk-to-thunk edges, which is not modelled,
 	/// so this count is a lower bound.
 	thunks_beyond_trial: u64,
-	/// Collectible thunks in the remaining components.
+	/// Collectible thunks in the remaining components without references from
+	/// lambda constants or partial arguments.
 	thunks_within_trial: u64,
 }
 
@@ -190,6 +208,8 @@ enum Pending {
 	Closure(Rc<Closure>),
 	Upvalues(Rc<Upvalues>),
 	WithStack(Rc<[Value]>),
+	Lambda(Rc<Lambda>),
+	Partial(Builtin),
 }
 
 struct Graph {
@@ -246,6 +266,11 @@ fn thunk_kind(cell: &Cell) -> u8 {
 		Ok(ThunkRepr::Blackhole { .. }) => BLACKHOLE,
 		Err(_) => BORROWED,
 	}
+}
+
+/// The bounded trial cannot visit lambda constants or partial arguments.
+fn is_code(kind: u8) -> bool {
+	matches!(kind, LAMBDA | PARTIAL)
 }
 
 fn is_thunk(kind: u8) -> bool {
@@ -359,12 +384,23 @@ impl Graph {
 			Value::Closure(closure) => {
 				self.link(closure, || CLOSURE, || Pending::Closure(Rc::clone(closure)))
 			}
+			Value::Builtin(builtin) if !builtin.partials().is_empty() => {
+				self.link(
+					builtin.allocation(),
+					|| PARTIAL,
+					|| Pending::Partial(builtin.clone()),
+				);
+			}
 			Value::Builtin(_) => self.note("builtin_values"),
-			Value::Blueprint(_) => self.note("blueprint_values"),
+			Value::Blueprint(lambda) => self.lambda(lambda),
 			Value::Catchable(_) => self.note("catchable_values"),
 			Value::DeferredUpvalue(_) => self.note("deferred_upvalues"),
 			_ => {}
 		}
+	}
+
+	fn lambda(&mut self, lambda: &Rc<Lambda>) {
+		self.link(lambda, || LAMBDA, || Pending::Lambda(Rc::clone(lambda)));
 	}
 
 	fn captures(&mut self, upvalues: &Upvalues) {
@@ -388,7 +424,10 @@ impl Graph {
 				// references stay unexplained.
 				let Ok(repr) = cell.try_borrow() else { return };
 				match &*repr {
-					ThunkRepr::Suspended { upvalues, .. } => self.captures(upvalues),
+					ThunkRepr::Suspended { lambda, upvalues } => {
+						self.captures(upvalues);
+						self.lambda(lambda);
+					}
 					ThunkRepr::Evaluated(value) => self.value(value),
 					ThunkRepr::Native(_) => self.note("native_thunks"),
 					ThunkRepr::Blackhole { .. } => {}
@@ -423,10 +462,22 @@ impl Graph {
 					|| UPVALUES,
 					|| Pending::Upvalues(Rc::clone(upvalues)),
 				);
+				self.lambda(&closure.lambda);
 			}
 			Pending::Upvalues(upvalues) => self.captures(upvalues),
 			Pending::WithStack(stack) => {
 				for value in stack.iter() {
+					self.value(value);
+				}
+			}
+			Pending::Partial(builtin) => {
+				for argument in builtin.partials() {
+					self.value(argument);
+				}
+			}
+			// The constants are the only values a lambda holds.
+			Pending::Lambda(lambda) => {
+				for value in &lambda.chunk.constants {
 					self.value(value);
 				}
 			}
@@ -448,10 +499,13 @@ impl Graph {
 struct Group {
 	nodes: u64,
 	thunks: u64,
-	/// References between collectible nodes, attributed to the source.
+	/// References between collectible nodes other than code, attributed to
+	/// the source.
 	edges: u64,
 	/// Contains a container with a strong count above one.
 	shared: bool,
+	/// Referred to by a collectible lambda or partial application.
+	held_by_code: bool,
 }
 
 /// Outgoing references of `node`; empty for unexpanded nodes.
@@ -597,6 +651,9 @@ fn analyze(graph: Graph, root_ids: &[(&'static str, u32)], sample_rate_inverse: 
 				continue;
 			}
 			families[kind[from] as usize][kind[to as usize] as usize] += 1;
+			if is_code(kind[from]) || is_code(kind[to as usize]) {
+				continue;
+			}
 			let (a, b) = (find(&mut parent, from as u32), find(&mut parent, to));
 			if a != b {
 				parent[a.max(b) as usize] = a.min(b);
@@ -614,7 +671,7 @@ fn analyze(graph: Graph, root_ids: &[(&'static str, u32)], sample_rate_inverse: 
 
 	let mut groups: FxHashMap<u32, Group> = FxHashMap::default();
 	for node in 0..nodes {
-		if live[node] {
+		if live[node] || is_code(kind[node]) {
 			continue;
 		}
 		let group = groups.entry(find(&mut parent, node as u32)).or_default();
@@ -629,9 +686,21 @@ fn analyze(graph: Graph, root_ids: &[(&'static str, u32)], sample_rate_inverse: 
 		if live[from] {
 			continue;
 		}
+		if is_code(kind[from]) {
+			for &to in targets(from) {
+				if !live[to as usize] && !is_code(kind[to as usize]) {
+					let root = find(&mut parent, to);
+					groups
+						.get_mut(&root)
+						.expect("collectible node has a group")
+						.held_by_code = true;
+				}
+			}
+			continue;
+		}
 		let inside = targets(from)
 			.iter()
-			.filter(|&&to| !live[to as usize])
+			.filter(|&&to| !live[to as usize] && !is_code(kind[to as usize]))
 			.count() as u64;
 		if inside != 0 {
 			let root = find(&mut parent, from as u32);
@@ -641,6 +710,9 @@ fn analyze(graph: Graph, root_ids: &[(&'static str, u32)], sample_rate_inverse: 
 				.edges += inside;
 		}
 	}
+	// Constants without thunks, such as a function that captures nothing, are
+	// part of the code that owns them.
+	groups.retain(|_, group| group.thunks != 0);
 	let mut components = Components {
 		count: groups.len() as u64,
 		..Components::default()
@@ -660,9 +732,12 @@ fn analyze(graph: Graph, root_ids: &[(&'static str, u32)], sample_rate_inverse: 
 		if group.shared {
 			components.thunks_with_shared_container += thunks;
 		}
+		if group.held_by_code {
+			components.thunks_held_by_code += thunks;
+		}
 		if thunks > TRIAL_THUNK_LIMIT || group.edges > TRIAL_SLOT_LIMIT || group.shared {
 			components.thunks_beyond_trial += thunks;
-		} else {
+		} else if !group.held_by_code {
 			components.thunks_within_trial += thunks;
 		}
 	}
@@ -705,7 +780,7 @@ mod tests {
 	use super::*;
 	use crate::{
 		SourceCode,
-		value::{Lambda, Thunk},
+		value::{Builtin, Thunk},
 	};
 
 	const LIMITS: Limits = Limits {
@@ -815,5 +890,243 @@ mod tests {
 		assert_eq!(report.roots["test"].collectible, 0);
 		release(&a_weak);
 		assert_eq!(a_weak.strong_count(), 0);
+	}
+
+	fn span() -> codemap::Span {
+		SourceCode::default()
+			.add_file("census-test".into(), "".into())
+			.span
+	}
+
+	/// A function value that captures `thunk`.
+	fn function(thunk: &Thunk) -> Value {
+		Value::Closure(Rc::new(Closure::new_with_upvalues(
+			Rc::new(Upvalues::from_single(Value::Thunk(thunk.clone()))),
+			Rc::new(Lambda::default()),
+		)))
+	}
+
+	fn lambda_with_constants(constants: Vec<Value>) -> Rc<Lambda> {
+		let mut lambda = Lambda::default();
+		lambda.chunk.constants = constants;
+		Rc::new(lambda)
+	}
+
+	/// Suspend `thunk` on `lambda`, capturing `values`.
+	fn suspend(thunk: &Thunk, lambda: Rc<Lambda>, values: Vec<Value>) {
+		*thunk.0.borrow_mut() = ThunkRepr::Suspended {
+			lambda,
+			upvalues: Upvalues::from_raw_parts(values, None),
+		};
+	}
+
+	#[test]
+	fn mapped_callee_cycle_is_collectible_only_after_the_lambda_alias_drops() {
+		// The list holds two applications of a function that captures the list.
+		let root = thunk();
+		let lambda = Thunk::map_lambda(function(&root), span());
+		let elements: Vec<Value> = (0..2)
+			.map(|i| Value::Thunk(Thunk::mapped_value(lambda.clone(), Value::Integer(i))))
+			.collect();
+		*root.0.borrow_mut() = ThunkRepr::Evaluated(Value::List(elements.into()));
+		let weak = RcCell::downgrade(&root.0);
+		drop(root);
+
+		let report = census(&weak, LIMITS);
+		assert_eq!(report.roots["test"].collectible, 0);
+		// The callee's own lambda is a node too.
+		assert_eq!(report.types["lambda"].nodes, 2);
+		assert_eq!(report.types["lambda"].external_references, 1);
+		assert_eq!(Rc::strong_count(&lambda), 3);
+
+		drop(lambda);
+		let report = census(&weak, LIMITS);
+		assert_eq!(report.truncated, None);
+		assert_eq!(report.count_mismatches, 0);
+		assert_eq!(report.roots["test"].collectible, 1);
+		assert_eq!(report.types["lambda"].collectible, 2);
+		assert_eq!(report.types["lambda"].collectible_shared, 1);
+		// Both elements run the code, but it holds the callee once.
+		assert_eq!(report.collectible_edges["thunk_suspended->lambda"], 2);
+		assert_eq!(report.collectible_edges["lambda->closure"], 1);
+		assert_eq!(report.components.count, 1);
+		assert_eq!(report.components.largest_thunks, 3);
+		assert_eq!(report.components.thunks_with_shared_container, 0);
+		assert_eq!(report.components.thunks_held_by_code, 3);
+		assert_eq!(report.components.thunks_beyond_trial, 0);
+		assert_eq!(report.components.thunks_within_trial, 0);
+		assert_eq!(weak.strong_count(), 1);
+		release(&weak);
+		assert_eq!(weak.strong_count(), 0);
+	}
+
+	#[test]
+	fn nested_blueprint_constants_are_traversed() {
+		let root = thunk();
+		let inner = lambda_with_constants(vec![Value::Thunk(root.clone())]);
+		let outer = lambda_with_constants(vec![Value::Blueprint(inner)]);
+		suspend(&root, outer, vec![]);
+		let weak = RcCell::downgrade(&root.0);
+		assert_eq!(census(&weak, LIMITS).roots["test"].collectible, 0);
+
+		drop(root);
+		let report = census(&weak, LIMITS);
+		assert_eq!(report.count_mismatches, 0);
+		assert_eq!(report.roots["test"].collectible, 1);
+		assert_eq!(report.collectible_edges["lambda->lambda"], 1);
+		assert_eq!(report.collectible_edges["lambda->thunk_suspended"], 1);
+		release(&weak);
+		assert_eq!(weak.strong_count(), 0);
+	}
+
+	#[test]
+	fn constant_thunk_released_with_its_code_is_not_beyond_the_trial() {
+		let root = thunk();
+		let lambda = lambda_with_constants(vec![Value::Thunk(thunk())]);
+		suspend(&root, lambda, vec![Value::Thunk(root.clone())]);
+		let weak = RcCell::downgrade(&root.0);
+		drop(root);
+		let report = census(&weak, LIMITS);
+		assert_eq!(report.count_mismatches, 0);
+		assert_eq!(report.types["thunk_suspended"].collectible, 2);
+		assert_eq!(report.components.count, 2);
+		assert_eq!(report.components.thunks_within_trial, 1);
+		assert_eq!(report.components.thunks_held_by_code, 1);
+		assert_eq!(report.components.thunks_beyond_trial, 0);
+		release(&weak);
+		assert_eq!(weak.strong_count(), 0);
+	}
+
+	#[test]
+	fn cycles_that_only_share_code_stay_separate_components() {
+		// The constant holds no thunk, so it leaves the cycles independent.
+		let lambda = lambda_with_constants(vec![Value::List(vec![Value::Null].into())]);
+		let cells: Vec<_> = (0..2)
+			.map(|_| {
+				let root = thunk();
+				suspend(&root, lambda.clone(), vec![Value::Thunk(root.clone())]);
+				RcCell::downgrade(&root.0)
+			})
+			.collect();
+		drop(lambda);
+
+		// One cycle alone leaves the other's reference to the code unexplained.
+		let report = census(&cells[0], LIMITS);
+		assert_eq!(report.roots["test"].collectible, 1);
+		assert_eq!(report.types["lambda"].collectible, 0);
+
+		let roots = cells
+			.iter()
+			.map(|weak| ("test", weak.upgrade().unwrap()))
+			.collect();
+		let report = run(roots, LIMITS, 1);
+		assert_eq!(report.count_mismatches, 0);
+		assert_eq!(report.roots["test"].collectible, 2);
+		assert_eq!(report.types["lambda"].collectible_shared, 1);
+		assert_eq!(report.components.count, 2);
+		assert_eq!(report.components.largest_nodes, 1);
+		assert_eq!(report.components.thunks_with_shared_container, 0);
+		assert_eq!(report.components.thunks_held_by_code, 0);
+		assert_eq!(report.components.thunks_within_trial, 2);
+		for weak in &cells {
+			release(weak);
+			assert_eq!(weak.strong_count(), 0);
+		}
+	}
+
+	#[test]
+	fn active_thunk_keeps_a_cycle_through_constants_live() {
+		for borrowed in [false, true] {
+			let root = thunk();
+			let active = thunk();
+			if !borrowed {
+				*active.0.borrow_mut() = ThunkRepr::Blackhole {
+					forced_at: span(),
+					origin: None,
+				};
+			}
+			// The active thunk's only owner is the cycle's own code. Its
+			// representation refers to the cycle when it is merely borrowed.
+			let constants = vec![Value::Thunk(root.clone()), Value::Thunk(active.clone())];
+			suspend(&root, lambda_with_constants(constants), vec![]);
+			if borrowed {
+				capture(&active, &[&root]);
+			}
+			let root_weak = RcCell::downgrade(&root.0);
+			let active_weak = RcCell::downgrade(&active.0);
+			drop((root, active));
+
+			// Upgrade only to borrow: a second owner would itself keep the
+			// blackhole live.
+			let cell = borrowed.then(|| active_weak.upgrade().unwrap());
+			let guard = cell.as_ref().map(|cell| cell.borrow_mut());
+			let report = census(&root_weak, LIMITS);
+			drop(guard);
+			drop(cell);
+			let kind = if borrowed {
+				"thunk_borrowed"
+			} else {
+				"thunk_blackhole"
+			};
+			assert_eq!(report.types[kind].nodes, 1);
+			assert_eq!(report.types[kind].collectible, 0);
+			// The borrowed thunk's hidden reference keeps the root live. A
+			// blackhole holds no references of its own.
+			assert_eq!(report.roots["test"].collectible, u64::from(!borrowed));
+			release(&root_weak);
+			assert_eq!(root_weak.strong_count(), 0);
+			assert_eq!(active_weak.strong_count(), 0);
+		}
+	}
+
+	#[test]
+	fn builtin_partial_shared_by_constants_counts_its_argument_once() {
+		let root = thunk();
+		let mut builtin = Builtin::new("census-test", None, 2, |_| unreachable!());
+		builtin.apply_arg(Value::Thunk(root.clone()));
+		let alias = builtin.clone();
+		let lambda = lambda_with_constants(vec![
+			Value::Builtin(builtin.clone()),
+			Value::Builtin(builtin),
+		]);
+		suspend(&root, lambda, vec![]);
+		let weak = RcCell::downgrade(&root.0);
+		drop(root);
+		let report = census(&weak, LIMITS);
+		assert_eq!(report.count_mismatches, 0);
+		assert_eq!(report.roots["test"].collectible, 0);
+		drop(alias);
+		let report = census(&weak, LIMITS);
+		assert_eq!(report.count_mismatches, 0);
+		assert_eq!(report.types["builtin_partial"].collectible_shared, 1);
+		assert_eq!(report.roots["test"].collectible, 1);
+		assert_eq!(report.components.thunks_held_by_code, 1);
+		assert_eq!(report.components.thunks_within_trial, 0);
+		release(&weak);
+		assert_eq!(weak.strong_count(), 0);
+	}
+
+	#[test]
+	fn edge_limit_within_constants_keeps_the_census_conservative() {
+		let root = thunk();
+		let constants = vec![Value::Thunk(root.clone()), Value::Thunk(root.clone())];
+		suspend(&root, lambda_with_constants(constants), vec![]);
+		let weak = RcCell::downgrade(&root.0);
+		drop(root);
+		// One edge to the lambda and the first of its two constants.
+		let report = census(
+			&weak,
+			Limits {
+				max_nodes: 16,
+				max_edges: 2,
+			},
+		);
+		assert_eq!(report.truncated, Some("edges"));
+		assert_eq!(report.opaque["edges_beyond_edge_limit"], 1);
+		assert_eq!(report.roots["test"].collectible, 0);
+
+		assert_eq!(census(&weak, LIMITS).roots["test"].collectible, 1);
+		release(&weak);
+		assert_eq!(weak.strong_count(), 0);
 	}
 }
