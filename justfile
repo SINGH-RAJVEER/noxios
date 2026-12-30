@@ -20,6 +20,14 @@ ci-release-check:
 release-plan:
 	uv run --no-project --no-config --no-managed-python --python python3 python scripts/publish-crates.py
 
+# Raise the versions of the crates changed since `base`, their dependents and noxi, before merging into main.
+release-bump base="origin/main":
+	uv run --no-project --no-config --no-managed-python --python python3 python scripts/release-bump.py --base {{ base }}
+
+# Check that merging this tree into `base` makes a complete release.
+release-check base="origin/main":
+	uv run --no-project --no-config --no-managed-python --python python3 python scripts/release-bump.py --check --base {{ base }}
+
 # The noxi crates. `--workspace` ignores default-members, and the Settings
 # crates have their own recipes below.
 noxi-crates := "--workspace --exclude 'noxios-settings-*'"

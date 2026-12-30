@@ -41,14 +41,18 @@ On 2026-11-17, a Nix linker probe using the package's declared inputs reproduced
 
 After a successful cache upload on the default branch, currently `main`, CI checks every publishable workspace crate against crates.io. Versions already present are skipped. Missing versions of existing crates must increment the highest published stable version by exactly one patch, including when that highest version was yanked. Yanked versions cannot be overwritten. New publishable crates are included at their initial version; mark internal crates `publish = false`. Non-default branches and pull requests do not publish crates.
 
-Push a version bump in the affected crate's `Cargo.toml`, update dependent crates' version requirements when they require that release, regenerate `Cargo.lock`, and update the changelog and release documentation. CI does not edit versions or create bump commits. Cargo packages and verifies the selected crates together with `--locked --all-features`, publishes them in dependency order, and the script confirms each version through the registry API. Published versions are immutable: later source changes need another patch bump. A partially completed release can be retried; already published versions are skipped. Crates.io publication is serialized and never cancels a running publication.
+Work is pushed to `dev`, and every merge into `main` makes a release. Before opening the pull request, run `devenv shell -- just release-bump` on `dev` and commit the result. It compares the tree with `origin/main` and raises by one patch every published crate that changed, every crate that requires one of those by version, and always `noxi`, whose version names the release. It updates the requirements, `Cargo.lock` and the table below; the changelog headings are written by hand. Running it again changes nothing more. Pull requests into `main` run `just release-check`, which fails while a version is missing, and the crates.io check described above. CI does not edit versions or create bump commits.
+
+After the crates are on crates.io, the same job tags the commit `v` followed by the version of `noxi` and creates a GitHub release with generated notes. A tag that already exists is left alone. If a release job is cancelled or fails, rerun it before merging again: the next release needs the versions it left out.
+
+Cargo packages and verifies the selected crates together with `--locked --all-features`, publishes them in dependency order, and the script confirms each version through the registry API. Published versions are immutable: later source changes need another patch bump. A partially completed release can be retried; already published versions are skipped. Crates.io publication is serialized and never cancels a running publication.
 
 Configure these GitHub Actions repository secrets before enabling uploads:
 
 - `CACHIX_AUTH_TOKEN`: a token with write access to the `noxios` cache. The public signing key alone cannot authorize uploads.
 - `CARGO_REGISTRY_TOKEN`: a crates.io token with publish access to every publishable workspace crate, including any newly introduced crates.
 
-The workflow fails explicitly if required credentials are missing or rejected. It needs only read access to repository contents. Dependency actions are pinned to commits. Pull requests exercise the release tests without receiving publishing secrets. The workflow uses JSON flow syntax, which is valid YAML without space indentation.
+The workflow fails explicitly if required credentials are missing or rejected. Its jobs have read access to repository contents, except the release job, which writes the tag and the release. Dependency actions are pinned to commits. Pull requests exercise the release tests without receiving publishing secrets. The workflow uses JSON flow syntax, which is valid YAML without space indentation.
 
 Run `devenv shell -- just ci-release-check` for workflow linting and release-planner tests. Run `devenv shell -- just release-plan` for a read-only comparison with the live registry. Only the script's explicit `--publish` mode uploads crates; running a plan does not publish anything.
 
