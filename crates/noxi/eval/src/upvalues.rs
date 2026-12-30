@@ -13,7 +13,7 @@ use std::{
 	slice,
 };
 
-use crate::{Value, opcode::UpvalueIdx};
+use crate::{Value, opcode::UpvalueIdx, value::NixString};
 
 /// Wrapper type to assist with assembling [Upvalues].
 /// The first bit is used to signify that data for a `with` scope is
@@ -69,18 +69,27 @@ impl UpvalueData {
 #[derive(Clone, Debug)]
 pub struct Upvalues(Captures);
 
-/// An explicit tag at offset 0 leaves its spare values as the first byte of
-/// `Upvalues`. A suspended thunk state, which holds `Upvalues`, then stores
-/// its own variant there and fits its other variants after it in 32 bytes.
-/// Without it the compiler encodes this tag in that of the `Value` in
-/// `Single`, at offset 8, and the thunk state takes 40 bytes.
+/// `Keyed` fills all 24 bytes, so the compiler places its `Value` first and
+/// encodes this tag in the tag of that value, at offset 0. The other variants
+/// fit after it. A suspended thunk state, which holds `Upvalues`, stores its
+/// own variant in the same byte and stays at 32 bytes. An explicit tag would
+/// take another word. The assertions here and on the thunk state check this.
 #[derive(Clone, Debug)]
-#[repr(u8)]
 enum Captures {
 	Single(Value),
+	/// The value and the attribute name of a suspended mapped attribute. The
+	/// name is not stored as a `Value`, so it cannot be indexed: a thunk turns
+	/// this into `Static` with [`Upvalues::into_frame`] when it is forced.
+	Keyed {
+		value: Value,
+		key: NixString,
+	},
 	Static(Box<[Value]>),
 	Dynamic(Box<DynamicCaptures>),
 }
+
+const _: () = assert!(std::mem::size_of::<Upvalues>() == 24);
+const _: () = assert!(std::mem::size_of::<FrameUpvalues>() == 24);
 
 #[derive(Clone, Debug)]
 struct DynamicCaptures {
@@ -180,6 +189,32 @@ impl Upvalues {
 		Self(Captures::Single(value))
 	}
 
+	/// The captures of a mapped attribute, `value` in slot 0 and `key` in slot
+	/// 1, without a buffer. The slots exist only after [`Self::into_frame`].
+	#[inline]
+	pub(crate) fn from_keyed(key: NixString, value: Value) -> Self {
+		#[cfg(feature = "eval-diagnostics")]
+		crate::perf_counters::capture_created(2, 0, false);
+		Self(Captures::Keyed { value, key })
+	}
+
+	/// These captures with every static one in an indexable slot, as bytecode
+	/// needs them. Captures leaving a suspended thunk must pass through here.
+	#[inline]
+	pub(crate) fn into_frame(self) -> Self {
+		match self.0 {
+			Captures::Keyed { value, key } => {
+				#[cfg(feature = "eval-diagnostics")]
+				crate::perf_counters::allocation(
+					"keyed_capture_buffer",
+					std::mem::size_of::<[Value; 2]>(),
+				);
+				Self(Captures::Static(Box::new([value, Value::String(key)])))
+			}
+			captures => Self(captures),
+		}
+	}
+
 	/// Construct an [Upvalues] instance from the raw static and with stacks.
 	pub fn from_raw_parts(
 		mut static_upvalues: Vec<Value>,
@@ -204,14 +239,15 @@ impl Upvalues {
 		})
 	}
 
-	/// Get the number of static upvalues
+	/// Get the number of static upvalues that can be indexed. The name held by
+	/// a mapped attribute that is still suspended is not one of them.
 	pub fn len(&self) -> usize {
 		self.static_upvalues().len()
 	}
 
 	fn static_upvalues(&self) -> &[Value] {
 		match &self.0 {
-			Captures::Single(value) => slice::from_ref(value),
+			Captures::Single(value) | Captures::Keyed { value, .. } => slice::from_ref(value),
 			Captures::Static(values) => values,
 			Captures::Dynamic(captures) => &captures.static_upvalues,
 		}
@@ -242,6 +278,7 @@ impl Upvalues {
 	pub fn into_static_upvalues(self) -> Vec<Value> {
 		match self.0 {
 			Captures::Single(value) => vec![value],
+			Captures::Keyed { value, key } => vec![value, Value::String(key)],
 			Captures::Static(values) => values.into_vec(),
 			Captures::Dynamic(captures) => captures.static_upvalues.into_vec(),
 		}
@@ -251,7 +288,7 @@ impl Upvalues {
 	/// mutating them in the internal upvalue slots.
 	pub fn resolve_deferred_upvalues(&mut self, stack: &[Value]) {
 		let upvalues: &mut [Value] = match &mut self.0 {
-			Captures::Single(value) => slice::from_mut(value),
+			Captures::Single(value) | Captures::Keyed { value, .. } => slice::from_mut(value),
 			Captures::Static(values) => values,
 			Captures::Dynamic(captures) => &mut captures.static_upvalues,
 		};

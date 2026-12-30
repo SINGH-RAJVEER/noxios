@@ -347,6 +347,10 @@ impl Thunk {
 	fn mapped_lambda(callee: Value, span: Span, keyed: bool, zip: bool) -> Rc<Lambda> {
 		let mut lambda = Lambda::default();
 		lambda.upvalue_count = if keyed { 2 } else { 1 };
+		// The exact sizes of the code and constants below: this lambda lives as
+		// long as any of its thunks, and a suspended call has one of its own.
+		lambda.chunk.code = Vec::with_capacity(4 * lambda.upvalue_count as usize + 3);
+		lambda.chunk.constants = Vec::with_capacity(1);
 		lambda.synthetic_call = true;
 		lambda.suspended_span = Some(span);
 		lambda.generated_call_position = zip;
@@ -375,7 +379,12 @@ impl Thunk {
 	}
 
 	pub(crate) fn mapped_attr(lambda: Rc<Lambda>, key: Value, value: Value) -> Self {
-		Self::new_suspended_with_upvalues(lambda, Upvalues::from_raw_parts(vec![value, key], None))
+		let upvalues = match key {
+			// An attribute that is never forced needs no capture buffer.
+			Value::String(key) => Upvalues::from_keyed(key, value),
+			key => Upvalues::from_raw_parts(vec![value, key], None),
+		};
+		Self::new_suspended_with_upvalues(lambda, upvalues)
 	}
 
 	fn prepare_blackhole(&self, forced_at: Span) -> ThunkRepr {
@@ -451,7 +460,9 @@ impl Thunk {
 					if recording {
 						crate::explain::entered(myself.as_ptr() as usize, span);
 					}
-					let value = generators::request_enter_lambda(co, lambda, upvalues, span).await;
+					let value =
+						generators::request_enter_lambda(co, lambda, upvalues.into_frame(), span)
+							.await;
 					if recording {
 						crate::explain::returned(matches!(value, Value::Thunk(_)));
 					}
@@ -532,7 +543,7 @@ impl Thunk {
 				#[cfg(feature = "eval-diagnostics")]
 				crate::perf_counters::thunk_force(true);
 				let span = lambda.thunk_span();
-				Some((lambda, upvalues, span))
+				Some((lambda, upvalues.into_frame(), span))
 			}
 			_ => unreachable!("the thunk was just checked to be suspended"),
 		}
@@ -779,6 +790,67 @@ mod tests {
 			Some(Value::Integer(42))
 		));
 		assert_eq!(alias.value().as_int().unwrap(), 42);
+	}
+
+	#[test]
+	fn mapped_attribute_captures_are_indexable_once_forced() {
+		let span = crate::test_utils::dummy_span();
+		let captured = Thunk::new_suspended_native(Box::new(|| Ok(Value::Null)));
+		let lambda = Thunk::map_attrs_lambda(Value::Null, span, false);
+		for key in [Value::from("name"), Value::Integer(7)] {
+			let thunk =
+				Thunk::mapped_attr(lambda.clone(), key.clone(), Value::Thunk(captured.clone()));
+			let (_, captures, _) = thunk.begin_direct_force(span).unwrap();
+			assert_eq!(captures.len(), 2);
+			let Value::Thunk(value) = &captures[crate::opcode::UpvalueIdx(0)] else {
+				panic!("the value should be the first capture");
+			};
+			assert!(value.ptr_eq(&captured));
+			match (&captures[crate::opcode::UpvalueIdx(1)], &key) {
+				(Value::String(actual), Value::String(expected)) => assert_eq!(actual, expected),
+				(Value::Integer(actual), Value::Integer(expected)) => assert_eq!(actual, expected),
+				(actual, _) => panic!("unexpected key capture: {actual:?}"),
+			}
+		}
+	}
+
+	#[test]
+	fn generator_force_enters_a_mapped_attribute_with_both_captures() {
+		let span = crate::test_utils::dummy_span();
+		let lambda = Thunk::map_attrs_lambda(Value::Null, span, false);
+		let thunk = Thunk::mapped_attr(lambda, Value::from("name"), Value::Integer(42));
+		let mut generator =
+			generators::Gen::new(|co| generators::pin_generator(Thunk::force(thunk, co, span)));
+		let genawaiter::GeneratorState::Yielded(generators::VMRequest::EnterLambda {
+			upvalues,
+			..
+		}) = generator.resume_with(generators::VMResponse::Empty)
+		else {
+			panic!("a suspended mapped attribute should enter its bytecode");
+		};
+		assert!(matches!(
+			upvalues[crate::opcode::UpvalueIdx(0)],
+			Value::Integer(42)
+		));
+		assert!(matches!(
+			&upvalues[crate::opcode::UpvalueIdx(1)],
+			Value::String(key) if key.as_bytes() == b"name"
+		));
+	}
+
+	#[test]
+	fn dropping_a_suspended_mapped_attribute_releases_its_value() {
+		let resource = Rc::new(());
+		let weak = Rc::downgrade(&resource);
+		let captured = Thunk::new_suspended_native(Box::new(move || {
+			let _keep_alive = &resource;
+			Ok(Value::Null)
+		}));
+		let lambda = Thunk::map_attrs_lambda(Value::Null, crate::test_utils::dummy_span(), false);
+		let thunk = Thunk::mapped_attr(lambda, Value::from("name"), Value::Thunk(captured));
+		assert!(weak.upgrade().is_some());
+		drop(thunk);
+		assert!(weak.upgrade().is_none());
 	}
 
 	#[test]
