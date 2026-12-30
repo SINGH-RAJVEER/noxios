@@ -44,9 +44,11 @@ def build(argument):
 def current_pins():
 	"""The newest revision of every pin. A failed request is an error: taking
 	it for an empty list would pin a build again."""
+	# The API refuses the default user agent of urllib.
+	request = urllib.request.Request(PINS, headers={"User-Agent": "noxi-release-ci (https://github.com/SINGH-RAJVEER/noxios)"})
 	for attempt in range(4):
 		try:
-			with urllib.request.urlopen(PINS, timeout=30) as response:
+			with urllib.request.urlopen(request, timeout=30) as response:
 				return {pin["name"]: pin["lastRevision"] for pin in json.load(response)}
 		except urllib.error.HTTPError as error:
 			if attempt == 3 or (error.code != 429 and error.code < 500):

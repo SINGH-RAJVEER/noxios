@@ -59,6 +59,12 @@ class PinReleaseTests(unittest.TestCase):
 				self.assertRaises(urllib.error.HTTPError, pin.current_pins)
 				self.assertEqual(urlopen.call_count, requests)
 
+	def test_pins_are_read_with_an_accepted_user_agent(self):
+		body = io.BytesIO(b'[{"name": "a", "lastRevision": {"revision": 1}}]')
+		with mock.patch.object(pin.urllib.request, "urlopen", return_value=body) as urlopen:
+			self.assertEqual(pin.current_pins(), {"a": {"revision": 1}})
+		self.assertIn("noxi", urlopen.call_args.args[0].get_header("User-agent"))
+
 	def test_history_is_bounded(self):
 		self.assertEqual(pin.pin_command(NOXI, BUILDS[0][1], "stable")[-2:], ["--keep-revisions", "10"])
 
