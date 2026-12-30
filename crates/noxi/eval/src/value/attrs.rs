@@ -15,7 +15,7 @@ use std::rc::Rc;
 use std::sync::LazyLock;
 
 use bstr::{BStr, ByteSlice};
-use codemap::Span;
+use codemap::{CodeMap, Pos, Span};
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde::Deserialize;
 use serde::de::{Deserializer, Error, Visitor};
@@ -160,9 +160,144 @@ pub(super) enum SetPositions {
 	/// By name, for sets from literals and builtins.
 	Named(AttrPositions),
 
-	/// By binding offset, for sets `//` merged: each binding keeps the
-	/// position it had in its operand, without a map built per update.
-	Indexed(Rc<[Option<Span>]>),
+	/// By binding offset, for sets without a literal's shared positions, such
+	/// as those `//` merged: each binding keeps the position it had in its
+	/// operand, without a map built per update.
+	Packed(Rc<PackedPositions>),
+
+	/// Like `Packed`, for sets with a position too long to pack.
+	Wide(Rc<[Option<Span>]>),
+}
+
+/// The position of a binding, or its absence, in 5 bytes rather than 12.
+/// Positions mostly cover a name, so their length nearly always fits a byte.
+#[derive(Clone, Copy, Debug)]
+#[repr(C, packed)]
+struct PackedSpan {
+	low: Pos,
+	/// The length of the span, or `ABSENT`.
+	len: u8,
+}
+
+/// Codemap can only reconstruct a span from a range containing it. Keep
+/// that range with the entries, even across merges from different files.
+#[derive(Debug)]
+pub(super) struct PackedPositions {
+	enclosing: Span,
+	entries: Box<[PackedSpan]>,
+}
+
+// A valid starting position even for a list whose first entries are absent.
+static EMPTY_SPAN: LazyLock<Span> =
+	LazyLock::new(|| CodeMap::new().add_file(String::new(), String::new()).span);
+
+impl PackedSpan {
+	const ABSENT: u8 = u8::MAX;
+
+	/// Pack a position if its length fits, extending the enclosing range.
+	fn pack(span: Option<Span>, enclosing: &mut Span) -> Option<Self> {
+		let Some(span) = span else {
+			return Some(Self {
+				low: enclosing.low(),
+				len: Self::ABSENT,
+			});
+		};
+		let len = u8::try_from(span.len())
+			.ok()
+			.filter(|len| *len != Self::ABSENT)?;
+		*enclosing = enclosing.merge(span);
+		Some(Self {
+			low: span.low(),
+			len,
+		})
+	}
+
+	fn unpack(self, enclosing: Span) -> Option<Span> {
+		if self.len == Self::ABSENT {
+			return None;
+		}
+		let start = self.low - enclosing.low();
+		Some(enclosing.subspan(start, start + u64::from(self.len)))
+	}
+}
+
+/// Positions collected in binding order, packed until one is too long.
+struct PositionList {
+	packed: Vec<PackedSpan>,
+	enclosing: Span,
+	/// Every position so far, once one could not be packed.
+	wide: Option<Vec<Option<Span>>>,
+}
+
+impl PositionList {
+	fn with_capacity(capacity: usize) -> Self {
+		Self {
+			packed: Vec::with_capacity(capacity),
+			enclosing: *EMPTY_SPAN,
+			wide: None,
+		}
+	}
+
+	fn push(&mut self, span: Option<Span>) {
+		if let Some(wide) = &mut self.wide {
+			wide.push(span);
+			return;
+		}
+		if let Some(packed) = PackedSpan::pack(span, &mut self.enclosing) {
+			self.packed.push(packed);
+			return;
+		}
+		let mut wide = Vec::with_capacity(self.packed.capacity());
+		wide.extend(
+			std::mem::take(&mut self.packed)
+				.into_iter()
+				.map(|packed| packed.unpack(self.enclosing)),
+		);
+		wide.push(span);
+		self.wide = Some(wide);
+	}
+
+	/// Include the source range even if a later long position widens this list.
+	fn extend_packed(&mut self, source: &PackedPositions, offsets: Range<usize>) {
+		let spans = &source.entries[offsets];
+		if let Some(wide) = &mut self.wide {
+			wide.extend(spans.iter().map(|span| span.unpack(source.enclosing)));
+		} else {
+			self.enclosing = self.enclosing.merge(source.enclosing);
+			self.packed.extend_from_slice(spans);
+		}
+	}
+
+	/// The positions by binding offset, unless every one is absent.
+	fn finish(self) -> Option<SetPositions> {
+		if let Some(wide) = self.wide {
+			// Only a present position is too long to pack.
+			return Some(SetPositions::Wide(wide.into()));
+		}
+		if self
+			.packed
+			.iter()
+			.all(|span| span.len == PackedSpan::ABSENT)
+		{
+			return None;
+		}
+		Some(SetPositions::Packed(Rc::new(PackedPositions {
+			enclosing: self.enclosing,
+			entries: self.packed.into_boxed_slice(),
+		})))
+	}
+}
+
+/// Box `attrs` without keeping much unused capacity. The allocator shrinks a
+/// block in place while at least half of it is used, so a merge of sets with
+/// many names in common would hold on to the rest of its block.
+fn into_exact(mut attrs: Vec<(NixString, Value)>) -> Box<[(NixString, Value)]> {
+	if attrs.capacity() - attrs.len() > attrs.capacity() / 8 {
+		let mut exact = Vec::with_capacity(attrs.len());
+		exact.append(&mut attrs);
+		return exact.into_boxed_slice();
+	}
+	attrs.into_boxed_slice()
 }
 
 #[derive(Clone, Debug, Deserialize, Default)]
@@ -323,7 +458,11 @@ impl AttrsRep {
 				pos.positions.get(attrs[offset].0.as_bstr()).copied()
 			}
 			AttrsRep::Map {
-				pos: Some(SetPositions::Indexed(pos)),
+				pos: Some(SetPositions::Packed(pos)),
+				..
+			} => pos.entries[offset].unpack(pos.enclosing),
+			AttrsRep::Map {
+				pos: Some(SetPositions::Wide(pos)),
 				..
 			} => pos[offset],
 			_ => None,
@@ -331,21 +470,30 @@ impl AttrsRep {
 	}
 
 	/// Append the positions of the bindings at `offsets`.
-	fn extend_positions(&self, offsets: Range<usize>, out: &mut Vec<Option<Span>>) {
-		match self {
-			AttrsRep::Map {
-				pos: Some(SetPositions::Indexed(pos)),
-				..
-			} => out.extend_from_slice(&pos[offsets]),
-			AttrsRep::Map { pos: Some(_), .. } => {
-				out.extend(offsets.map(|offset| self.position_at(offset)))
-			}
-			_ => out.resize(out.len() + offsets.len(), None),
+	fn extend_positions(&self, offsets: Range<usize>, out: &mut PositionList) {
+		if let Some(SetPositions::Packed(pos)) = self.positions() {
+			out.extend_packed(pos, offsets);
+			return;
+		}
+		for offset in offsets {
+			out.push(self.position_at(offset));
 		}
 	}
 
-	fn has_positions(&self) -> bool {
-		matches!(self, AttrsRep::Map { pos: Some(_), .. })
+	/// The positions of a flat set.
+	fn positions(&self) -> Option<&SetPositions> {
+		match self {
+			AttrsRep::Map { pos, .. } => pos.as_ref(),
+			_ => None,
+		}
+	}
+
+	/// The lookup index of a flat set, if one was built.
+	fn index(&self) -> Option<&Rc<hashbrown::HashTable<u32>>> {
+		match self {
+			AttrsRep::Map { index, .. } => index.get(),
+			_ => None,
+		}
 	}
 
 	fn contains(&self, key: &BStr) -> bool {
@@ -603,8 +751,8 @@ impl NixAttrs {
 		let len = self.len() + other.len();
 		let mut attrs = Vec::with_capacity(len);
 		// Each binding keeps the position it has in the operand it came from.
-		let mut spans =
-			(self.0.has_positions() || other.0.has_positions()).then(|| Vec::with_capacity(len));
+		let mut spans = (self.any_positions() || other.any_positions())
+			.then(|| PositionList::with_capacity(len));
 		let origin = |from_right: bool, offsets: Range<usize>| {
 			if let Some(spans) = &mut spans {
 				let side = if from_right { &other } else { &self };
@@ -625,12 +773,23 @@ impl NixAttrs {
 			}
 			_ => unreachable!("empty and KV updates handled above"),
 		}
-		let pos = spans
-			.filter(|spans| spans.iter().any(Option::is_some))
-			.map(|spans| SetPositions::Indexed(spans.into()));
+		// As many bindings as an operand has means the same names at the same
+		// offsets, so its lookup index applies here too. On the right, each
+		// binding also has the position it has there.
+		let index = [&other, &self]
+			.into_iter()
+			.filter(|side| side.len() == attrs.len())
+			.find_map(|side| side.0.index().cloned())
+			.map(OnceCell::from)
+			.unwrap_or_default();
+		let pos = if attrs.len() == other.len() {
+			other.0.positions().cloned()
+		} else {
+			spans.and_then(PositionList::finish)
+		};
 		AttrsRep::Map {
-			attrs: attrs.into_boxed_slice(),
-			index: OnceCell::new(),
+			attrs: into_exact(attrs),
+			index,
 			lookups: Cell::new(0),
 			pos,
 		}
@@ -866,7 +1025,7 @@ impl NixAttrs {
 				.all(|(key, span)| cached.positions.get(key) == Some(span))
 		{
 			Some(cached.clone())
-		} else {
+		} else if let Some(cache) = cache.filter(|cache| cache.get().is_none()) {
 			let layout = layout_keys
 				.filter(|keys| keys.len() == count)
 				.map(|mut keys| {
@@ -881,10 +1040,20 @@ impl NixAttrs {
 				positions: attrs_pos.into_iter().collect(),
 				layout,
 			});
-			if let Some(cache) = cache {
-				let _ = cache.set(pos.clone());
-			}
+			let _ = cache.set(pos.clone());
 			Some(pos)
+		} else {
+			// Nothing can share these positions, so a map of them by name
+			// would only repeat the bindings.
+			attrs_map.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
+			attrs_pos.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
+			let mut positions = attrs_pos.into_iter().peekable();
+			let mut spans = PositionList::with_capacity(attrs_map.len());
+			for (name, _) in &attrs_map {
+				let position = positions.next_if(|(key, _)| key == name);
+				spans.push(position.map(|(_, span)| span));
+			}
+			return Ok(Ok(Self::from_sorted_spans(attrs_map, Some(spans))));
 		};
 
 		// Dynamic names that are all `null` leave a set of its own.
@@ -910,7 +1079,7 @@ impl NixAttrs {
 		// Each binding keeps the position it has on the right, as in CppNix.
 		let positions = other.any_positions();
 		let mut attrs = Vec::with_capacity(self.len().min(other.len()));
-		let mut spans = Vec::with_capacity(if positions { attrs.capacity() } else { 0 });
+		let mut spans = PositionList::with_capacity(if positions { attrs.capacity() } else { 0 });
 		if self.len() < other.len() {
 			for key in self.keys() {
 				if let Some((value, span)) = other.select_with_position(key.as_bstr()) {
@@ -998,25 +1167,34 @@ impl NixAttrs {
 	fn any_positions(&self) -> bool {
 		match self.0.as_ref() {
 			AttrsRep::Layered { base, top, .. } => base.any_positions() || top.any_positions(),
-			rep => rep.has_positions(),
+			rep => rep.positions().is_some(),
 		}
 	}
 
 	/// A set of unique bindings in lexical order, with the position of each
 	/// at the same offset in `spans`.
-	fn from_sorted_spans(attrs: Vec<(NixString, Value)>, spans: Option<Vec<Option<Span>>>) -> Self {
-		match spans {
-			Some(spans) if !attrs.is_empty() && spans.iter().any(Option::is_some) => {
-				AttrsRep::Map {
-					attrs: attrs.into_boxed_slice(),
-					index: OnceCell::new(),
-					lookups: Cell::new(0),
-					pos: Some(SetPositions::Indexed(spans.into())),
-				}
-				.into()
+	fn from_sorted_spans(attrs: Vec<(NixString, Value)>, spans: Option<PositionList>) -> Self {
+		match spans.and_then(PositionList::finish) {
+			Some(pos) => AttrsRep::Map {
+				attrs: into_exact(attrs),
+				index: OnceCell::new(),
+				lookups: Cell::new(0),
+				pos: Some(pos),
 			}
-			_ => Self::from_sorted(attrs, None),
+			.into(),
+			None => Self::from_sorted(attrs, None),
 		}
+	}
+
+	/// A set of unique bindings in lexical order, each with its position.
+	fn from_sorted_positioned(bindings: Vec<(NixString, Value, Option<Span>)>) -> Self {
+		let mut attrs = Vec::with_capacity(bindings.len());
+		let mut spans = PositionList::with_capacity(bindings.len());
+		for (key, value, span) in bindings {
+			attrs.push((key, value));
+			spans.push(span);
+		}
+		Self::from_sorted_spans(attrs, Some(spans))
 	}
 
 	/// Returns whether this attr set is a derivation.
@@ -1031,28 +1209,19 @@ impl NixAttrs {
 	pub(crate) fn from_iter_with_pos(
 		iter: impl IntoIterator<Item = (NixString, Value, Option<Span>)>,
 	) -> NixAttrs {
-		let iter = iter.into_iter();
-		let mut attrs = Vec::with_capacity(iter.size_hint().0);
-		let mut pos = FxHashMap::default();
-		for (key, value, span) in iter {
-			if let Some(span) = span {
-				pos.insert(key.clone(), span);
+		let mut bindings: Vec<_> = iter.into_iter().collect();
+		// Like `sort_bindings`, duplicates keep the first key and the last
+		// value, with the last position that is present.
+		bindings.sort_by(|(a, ..), (b, ..)| a.cmp(b));
+		bindings.dedup_by(|later, kept| {
+			if later.0 != kept.0 {
+				return false;
 			}
-			attrs.push((key, value));
-		}
-		if attrs.is_empty() {
-			return AttrsRep::Empty.into();
-		}
-		sort_bindings(&mut attrs);
-		Self::from_sorted(
-			attrs,
-			(!pos.is_empty()).then(|| {
-				Rc::new(LiteralAttrs {
-					positions: pos,
-					layout: None,
-				})
-			}),
-		)
+			std::mem::swap(&mut later.1, &mut kept.1);
+			kept.2 = later.2.or(kept.2);
+			true
+		});
+		Self::from_sorted_positioned(bindings)
 	}
 
 	/// The names of this set, in order, each bound to `f` of its name and
@@ -1084,7 +1253,7 @@ impl NixAttrs {
 	pub(crate) fn filter_names(&self, mut keep: impl FnMut(&NixString) -> bool) -> NixAttrs {
 		let positions = self.any_positions();
 		let mut attrs = Vec::with_capacity(self.len());
-		let mut spans = Vec::with_capacity(if positions { self.len() } else { 0 });
+		let mut spans = PositionList::with_capacity(if positions { self.len() } else { 0 });
 		self.each_with_position(|key, value, span| {
 			if keep(key) {
 				attrs.push((key.clone(), value.clone()));
@@ -1109,15 +1278,7 @@ impl NixAttrs {
 		// existing sets are often sorted already, which this detects.
 		bindings.sort_by(|(a, ..), (b, ..)| a.cmp(b));
 		bindings.dedup_by(|(a, ..), (b, ..)| a == b);
-		let spans = bindings
-			.iter()
-			.any(|(.., span)| span.is_some())
-			.then(|| bindings.iter().map(|(.., span)| *span).collect());
-		let attrs = bindings
-			.into_iter()
-			.map(|(key, value, _)| (key, value))
-			.collect();
-		Self::from_sorted_spans(attrs, spans)
+		Self::from_sorted_positioned(bindings)
 	}
 
 	/// Build a compact set from unique bindings already in lexical order.
@@ -1135,7 +1296,7 @@ impl NixAttrs {
 			.map(OnceCell::from)
 			.unwrap_or_default();
 		AttrsRep::Map {
-			attrs: attrs.into_boxed_slice(),
+			attrs: into_exact(attrs),
 			index,
 			lookups: Cell::new(0),
 			pos: pos.map(SetPositions::Named),
@@ -1152,10 +1313,7 @@ impl NixAttrs {
 				pos: Some(SetPositions::Named(pos)),
 				..
 			} => pos.positions.get(key.borrow()).copied(),
-			rep @ AttrsRep::Map {
-				pos: Some(SetPositions::Indexed(pos)),
-				..
-			} => pos[rep.offset(key.borrow())?],
+			rep @ AttrsRep::Map { pos: Some(_), .. } => rep.position_at(rep.offset(key.borrow())?),
 			// A name in `top` has its position there, even when it has none.
 			AttrsRep::Layered { base, top, .. } => {
 				if top.contains(key.borrow()) {

@@ -428,3 +428,221 @@ fn layered_updates_match_flat_merges() {
 	assert_eq!(both.len(), layered.len());
 	assert_eq!(both.select("a000").unwrap().as_int().unwrap(), 1);
 }
+
+/// A span of `len` bytes from `start` in a source of 2,000 bytes.
+fn spans_of_a_long_source() -> impl Fn(u64, u64) -> Span {
+	let mut source = CodeMap::new();
+	let span = source.add_file("attrs.nix".into(), " ".repeat(2000)).span;
+	move |start, len| span.subspan(start, start + len)
+}
+
+fn positioned(bindings: &[(&str, Option<Span>)]) -> NixAttrs {
+	NixAttrs::from_iter_with_pos(
+		bindings
+			.iter()
+			.map(|(name, span)| ((*name).into(), 0.into(), *span)),
+	)
+}
+
+#[test]
+#[cfg(target_pointer_width = "64")]
+fn positions_do_not_enlarge_sets() {
+	assert_eq!(size_of::<PackedSpan>(), 5);
+	assert!(size_of::<Option<SetPositions>>() <= 24);
+	assert!(size_of::<AttrsRep>() <= 56);
+}
+
+#[test]
+fn positions_of_any_length_survive_every_derived_set() {
+	let at = spans_of_a_long_source();
+	let names = ["a", "b", "c", "d", "e", "f"];
+	let lengths = [Some(0), Some(1), Some(254), None, Some(255), Some(1000)];
+	// Each prefix ends in a longer position; the last two cannot be packed.
+	for count in 1..=names.len() {
+		let bindings: Vec<_> = names[..count]
+			.iter()
+			.zip(lengths)
+			.enumerate()
+			.map(|(index, (name, len))| (*name, len.map(|len| at(index as u64 * 7, len))))
+			.collect();
+		let set = positioned(&bindings);
+		assert_eq!(
+			matches!(set.0.positions(), Some(SetPositions::Wide(_))),
+			count > 4
+		);
+		let other = positioned(&[("Z", Some(at(1500, 3))), ("z", None)]);
+		let same = NixAttrs::from_iter(names.map(|name| (name, 1)));
+		for derived in [
+			set.clone(),
+			set.clone().update_flat(other.clone()),
+			other.clone().update_flat(set.clone()),
+			other
+				.update_flat(set.clone())
+				.update_flat(NixAttrs::from_kv(1.into(), 2.into())),
+			set.filter_names(|_| true),
+			same.intersect(&set),
+		] {
+			for (name, span) in &bindings {
+				assert_eq!(derived.get_attr_pos(*name), *span, "{name} of {count}");
+			}
+		}
+	}
+}
+
+#[test]
+fn positions_pack_again_once_the_long_one_is_overridden() {
+	let at = spans_of_a_long_source();
+	let long = positioned(&[("a", Some(at(0, 300))), ("b", Some(at(400, 1)))]);
+	let short = positioned(&[("a", Some(at(500, 1))), ("c", None)]);
+	let merged = long.clone().update_flat(short.clone());
+	assert!(matches!(
+		merged.0.positions(),
+		Some(SetPositions::Packed(_))
+	));
+	assert_eq!(merged.get_attr_pos("a"), Some(at(500, 1)));
+	assert_eq!(merged.get_attr_pos("b"), Some(at(400, 1)));
+	assert_eq!(merged.get_attr_pos("c"), None);
+	let reversed = short.update_flat(long);
+	assert!(matches!(
+		reversed.0.positions(),
+		Some(SetPositions::Wide(_))
+	));
+	assert_eq!(reversed.get_attr_pos("a"), Some(at(0, 300)));
+	assert_eq!(reversed.get_attr_pos("c"), None);
+}
+
+#[test]
+fn packed_positions_reach_files_in_any_order() {
+	let mut source = CodeMap::new();
+	let files: Vec<_> = (0..3)
+		.map(|index| {
+			source
+				.add_file(format!("{index}.nix"), " ".repeat(100))
+				.span
+		})
+		.collect();
+	let mut merged = NixAttrs::from_iter([("none", 0)]);
+	for index in [2, 0, 1] {
+		let name = index.to_string();
+		merged = merged.update_flat(positioned(&[(&name, Some(files[index].subspan(90, 100)))]));
+	}
+	for (index, file) in files.iter().enumerate() {
+		let name = index.to_string();
+		assert_eq!(
+			merged.get_attr_pos(name.as_str()),
+			Some(file.subspan(90, 100))
+		);
+	}
+	assert_eq!(merged.get_attr_pos("none"), None);
+}
+
+#[test]
+fn an_absent_position_on_the_right_hides_the_left_one() {
+	let at = spans_of_a_long_source();
+	let left = positioned(&[("a", Some(at(0, 1))), ("b", Some(at(2, 1)))]);
+	let right = NixAttrs::from_iter([("a", 1)]);
+	let merged = left.clone().update_flat(right.clone());
+	assert_eq!(merged.get_attr_pos("a"), None);
+	assert_eq!(merged.get_attr_pos("b"), Some(at(2, 1)));
+	// The right operand covers every name, and has no positions at all.
+	let covered = left.update_flat(NixAttrs::from_iter([("a", 1), ("b", 2)]));
+	assert!(covered.0.positions().is_none());
+
+	let names: Vec<_> = (0..32).map(|index| format!("a{index:02}")).collect();
+	let wide: Vec<_> = names
+		.iter()
+		.map(|name| (name.as_str(), Some(at(4, 1))))
+		.collect();
+	let layered = positioned(&wide).update(NixAttrs::from_iter([("a03", 1)]));
+	assert!(matches!(layered.0.as_ref(), AttrsRep::Layered { .. }));
+	for set in [layered.clone(), layered.flatten()] {
+		assert_eq!(set.get_attr_pos("a03"), None);
+		assert_eq!(set.get_attr_pos("a04"), Some(at(4, 1)));
+	}
+}
+
+#[test]
+fn updates_that_add_no_names_share_positions_and_indexes() {
+	let at = spans_of_a_long_source();
+	let names: Vec<_> = (0..8).map(|index| format!("a{index}")).collect();
+	let make = |count: usize, start: u64| {
+		NixAttrs::from_iter_with_pos(names[..count].iter().enumerate().map(|(index, name)| {
+			(
+				name.as_str().into(),
+				(start as i64).into(),
+				Some(at(start + index as u64, 1)),
+			)
+		}))
+	};
+	let index_of = |set: &NixAttrs| {
+		for _ in 0..5 {
+			assert!(set.select("a1").is_some());
+		}
+		set.0
+			.index()
+			.expect("an index after repeated lookups")
+			.clone()
+	};
+
+	let (left, right) = (make(4, 0), make(8, 100));
+	let index = index_of(&right);
+	let covered = left.update(right.clone());
+	assert!(!covered.ptr_eq(&right));
+	assert!(Rc::ptr_eq(covered.0.index().unwrap(), &index));
+	let (Some(SetPositions::Packed(ours)), Some(SetPositions::Packed(theirs))) =
+		(covered.0.positions(), right.0.positions())
+	else {
+		panic!("positions of single bytes should be packed");
+	};
+	assert!(Rc::ptr_eq(ours, theirs));
+
+	let (left, right) = (make(8, 0), make(4, 100));
+	let index = index_of(&left);
+	let overridden = left.update(right);
+	assert!(Rc::ptr_eq(overridden.0.index().unwrap(), &index));
+	for (offset, name) in names.iter().enumerate() {
+		let start = if offset < 4 { 100 } else { 0 };
+		let name = name.as_str();
+		assert_eq!(
+			overridden.select(name).unwrap().as_int().unwrap(),
+			start as i64
+		);
+		assert_eq!(
+			overridden.get_attr_pos(name),
+			Some(at(start + offset as u64, 1))
+		);
+	}
+}
+
+#[test]
+fn literals_that_miss_the_cached_layout_keep_their_positions() {
+	let at = spans_of_a_long_source();
+	let spans = [at(10, 1), at(20, 300), at(30, 1)];
+	let cache = OnceCell::new();
+	let make = |keys: [Value; 3], spans: &[Span], cache| {
+		let values = keys.into_iter().flat_map(|key| [key, 0.into()]).collect();
+		NixAttrs::construct_with_positions(3, values, spans, cache)
+			.unwrap()
+			.unwrap()
+	};
+	make(["z".into(), "y".into(), "x".into()], &spans, Some(&cache));
+	// Dynamic names differ between sets from one literal.
+	for cache in [Some(&cache), None] {
+		let other = make(["c".into(), "b".into(), "a".into()], &spans, cache);
+		assert!(matches!(other.0.positions(), Some(SetPositions::Wide(_))));
+		for (name, span) in ["c", "b", "a"].into_iter().zip(spans) {
+			assert_eq!(other.get_attr_pos(name), Some(span));
+		}
+		let omitted = make(["c".into(), Value::Null, "a".into()], &spans, cache);
+		assert!(matches!(
+			omitted.0.positions(),
+			Some(SetPositions::Packed(_))
+		));
+		assert_eq!(omitted.get_attr_pos("c"), Some(spans[0]));
+		assert_eq!(omitted.get_attr_pos("a"), Some(spans[2]));
+		// Only the last names have positions when there are fewer than names.
+		let partial = make(["c".into(), "b".into(), "a".into()], &spans[..1], cache);
+		assert_eq!(partial.get_attr_pos("a"), Some(spans[0]));
+		assert_eq!(partial.get_attr_pos("b"), None);
+	}
+}
