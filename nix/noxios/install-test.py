@@ -2,8 +2,8 @@
 # installed system, and switches it to a second generation built by noxi.
 # install-test.nix defines `qemu` (the QEMU command without drives), `iso`,
 # `qemu_img`, `files` (the install-test flake), `engine` (the noxi package),
-# `installed` and `second` (the two systems as the build host evaluates them)
-# and `root_uuid` ahead of this file.
+# `installed` and `second` (the two systems as the build host evaluates them),
+# `second_etc` (the expected /etc output) and `root_uuid` ahead of this file.
 
 import os
 import subprocess
@@ -113,9 +113,13 @@ with subtest("noxi is the installed system's package manager"):
 	target.fail(f"nix-store -qR /run/current-system | grep -E '{cppnix}'")
 
 with subtest("noxi builds and switches to a second generation"):
+	# Only the build inputs are preloaded. Check the resulting path directly
+	# so the test works independently of the CLI's progress output.
+	target.succeed(f"test ! -e {second_etc}")
 	output = target.succeed("noxi system switch --flake /etc/nixos#noxios-second 2>&1")
 	print(output)
-	assert "-etc.drv" in output, "noxi did not build the second generation's /etc"
+	target.succeed(f"test -d {second_etc}/etc")
+	assert toplevel_of(target, "/run/current-system/etc") == f"{second_etc}/etc"
 	assert toplevel_of(target, "/run/current-system") == second
 	assert toplevel_of(target, "/nix/var/nix/profiles/system-2-link") == second
 	target.succeed("grep -qx 2 /etc/noxios-generation")

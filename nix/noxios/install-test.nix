@@ -82,6 +82,7 @@ let
 		engine = engine.outPath;
 		installed = builtins.unsafeDiscardStringContext installed.outPath;
 		second = builtins.unsafeDiscardStringContext second.outPath;
+		second_etc = builtins.unsafeDiscardStringContext flake.nixosConfigurations.noxios-second.config.system.build.etc.outPath;
 		root_uuid = "5a1e2b3c-4d5e-4f60-8a7b-9c0d1e2f3a4b";
 	};
 in

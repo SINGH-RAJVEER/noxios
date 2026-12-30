@@ -150,7 +150,7 @@ The image holds the installed system's toplevel. The toplevel and the trivial de
 
 So the test passes `--option always-allow-substitutes true` to `noxi install`, and the install copies the system whole from the image's store through `auto?trusted=1`.
 
-The second generation is built for real. The installed system carries two sets of build inputs in `system.extraDependencies`:
+The VM checks that the second generation’s `/etc` output is absent before the offline switch and that the new system links to the expected output afterwards. The installed system carries two sets of build inputs in `system.extraDependencies`.
 
 - those of the second generation's `/etc` derivation
 - those of its own toplevel, which both generations share
