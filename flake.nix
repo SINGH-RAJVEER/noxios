@@ -156,7 +156,7 @@
 						grep -qx 'Alias=noxi-daemon.service' "$package/lib/systemd/system/nix-daemon.service"
 						grep -qx 'Alias=noxi-daemon.socket' "$package/lib/systemd/system/nix-daemon.socket"
 						test -f "$package/lib/tmpfiles.d/nix-daemon.conf"
-						"$package/bin/noxi" eval --expr '1 + 2' | grep -x 3
+						"$package/bin/noxi" --store dummy:// eval --expr '1 + 2' | grep -x 3
 						"$package/bin/nix" --extra-experimental-features 'nix-command flakes' --store dummy:// eval --expr '1 + 2' | grep -x 3
 						"$package/bin/nix-instantiate" --store dummy:// --eval --strict --expr '1 + 2' | grep -x 3
 						# The newly packaged commands run from the package. These smoke

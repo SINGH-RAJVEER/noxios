@@ -36,7 +36,9 @@ let
 			../../../Cargo.lock
 			../../../Cargo.toml
 			../../../crates
-			../../../THIRD_PARTY.md
+			../../../LICENSE
+			../../../benchmarks/pgo-profile.sh
+			../../../benchmarks/pgo-train.nix
 			../../../nix
 			./machines.nix
 			./home.nix
