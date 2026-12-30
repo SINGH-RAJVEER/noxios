@@ -60,6 +60,25 @@ impl NixContext {
 		Self::default()
 	}
 
+	/// The bytes this context requests besides itself.
+	#[cfg(feature = "eval-diagnostics")]
+	pub(super) fn storage(&self) -> [usize; 2] {
+		let table = crate::value::table_bytes::<NixContextElement>(self.0.capacity());
+		let texts = self
+			.0
+			.iter()
+			.map(|element| match element {
+				NixContextElement::Plain(path) | NixContextElement::Derivation(path) => {
+					path.capacity()
+				}
+				NixContextElement::Single { name, derivation } => {
+					name.capacity() + derivation.capacity()
+				}
+			})
+			.sum();
+		[table, texts]
+	}
+
 	/// For internal consumers, we let people observe
 	/// if the [NixContext] is actually empty or not
 	/// to decide whether they want to skip the allocation

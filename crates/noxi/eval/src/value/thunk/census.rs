@@ -23,7 +23,7 @@
 
 use std::{
 	collections::{BTreeMap, VecDeque},
-	mem::size_of,
+	mem::{size_of, size_of_val},
 	rc::Rc,
 	time::Instant,
 };
@@ -33,7 +33,7 @@ use serde::Serialize;
 
 use crate::{
 	opcode::UpvalueIdx,
-	value::{Builtin, Closure, Lambda, attrs::AttrsRep},
+	value::{Builtin, Closure, Lambda, NixString, attrs::AttrsRep},
 };
 
 use super::{RcCell, ThunkRepr, Upvalues, Value};
@@ -195,6 +195,143 @@ pub(super) struct Report {
 	collectible_edges: BTreeMap<String, u64>,
 	size_bucket_labels: [&'static str; 6],
 	components: Components,
+	/// Requested bytes in production layouts, by kind and then by allocation
+	/// size: how many there are, and how many only collectible nodes own.
+	storage: BTreeMap<&'static str, BTreeMap<usize, [u64; 2]>>,
+	/// Sets by width: sets, bindings, distinct name lists, and the names in
+	/// those.
+	name_lists: BTreeMap<&'static str, [u64; 4]>,
+	/// Sets of at least 4096 bindings by origin: sets, bindings, and how many
+	/// of the sets are collectible.
+	wide_sets: BTreeMap<String, [u64; 3]>,
+	/// Memoized thunks by the type of their value: all, and those with one
+	/// owner.
+	evaluated: BTreeMap<&'static str, [u64; 2]>,
+	/// Strings never freed, their bytes, and those of the interner's table.
+	interned: [usize; 3],
+}
+
+/// The allocations of the explored nodes.
+#[derive(Default)]
+struct Storage {
+	kinds: Vec<&'static str>,
+	/// Allocations of one node: the node, the kind and the size.
+	owned: Vec<(u32, u8, u32)>,
+	/// Allocations nodes can share, by address: the kind and the size.
+	shared: Vec<(u8, u32)>,
+	shared_index: FxHashMap<usize, u32>,
+	/// Owners of shared allocations, except for repeated ones.
+	owners: Vec<(u32, u32)>,
+	name_lists: FxHashMap<(u64, usize), u64>,
+	/// Sets of at least 4096 bindings, with their number and origin.
+	wide: Vec<(u32, usize, String)>,
+	evaluated: BTreeMap<&'static str, [u64; 2]>,
+}
+
+impl Storage {
+	fn kind(&mut self, kind: &'static str) -> u8 {
+		let index = self.kinds.iter().position(|known| *known == kind);
+		index.unwrap_or_else(|| {
+			self.kinds.push(kind);
+			self.kinds.len() - 1
+		}) as u8
+	}
+
+	fn own(&mut self, node: u32, kind: &'static str, bytes: usize) {
+		if bytes != 0 {
+			let kind = self.kind(kind);
+			self.owned.push((node, kind, bytes as u32));
+		}
+	}
+
+	fn share(&mut self, node: u32, address: usize, kind: &'static str, bytes: usize) {
+		if bytes == 0 {
+			return;
+		}
+		let kind = self.kind(kind);
+		let next = self.shared.len() as u32;
+		let id = *self.shared_index.entry(address).or_insert(next);
+		if id == next {
+			self.shared.push((kind, bytes as u32));
+		}
+		if self.owners.last() != Some(&(node, id)) {
+			self.owners.push((node, id));
+		}
+	}
+
+	fn string(&mut self, node: u32, string: &NixString) {
+		string.storage(&mut |address, kind, bytes| self.share(node, address, kind, bytes));
+	}
+
+	fn value(&mut self, node: u32, value: &Value) {
+		match value {
+			Value::String(string) => self.string(node, string),
+			Value::Path(path) | Value::UnresolvedPath(path) => {
+				self.own(node, "path", size_of::<std::path::PathBuf>());
+				self.own(node, "path", path.capacity());
+			}
+			_ => {}
+		}
+	}
+
+	fn captures(&mut self, node: u32, upvalues: &Upvalues) {
+		let values = upvalues.static_upvalues();
+		if upvalues.shared_with_stack().is_some() {
+			self.own(
+				node,
+				"captures_with",
+				size_of::<(Box<[Value]>, Rc<[Value]>)>(),
+			);
+		}
+		// One capture without a `with` stack is stored inline.
+		if values.len() > 1 || upvalues.shared_with_stack().is_some() {
+			self.own(node, "captures", size_of_val(values));
+		}
+		for value in values {
+			self.value(node, value);
+		}
+	}
+
+	fn report(self, live: &[bool], report: &mut Report) {
+		let mut add = |kind: u8, bytes: u32, collectible: bool| {
+			let sizes = report.storage.entry(self.kinds[kind as usize]).or_default();
+			let counts = sizes.entry(bytes as usize).or_default();
+			counts[0] += 1;
+			counts[1] += u64::from(collectible);
+		};
+		for &(node, kind, bytes) in &self.owned {
+			add(kind, bytes, !live[node as usize]);
+		}
+		let mut shared_live = vec![false; self.shared.len()];
+		for &(node, id) in &self.owners {
+			shared_live[id as usize] |= live[node as usize];
+		}
+		for (&(kind, bytes), live) in self.shared.iter().zip(shared_live) {
+			add(kind, bytes, !live);
+		}
+		for (&(_, width), &sets) in &self.name_lists {
+			let label = match width {
+				0..=1 => "0-1",
+				2..=4 => "2-4",
+				5..=16 => "5-16",
+				17..=64 => "17-64",
+				65..=4095 => "65-4095",
+				_ => "4096+",
+			};
+			let totals = report.name_lists.entry(label).or_default();
+			totals[0] += sets;
+			totals[1] += sets * width as u64;
+			totals[2] += 1;
+			totals[3] += width as u64;
+		}
+		for (node, width, origin) in self.wide {
+			let totals = report.wide_sets.entry(origin).or_default();
+			totals[0] += 1;
+			totals[1] += width as u64;
+			totals[2] += u64::from(!live[node as usize]);
+		}
+		report.evaluated = self.evaluated;
+	}
 }
 
 /// A discovered node awaiting expansion. The clone keeps it alive while the
@@ -222,6 +359,7 @@ struct Graph {
 	peak_pending_capacity: usize,
 	truncated: Option<&'static str>,
 	opaque: BTreeMap<&'static str, u64>,
+	storage: Storage,
 }
 
 /// A reference-counted node: thunk cells and `Rc`s.
@@ -310,6 +448,7 @@ impl Graph {
 			peak_pending_capacity: 0,
 			truncated: None,
 			opaque: BTreeMap::new(),
+			storage: Storage::default(),
 		}
 	}
 
@@ -415,6 +554,7 @@ impl Graph {
 
 	fn expand(&mut self, pending: Pending) {
 		self.offsets.push(self.edges.len() as u32);
+		self.store(self.offsets.len() as u32 - 1, &pending);
 		match &pending {
 			Pending::Thunk(cell) => {
 				// Borrowed and blackholed cells are live owners whose
@@ -436,8 +576,8 @@ impl Graph {
 					self.value(name);
 					self.value(value);
 				}
-				AttrsRep::Map { attrs, .. } => {
-					for (_, value) in attrs.iter() {
+				AttrsRep::Map { values, .. } => {
+					for value in values {
 						self.value(value);
 					}
 				}
@@ -471,6 +611,87 @@ impl Graph {
 				for value in &lambda.chunk.constants {
 					self.value(value);
 				}
+			}
+		}
+	}
+
+	/// Record the allocations of a node in their production layouts.
+	fn store(&mut self, node: u32, pending: &Pending) {
+		let storage = &mut self.storage;
+		match pending {
+			Pending::Thunk(cell) => {
+				let word = size_of::<usize>();
+				let kind = KINDS[self.kind[node as usize] as usize];
+				storage.own(node, kind, word + size_of::<ThunkRepr>());
+				match cell.try_borrow().as_deref() {
+					Ok(ThunkRepr::Suspended { upvalues, .. }) => storage.captures(node, upvalues),
+					Ok(ThunkRepr::Evaluated(value)) => {
+						storage.value(node, value);
+						let counts = storage.evaluated.entry(value.type_of()).or_default();
+						counts[0] += 1;
+						counts[1] += u64::from(self.strong[node as usize] == 1);
+					}
+					_ => {}
+				}
+			}
+			Pending::Attrs(rep) => {
+				let kind = match &**rep {
+					AttrsRep::Map { .. } => "set_map",
+					AttrsRep::KV { .. } => "set_name_value",
+					AttrsRep::Layered { .. } => "set_layered",
+					AttrsRep::Empty => "set_empty",
+				};
+				storage.own(node, kind, 2 * size_of::<usize>() + size_of::<AttrsRep>());
+				match &**rep {
+					AttrsRep::Map { values, .. } => {
+						for (name, value) in rep.bindings() {
+							storage.string(node, name);
+							storage.value(node, value);
+						}
+						let census = rep.census(&mut |address, kind, bytes| match address {
+							Some(address) => storage.share(node, address, kind, bytes),
+							None => storage.own(node, kind, bytes),
+						});
+						if let Some(census) = census {
+							let list = (census.names, values.len());
+							*storage.name_lists.entry(list).or_default() += 1;
+							if let Some(origin) = census.wide {
+								storage.wide.push((node, values.len(), origin));
+							}
+						}
+					}
+					AttrsRep::KV { name, value } => {
+						storage.value(node, name);
+						storage.value(node, value);
+					}
+					_ => {}
+				}
+			}
+			Pending::List(list) => {
+				storage.own(node, "list_header", 16 + size_of::<Vec<Value>>());
+				storage.own(node, "list_elements", list.capacity() * size_of::<Value>());
+				list.iter().for_each(|value| storage.value(node, value));
+			}
+			Pending::Closure(closure) => {
+				storage.own(node, "closure", 16 + size_of::<Closure>());
+				storage.captures(node, &closure.upvalues);
+			}
+			Pending::WithStack(stack) => {
+				storage.own(node, "with_stack", 16 + size_of_val::<[Value]>(stack));
+				stack.iter().for_each(|value| storage.value(node, value));
+			}
+			Pending::Lambda(lambda) => {
+				for (kind, bytes) in lambda.storage().into_iter().chain(lambda.chunk.storage()) {
+					storage.own(node, kind, bytes);
+				}
+				for value in &lambda.chunk.constants {
+					storage.value(node, value);
+				}
+			}
+			Pending::Partial(builtin) => {
+				let partials = builtin.partials();
+				storage.own(node, "builtin_partial", size_of_val(partials));
+				partials.iter().for_each(|value| storage.value(node, value));
 			}
 		}
 	}
@@ -571,6 +792,7 @@ fn analyze(graph: Graph, root_ids: &[(&'static str, u32)], sample_rate_inverse: 
 		edges,
 		truncated,
 		opaque,
+		storage,
 		..
 	} = graph;
 	let nodes = strong.len();
@@ -742,7 +964,7 @@ fn analyze(graph: Graph, root_ids: &[(&'static str, u32)], sample_rate_inverse: 
 		+ parent.capacity() * size_of::<u32>()
 		+ groups.capacity() * (size_of::<(u32, Group)>() + 1);
 
-	Report {
+	let mut report = Report {
 		max_nodes: limits.max_nodes as u64,
 		max_edges: limits.max_edges as u64,
 		truncated,
@@ -761,7 +983,14 @@ fn analyze(graph: Graph, root_ids: &[(&'static str, u32)], sample_rate_inverse: 
 		collectible_edges,
 		size_bucket_labels: SIZE_BUCKETS,
 		components,
-	}
+		storage: BTreeMap::new(),
+		name_lists: BTreeMap::new(),
+		wide_sets: BTreeMap::new(),
+		evaluated: BTreeMap::new(),
+		interned: NixString::interner_storage(),
+	};
+	storage.report(&live, &mut report);
+	report
 }
 
 #[cfg(test)]

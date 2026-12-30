@@ -449,7 +449,7 @@ fn positioned(bindings: &[(&str, Option<Span>)]) -> NixAttrs {
 fn positions_do_not_enlarge_sets() {
 	assert_eq!(size_of::<PackedSpan>(), 5);
 	assert!(size_of::<Option<SetPositions>>() <= 24);
-	assert!(size_of::<AttrsRep>() <= 56);
+	assert!(size_of::<AttrsRep>() <= 48);
 }
 
 #[test]
@@ -574,21 +574,23 @@ fn updates_that_add_no_names_share_positions_and_indexes() {
 			)
 		}))
 	};
+	let names_of = |set: &NixAttrs| match set.0.as_ref() {
+		AttrsRep::Map { names, .. } => names.clone(),
+		_ => panic!("a flat set"),
+	};
 	let index_of = |set: &NixAttrs| {
 		for _ in 0..5 {
 			assert!(set.select("a1").is_some());
 		}
-		set.0
-			.index()
-			.expect("an index after repeated lookups")
-			.clone()
+		assert!(names_of(set).index.get().is_some());
+		names_of(set)
 	};
 
 	let (left, right) = (make(4, 0), make(8, 100));
 	let index = index_of(&right);
 	let covered = left.update(right.clone());
 	assert!(!covered.ptr_eq(&right));
-	assert!(Rc::ptr_eq(covered.0.index().unwrap(), &index));
+	assert!(Rc::ptr_eq(&names_of(&covered), &index));
 	let (Some(SetPositions::Packed(ours)), Some(SetPositions::Packed(theirs))) =
 		(covered.0.positions(), right.0.positions())
 	else {
@@ -599,7 +601,7 @@ fn updates_that_add_no_names_share_positions_and_indexes() {
 	let (left, right) = (make(8, 0), make(4, 100));
 	let index = index_of(&left);
 	let overridden = left.update(right);
-	assert!(Rc::ptr_eq(overridden.0.index().unwrap(), &index));
+	assert!(Rc::ptr_eq(&names_of(&overridden), &index));
 	for (offset, name) in names.iter().enumerate() {
 		let start = if offset < 4 { 100 } else { 0 };
 		let name = name.as_str();
@@ -644,5 +646,46 @@ fn literals_that_miss_the_cached_layout_keep_their_positions() {
 		let partial = make(["c".into(), "b".into(), "a".into()], &spans[..1], cache);
 		assert_eq!(partial.get_attr_pos("a"), Some(spans[0]));
 		assert_eq!(partial.get_attr_pos("b"), None);
+	}
+}
+
+#[test]
+fn repeated_merges_move_or_copy_each_value_once() {
+	// Every probe is owned by the sets it is in, so its count shows leaks and
+	// double releases.
+	let probe = NixAttrs::from_iter([("probe", 1i64)]);
+	let owners = || Rc::strong_count(&probe.0);
+	let make = |step: usize, count: usize| {
+		NixAttrs::from_iter(
+			(0..count).map(|index| (format!("m{:03}", index * step), Value::attrs(probe.clone()))),
+		)
+	};
+	let shapes = [(1, 1), (1, 9), (2, 9), (3, 5), (7, 12), (1, 80), (5, 70)];
+	for (left_shape, right_shape) in shapes
+		.iter()
+		.flat_map(|left| shapes.iter().map(move |right| (left, right)))
+	{
+		// The first merge of two lists of names finds the order, and the later
+		// ones reuse it, with operands to move from and to copy from.
+		for shared in [(false, false), (false, true), (true, false), (true, true)] {
+			let (left, right) = (
+				make(left_shape.0, left_shape.1),
+				make(right_shape.0, right_shape.1),
+			);
+			let expected: std::collections::BTreeSet<_> =
+				left.keys().chain(right.keys()).cloned().collect();
+			let _left = shared.0.then(|| left.clone());
+			let _right = shared.1.then(|| right.clone());
+			let kept = [(&_left, left_shape.1), (&_right, right_shape.1)]
+				.iter()
+				.filter_map(|(set, len)| set.is_some().then_some(*len))
+				.sum::<usize>();
+			let merged = left.update_flat(right);
+			assert!(merged.keys().eq(expected.iter()));
+			assert_eq!(owners(), 1 + kept + expected.len());
+			drop(merged);
+			assert_eq!(owners(), 1 + kept);
+		}
+		assert_eq!(owners(), 1);
 	}
 }

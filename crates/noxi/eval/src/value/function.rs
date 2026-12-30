@@ -201,6 +201,34 @@ impl Lambda {
 			.unwrap_or_else(|| self.chunk.first_span())
 	}
 
+	/// The bytes of this lambda's allocations besides its chunk's.
+	#[cfg(feature = "eval-diagnostics")]
+	pub(crate) fn storage(&self) -> [(&'static str, usize); 3] {
+		let extra = self.extra.as_ref().map_or(0, |extra| {
+			let spans = extra.addition_left_spans.as_ref().map_or(0, Vec::capacity);
+			let contexts = extra.contexts.as_ref().map_or(0, |contexts| {
+				std::mem::size_of_val(&**contexts)
+					+ contexts.capacity() * std::mem::size_of::<CodeContext>()
+			});
+			std::mem::size_of::<LambdaExtra>()
+				+ spans * std::mem::size_of::<(usize, Span)>()
+				+ contexts
+		});
+		let formals = self.formals.as_ref().map_or(0, |formals| {
+			std::mem::size_of::<Formals>() + std::mem::size_of_val::<[Formal]>(&formals.arguments)
+		});
+		let kind = if self.synthetic_call {
+			"lambda_generated"
+		} else {
+			"lambda_compiled"
+		};
+		[
+			(kind, 16 + std::mem::size_of::<Self>()),
+			("lambda_extra", extra),
+			("lambda_formals", formals),
+		]
+	}
+
 	fn extra_mut(&mut self) -> &mut LambdaExtra {
 		self.extra.get_or_insert_with(Default::default)
 	}

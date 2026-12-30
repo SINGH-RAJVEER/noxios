@@ -544,8 +544,10 @@ The [performance plan](docs/performance.md) defines 32 hypotheses and the [catal
 	- [x] Attribute sets, strings, the front end and derivation serialization.
 - [x] Research which execution, memory and caching designs could reach five times the speed of CppNix at lower memory use, with estimates, soundness limits and a first experiment for each.
 - [x] Second research round on the same goal: check the first round's conclusions, look for approaches it missed, and write briefs for the top two.
-- [ ] Second round of evaluator speed work, in three parallel lanes that are merged and reviewed together:
+- [x] Second round of evaluator speed work, in three parallel lanes that are merged and reviewed together:
 	- [x] Reuse of finished results: record what an evaluation reads, time the check of those inputs in a fresh process, and build a restricted cache only if it fits.
 	- [x] Mapped callbacks: enter `mapAttrs` and curried callbacks without a temporary capture buffer or closure.
-	- [ ] Peak memory of the system workload: break down what fills it, then shrink the largest part.
+	- [x] Peak memory of the system workload: break down what fills it, then shrink the largest part.
+- [ ] Free the evaluation garbage held by reference cycles: about 600 MiB of the system workload's peak is a finished NixOS system.
+- [ ] Extend evaluation reuse to real stores, so that it covers `nix build` and system rebuilds.
 - [ ] Evaluate chunked storage, lazy materialization, delta/metadata protocols, and fleet reuse in separate opt-in research lanes with first-use/full-use, offline, recovery, and compatibility import/export evidence.

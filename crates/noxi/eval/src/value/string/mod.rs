@@ -764,6 +764,43 @@ impl NixString {
 		))
 	}
 
+	/// The allocations of a counted string, each with its address, for the
+	/// ownership census. Interned strings are never freed and not included.
+	#[cfg(feature = "eval-diagnostics")]
+	pub(crate) fn storage(&self, visit: &mut dyn FnMut(usize, &'static str, usize)) {
+		if self.is_interned() {
+			return;
+		}
+		let kind = match self.context() {
+			Some(_) => "string_with_context",
+			None => "string",
+		};
+		visit(self.address(), kind, Header::layout(self.len()).size());
+		if let Some(context) = &self.header().context {
+			let address = Rc::as_ptr(context).addr();
+			let [table, texts] = context.storage();
+			visit(address, "context", 16 + size_of::<NixContext>());
+			visit(address + 1, "context_table", table);
+			visit(address + 2, "context_texts", texts);
+		}
+	}
+
+	/// The strings in this thread's interner, their bytes and those of its
+	/// table.
+	#[cfg(feature = "eval-diagnostics")]
+	pub(crate) fn interner_storage() -> [usize; 3] {
+		INTERNER.with(|interner| {
+			let interner = interner.0.borrow();
+			let strings = interner.map.iter();
+			let bytes = strings.map(|(name, _)| Header::layout(name.len()).size());
+			[
+				interner.map.len(),
+				bytes.sum(),
+				interner.map.allocation_size(),
+			]
+		})
+	}
+
 	/// Returns whether this Nix string possess a context or not.
 	pub fn has_context(&self) -> bool {
 		self.context().is_some()

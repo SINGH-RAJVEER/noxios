@@ -23,6 +23,8 @@ mod errors;
 pub mod explain;
 mod io;
 mod line_endings;
+#[cfg(feature = "eval-memory-marks")]
+pub mod memory_marks;
 pub mod observer;
 mod opcode;
 pub mod parser_lints;

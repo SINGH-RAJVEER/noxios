@@ -188,6 +188,8 @@ impl SourceCode {
 	/// Add a file to the codemap. The returned Arc is managed by the
 	/// codemap internally and can be used like a normal reference.
 	pub fn add_file(&self, name: String, code: String) -> Arc<codemap::File> {
+		#[cfg(feature = "eval-memory-marks")]
+		crate::memory_marks::source_added(name.len() + code.len());
 		let file = self.codemap_mut().add_file(name, code);
 		crate::explain::record_file(&file);
 		file

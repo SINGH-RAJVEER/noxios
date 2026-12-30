@@ -54,7 +54,9 @@ rstest.workspace = true
 tempfile.workspace = true
 
 [features]
-eval-diagnostics = []
+eval-diagnostics = ["eval-memory-marks"]
+# Marks that let memory diagnostics name points of an evaluation.
+eval-memory-marks = []
 # Experimental bounded reclamation of cycles formed by direct thunk captures.
 eval-cycle-collection = []
 default = ["impure", "arbitrary", "nix_tests"]

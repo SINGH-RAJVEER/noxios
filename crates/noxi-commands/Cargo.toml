@@ -48,7 +48,7 @@ name = "nix-env"
 path = "src/bin/nix-env.rs"
 
 [features]
-eval-allocation-diagnostics = []
+eval-allocation-diagnostics = ["noxi-eval/eval-memory-marks"]
 
 [dependencies]
 noxi-telemetry = { version = "0.0.1", path = "../noxi-telemetry" }

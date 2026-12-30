@@ -83,6 +83,17 @@ pub struct Chunk {
 }
 
 impl Chunk {
+	/// An empty chunk with exact room for this many bytes of code, constants
+	/// and spans. Operations in a row with the same span share one.
+	pub(crate) fn with_capacity(code: usize, constants: usize, spans: usize) -> Self {
+		Self {
+			code: Vec::with_capacity(code),
+			constants: Vec::with_capacity(constants),
+			spans: Vec::with_capacity(spans),
+			..Self::default()
+		}
+	}
+
 	pub fn push_op(&mut self, op: Op, span: codemap::Span) -> usize {
 		let last_op = self.code.len();
 		self.last_op = u32::try_from(last_op).expect("chunk code exceeds 4 GiB");
@@ -261,6 +272,28 @@ impl Chunk {
 
 	pub fn push_attrsets_pos_span(&mut self, span: codemap::Span) {
 		self.attrsets_pos_spans.get_or_insert_default().push(span);
+	}
+
+	/// The bytes of this chunk's allocations: its code, constants, spans and
+	/// the spans of its attributes.
+	#[cfg(feature = "eval-diagnostics")]
+	pub(crate) fn storage(&self) -> [(&'static str, usize); 4] {
+		let attributes = self.attrsets_pos_spans.as_ref().map_or(0, |spans| {
+			std::mem::size_of_val(&**spans)
+				+ spans.capacity() * std::mem::size_of::<codemap::Span>()
+		});
+		[
+			("code_bytes", self.code.capacity()),
+			(
+				"code_constants",
+				self.constants.capacity() * std::mem::size_of::<Value>(),
+			),
+			(
+				"code_spans",
+				self.spans.capacity() * std::mem::size_of::<SourceSpan>(),
+			),
+			("code_attribute_spans", attributes),
+		]
 	}
 
 	pub fn push_constant(&mut self, data: Value) -> ConstantIdx {

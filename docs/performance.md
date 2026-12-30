@@ -1359,4 +1359,19 @@ The previous column divides the medians of an earlier session, so compare ratios
 
 Two later changes are not in that table. A mapped callback that takes its arguments one by one no longer builds the function between them, which saves 0.62% of the instructions of the system workload and 0.15% of those of packages in comparison builds without a training profile. [Evaluation reuse](evaluation-reuse.md), off by default, writes the output of an unchanged evaluation without evaluating it.
 
+## Shared names of attribute sets, 2026-12-31
+
+At its peak the system workload held 4.9 million bindings in 217 sets of 4,096 names or more, and those sets had only 16 different lists of names between them. Each set kept its own names, lookup index and positions. A flat set now keeps only its values, and points to a list of names that every set with the same names shares, together with one lookup index. Equal arrays of positions are shared as well. `//` remembers how two lists of names merge, so that repeated merges compare no names.
+
+Medians of 11 alternating rounds against the commit before it, both built with fat LTO and without a training profile, with exact output:
+
+| Workload | Peak RSS | Instructions | Cycles |
+| --- | ---: | ---: | ---: |
+| Packages | 173.2 to 154.5 MiB (-10.8%) | -0.91% | -0.43% |
+| System | 1,516.7 to 1,316.4 MiB (-13.2%) | -0.87% | 0.00% |
+
+The most expensive small case is comparing sets of one name, which takes 1.6% more instructions. A single build does not decide differences in cycles below about 1.5%: code that nobody changed moves by that much between builds, so compare several code layouts.
+
+What is left at the peak is mostly garbage. In the ownership census, 866 of 1,152 MiB are held only by reference cycles, and about 600 MiB of that before this change was the finished NixOS system, which nothing needs once its outputs are written. `eval-allocation-diagnostics` now reports memory after each output, and `eval-diagnostics` writes an ownership census after each output and, with `NOXI_EVAL_OWNERSHIP_CENSUS_AT`, after given numbers of created sets.
+
 A separate study of what is left found no credible way to make a cold evaluation five times faster than CppNix: it would have to remove a further 85% and 88% of the instructions above. On EVAL-08, functions in the module system's `lib/modules.nix` account for 55.9% of the calls CppNix counts, which is a share of calls and not of time.

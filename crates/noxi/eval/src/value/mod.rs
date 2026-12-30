@@ -48,6 +48,18 @@ pub(crate) use thunk::{Aliases, Followed};
 
 pub use self::thunk::ThunkSet;
 
+/// The bytes a hash table with room for `capacity` entries requests.
+#[cfg(feature = "eval-diagnostics")]
+pub(crate) fn table_bytes<T>(capacity: usize) -> usize {
+	let buckets = match capacity {
+		0 => return 0,
+		1..=3 => 4,
+		4..=7 => 8,
+		_ => (capacity * 8 / 7).next_power_of_two(),
+	};
+	(buckets * size_of::<T>()).next_multiple_of(16) + buckets + 16
+}
+
 #[warn(variant_size_differences)]
 #[derive(Debug, Deserialize)]
 #[serde(untagged)]

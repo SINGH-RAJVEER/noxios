@@ -21,6 +21,7 @@
 use rustc_hash::FxHashSet;
 use std::{fmt::Debug, rc::Rc};
 
+use crate::chunk::Chunk;
 use crate::{
 	Value,
 	errors::ErrorKind,
@@ -378,8 +379,8 @@ impl Thunk {
 		lambda.upvalue_count = if keyed { 2 } else { 1 };
 		// The exact sizes of the code and constants below: this lambda lives as
 		// long as any of its thunks, and a suspended call has one of its own.
-		lambda.chunk.code = Vec::with_capacity(4 * lambda.upvalue_count as usize + 3);
-		lambda.chunk.constants = Vec::with_capacity(1);
+		let code = 4 * lambda.upvalue_count as usize + 3;
+		lambda.chunk = Chunk::with_capacity(code, 1, 1);
 		lambda.synthetic_call = true;
 		lambda.suspended_span = Some(span);
 		lambda.generated_call_position = zip;

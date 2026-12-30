@@ -120,6 +120,8 @@ impl Value {
 		co: &GenCo,
 		copy_paths: bool,
 	) -> Result<(Json, NixContext), ErrorKind> {
+		#[cfg(feature = "eval-memory-marks")]
+		let run = crate::memory_marks::JsonRun::new();
 		let mut work = vec![Work::Value(self, 0, None)];
 		let mut results = Results(Vec::new());
 		let mut context = NixContext::new();
@@ -130,6 +132,8 @@ impl Value {
 			match item {
 				Work::Exit => {
 					path.borrow_mut().pop();
+					#[cfg(feature = "eval-memory-marks")]
+					run.finished(path.borrow().len());
 				}
 				Work::List(count) => {
 					let values = results.0.split_off(results.0.len() - count);
