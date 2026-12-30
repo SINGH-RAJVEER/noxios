@@ -1570,11 +1570,6 @@ where
 						"TODO: new upvalue count not correct in closure",
 					);
 
-					debug_assert!(
-						(upvalue_count > 0 || upvalues.with_stack_len() > 0),
-						"OpClosure should not be called for plain lambdas"
-					);
-
 					self.stack
 						.push(Value::Closure(Rc::new(Closure::new_with_upvalues(
 							Rc::new(upvalues),
@@ -2818,6 +2813,9 @@ where
 			Some(captured_with_stack.into())
 		};
 
+		if count == 0 && with_stack.is_none() {
+			return Ok(Upvalues::from_raw_parts(Vec::new(), None));
+		}
 		if count == 1 && with_stack.is_none() {
 			return match self.read_capture(frame, deferred) {
 				Ok(value) => Ok(Upvalues::from_single(value)),

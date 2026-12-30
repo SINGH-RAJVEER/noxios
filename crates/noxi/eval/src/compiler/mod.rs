@@ -35,7 +35,7 @@ use crate::observer::{CompilerObserver, OptionalCompilerObserver};
 use crate::opcode::{CodeIdx, Op, Position, UpvalueIdx};
 use crate::spans::ToSpan;
 use crate::upvalues::UpvalueData;
-use crate::value::{Closure, Formal, Formals, Lambda, LambdaName, NixAttrs, NixList, Thunk, Value};
+use crate::value::{Formal, Formals, Lambda, LambdaName, NixAttrs, NixList, Thunk, Value};
 use crate::warnings::{EvalWarning, WarningKind};
 use crate::{CoercionKind, NixString};
 
@@ -1673,11 +1673,11 @@ impl Compiler<'_, '_> {
 		let finished = compiled.lambda.chunk.take_finished();
 		let spare_chunk = std::mem::replace(&mut compiled.lambda.chunk, finished);
 
-		// A thunk without captures becomes a constant suspended at the span of
-		// its expression. Record it before observers can share the lambda; the
-		// blueprint of a thunk with captures records its span below.
+		// Only the code is shared. Even a closed binding needs a fresh memo
+		// cell or closure identity each time its enclosing code executes.
 		let no_captures = compiled.lambda.upvalue_count == 0 && !compiled.captures_with_stack;
-		if is_suspended_thunk && no_captures {
+		if is_suspended_thunk {
+			// The creation opcode and its capture operands all use this span.
 			compiled.lambda.suspended_span = Some(span);
 		}
 
@@ -1688,32 +1688,13 @@ impl Compiler<'_, '_> {
 			self.observer.observe_compiled_lambda(&lambda);
 		}
 
-		// If no upvalues are captured, emit directly and move on.
-		if no_captures {
-			self.emit_constant(
-				if is_suspended_thunk {
-					Value::Thunk(Thunk::new_suspended(lambda, span))
-				} else {
-					Value::Closure(Rc::new(Closure::new(lambda)))
-				},
-				node,
-			);
-			self.spare_buffers.push(SpareBuffers {
-				chunk: spare_chunk,
-				scope: compiled.scope,
-			});
-			return;
-		}
-
-		// Otherwise, we need to emit the variable number of
-		// operands that allow the runtime to close over the
-		// upvalues and leave a blueprint in the constant index from
-		// which the result can be constructed.
 		let blueprint_idx = self.chunk().push_constant(Value::Blueprint(lambda));
 
 		let code_idx = self.push_op(
 			if is_suspended_thunk {
 				Op::ThunkSuspended
+			} else if no_captures {
+				Op::Closure
 			} else {
 				Op::ThunkClosure
 			},
@@ -1732,23 +1713,7 @@ impl Compiler<'_, '_> {
 			scope: compiled.scope,
 		});
 
-		// The VM creates the thunk after reading these operands, at the span
-		// the last of them maps to, so record that span instead of looking it
-		// up for every thunk. Dead code emits no instruction to take it from.
-		if is_suspended_thunk && self.dead_scope == 0 {
-			let chunk = self.chunk();
-			let span = chunk.get_span(CodeIdx(chunk.code.len() - 1));
-			match &mut chunk.constants[blueprint_idx.0] {
-				Value::Blueprint(lambda) => {
-					Rc::get_mut(lambda)
-						.expect("a new blueprint has no other references")
-						.suspended_span = Some(span)
-				}
-				_ => unreachable!("the blueprint was just pushed"),
-			}
-		}
-
-		if !is_suspended_thunk && !self.scope()[outer_slot].needs_finaliser {
+		if !is_suspended_thunk && !no_captures && !self.scope()[outer_slot].needs_finaliser {
 			// Dead code emitted no instruction to rewrite.
 			if self.dead_scope > 0 {
 				return;

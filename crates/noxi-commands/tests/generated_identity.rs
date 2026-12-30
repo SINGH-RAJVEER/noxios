@@ -37,6 +37,13 @@ fn generated_identity_and_float_outputs_match_reference() {
 		"let foo = { bar = x: x; }; in [ foo.bar ] == [ foo.bar ]",
 		"let id = x: x; in [ (id id) ] == [ (id id) ]",
 		"let f = x: x; in [ (f == f) ([ f ] == [ f ]) (builtins.elem f [ f ]) ]",
+		// A closed expression gets a fresh identity per call. Aliases inside a call still share it.
+		"let f = i: let s = { x = _: 1; }; in s; in [ (f 1) ] == [ (f 2) ]",
+		"let f = i: [ (_: 1) ]; in (f 1) == (f 2)",
+		"let f = i: _: 1; a = f 1; in [ (builtins.elem a [ a ]) (builtins.elem a [ (f 2) ]) ]",
+		"let f = { x ? (_: 1) }: [ x ]; in f {} == f {}",
+		r#"let f = i: let s = builtins.trace "once" 3; in s + s; in [ (f 1) (f 2) ]"#,
+		r#"let f = i: builtins.tryEval (builtins.trace "try" (throw "fail")); in [ (f 1) (f 2) ]"#,
 		"[builtins.add] == [builtins.add]",
 		"let foo = { bar = { value = throw \"forced\"; }; }; in builtins.tryEval ([foo.bar] == [foo.bar])",
 		"let a = { value = throw \"forced\"; }; in builtins.tryEval (a == a)",
