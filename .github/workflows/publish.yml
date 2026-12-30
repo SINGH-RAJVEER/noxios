@@ -43,6 +43,10 @@
 ],
 "runs-on": "ubuntu-24.04",
 "timeout-minutes": 180,
+"outputs": {
+"noxi": "${{ steps.upload.outputs.noxi }}",
+"noxi-replacement": "${{ steps.upload.outputs.noxi-replacement }}"
+},
 "steps": [
 {
 "uses": "actions/checkout@11d5960a326750d5838078e36cf38b85af677262"
@@ -67,14 +71,15 @@
 },
 {
 "name": "Build both package variants",
-"run": "nix build --accept-flake-config --no-write-lock-file --max-jobs 1 --cores 2 --no-link --print-out-paths .#noxi .#noxi-replacement > \"$RUNNER_TEMP/noxi-cache-paths\""
+"run": "set -euo pipefail\nfor package in noxi noxi-replacement; do\n  path=$(nix build --accept-flake-config --no-write-lock-file --max-jobs 1 --cores 2 --no-link --print-out-paths \".#$package\")\n  echo \"$package=$path\" >> \"$RUNNER_TEMP/noxi-cache-paths\"\ndone"
 },
 {
 "name": "Upload package closures",
+"id": "upload",
 "env": {
 "CACHIX_AUTH_TOKEN": "${{ secrets.CACHIX_AUTH_TOKEN }}"
 },
-"run": "cachix push noxios < \"$RUNNER_TEMP/noxi-cache-paths\""
+"run": "set -euo pipefail\ncut -d= -f2 \"$RUNNER_TEMP/noxi-cache-paths\" | cachix push noxios\ncat \"$RUNNER_TEMP/noxi-cache-paths\" >> \"$GITHUB_OUTPUT\""
 }
 ]
 },
@@ -92,6 +97,9 @@
 "group": "crates-io-publish",
 "cancel-in-progress": false
 },
+"outputs": {
+"released": "${{ steps.release.outputs.released }}"
+},
 "steps": [
 {
 "uses": "actions/checkout@11d5960a326750d5838078e36cf38b85af677262"
@@ -108,10 +116,41 @@
 },
 {
 "name": "Tag the release",
+"id": "release",
 "env": {
 "GH_TOKEN": "${{ github.token }}"
 },
-"run": "set -euo pipefail\ntag=v$(sed -n 's/^version = \"\\(.*\\)\"$/\\1/p' crates/noxi-cli/Cargo.toml | head -n 1)\nif gh release view \"$tag\" > /dev/null 2>&1; then\n  echo \"$tag is already released\"\nelse\n  gh release create \"$tag\" --target \"$GITHUB_SHA\" --title \"noxi ${tag#v}\" --generate-notes\nfi"
+"run": "set -euo pipefail\ntag=v$(sed -n 's/^version = \"\\(.*\\)\"$/\\1/p' crates/noxi-cli/Cargo.toml | head -n 1)\nif gh release view \"$tag\" > /dev/null 2>&1; then\n  echo \"$tag is already released\"\n  # Only a rerun of the release itself is the release.\n  commit=$(gh api \"repos/$GITHUB_REPOSITORY/commits/$tag\" --jq .sha)\n  test \"$commit\" = \"$GITHUB_SHA\" || exit 0\nelse\n  gh release create \"$tag\" --target \"$GITHUB_SHA\" --title \"noxi ${tag#v}\" --generate-notes\nfi\necho \"released=true\" >> \"$GITHUB_OUTPUT\""
+}
+]
+},
+"pin": {
+"if": "needs.publish.outputs.released == 'true'",
+"needs": [
+"cache",
+"publish"
+],
+"runs-on": "ubuntu-24.04",
+"timeout-minutes": 30,
+"concurrency": {
+"group": "cachix-pin",
+"cancel-in-progress": false
+},
+"steps": [
+{
+"uses": "actions/checkout@11d5960a326750d5838078e36cf38b85af677262"
+},
+{
+"uses": "cachix/install-nix-action@d698718aa798980d17dd749f03beae0b51183399"
+},
+{
+"name": "Pin the release in the build cache",
+"env": {
+"CACHIX_AUTH_TOKEN": "${{ secrets.CACHIX_AUTH_TOKEN }}",
+"NOXI": "${{ needs.cache.outputs.noxi }}",
+"NOXI_REPLACEMENT": "${{ needs.cache.outputs.noxi-replacement }}"
+},
+"run": "nix develop --accept-flake-config --no-write-lock-file --command uv run --no-project --no-config --no-managed-python --python python3 python scripts/pin-release.py --channel stable --system x86_64-linux \"noxi=$NOXI\" \"noxi-replacement=$NOXI_REPLACEMENT\""
 }
 ]
 }

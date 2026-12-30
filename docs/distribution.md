@@ -45,16 +45,18 @@ Work is pushed to `dev`, and every merge into `main` makes a release. Before ope
 
 After the crates are on crates.io, the same job tags the commit `v` followed by the version of `noxi` and creates a GitHub release with generated notes. A tag that already exists is left alone. If a release job is cancelled or fails, rerun it before merging again: the next release needs the versions it left out.
 
+Once the release is tagged, the `pin` job pins its two builds in `noxios`, so that Cachix does not collect them when the cache fills. The pins are `stable-noxi-x86_64-linux` and `stable-noxi-replacement-x86_64-linux`, and each keeps the builds of the last 10 releases with their dependencies, except those that cache.nixos.org supplies. Only a release is pinned: other pushes are uploaded without a pin, and so is a run on `main` whose version was already released from another commit. There is no nightly channel. The job downloads each build from `noxios` before it changes a pin, so a build that was not uploaded is never pinned. Every `cachix pin` adds a revision, even for the same path, so `scripts/pin-release.py` leaves a pin alone when it already has the build or a later release. This makes the job safe to rerun, on its own or with the whole workflow. A pin only keeps a build downloadable; it does not move a branch or tag.
+
 Cargo packages and verifies the selected crates together with `--locked --all-features`, publishes them in dependency order, and the script confirms each version through the registry API. Published versions are immutable: later source changes need another patch bump. A partially completed release can be retried; already published versions are skipped. Crates.io publication is serialized and never cancels a running publication.
 
 Configure these GitHub Actions repository secrets before enabling uploads:
 
-- `CACHIX_AUTH_TOKEN`: a token with write access to the `noxios` cache. The public signing key alone cannot authorize uploads.
+- `CACHIX_AUTH_TOKEN`: a token with write access to the `noxios` cache, used to upload builds and to pin releases. The public signing key alone cannot authorize uploads.
 - `CARGO_REGISTRY_TOKEN`: a crates.io token with publish access to every publishable workspace crate, including any newly introduced crates.
 
 The workflow fails explicitly if required credentials are missing or rejected. Its jobs have read access to repository contents, except the release job, which writes the tag and the release. Dependency actions are pinned to commits. Pull requests exercise the release tests without receiving publishing secrets. The workflow uses JSON flow syntax, which is valid YAML without space indentation.
 
-Run `devenv shell -- just ci-release-check` for workflow linting and release-planner tests. Run `devenv shell -- just release-plan` for a read-only comparison with the live registry. Only the script's explicit `--publish` mode uploads crates; running a plan does not publish anything.
+Run `devenv shell -- just ci-release-check` for workflow linting and the tests of the release scripts. Run `devenv shell -- just release-plan` for a read-only comparison with the live registry. Only the script's explicit `--publish` mode uploads crates; running a plan does not publish anything.
 
 ## Additional platforms
 
