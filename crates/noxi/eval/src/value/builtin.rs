@@ -5,9 +5,10 @@
 
 use crate::errors::ErrorKind;
 use crate::vm::generators::Generator;
+use crate::vm::tasks::{Action, ArgumentStep, Begin, Coercion, Loop, Native, Need, settle};
 use codemap::Span;
 
-use super::{Thunk, Value};
+use super::Value;
 
 use std::{
 	fmt::{Debug, Display},
@@ -26,6 +27,15 @@ impl<F: Fn(Vec<Value>) -> Generator> BuiltinGen for F {}
 
 #[derive(Clone)]
 pub struct BuiltinRepr {
+	/// What every application of this builtin shares.
+	shared: Rc<Shared>,
+
+	/// Partially applied function arguments.
+	partials: Vec<Value>,
+}
+
+#[derive(Clone)]
+struct Shared {
 	name: &'static str,
 	/// Optional documentation for the builtin.
 	documentation: Option<&'static str>,
@@ -33,10 +43,11 @@ pub struct BuiltinRepr {
 
 	func: Rc<dyn BuiltinGen>,
 	synchronous: Option<SynchronousBuiltin>,
+	/// How a builtin that can suspend starts without its generator.
+	native: Option<Native>,
+	/// The strict arguments, in the order they are forced and checked.
+	steps: &'static [ArgumentStep],
 	ordered_argument_checks: bool,
-
-	/// Partially applied function arguments.
-	partials: Vec<Value>,
 }
 
 #[derive(Clone)]
@@ -52,7 +63,7 @@ enum SynchronousBody {
 }
 
 impl SynchronousBody {
-	fn call(&self, args: Vec<Value>, span: impl FnOnce() -> Span) -> Result<Value, ErrorKind> {
+	fn call(&self, args: Vec<Value>, span: &dyn Fn() -> Span) -> Result<Value, ErrorKind> {
 		match self {
 			Self::Plain(func) => func(args),
 			Self::Spanned(func) => func(span(), args),
@@ -71,64 +82,175 @@ pub enum BuiltinResult {
 	/// A builtin whose body and arguments do not need to suspend.
 	Synchronous(Result<Value, ErrorKind>),
 
-	/// A synchronous body whose strict arguments still need evaluation.
-	Pending(&'static str, PendingBuiltin),
+	/// A builtin that runs in a VM frame without a generator, and what it
+	/// needs first. Without an action, the frame has yet to start.
+	Pending(&'static str, PendingBuiltin, Option<Action>),
 }
 
-/// Argument forcing for a synchronous builtin, resumed by the VM frame loop.
-pub struct PendingBuiltin {
-	builtin: Builtin,
-	args: Vec<Value>,
-	next: usize,
+/// A builtin resumed by the VM frame loop, without a generator.
+pub struct PendingBuiltin(Work);
+
+enum Work {
+	/// Forcing the arguments.
+	Arguments {
+		builtin: Builtin,
+		args: Vec<Value>,
+		/// The next argument step.
+		next: u8,
+		waiting: Waiting,
+	},
+	Loop(Box<Loop>),
+	Coercion(Box<Coercion>),
+	/// The value awaited is the result.
+	Result,
 }
+
+/// Which argument a pending builtin awaits.
+#[derive(Clone, Copy)]
+enum Waiting {
+	None,
+	Forced(u8),
+	/// The argument is a thunk whose code the VM entered directly.
+	Entered(u8),
+}
+
+// Every frame of the VM has room for this.
+const _: () = assert!(std::mem::size_of::<PendingBuiltin>() <= 40);
 
 impl PendingBuiltin {
-	pub(crate) fn awaiting_value(&self) -> bool {
-		self.next != 0
+	pub(crate) fn coercion(coercion: Coercion) -> Self {
+		Self(Work::Coercion(Box::new(coercion)))
 	}
 
-	/// Force strict arguments from left to right. Catchable arguments go back
+	fn arguments(builtin: Builtin, args: Vec<Value>) -> Self {
+		Self(Work::Arguments {
+			builtin,
+			args,
+			next: 0,
+			waiting: Waiting::None,
+		})
+	}
+
+	pub(crate) fn awaiting_value(&self) -> bool {
+		!matches!(
+			self.0,
+			Work::Arguments {
+				waiting: Waiting::None,
+				..
+			}
+		)
+	}
+
+	/// Go on with the value asked for, if any. Catchable arguments go back
 	/// through the generated wrapper, which implements `#[catch]` and stops
-	/// before forcing later arguments when the error must propagate.
+	/// before forcing later arguments when the error must propagate. So do
+	/// arguments that fail their check, for its error.
 	pub(crate) fn advance(
 		&mut self,
 		value: Option<Value>,
-		span: Span,
-	) -> Result<Thunk, BuiltinResult> {
+		span: &dyn Fn() -> Span,
+		budget: &dyn Fn() -> usize,
+	) -> Action {
+		let (builtin, args, next, waiting) = match &mut self.0 {
+			Work::Loop(work) => return work.step(value),
+			Work::Coercion(work) => return work.step(value, span(), budget),
+			Work::Result => return Action::Done(Ok(value.expect("a value was asked for"))),
+			Work::Arguments {
+				builtin,
+				args,
+				next,
+				waiting,
+			} => (builtin, args, next, waiting),
+		};
 		if let Some(value) = value {
-			self.args[self.next - 1] = value;
-			if self.args[self.next - 1].is_catchable() {
-				return Err(self.fallback());
+			match std::mem::replace(waiting, Waiting::None) {
+				Waiting::None => unreachable!("no argument was awaited"),
+				Waiting::Forced(index) => args[index as usize] = value,
+				Waiting::Entered(index) => {
+					let slot = &mut args[index as usize];
+					let Value::Thunk(thunk) = &*slot else {
+						unreachable!("an entered argument stays a thunk")
+					};
+					match thunk.finish_direct_force(value) {
+						Some(value) => *slot = value,
+						// The code returned another thunk.
+						None => return self.fallback(span()),
+					}
+				}
 			}
 		}
-		let sync = self.builtin.0.synchronous.as_ref().unwrap();
-		while self.next < self.args.len() {
-			let index = self.next;
-			self.next += 1;
-			if !sync.strict[index] {
-				continue;
+
+		let shared = builtin.0.shared.clone();
+		// The step whose argument was just forced checks it now.
+		while let Some(step) = shared.steps.get(*next as usize) {
+			if !step.skipped(args) {
+				let argument = &mut args[step.index];
+				if !settle(argument) {
+					*waiting = Waiting::Forced(step.index as u8);
+					let Value::Thunk(thunk) = std::mem::replace(argument, Value::Null) else {
+						unreachable!("an unevaluated argument is a thunk")
+					};
+					return Action::Force(thunk, step.hint);
+				}
+				if argument.is_catchable() || !step.accepts(argument) {
+					return self.fallback(span());
+				}
 			}
-			match std::mem::replace(&mut self.args[index], Value::Null) {
-				Value::Thunk(thunk) => match thunk.force_if_evaluated() {
-					Ok(value) => self.args[index] = value,
-					Err(thunk) => return Ok(thunk),
-				},
-				value => self.args[index] = value,
-			}
-			if self.args[index].is_catchable() {
-				return Err(self.fallback());
-			}
+			*next += 1;
 		}
-		Err(BuiltinResult::Synchronous(
-			sync.func.call(std::mem::take(&mut self.args), || span),
-		))
+
+		if let Some(synchronous) = &shared.synchronous {
+			return Action::Done(synchronous.func.call(std::mem::take(args), span));
+		}
+		let native = shared
+			.native
+			.as_ref()
+			.expect("a pending builtin has a native body");
+		// A lazy argument that turned out to be an error.
+		if args.iter().any(|arg| matches!(arg, Value::Catchable(_))) {
+			return self.fallback(span());
+		}
+		match native(args, span) {
+			Begin::Done(result) => Action::Done(result),
+			Begin::Loop(mut work) => {
+				let action = work.step(None);
+				self.0 = Work::Loop(Box::new(work));
+				action
+			}
+			Begin::Context(context, value) => {
+				self.0 = Work::Result;
+				Action::Context(context, value)
+			}
+			Begin::Need(index, Need::Enter) => {
+				*waiting = Waiting::Entered(index as u8);
+				let Value::Thunk(thunk) = &args[index] else {
+					unreachable!("an unevaluated argument is a thunk")
+				};
+				Action::Enter(thunk.clone())
+			}
+			Begin::Need(index, Need::Force(hint)) => {
+				*waiting = Waiting::Forced(index as u8);
+				let Value::Thunk(thunk) = std::mem::replace(&mut args[index], Value::Null) else {
+					unreachable!("an unevaluated argument is a thunk")
+				};
+				Action::Force(thunk, hint)
+			}
+			Begin::Generator => self.fallback(span()),
+		}
 	}
 
-	fn fallback(&mut self) -> BuiltinResult {
-		BuiltinResult::Called(
-			self.builtin.name(),
-			(self.builtin.0.func)(std::mem::take(&mut self.args)),
-		)
+	/// Hand over to the generator, which finds what was forced so far
+	/// evaluated.
+	pub(crate) fn fallback(&mut self, span: Span) -> Action {
+		match &mut self.0 {
+			Work::Arguments { builtin, args, .. } => {
+				Action::Generator((builtin.0.shared.func)(std::mem::take(args)))
+			}
+			Work::Coercion(work) => work.generator(span),
+			Work::Loop(_) | Work::Result => {
+				unreachable!("a builtin that has started its work completes it")
+			}
+		}
 	}
 }
 
@@ -161,12 +283,16 @@ impl Builtin {
 		func: F,
 	) -> Self {
 		BuiltinRepr {
-			name,
-			documentation,
-			arg_count,
-			func: Rc::new(func),
-			synchronous: None,
-			ordered_argument_checks: false,
+			shared: Rc::new(Shared {
+				name,
+				documentation,
+				arg_count,
+				func: Rc::new(func),
+				synchronous: None,
+				native: None,
+				steps: &[],
+				ordered_argument_checks: false,
+			}),
 			partials: vec![],
 		}
 		.into()
@@ -189,7 +315,7 @@ impl Builtin {
 	{
 		assert_eq!(strict.len(), arg_count);
 		let mut builtin = Self::new(name, documentation, arg_count, func);
-		Rc::get_mut(&mut builtin.0).unwrap().synchronous = Some(SynchronousBuiltin {
+		builtin.shared_mut().synchronous = Some(SynchronousBuiltin {
 			strict,
 			func: SynchronousBody::Plain(Rc::new(synchronous)),
 		});
@@ -212,15 +338,32 @@ impl Builtin {
 	{
 		assert_eq!(strict.len(), arg_count);
 		let mut builtin = Self::new(name, documentation, arg_count, func);
-		Rc::get_mut(&mut builtin.0).unwrap().synchronous = Some(SynchronousBuiltin {
+		builtin.shared_mut().synchronous = Some(SynchronousBuiltin {
 			strict,
 			func: SynchronousBody::Spanned(Rc::new(synchronous)),
 		});
 		builtin
 	}
 
+	fn shared_mut(&mut self) -> &mut Shared {
+		Rc::make_mut(&mut Rc::make_mut(&mut self.0).shared)
+	}
+
+	/// How the builtin's strict arguments are forced and checked, in order.
+	pub fn with_argument_steps(mut self, steps: &'static [ArgumentStep]) -> Self {
+		self.shared_mut().steps = steps;
+		self
+	}
+
+	/// Start the builtin with `native` instead of its generator, once the
+	/// arguments of its steps are evaluated and checked.
+	pub(crate) fn with_native(mut self, native: Native) -> Self {
+		self.shared_mut().native = Some(native);
+		self
+	}
+
 	pub fn name(&self) -> &'static str {
-		self.0.name
+		self.0.shared.name
 	}
 
 	/// Count aliases of a partial application before following its arguments.
@@ -236,7 +379,7 @@ impl Builtin {
 
 	/// Whether one more argument completes the call.
 	pub(crate) fn is_last_argument(&self) -> bool {
-		self.0.partials.len() + 1 == self.0.arg_count
+		self.0.partials.len() + 1 == self.0.shared.arg_count
 	}
 
 	/// Whether the builtin has been applied to some of its arguments.
@@ -245,13 +388,13 @@ impl Builtin {
 	}
 
 	pub fn documentation(&self) -> Option<&'static str> {
-		self.0.documentation
+		self.0.shared.documentation
 	}
 
 	/// Checked builtins must validate each argument before forcing the next.
 	/// Ready values can still use their synchronous body without suspension.
 	pub fn with_ordered_argument_checks(mut self) -> Self {
-		Rc::make_mut(&mut self.0).ordered_argument_checks = true;
+		self.shared_mut().ordered_argument_checks = true;
 		self
 	}
 
@@ -259,10 +402,19 @@ impl Builtin {
 	/// After this, [`Builtin::call`] *must* be called, otherwise it may leave
 	/// the builtin in an incorrect state.
 	pub fn apply_arg(&mut self, arg: Value) {
-		Rc::make_mut(&mut self.0).partials.push(arg);
+		if let Some(repr) = Rc::get_mut(&mut self.0) {
+			repr.partials.push(arg);
+		} else {
+			// Room for every argument, which the call adds the last of.
+			let mut partials = Vec::with_capacity(self.0.shared.arg_count);
+			partials.extend_from_slice(&self.0.partials);
+			partials.push(arg);
+			let shared = self.0.shared.clone();
+			self.0 = Rc::new(BuiltinRepr { shared, partials });
+		}
 
 		debug_assert!(
-			self.0.partials.len() <= self.0.arg_count,
+			self.0.partials.len() <= self.0.shared.arg_count,
 			"noxi bug: pushed too many arguments to builtin"
 		);
 	}
@@ -270,9 +422,9 @@ impl Builtin {
 	/// Attempt to call a builtin, which will produce a generator if it is fully
 	/// applied or return the builtin if it is partially applied.
 	pub fn call(self) -> BuiltinResult {
-		if self.0.partials.len() == self.0.arg_count {
+		if self.0.partials.len() == self.0.shared.arg_count {
 			let repr = Rc::unwrap_or_clone(self.0);
-			BuiltinResult::Called(repr.name, (repr.func)(repr.partials))
+			BuiltinResult::Called(repr.shared.name, (repr.shared.func)(repr.partials))
 		} else {
 			BuiltinResult::Partial(self)
 		}
@@ -282,65 +434,87 @@ impl Builtin {
 	/// Cloned partial applications retain independent argument vectors.
 	#[cfg(test)]
 	pub(crate) fn apply(self, arg: Value) -> BuiltinResult {
-		self.apply_at(arg, || panic!("builtin did not request a span"))
+		self.apply_at(
+			arg,
+			&|| panic!("builtin did not request a span"),
+			Some(&|| 0),
+			true,
+		)
 	}
 
-	pub(crate) fn apply_at(mut self, arg: Value, span: impl FnOnce() -> Span) -> BuiltinResult {
-		if self.0.partials.len() + 1 == self.0.arg_count {
-			let mut args = match Rc::get_mut(&mut self.0) {
-				Some(repr) => std::mem::take(&mut repr.partials),
-				None => self.0.partials.clone(),
-			};
-			args.push(arg);
-			if let Some(sync) = &self.0.synchronous
-				&& args.iter().zip(sync.strict).all(|(arg, strict)| {
-					!strict || !matches!(arg, Value::Thunk(thunk) if !thunk.is_forced())
-				}) {
-				for (arg, strict) in args.iter_mut().zip(sync.strict) {
-					if *strict && matches!(arg, Value::Thunk(_)) {
-						let Value::Thunk(thunk) = std::mem::replace(arg, Value::Null) else {
-							unreachable!();
-						};
-						*arg = thunk
-							.force_if_evaluated()
-							.expect("checked memoized argument");
-					}
-				}
-				if self.0.ordered_argument_checks
-					&& args
-						.iter()
-						.zip(sync.strict)
-						.any(|(arg, strict)| *strict && arg.is_catchable())
-				{
-					// A cached throw still needs the scalar force helper's trace.
-					BuiltinResult::Called(self.0.name, (self.0.func)(args))
-				} else {
-					BuiltinResult::Synchronous(sync.func.call(args, span))
-				}
-			} else if self.0.ordered_argument_checks {
-				BuiltinResult::Called(self.0.name, (self.0.func)(args))
-			} else if self.0.synchronous.is_some() {
-				BuiltinResult::Pending(
-					self.0.name,
-					PendingBuiltin {
-						builtin: self,
-						args,
-						next: 0,
-					},
-				)
-			} else {
-				BuiltinResult::Called(self.0.name, (self.0.func)(args))
-			}
-		} else {
+	/// Apply to one more argument, and call with the last. `budget` is the
+	/// recursion budget if builtins may run natively from here; otherwise
+	/// they keep to their generators where those are described. Without
+	/// `start`, a builtin that may suspend is left for the frame loop to run.
+	pub(crate) fn apply_at(
+		mut self,
+		arg: Value,
+		span: &dyn Fn() -> Span,
+		budget: Option<&dyn Fn() -> usize>,
+		start: bool,
+	) -> BuiltinResult {
+		if self.0.partials.len() + 1 != self.0.shared.arg_count {
 			self.apply_arg(arg);
-			BuiltinResult::Partial(self)
+			return BuiltinResult::Partial(self);
+		}
+		let mut args = match Rc::get_mut(&mut self.0) {
+			Some(repr) => std::mem::take(&mut repr.partials),
+			None => {
+				let mut args = Vec::with_capacity(self.0.shared.arg_count);
+				args.extend_from_slice(&self.0.partials);
+				args
+			}
+		};
+		args.push(arg);
+		let shared = &self.0.shared;
+		if let Some(sync) = &shared.synchronous
+			&& args.iter().zip(sync.strict).all(|(arg, strict)| {
+				!strict || !matches!(arg, Value::Thunk(thunk) if !thunk.is_forced())
+			}) {
+			for (arg, strict) in args.iter_mut().zip(sync.strict) {
+				if *strict {
+					settle(arg);
+				}
+			}
+			return if shared.ordered_argument_checks
+				&& args
+					.iter()
+					.zip(sync.strict)
+					.any(|(arg, strict)| *strict && arg.is_catchable())
+			{
+				// A cached throw still needs the scalar force helper's trace.
+				BuiltinResult::Called(shared.name, (shared.func)(args))
+			} else {
+				BuiltinResult::Synchronous(sync.func.call(args, span))
+			};
+		}
+		let name = shared.name;
+		let planned = !shared.steps.is_empty() && shared.synchronous.is_some();
+		let Some(budget) = budget else {
+			return if planned && !shared.ordered_argument_checks {
+				BuiltinResult::Pending(name, PendingBuiltin::arguments(self, args), None)
+			} else {
+				BuiltinResult::Called(name, (shared.func)(args))
+			};
+		};
+		if !planned && shared.native.is_none() {
+			return BuiltinResult::Called(name, (shared.func)(args));
+		}
+		let mut pending = PendingBuiltin::arguments(self, args);
+		if !start {
+			return BuiltinResult::Pending(name, pending, None);
+		}
+		match pending.advance(None, span, budget) {
+			Action::Done(result) => BuiltinResult::Synchronous(result),
+			Action::Generator(generator) => BuiltinResult::Called(name, generator),
+			action => BuiltinResult::Pending(name, pending, Some(action)),
 		}
 	}
 }
 
 impl Debug for Builtin {
 	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-		write!(f, "builtin[{}]", self.0.name)
+		write!(f, "builtin[{}]", self.0.shared.name)
 	}
 }
 
@@ -357,7 +531,7 @@ impl Display for Builtin {
 /// Builtins are uniquely identified by their name
 impl PartialEq for Builtin {
 	fn eq(&self, other: &Self) -> bool {
-		self.0.name == other.0.name
+		self.0.shared.name == other.0.shared.name
 	}
 }
 

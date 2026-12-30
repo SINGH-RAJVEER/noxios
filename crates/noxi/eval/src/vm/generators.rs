@@ -489,27 +489,8 @@ where
 							message = VMResponse::Empty;
 						}
 						VMRequest::RecursionBudget => {
-							// Without a live deep force, no frame adds to the depth.
-							let outer_depth: usize = if self.deep_forces.get() == 0 {
-								0
-							} else {
-								self.frames
-									.iter()
-									.filter_map(|frame| match frame {
-										Frame::Generator {
-											name: "deep_force",
-											trace: FrameTrace::Dynamic(path),
-											..
-										} => Some(path.borrow().len() + 1),
-										_ => None,
-									})
-									.sum()
-							};
-							message = VMResponse::Value(Value::Integer(
-								self.max_call_depth
-									.saturating_sub(self.call_depth + outer_depth + 1)
-									as i64,
-							));
+							message =
+								VMResponse::Value(Value::Integer(self.recursion_budget() as i64));
 						}
 						// The generator's frame records the depth when it is
 						// re-enqueued, so the count lasts until it returns.
@@ -635,7 +616,9 @@ where
 
 						VMRequest::NixEquality(values, ptr_eq) => {
 							let values = *values;
-							if let Some(equal) = native::equal(&values.0, &values.1, ptr_eq) {
+							if let Some(equal) =
+								self.equal_if_evaluated(&values.0, &values.1, ptr_eq)
+							{
 								message = VMResponse::Value(Value::Bool(equal));
 								continue;
 							}
@@ -652,14 +635,8 @@ where
 								continue;
 							}
 							self.reenqueue_generator(name, span, generator);
-							self.enqueue_generator("coerce_to_string", span, |co| {
-								val.coerce_to_string(co, kind, span)
-							});
-							if let Some(context) = context
-								&& let Some(Frame::Generator { trace, .. }) = self.frames.last_mut()
-							{
-								*trace = FrameTrace::Context(context);
-							}
+							let trace = context.map_or(FrameTrace::None, FrameTrace::Context);
+							self.enqueue_coercion(span, val, kind, false, trace)?;
 							return Ok(false);
 						}
 

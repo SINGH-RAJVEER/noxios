@@ -30,6 +30,144 @@ pub(crate) fn equal(a: &Value, b: &Value, ptr_eq: PointerEquality) -> Option<boo
 	})
 }
 
+/// The most levels compared on the native stack.
+const EQUALITY_DEPTH: usize = 64;
+
+/// Compare lists, sets and evaluated thunks as `Value::nix_eq` does, unless a
+/// thunk must be forced or an error raised first. That is left to `nix_eq`,
+/// which starts over: nothing was forced here. `budget` is the recursion
+/// budget, beyond which it fails.
+pub(crate) fn equal_evaluated(
+	a: &Value,
+	b: &Value,
+	ptr_eq: PointerEquality,
+	budget: usize,
+) -> Option<bool> {
+	let mut reads = 0;
+	let equal = equal_nested(a, b, ptr_eq, false, budget.min(EQUALITY_DEPTH), &mut reads)?;
+	// Without an answer, `nix_eq` reads and counts the thunks again.
+	#[cfg(feature = "eval-diagnostics")]
+	for _ in 0..reads {
+		crate::perf_counters::thunk_force(false);
+	}
+	Some(equal)
+}
+
+fn equal_nested(
+	a: &Value,
+	b: &Value,
+	ptr_eq: PointerEquality,
+	same_cell: bool,
+	levels: usize,
+	reads: &mut usize,
+) -> Option<bool> {
+	let levels = levels.checked_sub(1)?;
+	// CppNix compares the identity of value cells, not that of a closure or
+	// container returned by two different thunks.
+	let same_cell = same_cell
+		|| (ptr_eq >= PointerEquality::AllowNested
+			&& matches!((a, b), (Value::Thunk(a), Value::Thunk(b)) if a.ptr_eq(b)));
+	let direct = !a.is_thunk() && !b.is_thunk();
+	let (a_ref, b_ref);
+	let a = match a {
+		Value::Thunk(thunk) if thunk.is_forced() => {
+			*reads += 1;
+			a_ref = thunk.value();
+			&*a_ref
+		}
+		a => a,
+	};
+	let b = match b {
+		Value::Thunk(thunk) if thunk.is_forced() => {
+			*reads += 1;
+			b_ref = thunk.value();
+			&*b_ref
+		}
+		b => b,
+	};
+	if matches!(a, Value::Thunk(_) | Value::Catchable(_))
+		|| matches!(b, Value::Thunk(_) | Value::Catchable(_))
+	{
+		return None;
+	}
+	if same_cell {
+		return Some(true);
+	}
+	let nested = ptr_eq.max(PointerEquality::AllowNested);
+	match (a, b) {
+		(Value::List(a), Value::List(b)) => {
+			let shared = a.ptr_eq(b);
+			if ptr_eq >= PointerEquality::AllowNested && direct && shared {
+				return Some(true);
+			}
+			if a.len() != b.len() {
+				return Some(false);
+			}
+			for (a, b) in a.iter().zip(b) {
+				if !equal_nested(a, b, nested, shared, levels, reads)? {
+					return Some(false);
+				}
+			}
+			Some(true)
+		}
+		(Value::Attrs(a), Value::Attrs(b)) => {
+			let shared = a.ptr_eq(b);
+			if ptr_eq >= PointerEquality::AllowNested && direct && shared {
+				return Some(true);
+			}
+			// Derivations are compared by `outPath`.
+			if let (Some(a_type), Some(b_type)) = (a.select("type"), b.select("type"))
+				&& is_derivation_type(a_type, reads)? & is_derivation_type(b_type, reads)?
+			{
+				return match (
+					evaluated(a.select("outPath")?, reads)?,
+					evaluated(b.select("outPath")?, reads)?,
+				) {
+					(Value::String(a), Value::String(b)) => Some(a == b),
+					_ => None,
+				};
+			}
+			if a.len() != b.len() {
+				return Some(false);
+			}
+			for ((a_name, a), (b_name, b)) in a.iter_sorted().zip(b.iter_sorted()) {
+				if levels == 0 {
+					return None;
+				}
+				if a_name != b_name || !equal_nested(a, b, nested, shared, levels, reads)? {
+					return Some(false);
+				}
+			}
+			Some(true)
+		}
+		(Value::List(_) | Value::Attrs(_), _) | (_, Value::List(_) | Value::Attrs(_)) => {
+			Some(false)
+		}
+		(Value::Closure(_), Value::Closure(_)) if !direct => Some(false),
+		_ => equal(a, b, ptr_eq),
+	}
+}
+
+/// The value of an evaluated thunk or value that is not an error.
+fn evaluated(value: &Value, reads: &mut usize) -> Option<Value> {
+	let value = match value {
+		Value::Thunk(thunk) if thunk.is_forced() => {
+			*reads += 1;
+			thunk.value().clone()
+		}
+		value => value.clone(),
+	};
+	(!matches!(value, Value::Thunk(_) | Value::Catchable(_))).then_some(value)
+}
+
+fn is_derivation_type(value: &Value, reads: &mut usize) -> Option<bool> {
+	Some(
+		evaluated(value, reads)?
+			.to_str()
+			.is_ok_and(|value| value == "derivation"),
+	)
+}
+
 pub(crate) fn compare(a: &Value, b: &Value) -> Option<Ordering> {
 	Some(match (a, b) {
 		(Value::Integer(a), Value::Integer(b)) => a.cmp(b),

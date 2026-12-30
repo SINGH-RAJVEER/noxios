@@ -339,6 +339,7 @@ pub fn builtins(args: TokenStream, item: TokenStream) -> TokenStream {
 				.iter()
 				.map(|arg| arg.strict)
 				.collect::<Vec<_>>();
+			let plan = argument_plan(&builtin_arguments, &checks);
 			let constructor = if span_arg.is_some() {
 				quote!(noxi_eval::Builtin::new_with_sync_span)
 			} else if synchronous {
@@ -367,7 +368,7 @@ pub fn builtins(args: TokenStream, item: TokenStream) -> TokenStream {
 						#arg_count,
 						move |values| Gen::new(|co| noxi_eval::generators::pin_generator(#fn_name(inner_state.clone(), co, values)))
 						#sync_args
-					)#checked_sync
+					)#checked_sync.with_argument_steps(&[#(#plan),*])
 				}});
 			} else {
 				let sync_args = synchronous.then(|| quote!(, &[#(#strict),*], #sync_name));
@@ -378,7 +379,7 @@ pub fn builtins(args: TokenStream, item: TokenStream) -> TokenStream {
 						#arg_count,
 						|values| Gen::new(|co| noxi_eval::generators::pin_generator(#fn_name(co, values)))
 						#sync_args
-					)#checked_sync
+					)#checked_sync.with_argument_steps(&[#(#plan),*])
 				}});
 			}
 		}
@@ -417,6 +418,67 @@ fn argument_bindings(
 	}).collect()
 }
 
+/// The arguments in the order they are forced: those with checks first.
+fn argument_order(args: &[BuiltinArgument], checks: &[ArgumentCheck]) -> Vec<usize> {
+	let mut order = Vec::new();
+	for index in checks.iter().map(|check| check.index).chain(0..args.len()) {
+		if !order.contains(&index) {
+			order.push(index);
+		}
+	}
+	order
+}
+
+/// The context frame CppNix adds while it forces a checked argument.
+fn forcing_hint(check: &ArgumentCheck) -> Option<&'static str> {
+	(!matches!(check.expected, "List" | "Attrs")).then_some(check.context)
+}
+
+/// The steps of [`argument_steps`] as data, for builtins that run without a
+/// generator.
+fn argument_plan(
+	args: &[BuiltinArgument],
+	checks: &[ArgumentCheck],
+) -> Vec<proc_macro2::TokenStream> {
+	argument_order(args, checks)
+		.into_iter()
+		.filter(|&index| args.get(index).is_some_and(|arg| arg.strict))
+		.map(|index| {
+			let arg = &args[index];
+			let check = checks
+				.iter()
+				.find(|check| check.index == index)
+				.filter(|_| !arg.catch);
+			let option = |value: Option<proc_macro2::TokenStream>| match value {
+				Some(value) => quote!(Some(#value)),
+				None => quote!(None),
+			};
+			let hint = option(
+				check
+					.and_then(forcing_hint)
+					.map(|hint| hint.to_token_stream()),
+			);
+			let expected = option(check.map(|check| {
+				let expected = Ident::new(check.expected, arg.span);
+				quote!(noxi_eval::builtins::ArgumentType::#expected)
+			}));
+			let unless_empty = option(
+				check
+					.and_then(|check| check.unless_empty)
+					.map(|index| index.to_token_stream()),
+			);
+			quote! {
+				noxi_eval::builtins::ArgumentStep {
+					index: #index,
+					hint: #hint,
+					check: #expected,
+					unless_empty: #unless_empty,
+				}
+			}
+		})
+		.collect()
+}
+
 /// Force and validate one argument at a time. Checking only after all strict
 /// arguments are forced can replace a fatal type error with a later throw.
 fn argument_steps(
@@ -424,25 +486,13 @@ fn argument_steps(
 	checks: &[ArgumentCheck],
 	asynchronous: bool,
 ) -> Vec<proc_macro2::TokenStream> {
-	let mut order = Vec::new();
-	for check in checks {
-		if !order.contains(&check.index) {
-			order.push(check.index);
-		}
-	}
-	for index in 0..args.len() {
-		if !order.contains(&index) {
-			order.push(index);
-		}
-	}
-	order.into_iter().filter_map(|index| {
+	argument_order(args, checks).into_iter().filter_map(|index| {
 		let arg = args.get(index)?;
 		if !arg.strict { return None; }
 		let ident = &arg.name;
 		let check = checks.iter().find(|check| check.index == index).filter(|_| !arg.catch);
 		let catch = (!arg.catch).then(|| quote!(if #ident.is_catchable() { return Ok(#ident); }));
-		let hint = check.filter(|check| !matches!(check.expected, "List" | "Attrs"))
-			.map(|check| check.context);
+		let hint = check.and_then(forcing_hint);
 		let before = (asynchronous).then(|| hint.map(|hint| quote! {
 			noxi_eval::generators::request_builtin_context(&co, vec![noxi_eval::Trace::new(None, #hint)]).await;
 		}));

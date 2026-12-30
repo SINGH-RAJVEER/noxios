@@ -31,6 +31,7 @@ pub use extended_regex::collating_byte;
 mod from_data;
 pub(crate) use from_data::nul_message;
 mod hash;
+mod native;
 mod sort;
 mod to_xml;
 mod versions;
@@ -48,6 +49,8 @@ pub(crate) use impure::impure_builtins_with_features;
 
 // we set NOXI_CURRENT_SYSTEM in build.rs
 pub const CURRENT_PLATFORM: &str = env!("NOXI_CURRENT_SYSTEM");
+
+pub use crate::vm::tasks::ArgumentStep;
 
 /// The type a CppNix primop forces an argument to, such as `forceList`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -85,6 +88,24 @@ fn check_arithmetic(
 	}
 }
 
+/// Whether an evaluated argument passes [`check_argument`].
+pub(crate) fn argument_matches(value: &Value, expected: ArgumentType) -> bool {
+	match (expected, value) {
+		(ArgumentType::Function, Value::Closure(_) | Value::Builtin(_)) => true,
+		(ArgumentType::Function, Value::Attrs(attrs)) => attrs.select("__functor").is_some(),
+		(ArgumentType::List, Value::List(_))
+		| (ArgumentType::Attrs, Value::Attrs(_))
+		| (ArgumentType::Int, Value::Integer(_))
+		| (ArgumentType::Bool, Value::Bool(_))
+		| (ArgumentType::Float, Value::Integer(_) | Value::Float(_))
+		| (ArgumentType::String, Value::String(_)) => true,
+		(ArgumentType::StringNoCtx, Value::String(string)) => {
+			string.context_not_allowed().is_none()
+		}
+		_ => false,
+	}
+}
+
 /// Check a forced builtin argument as the CppNix primop does, failing with
 /// its type error and `context` trace frame. The builtin macro emits these
 /// checks for the arguments listed in its table of CppNix's checks.
@@ -96,25 +117,13 @@ pub fn check_argument(
 	if let Value::Thunk(thunk) = value {
 		return check_argument(&thunk.value(), expected, context);
 	}
-	let ok = match (expected, value) {
-		(ArgumentType::Function, Value::Closure(_) | Value::Builtin(_)) => true,
-		(ArgumentType::Function, Value::Attrs(attrs)) => attrs.select("__functor").is_some(),
-		(ArgumentType::List, Value::List(_))
-		| (ArgumentType::Attrs, Value::Attrs(_))
-		| (ArgumentType::Int, Value::Integer(_))
-		| (ArgumentType::Bool, Value::Bool(_))
-		| (ArgumentType::Float, Value::Integer(_) | Value::Float(_))
-		| (ArgumentType::String, Value::String(_)) => true,
-		(ArgumentType::StringNoCtx, Value::String(string)) => {
-			if let Some(message) = string.context_not_allowed() {
-				return Err(ErrorKind::EvalError(message).trace(None, context));
-			}
-			true
-		}
-		_ => false,
-	};
-	if ok {
+	if argument_matches(value, expected) {
 		return Ok(());
+	}
+	if let (ArgumentType::StringNoCtx, Value::String(string)) = (expected, value)
+		&& let Some(message) = string.context_not_allowed()
+	{
+		return Err(ErrorKind::EvalError(message).trace(None, context));
 	}
 	let expected = match expected {
 		ArgumentType::Function => "lambda",
@@ -1695,13 +1704,8 @@ mod pure_builtins {
 						.clone()
 				)
 				.await
-			)
-			.to_str().map_err(|error| {
-				let message = if let ErrorKind::TypeError { value: Some(value), .. } = &error { format!("expected a string but found {}: {}", crate::diagnostics::show_type(value), value) } else { error.to_string() };
-				if let Some(span) = attrs.get_attr_pos("name") {
-					ErrorKind::WithContext { context: "while evaluating the `name` attribute of an element of the list passed to builtins.listToAttrs".into(), span: Some(span), underlying: Box::new(ErrorKind::At { message, span }) }
-				} else { error }
-			})?;
+			);
+			let name = list_entry_name(&name, &attrs)?;
 			let value = attrs
 				.select_required("value")
 				.trace(None, "in a {name=...; value=...;} pair")?
@@ -1803,27 +1807,7 @@ mod pure_builtins {
 		check_argument(&s, ArgumentType::String, hint)?;
 		let s = s.to_contextful_str()?;
 
-		match re.captures(s.as_bytes()) {
-			Some(caps) => Ok(Value::List(
-				caps.iter()
-					.skip(1)
-					.map(|grp| {
-						// Surprisingly, Nix does not propagate
-						// the original context here.
-						// Though, it accepts contextful strings as an argument.
-						// An example of such behaviors in nixpkgs
-						// can be observed in make-initrd.nix when it comes
-						// to compressors which are matched over their full command
-						// and then a compressor name will be extracted from that.
-						grp.as_ref()
-							.map(|g| Value::from(&s.as_bytes()[g.clone()]))
-							.unwrap_or(Value::Null)
-					})
-					.collect::<Vec<Value>>()
-					.into(),
-			)),
-			None => Ok(Value::Null),
-		}
+		Ok(match_groups(&re, s.as_bytes()))
 	}
 
 	#[builtin("mul")]
@@ -2201,33 +2185,7 @@ mod pure_builtins {
 		}
 		let x = x.to_contextful_str()?;
 
-		if beg < 0 {
-			return Err(ErrorKind::EvalError(
-				"negative start position in 'substring'".into(),
-			));
-		}
-		let beg = beg as usize;
-
-		// Nix doesn't assert that the length argument is
-		// non-negative when the starting index is GTE the
-		// string's length.
-		if beg >= x.len() {
-			return Ok(Value::from(NixString::new_inherit_context_from(
-				&x,
-				BString::default(),
-			)));
-		}
-
-		let end = if len < 0 {
-			x.len()
-		} else {
-			cmp::min(beg + (len as usize), x.len())
-		};
-
-		Ok(Value::from(NixString::new_inherit_context_from(
-			&x,
-			&x[beg..end],
-		)))
+		substring(&x, beg, len)
 	}
 
 	#[builtin("tail")]
@@ -2439,28 +2397,114 @@ mod pure_builtins {
 			}
 		}
 
-		if merged.is_empty() {
-			return Ok(Value::attrs(NixAttrs::empty()));
-		}
 		let span = generators::request_span(&co).await;
-
-		// apply the function to each element
 		let position = match &f {
 			Value::Closure(c) => c.lambda().span.unwrap_or(span),
 			_ => span,
 		};
-		let lambda = Thunk::map_attrs_lambda(f, position, true);
-		let attrs = merged.into_iter().map(|(key, vals)| {
+		Ok(zipped_attrs(f, merged, position))
+	}
+}
+
+/// The result of `builtins.zipAttrsWith` for the values of each attribute.
+pub(crate) fn zipped_attrs(
+	f: Value,
+	merged: FxHashMap<NixString, Vec<Value>>,
+	position: codemap::Span,
+) -> Value {
+	if merged.is_empty() {
+		return Value::attrs(NixAttrs::empty());
+	}
+	let lambda = Thunk::map_attrs_lambda(f, position, true);
+	Value::attrs(NixAttrs::from_iter(merged.into_iter().map(
+		|(key, vals)| {
 			let val = Value::Thunk(Thunk::mapped_attr(
 				lambda.clone(),
 				key.clone().into(),
 				Value::List(NixList::construct(vals.len(), vals)),
 			));
 			(key, val)
-		});
+		},
+	)))
+}
 
-		Ok(Value::attrs(NixAttrs::from_iter(attrs)))
+/// The evaluated `name` of an element `attrs` of `builtins.listToAttrs`.
+pub(crate) fn list_entry_name(name: &Value, attrs: &NixAttrs) -> Result<NixString, ErrorKind> {
+	name.to_str().map_err(|error| {
+		let message = match &error {
+			ErrorKind::TypeError {
+				value: Some(value), ..
+			} => format!(
+				"expected a string but found {}: {}",
+				crate::diagnostics::show_type(value),
+				value
+			),
+			_ => error.to_string(),
+		};
+		match attrs.get_attr_pos("name") {
+			Some(span) => ErrorKind::WithContext {
+				context: "while evaluating the `name` attribute of an element of the list passed to builtins.listToAttrs".into(),
+				span: Some(span),
+				underlying: Box::new(ErrorKind::At { message, span }),
+			},
+			None => error,
+		}
+	})
+}
+
+/// The groups `builtins.match` returns for a subject, or null.
+fn match_groups(regex: &extended_regex::FullRegex, subject: &[u8]) -> Value {
+	match regex.captures(subject) {
+		Some(caps) => Value::List(
+			caps.iter()
+				.skip(1)
+				.map(|grp| {
+					// Surprisingly, Nix does not propagate the original context
+					// here. Though, it accepts contextful strings as an argument.
+					// An example of such behaviors in nixpkgs can be observed in
+					// make-initrd.nix when it comes to compressors which are
+					// matched over their full command and then a compressor name
+					// will be extracted from that.
+					grp.as_ref()
+						.map(|g| Value::from(&subject[g.clone()]))
+						.unwrap_or(Value::Null)
+				})
+				.collect::<Vec<Value>>()
+				.into(),
+		),
+		None => Value::Null,
 	}
+}
+
+/// `builtins.substring` of a coerced string.
+fn substring(x: &NixString, beg: i64, len: i64) -> Result<Value, ErrorKind> {
+	if beg < 0 {
+		return Err(ErrorKind::EvalError(
+			"negative start position in 'substring'".into(),
+		));
+	}
+	let beg = beg as usize;
+
+	// Nix doesn't assert that the length argument is
+	// non-negative when the starting index is GTE the
+	// string's length.
+	if beg >= x.len() {
+		return Ok(Value::from(NixString::new_inherit_context_from(
+			x,
+			bstr::BString::default(),
+		)));
+	}
+
+	let end = if len < 0 {
+		x.len()
+	} else {
+		cmp::min(beg + (len as usize), x.len())
+	};
+
+	Ok(Value::from(NixString::new_inherit_context_from(
+		x,
+		&x[beg..end],
+	)))
 }
 
 /// CppNix checks the intermediate double, including precision loss for integer inputs.
@@ -2525,11 +2569,13 @@ pub(crate) fn pure_builtins_with_messages(
 	experimental_features: ExperimentalFeatures,
 	messages: EvaluationMessages,
 ) -> Vec<(&'static str, Value)> {
-	let mut result = pure_builtins::builtins(Rc::new(BuiltinState {
+	let state = Rc::new(BuiltinState {
 		experimental_features,
 		messages,
 		..Default::default()
-	}));
+	});
+	let mut result = pure_builtins::builtins(state.clone());
+	native::attach(&mut result, &state);
 
 	// Pure-value builtins
 	result.push(("nixVersion", Value::from("2.35.2")));
@@ -2649,5 +2695,7 @@ mod placeholder_builtins {
 }
 
 pub fn placeholders() -> Vec<(&'static str, Value)> {
-	placeholder_builtins::builtins()
+	let mut result = placeholder_builtins::builtins();
+	native::attach_placeholders(&mut result);
+	result
 }

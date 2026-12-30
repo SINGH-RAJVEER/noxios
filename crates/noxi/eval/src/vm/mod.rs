@@ -14,6 +14,7 @@ mod capture;
 pub mod generators;
 mod macros;
 pub(crate) mod native;
+pub(crate) mod tasks;
 
 use bstr::{BString, ByteSlice, ByteVec};
 use codemap::Span;
@@ -1097,42 +1098,22 @@ where
 						self.observer
 							.observe_enter_generator(frame_id, name, &self.stack);
 						let value = pending.awaiting_value().then(|| self.stack_pop());
-						match pending.advance(value, span) {
-							Ok(thunk) => {
-								self.frames.push(Frame::Builtin {
-									name,
-									pending,
-									span,
-									depth,
-									trace: std::mem::take(&mut self.current.1),
-								});
-								self.enqueue_force(span, thunk);
-								self.observer.observe_suspend_generator(
-									frame_id,
-									name,
-									&self.stack,
-								);
-							}
-							Err(BuiltinResult::Synchronous(result)) => {
-								let value = result.with_span(span, &self)?;
-								let value = self.trace_catchable(value, None, None);
-								self.stack.push(value);
-								self.observer
-									.observe_exit_generator(frame_id, name, &self.stack);
-							}
-							Err(BuiltinResult::Called(name, generator)) => {
-								self.frames.push(Frame::Generator {
-									name,
-									generator,
-									span,
-									depth,
-									state: GeneratorState::Running,
-									trace: std::mem::take(&mut self.current.1),
-								});
-							}
-							Err(_) => {
-								unreachable!("pending builtin returned a partial application")
-							}
+						// The context of a forced value ends with it.
+						if !matches!(value, None | Some(Value::Catchable(_)))
+							&& let FrameTrace::Builtin {
+								contexts: contexts @ Some(_),
+								..
+							} = &mut self.current.1
+						{
+							*contexts = None;
+						}
+						let action = pending.advance(value, &|| span, &|| self.recursion_budget());
+						if self.run_builtin(name, pending, span, depth, action)? {
+							self.observer
+								.observe_exit_generator(frame_id, name, &self.stack);
+						} else {
+							self.observer
+								.observe_suspend_generator(frame_id, name, &self.stack);
 						}
 					}
 					Frame::BytecodeFrame {
@@ -1485,7 +1466,7 @@ where
 					let callable = self.stack_pop();
 					if let Value::Builtin(builtin) = callable {
 						let builtin_name = builtin.name();
-						match self.apply_builtin(builtin, || frame.current_span()) {
+						match self.apply_builtin(builtin, &|| frame.current_span(), true) {
 							BuiltinResult::Partial(partial) => {
 								self.stack.push(Value::Builtin(partial))
 							}
@@ -1731,7 +1712,7 @@ where
 
 				Op::Equal => lifted_pop! {
 					self(b, a) => {
-						if let Some(equal) = native::equal(&a, &b, PointerEquality::ForbidAll) {
+						if let Some(equal) = self.equal_if_evaluated(&a, &b, PointerEquality::ForbidAll) {
 							self.stack.push(Value::Bool(equal));
 							continue;
 						}
@@ -1898,13 +1879,7 @@ where
 					let gen_span = frame.current_span();
 					self.push_bytecode_frame(span, frame);
 
-					self.enqueue_generator("coerce_to_string", gen_span, |co| async move {
-						value
-							.coerce_to_string(co, kind, gen_span)
-							.await
-							.trace(Some(gen_span), "while evaluating a path segment")
-					});
-
+					self.enqueue_coercion(gen_span, value, kind, true, FrameTrace::None)?;
 					return Ok(false);
 				}
 
@@ -2560,15 +2535,30 @@ where
 		builtin: Builtin,
 	) -> EvalResult<()> {
 		let builtin_name = builtin.name();
-		let result = self.apply_builtin(builtin, || span);
+		// Started from the frame loop: a builtin that calls builtins would
+		// otherwise nest on the native stack.
+		let result = self.apply_builtin(builtin, &|| span, false);
 		self.finish_builtin(span, call_site, builtin_name, result)
 	}
 
-	fn apply_builtin(&mut self, builtin: Builtin, span: impl FnOnce() -> Span) -> BuiltinResult {
+	/// Apply a builtin to the argument on the stack. If `start` is set, one
+	/// that runs without a generator starts at once.
+	fn apply_builtin(
+		&mut self,
+		builtin: Builtin,
+		span: &dyn Fn() -> Span,
+		start: bool,
+	) -> BuiltinResult {
 		if let Some(observer) = &mut self.observer.0 {
 			observer.observe_enter_builtin(&builtin, &self.stack);
 		}
-		builtin.apply_at(self.stack_pop(), span)
+		let argument = self.stack_pop();
+		let budget = || self.recursion_budget();
+		let budget: Option<&dyn Fn() -> usize> = match self.runs_natively() {
+			true => Some(&budget),
+			false => None,
+		};
+		builtin.apply_at(argument, span, budget, start)
 	}
 
 	fn finish_builtin(
@@ -2579,18 +2569,28 @@ where
 		result: BuiltinResult,
 	) -> EvalResult<()> {
 		match result {
-			BuiltinResult::Pending(name, pending) => self.frames.push(Frame::Builtin {
-				name,
-				pending,
-				span,
-				depth: self.call_depth,
-				trace: FrameTrace::Builtin {
+			BuiltinResult::Pending(name, pending, action) => {
+				let trace = FrameTrace::Builtin {
 					name,
 					call_site,
 					contexts: None,
 					path: None,
-				},
-			}),
+				};
+				let depth = self.call_depth;
+				match action {
+					Some(action) => {
+						self.current = (self.frames.len(), trace);
+						self.run_builtin(name, pending, span, depth, action)?;
+					}
+					None => self.frames.push(Frame::Builtin {
+						name,
+						pending,
+						span,
+						depth,
+						trace,
+					}),
+				}
+			}
 			// Partially applied builtin is just pushed back on the stack.
 			BuiltinResult::Partial(partial) => self.stack.push(Value::Builtin(partial)),
 			BuiltinResult::Synchronous(result) => {
@@ -3235,6 +3235,26 @@ mod tests {
 	#[case("let f = { a }: a; g = x: f x; in g { b = 1; }")]
 	#[case("let f = x: x.missing; g = x: 1 + f x; in g { }")]
 	#[case("let x = 1; in x 2")]
+	// Builtins that run without a generator unless they are observed.
+	#[case("builtins.foldl' (a: b: a + b) (1 + 1) (map (x: x * 2) [ 1 2 3 ])")]
+	#[case("builtins.filter (x: if x == 2 then throw \"no\" else true) [ 1 2 (abort \"late\") ]")]
+	#[case("let f = x: x; in [ (builtins.elem f [ f ]) (builtins.elem 2 [ 1 (1 + 1) ]) ]")]
+	#[case("builtins.concatStringsSep \",\" [ { outPath = { outPath = \"a\"; }; } (1 + 1) ]")]
+	#[case(
+		"builtins.listToAttrs [ { name = \"a\" + \"b\"; value = 1; } { name = 1; value = 2; } ]"
+	)]
+	#[case("let v = throw \"twice\"; in [ (builtins.tryEval \"${v}\") (builtins.stringLength v) ]")]
+	#[case("let l = n: if n == 0 then [ ] else [ (l (n - 1)) ]; in l 200 == l 200")]
+	#[case("let f = { g = x: x; }; in [ (f == f) ([ f ] == [ f ]) ({ g = x: x; } == f) ]")]
+	#[case(
+		"{ type = \"derivation\"; outPath = \"a\"; b = 1; } == { type = \"derivation\"; outPath = \"a\"; }"
+	)]
+	#[case("[ { a = 1; } ] == [ { a = 1; b = abort \"length first\"; } ]")]
+	#[case(
+		"let v = throw \"key\"; in builtins.seq (builtins.tryEval v) (builtins.removeAttrs { } [ v ])"
+	)]
+	#[case("builtins.genList (throw \"function\") (1 + 1)")]
+	#[case("builtins.removeAttrs { a = 1; b = 2; } [ (\"a\" + \"\") (1 + 1) ]")]
 	fn direct_execution_matches_observed_execution(#[case] expression: &str) {
 		// Deep forcing reads every element rather than leaving thunks.
 		let expression = format!("let v = ({expression}); in builtins.deepSeq v v");
