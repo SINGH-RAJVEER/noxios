@@ -19,16 +19,16 @@ const DIGIT: u8 = 1 << 3;
 const SPACE: u8 = 1 << 4;
 /// A path character other than `/`.
 const WORD: u8 = 1 << 5;
-/// A byte that may end or escape something in a string.
-const STRING: u8 = 1 << 6;
+/// A byte of both identifiers and words: all of them but `'`, `.` and `+`.
+const NAME: u8 = 1 << 6;
 
 static CLASS: [u8; 256] = {
 	let mut table = [0; 256];
 	let mut byte = 0;
 	while byte < 256 {
 		table[byte] = match byte as u8 {
-			b'a'..=b'z' | b'A'..=b'Z' | b'_' | b'-' => PATH | URI | IDENT | WORD,
-			b'0'..=b'9' => PATH | URI | IDENT | WORD | DIGIT,
+			b'a'..=b'z' | b'A'..=b'Z' | b'_' | b'-' => PATH | URI | IDENT | WORD | NAME,
+			b'0'..=b'9' => PATH | URI | IDENT | WORD | NAME | DIGIT,
 			b'.' | b'+' => PATH | URI | WORD,
 			b'/' => PATH | URI,
 			b'\'' => URI | IDENT,
@@ -36,13 +36,32 @@ static CLASS: [u8; 256] = {
 			b'\t'..=b'\r' | b' ' => SPACE,
 			_ => 0,
 		};
-		if matches!(byte as u8, b'"' | b'\\' | b'\'' | b'$') {
-			table[byte] |= STRING;
-		}
 		byte += 1;
 	}
 	table
 };
+
+/// The position from `pos` on of the first byte that is one of `stops`.
+fn find_any<const N: usize>(bytes: &[u8], pos: usize, stops: [u8; N]) -> Option<usize> {
+	const ONES: u64 = u64::from_ne_bytes([1; 8]);
+	let mut rest = &bytes[pos..];
+	// Eight bytes at a time: the lowest high bit that is set below belongs to
+	// the first zero byte of `word ^ stop`.
+	while let Some((chunk, after)) = rest.split_first_chunk() {
+		let word = u64::from_le_bytes(*chunk);
+		let mut found = 0;
+		for stop in stops {
+			let zero = word ^ (ONES * u64::from(stop));
+			found |= zero.wrapping_sub(ONES) & !zero & (ONES << 7);
+		}
+		if found != 0 {
+			return Some(bytes.len() - rest.len() + found.trailing_zeros() as usize / 8);
+		}
+		rest = after;
+	}
+	let index = rest.iter().position(|byte| stops.contains(byte))?;
+	Some(bytes.len() - rest.len() + index)
+}
 
 /// What the position is nested in, innermost last.
 #[derive(Clone, Copy)]
@@ -58,6 +77,8 @@ struct Tokenizer<'s> {
 	pos: usize,
 	context: Vec<Context>,
 	tokens: Vec<Token>,
+	/// No path or URI starts between the position and this one.
+	plain_until: usize,
 }
 
 /// The tokens of `src` without whitespace and comments, or `None` if it has a
@@ -70,6 +91,7 @@ pub(super) fn tokenize(src: &str) -> Option<Vec<Token>> {
 		pos: 0,
 		context: Vec::new(),
 		tokens: Vec::with_capacity(src.len() / 4),
+		plain_until: 0,
 	};
 	while tokenizer.step()? {}
 	#[cfg(debug_assertions)]
@@ -90,10 +112,17 @@ impl Tokenizer<'_> {
 		self.at(pos).is_some_and(|b| CLASS[b as usize] & class != 0)
 	}
 
+	/// The end of the bytes of `class` that start at `pos`.
+	fn end_of(&self, pos: usize, class: u8) -> usize {
+		let rest = self.bytes.get(pos..).unwrap_or_default();
+		pos + rest
+			.iter()
+			.position(|&b| CLASS[b as usize] & class == 0)
+			.unwrap_or(rest.len())
+	}
+
 	fn skip(&mut self, class: u8) {
-		while self.is(self.pos, class) {
-			self.pos += 1;
-		}
+		self.pos = self.end_of(self.pos, class);
 	}
 
 	fn emit(&mut self, kind: SyntaxKind, start: usize) {
@@ -167,10 +196,13 @@ impl Tokenizer<'_> {
 			b'/' => match next {
 				Some(b'*') => {
 					let mut end = start + 2;
-					while (self.at(end)?, self.at(end + 1)?) != (b'*', b'/') {
-						end += 1;
+					loop {
+						end += self.bytes.get(end..)?.find_byte(b'*')? + 1;
+						if self.at(end) == Some(b'/') {
+							break;
+						}
 					}
-					self.pos = end + 2;
+					self.pos = end + 1;
 				}
 				Some(b'/') => self.bump(TOKEN_UPDATE, 2),
 				Some(b'$') if self.at(start + 2) == Some(b'{') => {
@@ -241,12 +273,19 @@ impl Tokenizer<'_> {
 			return Some(());
 		}
 
-		let mut end = start + 1;
-		while self.is(end, WORD) {
-			end += 1;
+		// Most names end at the first byte that only a path or URI goes on
+		// after, so look for the rest of one only there. The parts of `a.b.c`
+		// share what follows them, which is looked at once.
+		let name = self.end_of(start + 1, NAME);
+		let mut end = name;
+		if start < self.plain_until {
+			end = self.plain_until;
+		} else if self.is(end, WORD) {
+			end = self.end_of(end, WORD);
 		}
 		let mut uri = false;
 		match self.at(end) {
+			_ if start < self.plain_until => {}
 			Some(b'/') => {
 				let path = match self.at(end + 1) {
 					None | Some(b'/' | b'*') => false,
@@ -260,7 +299,7 @@ impl Tokenizer<'_> {
 			Some(b':') => {
 				uri = self.is(end + 1, URI) && !self.bytes[start..end].contains(&b'_');
 			}
-			_ => {}
+			_ => self.plain_until = end,
 		}
 
 		match byte {
@@ -289,7 +328,10 @@ impl Tokenizer<'_> {
 				self.emit(TOKEN_URI, start);
 			}
 			_ => {
-				self.skip(IDENT);
+				self.pos = name;
+				if self.peek() == Some(b'\'') {
+					self.skip(IDENT);
+				}
 				let kind = match &self.bytes[start..self.pos] {
 					b"assert" => TOKEN_ASSERT,
 					b"else" => TOKEN_ELSE,
@@ -382,8 +424,11 @@ impl Tokenizer<'_> {
 	fn string(&mut self, multiline: bool) -> Option<()> {
 		let start = self.pos;
 		loop {
-			let rest = &self.bytes[self.pos..];
-			self.pos += rest.iter().position(|&b| CLASS[b as usize] & STRING != 0)?;
+			self.pos = if multiline {
+				find_any(self.bytes, self.pos, [b'\'', b'$'])?
+			} else {
+				find_any(self.bytes, self.pos, [b'"', b'\\', b'$'])?
+			};
 			let byte = self.peek()?;
 			let next = self.at(self.pos + 1);
 			match byte {

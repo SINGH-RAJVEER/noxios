@@ -274,6 +274,33 @@ mod tests {
 		}
 	}
 
+	/// Every chain of three operators, some of them after `!`, `-` or `?`:
+	/// accepted if rnix accepts it, and with its tree, which debug builds
+	/// compare on each parse.
+	#[test]
+	fn operator_chains_match_rnix() {
+		const OPERATORS: [&str; 17] = [
+			"<|", "|>", "->", "||", "&&", "==", "!=", "<", "<=", ">", ">=", "//", "+", "-", "*",
+			"/", "++",
+		];
+		const OPERANDS: [&str; 7] = ["a", "b", "!c", "-d", "e ? f", "!g ? h", "-!i"];
+		let (mut accepted, mut rejected) = (0, 0);
+		for chain in 0..17usize.pow(3) {
+			let mut src = OPERANDS[chain % 7].to_owned();
+			for (operator, operand) in [
+				(chain % 17, chain / 5 % 7),
+				(chain / 17 % 17, chain / 11 % 7),
+				(chain / 289, chain / 23 % 7),
+			] {
+				src += &format!(" {} {}", OPERATORS[operator], OPERANDS[operand]);
+			}
+			let parsed = super::parse(&src).is_some();
+			assert_eq!(parsed, rnix::Root::parse(&src).errors().is_empty(), "{src}");
+			*(if parsed { &mut accepted } else { &mut rejected }) += 1;
+		}
+		assert!(accepted > 500 && rejected > 500, "{accepted}, {rejected}");
+	}
+
 	/// The parts of each string in `src`, with `None` for an interpolation.
 	fn strings(src: &str) -> Option<Vec<Vec<Option<String>>>> {
 		use super::ast::{AstNode, InterpolPart, Str};

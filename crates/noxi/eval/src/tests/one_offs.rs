@@ -626,3 +626,30 @@ fn jumps_pass_large_branches() {
 		assert!(matches!(result.value, Some(Value::Integer(value)) if value == expected));
 	}
 }
+
+/// Names are compared by a mark of their length and ends first, and hashed
+/// only in sets with many of them.
+#[test]
+fn duplicate_names_are_found_in_sets_of_any_size() {
+	for count in [2, 23, 24, 25, 60] {
+		// The same length and ends for every name.
+		let names: Vec<String> = (10..10 + count).map(|i| format!("name{i}name")).collect();
+		let set: String = names.iter().map(|name| format!("{name} = 1; ")).collect();
+		let errors = |code: &str| {
+			Evaluation::builder_pure()
+				.build()
+				.evaluate(code, None)
+				.errors
+		};
+		assert!(errors(&format!("{{ {set} }}")).is_empty(), "{count}");
+		for name in [&names[0], &names[count - 1]] {
+			let found = errors(&format!("{{ {set} {name} = 2; }}"));
+			assert_eq!(found.len(), 1, "{count} {name}");
+			let message = found[0].fancy_format_str();
+			assert!(
+				message.contains(&format!("attribute '{name}' already defined")),
+				"{message}"
+			);
+		}
+	}
+}

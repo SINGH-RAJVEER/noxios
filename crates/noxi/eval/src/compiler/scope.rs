@@ -20,7 +20,7 @@ use crate::opcode::{StackIdx, UpvalueIdx};
 #[derive(Debug)]
 enum LocalName {
 	/// Normally declared local with a statically known name.
-	Ident(String),
+	Ident(SmolStr),
 
 	/// Phantom stack value (e.g. attribute set used for `with`) that
 	/// must be accounted for to calculate correct stack offsets. A
@@ -62,7 +62,7 @@ impl Local {
 	pub fn name(&self) -> Option<SmolStr> {
 		match &self.name {
 			LocalName::Phantom(name) => name.clone(),
-			LocalName::Ident(name) => Some(SmolStr::new(name)),
+			LocalName::Ident(name) => Some(name.clone()),
 		}
 	}
 
@@ -167,7 +167,7 @@ pub struct Scope {
 	pub upvalues: Vec<Upvalue>,
 
 	/// Secondary by-name index over locals.
-	by_name: FxHashMap<String, ByName>,
+	by_name: FxHashMap<SmolStr, ByName>,
 
 	/// How many scopes "deep" are these locals?
 	scope_depth: usize,
@@ -191,29 +191,23 @@ impl Index<LocalIdx> for Scope {
 }
 
 impl Scope {
-	/// Inherit scope details from a parent scope (required for
-	/// correctly nesting scopes in lambdas and thunks when special
-	/// scope features like dynamic resolution are present).
-	pub fn inherit(&self) -> Self {
-		Self {
-			scope_depth: self.scope_depth + 1,
-			with_stack_size: self.with_stack_size,
-			..Default::default()
-		}
-	}
-
-	/// As [`Scope::inherit`], built in the buffers of the finished scope
-	/// `spare`.
-	pub fn inherit_into(&self, mut spare: Self) -> Self {
-		spare.locals.clear();
-		spare.upvalues.clear();
-		spare.uninitialised_by_depth.clear();
-		Self {
-			locals: spare.locals,
-			upvalues: spare.upvalues,
-			uninitialised_by_depth: spare.uninitialised_by_depth,
-			..self.inherit()
-		}
+	/// Make this finished scope one nested in `outer`, which keeps the depth
+	/// and the dynamic resolution of names around it, in its own buffers.
+	pub fn reuse_in(&mut self, outer: &Self) {
+		let Self {
+			locals,
+			upvalues,
+			by_name,
+			scope_depth,
+			with_stack_size,
+			uninitialised_by_depth,
+		} = self;
+		locals.clear();
+		upvalues.clear();
+		by_name.clear();
+		uninitialised_by_depth.clear();
+		*scope_depth = outer.scope_depth + 1;
+		*with_stack_size = outer.with_stack_size;
 	}
 
 	/// Increase the `with`-stack size of this scope.
@@ -286,7 +280,7 @@ impl Scope {
 	/// index of a previous local shadowed by this one.
 	pub fn declare_local(
 		&mut self,
-		name: String,
+		name: SmolStr,
 		span: codemap::Span,
 	) -> (LocalIdx, Option<LocalIdx>) {
 		let idx = LocalIdx(self.locals.len());
@@ -319,7 +313,7 @@ impl Scope {
 	pub fn declare_constant(&mut self, name: String) -> LocalIdx {
 		let idx = LocalIdx(self.locals.len());
 		self.locals.push(Local {
-			name: LocalName::Ident(name.clone()),
+			name: LocalName::Ident(name.as_str().into()),
 			span: None,
 			depth: 0,
 			initialised: true,
@@ -329,7 +323,7 @@ impl Scope {
 		});
 		// We don't need to worry about shadowing for constants; they're defined at the toplevel
 		// always
-		self.by_name.insert(name, ByName::Single(idx));
+		self.by_name.insert(name.into(), ByName::Single(idx));
 		idx
 	}
 

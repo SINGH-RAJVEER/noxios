@@ -1117,8 +1117,8 @@ fn inherit_froms_count(node: &ast::Expr) -> usize {
 /// Whether the names that the bindings of a set or `let` start with differ, as
 /// far as they are known. Paths can only meet in a set where they start with
 /// the same name, so nothing is defined twice if this holds for every set.
-fn has_distinct_names(node: ast::AnyNode<'_>) -> bool {
-	let mut names: SmallNames<'_> = SmallNames::default();
+fn has_distinct_names<'a>(node: ast::AnyNode<'a>, names: &mut SmallNames<'a>) -> bool {
+	names.clear();
 	node.child_nodes().all(|child| {
 		let mut attrs = match child.kind() {
 			SyntaxKind::NODE_ATTRPATH_VALUE => {
@@ -1136,12 +1136,34 @@ fn has_distinct_names(node: ast::AnyNode<'_>) -> bool {
 /// A set of names that compares the first few without hashing them.
 #[derive(Default)]
 struct SmallNames<'a> {
+	/// The [`mark`](Self::mark) of each of `few`.
+	marks: Vec<u64>,
 	few: Vec<Cow<'a, str>>,
 	many: FxHashSet<Cow<'a, str>>,
 }
 
 impl<'a> SmallNames<'a> {
-	const FEW: usize = 8;
+	const FEW: usize = 24;
+
+	fn clear(&mut self) {
+		self.marks.clear();
+		self.few.clear();
+		self.many.clear();
+	}
+
+	/// The length and both ends of a name, which tell most names apart.
+	fn mark(name: &str) -> u64 {
+		let bytes = name.as_bytes();
+		let ends = match (bytes.first_chunk::<4>(), bytes.last_chunk::<4>()) {
+			(Some(first), Some(last)) => {
+				u64::from(u32::from_le_bytes(*first)) | u64::from(u32::from_le_bytes(*last)) << 32
+			}
+			_ => bytes
+				.iter()
+				.fold(0, |ends, &byte| ends << 8 | u64::from(byte)),
+		};
+		ends ^ (bytes.len() as u64).rotate_right(8)
+	}
 
 	/// Add the name of `attr`, if it is known. Returns whether it is new.
 	fn insert(&mut self, attr: ast::Attr<'a>) -> bool {
@@ -1154,10 +1176,12 @@ impl<'a> SmallNames<'a> {
 			},
 		};
 		if self.many.is_empty() {
-			if self.few.contains(&name) {
+			let mark = Self::mark(&name);
+			if self.marks.contains(&mark) && self.few.contains(&name) {
 				return false;
 			}
 			if self.few.len() < Self::FEW {
+				self.marks.push(mark);
 				self.few.push(name);
 				return true;
 			}
@@ -1276,7 +1300,11 @@ pub(super) fn check_duplicates(
 		let node = tree.node(id);
 		(first <= node.first && node.last <= last).then(|| expr.any().at(id))
 	});
-	if nodes.clone().all(has_distinct_names) {
+	let mut names = SmallNames::default();
+	if nodes
+		.clone()
+		.all(|node| has_distinct_names(node, &mut names))
+	{
 		return Ok(());
 	}
 	let mut visited = FxHashSet::default();

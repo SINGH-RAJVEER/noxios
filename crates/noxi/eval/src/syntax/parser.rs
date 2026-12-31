@@ -7,6 +7,7 @@
 //! A node therefore spans from its first to its last token, which is all
 //! this tree records.
 
+use bstr::ByteSlice;
 use rnix::SyntaxKind::{self, *};
 
 use super::{Facts, Node, NodeId, Token, Tree};
@@ -24,11 +25,40 @@ struct Checkpoint {
 	token: u32,
 }
 
-struct Open {
-	kind: SyntaxKind,
-	mark: u32,
-	first: u32,
+/// What an operator does with others of its level.
+#[derive(Clone, Copy)]
+enum Associates {
+	Left,
+	Right,
+	Not,
 }
+
+/// The level of `!`, whose operand is a sum.
+const INVERT: u8 = 9;
+
+/// How tightly each token binds as a binary operator, or zero if it is none.
+static BINARY: [(u8, Associates); NODE_WITH as usize + 1] = {
+	use Associates::*;
+	let mut table = [(0, Left); NODE_WITH as usize + 1];
+	table[TOKEN_PIPE_LEFT as usize] = (1, Right);
+	table[TOKEN_PIPE_RIGHT as usize] = (2, Left);
+	table[TOKEN_IMPLICATION as usize] = (3, Right);
+	table[TOKEN_OR_OR as usize] = (4, Left);
+	table[TOKEN_AND_AND as usize] = (5, Left);
+	table[TOKEN_EQUAL as usize] = (6, Not);
+	table[TOKEN_NOT_EQUAL as usize] = (6, Not);
+	table[TOKEN_LESS as usize] = (7, Not);
+	table[TOKEN_LESS_OR_EQ as usize] = (7, Not);
+	table[TOKEN_MORE as usize] = (7, Not);
+	table[TOKEN_MORE_OR_EQ as usize] = (7, Not);
+	table[TOKEN_UPDATE as usize] = (8, Right);
+	table[TOKEN_ADD as usize] = (INVERT, Left);
+	table[TOKEN_SUB as usize] = (INVERT, Left);
+	table[TOKEN_MUL as usize] = (10, Left);
+	table[TOKEN_DIV as usize] = (10, Left);
+	table[TOKEN_CONCAT as usize] = (11, Right);
+	table
+};
 
 struct Parser<'s> {
 	src: &'s str,
@@ -36,9 +66,9 @@ struct Parser<'s> {
 	pos: u32,
 	nodes: Vec<Node>,
 	children: Vec<NodeId>,
-	/// Completed nodes whose parent is still open.
+	parents: Vec<NodeId>,
+	/// Completed nodes whose parent is not.
 	done: Vec<NodeId>,
-	open: Vec<Open>,
 	depth: u32,
 	facts: Facts,
 }
@@ -51,14 +81,14 @@ pub(super) fn parse(src: &str) -> Option<Tree<'_>> {
 		src,
 		nodes: Vec::with_capacity(tokens.len()),
 		children: Vec::with_capacity(tokens.len()),
+		parents: Vec::with_capacity(tokens.len()),
 		tokens,
 		pos: 0,
 		done: Vec::new(),
-		open: Vec::new(),
 		depth: 0,
 		facts: Facts {
-			carriage_return: src.contains('\r'),
-			nul: src.contains('\0'),
+			carriage_return: src.as_bytes().find_byte(b'\r').is_some(),
+			nul: src.as_bytes().find_byte(b'\0').is_some(),
 			..Default::default()
 		},
 	};
@@ -67,15 +97,8 @@ pub(super) fn parse(src: &str) -> Option<Tree<'_>> {
 		return None;
 	}
 	let root = parser.done.pop()?;
-	if !parser.done.is_empty() || !parser.open.is_empty() {
+	if !parser.done.is_empty() {
 		return None;
-	}
-	let mut parents: Vec<NodeId> = (0..parser.nodes.len() as NodeId).collect();
-	for (id, node) in parser.nodes.iter().enumerate() {
-		let (start, len) = node.children;
-		for &child in &parser.children[start as usize..(start + len) as usize] {
-			parents[child as usize] = id as NodeId;
-		}
 	}
 	// Nodes finish after those inside them. No two of these share a token.
 	let mut facts = parser.facts;
@@ -87,7 +110,7 @@ pub(super) fn parse(src: &str) -> Option<Tree<'_>> {
 		tokens: parser.tokens,
 		nodes: parser.nodes,
 		children: parser.children,
-		parents,
+		parents: parser.parents,
 		root,
 		facts,
 	})
@@ -118,46 +141,49 @@ impl Parser<'_> {
 		}
 	}
 
-	fn start_node(&mut self, kind: SyntaxKind) {
-		self.open.push(Open {
-			kind,
-			mark: self.done.len() as u32,
-			first: self.pos,
-		});
-	}
-
-	fn start_node_at(&mut self, checkpoint: Checkpoint, kind: SyntaxKind) {
-		self.open.push(Open {
-			kind,
-			mark: checkpoint.mark,
-			first: checkpoint.token,
-		});
-	}
-
-	fn finish_node(&mut self) -> Result<()> {
-		let open = self.open.pop().expect("a node to finish");
+	/// Complete a node of `kind` that starts at `from`: the nodes completed
+	/// since then are its children.
+	fn finish_node(&mut self, from: Checkpoint, kind: SyntaxKind) -> Result<()> {
 		// A node without tokens only arises from an error.
-		if self.pos <= open.first {
+		if self.pos <= from.token {
 			return Err(Rejected);
 		}
-		let start = self.children.len() as u32;
-		self.children.extend(self.done.drain(open.mark as usize..));
 		let id = self.nodes.len() as NodeId;
-		self.nodes.push(Node {
-			kind: open.kind,
-			first: open.first,
+		let start = self.children.len() as u32;
+		for &child in &self.done[from.mark as usize..] {
+			self.parents[child as usize] = id;
+			self.children.push(child);
+		}
+		self.done.truncate(from.mark as usize);
+		self.push_node(Node {
+			kind,
+			first: from.token,
 			last: self.pos - 1,
 			children: (start, self.children.len() as u32 - start),
 		});
-		self.done.push(id);
-		match open.kind {
-			NODE_IDENT => {
-				self.facts.or_ident |= self.tokens[open.first as usize].kind == TOKEN_OR;
-			}
-			NODE_ATTR_SET | NODE_LET_IN => self.facts.binding_nodes.push(id),
-			_ => {}
-		}
 		Ok(())
+	}
+
+	fn push_node(&mut self, node: Node) {
+		let id = self.nodes.len() as NodeId;
+		if matches!(node.kind, NODE_ATTR_SET | NODE_LET_IN) {
+			self.facts.binding_nodes.push(id);
+		}
+		self.nodes.push(node);
+		// Until it has a parent, if it ever has.
+		self.parents.push(id);
+		self.done.push(id);
+	}
+
+	/// Complete a node of `kind` that is the next token, which there has to be.
+	fn token_node(&mut self, kind: SyntaxKind) {
+		self.push_node(Node {
+			kind,
+			first: self.pos,
+			last: self.pos,
+			children: (self.children.len() as u32, 0),
+		});
+		self.pos += 1;
 	}
 
 	fn expect_peek_any(&self, allowed: &[SyntaxKind]) -> Result<SyntaxKind> {
@@ -174,21 +200,20 @@ impl Parser<'_> {
 
 	fn expect_ident(&mut self) -> Result<()> {
 		self.expect_peek_any(&[TOKEN_IDENT])?;
-		self.start_node(NODE_IDENT);
-		self.bump()?;
-		self.finish_node()
+		self.token_node(NODE_IDENT);
+		Ok(())
 	}
 
 	fn parse_dynamic(&mut self) -> Result<()> {
-		self.start_node(NODE_DYNAMIC);
+		let start = self.checkpoint();
 		self.bump()?;
 		self.parse_expr()?;
 		self.expect(TOKEN_INTERPOL_END)?;
-		self.finish_node()
+		self.finish_node(start, NODE_DYNAMIC)
 	}
 
 	fn parse_string(&mut self) -> Result<()> {
-		self.start_node(NODE_STRING);
+		let start = self.checkpoint();
 		self.expect(TOKEN_STRING_START)?;
 		loop {
 			match self.expect_peek_any(&[
@@ -198,17 +223,17 @@ impl Parser<'_> {
 			])? {
 				TOKEN_STRING_CONTENT => self.bump()?,
 				TOKEN_INTERPOL_START => {
-					self.start_node(NODE_INTERPOL);
+					let inner = self.checkpoint();
 					self.bump()?;
 					self.parse_expr()?;
 					self.expect(TOKEN_INTERPOL_END)?;
-					self.finish_node()?;
+					self.finish_node(inner, NODE_INTERPOL)?;
 				}
 				_ => break,
 			}
 		}
 		self.expect(TOKEN_STRING_END)?;
-		self.finish_node()
+		self.finish_node(start, NODE_STRING)
 	}
 
 	fn parse_attr(&mut self) -> Result<()> {
@@ -217,15 +242,15 @@ impl Parser<'_> {
 			Some(TOKEN_STRING_START) => self.parse_string(),
 			_ => {
 				self.expect_peek_any(&[TOKEN_IDENT, TOKEN_OR, TOKEN_CUR_POS])?;
-				self.start_node(NODE_IDENT);
-				self.bump()?;
-				self.finish_node()
+				self.facts.or_ident |= self.peek() == Some(TOKEN_OR);
+				self.token_node(NODE_IDENT);
+				Ok(())
 			}
 		}
 	}
 
 	fn parse_attrpath(&mut self) -> Result<()> {
-		self.start_node(NODE_ATTRPATH);
+		let start = self.checkpoint();
 		loop {
 			self.parse_attr()?;
 			if self.peek() == Some(TOKEN_DOT) {
@@ -234,7 +259,7 @@ impl Parser<'_> {
 				break;
 			}
 		}
-		self.finish_node()
+		self.finish_node(start, NODE_ATTRPATH)
 	}
 
 	fn parse_pattern(&mut self, bound: bool) -> Result<()> {
@@ -253,13 +278,13 @@ impl Parser<'_> {
 						break;
 					}
 					_ => {
-						self.start_node(NODE_PAT_ENTRY);
+						let start = self.checkpoint();
 						self.expect_ident()?;
 						if self.peek() == Some(TOKEN_QUESTION) {
 							self.bump()?;
 							self.parse_expr()?;
 						}
-						self.finish_node()?;
+						self.finish_node(start, NODE_PAT_ENTRY)?;
 						if self.peek() == Some(TOKEN_COMMA) {
 							self.bump()?;
 						} else {
@@ -275,10 +300,10 @@ impl Parser<'_> {
 			if bound {
 				return Err(Rejected);
 			}
-			self.start_node(NODE_PAT_BIND);
+			let start = self.checkpoint();
 			self.bump()?;
 			self.expect_ident()?;
-			self.finish_node()?;
+			self.finish_node(start, NODE_PAT_BIND)?;
 		}
 		Ok(())
 	}
@@ -289,14 +314,14 @@ impl Parser<'_> {
 				None => break,
 				Some(token) if token == until => break,
 				Some(TOKEN_INHERIT) => {
-					self.start_node(NODE_INHERIT);
+					let start = self.checkpoint();
 					self.bump()?;
 					if self.peek() == Some(TOKEN_L_PAREN) {
-						self.start_node(NODE_INHERIT_FROM);
+						let inner = self.checkpoint();
 						self.bump()?;
 						self.parse_expr()?;
 						self.expect(TOKEN_R_PAREN)?;
-						self.finish_node()?;
+						self.finish_node(inner, NODE_INHERIT_FROM)?;
 					}
 					loop {
 						match self.peek() {
@@ -306,15 +331,15 @@ impl Parser<'_> {
 						}
 					}
 					self.expect(TOKEN_SEMICOLON)?;
-					self.finish_node()?;
+					self.finish_node(start, NODE_INHERIT)?;
 				}
 				Some(_) => {
-					self.start_node(NODE_ATTRPATH_VALUE);
+					let start = self.checkpoint();
 					self.parse_attrpath()?;
 					self.expect(TOKEN_ASSIGN)?;
 					self.parse_expr()?;
 					self.expect(TOKEN_SEMICOLON)?;
-					self.finish_node()?;
+					self.finish_node(start, NODE_ATTRPATH_VALUE)?;
 				}
 			}
 		}
@@ -327,18 +352,16 @@ impl Parser<'_> {
 		let checkpoint = self.checkpoint();
 		match peek {
 			TOKEN_L_PAREN => {
-				self.start_node(NODE_PAREN);
 				self.bump()?;
 				self.parse_expr()?;
 				self.expect(TOKEN_R_PAREN)?;
-				self.finish_node()?;
+				self.finish_node(checkpoint, NODE_PAREN)?;
 			}
 			TOKEN_REC => {
-				self.start_node(NODE_ATTR_SET);
 				self.bump()?;
 				self.expect(TOKEN_L_BRACE)?;
 				self.parse_set(TOKEN_R_BRACE)?;
-				self.finish_node()?;
+				self.finish_node(checkpoint, NODE_ATTR_SET)?;
 			}
 			TOKEN_L_BRACE => {
 				let pattern = matches!(
@@ -351,29 +374,25 @@ impl Parser<'_> {
 						| (Some(TOKEN_R_BRACE), Some(TOKEN_AT))
 				);
 				if pattern {
-					self.start_node(NODE_LAMBDA);
-					self.start_node(NODE_PATTERN);
 					self.bump()?;
 					self.parse_pattern(false)?;
-					self.finish_node()?;
+					self.finish_node(checkpoint, NODE_PATTERN)?;
 					self.expect(TOKEN_COLON)?;
 					self.parse_expr()?;
-					self.finish_node()?;
+					self.finish_node(checkpoint, NODE_LAMBDA)?;
 				} else {
-					self.start_node(NODE_ATTR_SET);
 					self.bump()?;
 					self.parse_set(TOKEN_R_BRACE)?;
-					self.finish_node()?;
+					self.finish_node(checkpoint, NODE_ATTR_SET)?;
 				}
 			}
 			TOKEN_L_BRACK => {
-				self.start_node(NODE_LIST);
 				self.bump()?;
 				while self.peek().is_some_and(|t| t != TOKEN_R_BRACK) {
 					self.parse_simple()?;
 				}
 				self.bump()?;
-				self.finish_node()?;
+				self.finish_node(checkpoint, NODE_LIST)?;
 			}
 			TOKEN_STRING_START => self.parse_string()?,
 			TOKEN_PATH_ABS | TOKEN_PATH_REL | TOKEN_PATH_HOME | TOKEN_PATH_SEARCH => {
@@ -383,7 +402,6 @@ impl Parser<'_> {
 					TOKEN_PATH_HOME => NODE_PATH_HOME,
 					_ => NODE_PATH_SEARCH,
 				};
-				self.start_node(node_kind);
 				self.bump()?;
 
 				// rnix decides on interpolation after skipping trivia, but
@@ -399,51 +417,42 @@ impl Parser<'_> {
 								self.bump()?
 							}
 							Some(TOKEN_INTERPOL_START) if adjacent => {
-								self.start_node(NODE_INTERPOL);
+								let start = self.checkpoint();
 								self.bump()?;
 								self.parse_expr()?;
 								self.expect(TOKEN_INTERPOL_END)?;
-								self.finish_node()?;
+								self.finish_node(start, NODE_INTERPOL)?;
 							}
 							_ => break,
 						}
 					}
 				}
-				self.finish_node()?;
+				self.finish_node(checkpoint, node_kind)?;
 			}
 			TOKEN_FLOAT | TOKEN_INTEGER | TOKEN_URI => {
-				self.start_node(NODE_LITERAL);
-				self.bump()?;
-				self.finish_node()?;
+				self.token_node(NODE_LITERAL);
 			}
 			TOKEN_IDENT => match self.peek_ahead(1) {
 				Some(TOKEN_COLON) => {
 					self.expect_ident()?;
-					self.start_node_at(checkpoint, NODE_LAMBDA);
-					self.start_node_at(checkpoint, NODE_IDENT_PARAM);
-					self.finish_node()?;
+					self.finish_node(checkpoint, NODE_IDENT_PARAM)?;
 					self.expect(TOKEN_COLON)?;
 					self.parse_expr()?;
-					self.finish_node()?;
+					self.finish_node(checkpoint, NODE_LAMBDA)?;
 				}
 				Some(TOKEN_AT) => {
 					self.expect_ident()?;
-					self.start_node_at(checkpoint, NODE_LAMBDA);
-					self.start_node_at(checkpoint, NODE_PATTERN);
-					self.start_node_at(checkpoint, NODE_PAT_BIND);
 					self.expect(TOKEN_AT)?;
-					self.finish_node()?;
+					self.finish_node(checkpoint, NODE_PAT_BIND)?;
 					self.expect(TOKEN_L_BRACE)?;
 					self.parse_pattern(true)?;
-					self.finish_node()?;
+					self.finish_node(checkpoint, NODE_PATTERN)?;
 					self.expect(TOKEN_COLON)?;
 					self.parse_expr()?;
-					self.finish_node()?;
+					self.finish_node(checkpoint, NODE_LAMBDA)?;
 				}
 				_ if self.text(self.pos) == "__curPos" => {
-					self.start_node(NODE_CUR_POS);
-					self.bump()?;
-					self.finish_node()?;
+					self.token_node(NODE_CUR_POS);
 				}
 				_ => self.expect_ident()?,
 			},
@@ -451,22 +460,19 @@ impl Parser<'_> {
 		}
 
 		if self.peek() == Some(TOKEN_DOT) {
-			self.start_node_at(checkpoint, NODE_SELECT);
 			self.bump()?;
 			self.parse_attrpath()?;
 			if self.peek() == Some(TOKEN_OR) {
 				self.bump()?;
 				self.parse_simple()?;
 			}
-			self.finish_node()?;
+			self.finish_node(checkpoint, NODE_SELECT)?;
 		} else if self.peek() == Some(TOKEN_OR) {
 			// As in rnix and CppNix, `a or` without a selection applies `a`
 			// to the identifier `or`.
-			self.start_node_at(checkpoint, NODE_APPLY);
-			self.start_node(NODE_IDENT);
-			self.bump()?;
-			self.finish_node()?;
-			self.finish_node()?;
+			self.facts.or_ident = true;
+			self.token_node(NODE_IDENT);
+			self.finish_node(checkpoint, NODE_APPLY)?;
 		}
 		Ok(checkpoint)
 	}
@@ -490,9 +496,19 @@ impl Parser<'_> {
 	fn parse_fn(&mut self) -> Result<Checkpoint> {
 		let checkpoint = self.parse_simple()?;
 		while self.peek().is_some_and(SyntaxKind::is_fn_arg) {
-			self.start_node_at(checkpoint, NODE_APPLY);
 			self.parse_simple()?;
-			self.finish_node()?;
+			self.finish_node(checkpoint, NODE_APPLY)?;
+		}
+		Ok(checkpoint)
+	}
+
+	/// A negation, or an application, and the `?` after it.
+	fn parse_operand(&mut self) -> Result<Checkpoint> {
+		let checkpoint = self.parse_negate()?;
+		while self.peek() == Some(TOKEN_QUESTION) {
+			self.bump()?;
+			self.parse_attrpath()?;
+			self.finish_node(checkpoint, NODE_HAS_ATTR)?;
 		}
 		Ok(checkpoint)
 	}
@@ -500,130 +516,51 @@ impl Parser<'_> {
 	fn parse_negate(&mut self) -> Result<Checkpoint> {
 		if self.peek() == Some(TOKEN_SUB) {
 			let checkpoint = self.checkpoint();
-			self.start_node(NODE_UNARY_OP);
 			self.bump()?;
 			self.parse_negate()?;
-			self.finish_node()?;
+			self.finish_node(checkpoint, NODE_UNARY_OP)?;
 			Ok(checkpoint)
 		} else {
 			self.parse_fn()
 		}
 	}
 
-	fn parse_non_assoc(
-		&mut self,
-		next: fn(&mut Self) -> Result<Checkpoint>,
-		ops: &[SyntaxKind],
-	) -> Result<Checkpoint> {
-		let checkpoint = next(self)?;
-		if self.peek().is_some_and(|t| ops.contains(&t)) {
-			self.start_node_at(checkpoint, NODE_BIN_OP);
-			self.bump()?;
-			next(self)?;
-			self.finish_node()?;
-		}
-		Ok(checkpoint)
-	}
-
-	fn parse_left_assoc(
-		&mut self,
-		next: fn(&mut Self) -> Result<Checkpoint>,
-		ops: &[SyntaxKind],
-	) -> Result<Checkpoint> {
-		let checkpoint = next(self)?;
-		while self.peek().is_some_and(|t| ops.contains(&t)) {
-			self.start_node_at(checkpoint, NODE_BIN_OP);
-			self.bump()?;
-			next(self)?;
-			self.finish_node()?;
-		}
-		Ok(checkpoint)
-	}
-
-	fn parse_right_assoc(
-		&mut self,
-		next: fn(&mut Self) -> Result<Checkpoint>,
-		ops: &[SyntaxKind],
-	) -> Result<Checkpoint> {
-		let checkpoint = next(self)?;
-		if self.peek().is_some_and(|t| ops.contains(&t)) {
-			self.start_node_at(checkpoint, NODE_BIN_OP);
-			self.bump()?;
-			self.parse_right_assoc(next, ops)?;
-			self.finish_node()?;
-		}
-		Ok(checkpoint)
-	}
-
-	fn parse_hasattr(&mut self) -> Result<Checkpoint> {
-		let checkpoint = self.parse_negate()?;
-		while self.peek() == Some(TOKEN_QUESTION) {
-			self.start_node_at(checkpoint, NODE_HAS_ATTR);
-			self.bump()?;
-			self.parse_attrpath()?;
-			self.finish_node()?;
-		}
-		Ok(checkpoint)
-	}
-
-	fn parse_concat(&mut self) -> Result<Checkpoint> {
-		self.parse_right_assoc(Self::parse_hasattr, &[TOKEN_CONCAT])
-	}
-
-	fn parse_mul(&mut self) -> Result<Checkpoint> {
-		self.parse_left_assoc(Self::parse_concat, &[TOKEN_MUL, TOKEN_DIV])
-	}
-
-	fn parse_add(&mut self) -> Result<Checkpoint> {
-		self.parse_left_assoc(Self::parse_mul, &[TOKEN_ADD, TOKEN_SUB])
-	}
-
-	fn parse_invert(&mut self) -> Result<Checkpoint> {
-		if self.peek() == Some(TOKEN_INVERT) {
+	/// The operators that bind at least as tightly as `min`, and their
+	/// operands. rnix has a function for each level, which calls the one for
+	/// the next level and then looks for its own operators. Most expressions
+	/// have no operator, so this looks the next token up in [`BINARY`] instead.
+	fn parse_binary(&mut self, min: u8) -> Result<Checkpoint> {
+		// The tightest operator that can still follow. A tighter one is part
+		// of the last operand, unless that ended at one that does not
+		// associate, as in `a == b == c`: then no level accepts it.
+		let mut max = u8::MAX;
+		let checkpoint = if min <= INVERT && self.peek() == Some(TOKEN_INVERT) {
 			let checkpoint = self.checkpoint();
-			self.start_node(NODE_UNARY_OP);
 			self.bump()?;
-			self.parse_invert()?;
-			self.finish_node()?;
-			Ok(checkpoint)
+			self.parse_binary(INVERT)?;
+			self.finish_node(checkpoint, NODE_UNARY_OP)?;
+			max = INVERT - 1;
+			checkpoint
 		} else {
-			self.parse_add()
+			self.parse_operand()?
+		};
+		while let Some(kind) = self.peek() {
+			let (level, associates) = BINARY[kind as usize];
+			if level < min || level > max || level == 0 {
+				break;
+			}
+			self.bump()?;
+			self.parse_binary(match associates {
+				Associates::Right => level,
+				Associates::Left | Associates::Not => level + 1,
+			})?;
+			self.finish_node(checkpoint, NODE_BIN_OP)?;
+			max = match associates {
+				Associates::Left => level,
+				Associates::Right | Associates::Not => level - 1,
+			};
 		}
-	}
-
-	fn parse_merge(&mut self) -> Result<Checkpoint> {
-		self.parse_right_assoc(Self::parse_invert, &[TOKEN_UPDATE])
-	}
-
-	fn parse_compare(&mut self) -> Result<Checkpoint> {
-		self.parse_non_assoc(
-			Self::parse_merge,
-			&[TOKEN_LESS, TOKEN_LESS_OR_EQ, TOKEN_MORE, TOKEN_MORE_OR_EQ],
-		)
-	}
-
-	fn parse_equal(&mut self) -> Result<Checkpoint> {
-		self.parse_non_assoc(Self::parse_compare, &[TOKEN_EQUAL, TOKEN_NOT_EQUAL])
-	}
-
-	fn parse_and(&mut self) -> Result<Checkpoint> {
-		self.parse_left_assoc(Self::parse_equal, &[TOKEN_AND_AND])
-	}
-
-	fn parse_or(&mut self) -> Result<Checkpoint> {
-		self.parse_left_assoc(Self::parse_and, &[TOKEN_OR_OR])
-	}
-
-	fn parse_implication(&mut self) -> Result<Checkpoint> {
-		self.parse_right_assoc(Self::parse_or, &[TOKEN_IMPLICATION])
-	}
-
-	fn parse_pipe_right(&mut self) -> Result<Checkpoint> {
-		self.parse_left_assoc(Self::parse_implication, &[TOKEN_PIPE_RIGHT])
-	}
-
-	fn parse_pipe_left(&mut self) -> Result<Checkpoint> {
-		self.parse_right_assoc(Self::parse_pipe_right, &[TOKEN_PIPE_LEFT])
+		Ok(checkpoint)
 	}
 
 	fn parse_expr(&mut self) -> Result<Checkpoint> {
@@ -643,50 +580,46 @@ impl Parser<'_> {
 				let checkpoint = self.checkpoint();
 				self.bump()?;
 				if self.peek() == Some(TOKEN_L_BRACE) {
-					self.start_node_at(checkpoint, NODE_LEGACY_LET);
 					self.bump()?;
 					self.parse_set(TOKEN_R_BRACE)?;
+					self.finish_node(checkpoint, NODE_LEGACY_LET)?;
 				} else {
-					self.start_node_at(checkpoint, NODE_LET_IN);
 					self.parse_set(TOKEN_IN)?;
 					self.parse_expr()?;
+					self.finish_node(checkpoint, NODE_LET_IN)?;
 				}
-				self.finish_node()?;
 				Ok(checkpoint)
 			}
 			Some(TOKEN_WITH) => {
 				let checkpoint = self.checkpoint();
-				self.start_node(NODE_WITH);
 				self.bump()?;
 				self.parse_expr()?;
 				self.expect(TOKEN_SEMICOLON)?;
 				self.parse_expr()?;
-				self.finish_node()?;
+				self.finish_node(checkpoint, NODE_WITH)?;
 				Ok(checkpoint)
 			}
 			Some(TOKEN_IF) => {
 				let checkpoint = self.checkpoint();
-				self.start_node(NODE_IF_ELSE);
 				self.bump()?;
 				self.parse_expr()?;
 				self.expect(TOKEN_THEN)?;
 				self.parse_expr()?;
 				self.expect(TOKEN_ELSE)?;
 				self.parse_expr()?;
-				self.finish_node()?;
+				self.finish_node(checkpoint, NODE_IF_ELSE)?;
 				Ok(checkpoint)
 			}
 			Some(TOKEN_ASSERT) => {
 				let checkpoint = self.checkpoint();
-				self.start_node(NODE_ASSERT);
 				self.bump()?;
 				self.parse_expr()?;
 				self.expect(TOKEN_SEMICOLON)?;
 				self.parse_expr()?;
-				self.finish_node()?;
+				self.finish_node(checkpoint, NODE_ASSERT)?;
 				Ok(checkpoint)
 			}
-			_ => self.parse_pipe_left(),
+			_ => self.parse_binary(0),
 		}
 	}
 }

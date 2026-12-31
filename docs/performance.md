@@ -1389,6 +1389,24 @@ Cycles and peak memory did not change measurably. In 262 comparisons with the bu
 
 Two related ideas were rejected. No curried call is left to shorten: the 3,523 that still build a function between their arguments all capture a `with` scope. Running the declaration grouping of `lib/modules.nix` natively could save about 1.7% of the system workload before the cost of the native code, with inputs that are ready when it starts. The grouping itself takes 2.6%, although that file receives 56% of all calls. Any change to those lines in Nixpkgs would also switch the native version off unnoticed.
 
+## Parser and compiler, 2026-12-31
+
+The tokenizer and parser take a third fewer instructions than before, and the compiler over 6% fewer. Binary operators are parsed by one loop with a table of precedences instead of one function for each level, nodes learn their parent when it is completed, names are scanned once, and the compiler reuses finished contexts. The saving applies to every run, also the first one and the one after an edit, and nothing is stored.
+
+| Comparison builds without LTO or PGO | Instructions |
+| --- | ---: |
+| Packages | -3.96% |
+| System | -1.93% |
+
+Bytecode, positions, warnings and errors are the same as before for every file of both workloads and for 413,140 generated sources, 245,234 of which are rejected.
+
+Two larger ideas were measured and not built:
+
+- **Compiling function bodies when they are first called.** 61% of the emitted bytes on packages and 72% on the system are never entered. Not emitting them saves at most 3.8% and 2.2% of the instructions, and compiling the entered bodies later costs most of that again.
+- **Keeping parsed files on disk.** On top of the faster parser it would save about 1.8% and 0.9%, for about 149 MB of files and a loader that has to distrust them.
+
+`nix-instantiate --parse` still overflows the native stack at about 85,000 chained operators, as it did before.
+
 ## Rejected: collecting reference cycles between outputs, 2026-12-31
 
 A prototype freed all 622 MiB of cyclic garbage between the third and fourth output of EVAL-08, with exact output. It was not adopted, because the limit was 2% more instructions and cycles.

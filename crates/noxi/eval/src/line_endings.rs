@@ -9,6 +9,8 @@
 
 use std::borrow::Cow;
 
+use bstr::ByteSlice;
+
 enum Context {
 	/// Code, with the depth of `{` opened in it. The outermost code and the
 	/// inside of each interpolation are separate contexts.
@@ -18,7 +20,7 @@ enum Context {
 }
 
 pub(crate) fn normalize(code: &str) -> Cow<'_, str> {
-	if !code.contains('\r') {
+	if code.as_bytes().find_byte(b'\r').is_none() {
 		return Cow::Borrowed(code);
 	}
 	let mut bytes = code.as_bytes().to_vec();

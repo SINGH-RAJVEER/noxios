@@ -66,31 +66,14 @@ impl LambdaCtx {
 		}
 	}
 
-	/// A context nested in this one, built in the buffers of a finished
-	/// context if there is one.
-	fn inherit(&self, spare: Option<SpareBuffers>) -> Self {
-		let mut lambda = Lambda::default();
-		let scope = match spare {
-			Some(spare) => {
-				lambda.chunk = spare.chunk;
-				self.scope.inherit_into(spare.scope)
-			}
-			None => self.scope.inherit(),
-		};
-		LambdaCtx {
-			lambda,
-			scope,
-			captures_with_stack: false,
-		}
+	/// Make this finished context one nested in `outer`, in its own buffers.
+	/// Most lambdas are small and a file has many, so new contexts would each
+	/// grow several vectors from empty, and are large to move.
+	fn reuse_in(&mut self, outer: &Self) {
+		debug_assert!(self.lambda.chunk.code.is_empty());
+		self.scope.reuse_in(&outer.scope);
+		self.captures_with_stack = false;
 	}
-}
-
-/// The buffers of a finished [`LambdaCtx`]. Most lambdas are small and a file
-/// has many, so without these each would grow several vectors from empty.
-struct SpareBuffers {
-	/// Empty, as [`Chunk::take_finished`] leaves it.
-	chunk: Chunk,
-	scope: Scope,
 }
 
 /// When compiling functions with an argument attribute set destructuring pattern,
@@ -173,11 +156,11 @@ pub fn global_builtin_names() -> &'static [&'static str] {
 }
 
 pub struct Compiler<'source, 'observer> {
-	contexts: Vec<LambdaCtx>,
+	contexts: Vec<Box<LambdaCtx>>,
 
-	/// Buffers of finished contexts for later ones to reuse, at most as many
-	/// as contexts were ever open at once.
-	spare_buffers: Vec<SpareBuffers>,
+	/// Finished contexts for later ones to reuse, at most as many as were ever
+	/// open at once. Their lambdas are empty but for the capacity of the chunk.
+	spare_contexts: Vec<Box<LambdaCtx>>,
 
 	warnings: Vec<EvalWarning>,
 	errors: Vec<Error>,
@@ -254,8 +237,8 @@ impl<'source, 'observer> Compiler<'source, 'observer> {
 			file,
 			observer,
 			globals,
-			contexts: vec![LambdaCtx::new()],
-			spare_buffers: vec![],
+			contexts: vec![Box::new(LambdaCtx::new())],
+			spare_contexts: vec![],
 			warnings: vec![],
 			errors: vec![],
 			dead_scope: 0,
@@ -1404,7 +1387,7 @@ impl Compiler<'_, '_> {
 			Some(name) => {
 				let pat_bind_name = name.ident().unwrap().to_string();
 				(
-					self.declare_local(&name, pat_bind_name.clone()),
+					self.declare_local(&name, pat_bind_name.as_str()),
 					Some(pat_bind_name),
 				)
 			}
@@ -1595,7 +1578,7 @@ impl Compiler<'_, '_> {
 					.text()
 					.to_string();
 
-				let idx = self.declare_local(&param, &name);
+				let idx = self.declare_local(&param, name.as_str());
 				self.scope_mut().mark_initialised(idx);
 
 				// Store the parameter name for toXML
@@ -1673,18 +1656,19 @@ impl Compiler<'_, '_> {
 			.chunk
 			.push_op(Op::Return, self.span_for(node));
 		let finished = compiled.lambda.chunk.take_finished();
-		let spare_chunk = std::mem::replace(&mut compiled.lambda.chunk, finished);
-		compiled.lambda.leaf = compiled.lambda.chunk.leaf();
+		let mut lambda = std::mem::take(&mut compiled.lambda);
+		compiled.lambda.chunk = std::mem::replace(&mut lambda.chunk, finished);
+		lambda.leaf = lambda.chunk.leaf();
 
 		// Only the code is shared. Even a closed binding needs a fresh memo
 		// cell or closure identity each time its enclosing code executes.
-		let no_captures = compiled.lambda.upvalue_count == 0 && !compiled.captures_with_stack;
+		let no_captures = lambda.upvalue_count == 0 && !compiled.captures_with_stack;
 		if is_suspended_thunk {
 			// The creation opcode and its capture operands all use this span.
-			compiled.lambda.suspended_span = Some(span);
+			lambda.suspended_span = Some(span);
 		}
 
-		let lambda = Rc::new(compiled.lambda);
+		let lambda = Rc::new(lambda);
 		if is_suspended_thunk {
 			self.observer.observe_compiled_thunk(&lambda);
 		} else {
@@ -1711,10 +1695,7 @@ impl Compiler<'_, '_> {
 			&compiled.scope.upvalues,
 			compiled.captures_with_stack,
 		);
-		self.spare_buffers.push(SpareBuffers {
-			chunk: spare_chunk,
-			scope: compiled.scope,
-		});
+		self.spare_contexts.push(compiled);
 
 		if !is_suspended_thunk && !no_captures && !self.scope()[outer_slot].needs_finaliser {
 			// Dead code emitted no instruction to rewrite.
@@ -1987,14 +1968,18 @@ impl Compiler<'_, '_> {
 	/// Open a new lambda context within which to compile a function,
 	/// closure or thunk.
 	fn new_context(&mut self) {
-		let spare = self.spare_buffers.pop();
-		self.contexts.push(self.context().inherit(spare));
+		let mut context = self
+			.spare_contexts
+			.pop()
+			.unwrap_or_else(|| Box::new(LambdaCtx::new()));
+		context.reuse_in(self.context());
+		self.contexts.push(context);
 	}
 
 	/// Declare a local variable known in the scope that is being
 	/// compiled by pushing it to the locals. This is used to
 	/// determine the stack offset of variables.
-	fn declare_local<S: Into<String>, N: ToSpan>(&mut self, node: &N, name: S) -> LocalIdx {
+	fn declare_local<S: Into<SmolStr>, N: ToSpan>(&mut self, node: &N, name: S) -> LocalIdx {
 		let name = name.into();
 		let depth = self.scope().scope_depth();
 
@@ -2010,7 +1995,10 @@ impl Compiler<'_, '_> {
 		if let Some(shadow_idx) = shadowed {
 			let other = &self.scope()[shadow_idx];
 			if other.depth == depth {
-				self.emit_error(node, ErrorKind::VariableAlreadyDefined(other.span, name));
+				self.emit_error(
+					node,
+					ErrorKind::VariableAlreadyDefined(other.span, name.into()),
+				);
 			}
 		}
 
@@ -2372,7 +2360,7 @@ pub fn compile(
 	}
 	c.push_op(Op::Return, &root_span);
 
-	let mut lambda = c.contexts.pop().unwrap().lambda;
+	let mut lambda = std::mem::take(&mut c.context_mut().lambda);
 	lambda.chunk.shrink_to_fit();
 	let lambda = Rc::new(lambda);
 	c.observer.observe_compiled_toplevel(&lambda);
