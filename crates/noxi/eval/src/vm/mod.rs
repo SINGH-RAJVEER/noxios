@@ -319,7 +319,7 @@ impl BytecodeFrame {
 	/// Retrieve an upvalue from this frame at the given index.
 	#[inline(always)]
 	fn upvalue(&self, idx: UpvalueIdx) -> &Value {
-		&self.upvalues[idx]
+		&self.upvalues.static_upvalues()[idx.0]
 	}
 
 	/// Borrow the chunk of this frame's lambda.
@@ -1778,21 +1778,6 @@ where
 					}
 				}
 
-				Op::GetUpvalue => {
-					let idx = UpvalueIdx(frame.read_uvarint() as usize);
-					// A capture forced right away reads a memoized value directly,
-					// as the following Force would, without cloning the thunk.
-					if !OBSERVED
-						&& frame.next_is(Op::Force)
-						&& let Some(value) = value_if_forced(frame.upvalue(idx))
-					{
-						frame.skip_fused();
-						self.stack.push(value);
-						continue;
-					}
-					push_shared(&mut self.stack, frame.upvalue(idx));
-				}
-
 				// Discard the current frame.
 				Op::Return => {
 					// TODO(amjoseph): I think this should assert `==` rather
@@ -1837,8 +1822,30 @@ where
 					}
 				}
 
-				Op::Call => {
-					let callable = self.stack_pop();
+				Op::GetUpvalue | Op::Call => {
+					let callable = if op == Op::GetUpvalue {
+						let idx = UpvalueIdx(frame.read_uvarint() as usize);
+						let capture = frame.upvalue(idx);
+						// Read a memoized capture as the following Force would.
+						// An immediate Call can take it without a stack round trip.
+						if !OBSERVED
+							&& frame.next_is(Op::Force)
+							&& let Some(value) = value_if_forced(capture)
+						{
+							frame.skip_fused();
+							if !frame.next_is(Op::Call) || self.recording {
+								self.stack.push(value);
+								continue;
+							}
+							frame.skip_fused();
+							value
+						} else {
+							push_shared(&mut self.stack, capture);
+							continue;
+						}
+					} else {
+						self.stack_pop()
+					};
 					if let Value::Builtin(builtin) = callable {
 						let builtin_name = builtin.name();
 						match self.apply_builtin(builtin, &|| frame.current_span(), true) {
@@ -4199,6 +4206,11 @@ mod tests {
 	#[case("with { x = 1; }; let f = a: b: c: a + b + c + x; in f 1 2 3")]
 	#[case("let f = a: b: c: with a; x + b + c; in f { x = 1; } 2 3")]
 	#[case("let f = a: g: g a; in f 1 (x: y: x + y) 2")]
+	// The second call loads a memoized capture, including a non-function.
+	#[case(r#"let f = x: y: x; g = x: f x (throw "unused"); in [ (g 1) (g 2) ]"#)]
+	#[case(r#"let f = { __functor = self: x: x + 1; }; g = x: f x; in [ (g 1) (g 2) ]"#)]
+	#[case(r#"let f = builtins.head; g = x: f x; in [ (g [ 1 ]) (g [ ]) ]"#)]
+	#[case(r#"let f = 1 + 2; g = x: f x; in builtins.seq f (g (throw "unused"))"#)]
 	// Contexts around a failure, and one that a selection has replaced.
 	#[case(r#"let f = x: { } // x; in true && !(f 1)"#)]
 	#[case(r#"let s = { a.b = true; }; in (s.a.b && s.c) && true"#)]
