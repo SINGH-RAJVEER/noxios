@@ -133,7 +133,7 @@ The evaluator's `eval-diagnostics` Cargo feature records executed opcodes and ad
 
 Capture-buffer allocation counts are construction-site estimates. Instrumented thunk allocation payloads exclude reference-count headers and allocator overhead. These counters are not total allocator traffic or live-heap measurements. Derived capture clones and allocations outside the instrumented constructors are not included.
 
-The independent command feature `eval-allocation-diagnostics` wraps the same production mimalloc allocator with allocation-free atomic accounting. Set `NOXI_EVAL_ALLOCATION_DIAGNOSTICS` to report successful/failed allocations and reallocations, requested allocation/deallocation bytes, and current/peak requested live bytes from process startup through CLI return, before report serialization. Requested bytes exclude allocator metadata, fragmentation, retained pages and temporary realloc copying storage. Concurrent background threads can make the snapshot fields nontransactional. Run this allocation-only build separately from opcode diagnostics and production timings.
+The independent command feature `eval-allocation-diagnostics` wraps the same production allocator with allocation-free atomic accounting. Set `NOXI_EVAL_ALLOCATION_DIAGNOSTICS` to report successful/failed allocations and reallocations, requested allocation/deallocation bytes, and current/peak requested live bytes from process startup through CLI return, before report serialization. Requested bytes exclude allocator metadata, fragmentation, retained pages and temporary realloc copying storage. Concurrent background threads can make the snapshot fields nontransactional. Run this allocation-only build separately from opcode diagnostics and production timings.
 
 The earlier 2026-11-13 work recorded its starting source and full dirty patch under `target/eval-20261113/{baseline,preservation}/`. New comparisons use a freshly built baseline with recorded source and executable hashes. The split EVAL-08 adapter retains the independently recorded path for each selected output; evaluating a single output is a different diagnostic workload from the four-output qualification and is reported separately.
 
@@ -1451,6 +1451,29 @@ Four designs that would each take months were bounded with small experiments. No
 - **Machine code.** Decoding, dispatch and moving operands are 8.3% of the cycles, spread over so many functions that the hottest holds 0.15%.
 - **No counts.** At the present peak, collections have to run in the middle of one system, while most of its memory is live. One system alone would get 4 to 7% slower.
 - **Saved heap.** Every change to `config` or `overlays` replaces the whole package set, so the heap only helps if both match exactly.
-- **Allocator.** One free list for each block size instead of mimalloc saved a median 4.0% of system cycles over 11 paired rounds, all of them faster, and changed nothing measurable on packages. A version for real use still has to be written and measured in a release build.
+- **Allocator.** One free list for each block size instead of mimalloc saved a median 4.0% of system cycles over 11 paired rounds, all of them faster, and changed nothing measurable on packages. The version for real use is described [below](#small-blocks-of-the-evaluating-thread-2026-12-31).
 
 The rest of the gap has to come from doing less work: the system takes 65.5 billion instructions in Noxi and 41.1 in CppNix.
+
+## Small blocks of the evaluating thread, 2026-12-31
+
+mimalloc has to read the record of a block's page to free it. Rust passes the size of a block when it frees it, so a free list for each size needs no records. The first thread that evaluates now takes blocks of up to 1 KiB from such lists, in steps of 8 bytes; mimalloc serves everything else, including all other threads. The code is in `crates/noxi-commands/src/allocator/lists.rs`.
+
+Release builds, each with its own training run, on two code layouts. Medians of 12 alternating pairs on packages and 10 on the system, with one standard error of the mean:
+
+| | Layout 1 | Layout 2 |
+| --- | ---: | ---: |
+| System cycles | -5.4% (0.2) | -4.8% (0.2) |
+| System peak memory | -5.5% | -5.7% |
+| System instructions | -6.8% | -6.8% |
+| Packages cycles | -1.3% (1.2) | -0.8% (0.7) |
+| Packages peak memory | -1.3% | -2.1% |
+| Packages instructions | -5.5% | -5.5% |
+
+- **Where a block belongs** follows from its address alone: the lists use one range of 64 GiB of addresses, reserved once and made usable 4 MiB at a time. If the range cannot be reserved, as under an address limit, mimalloc serves everything.
+- **Other threads** can free these blocks. They push them onto a shared stack for each size, which the owner takes back as a whole before it uses new memory.
+- **Steps of 16 bytes** cost 7.2% more peak memory on packages, because a thunk cell needs 40 bytes.
+- **The size passed on free now matters.** mimalloc ignored it; the lists trust it. A build that recorded the size of every block and compared it at every free and resize found no difference in the two workloads or in the tests of the commands, `noxi`, the daemon and the builder.
+- **Limits.** The range never returns memory to the system, so a command that evaluates and then builds for hours keeps its evaluation peak. Processes that evaluate show 64 GiB more virtual memory.
+
+**Rejected: plain instead of atomic counts for strings.** The better of two versions saved 0.4 to 1.0% of system cycles by itself but took 0.8 to 0.9% more peak memory on packages. On top of the lists it was 1.0% faster on one code layout and 1.6% slower on the other.

@@ -1,23 +1,20 @@
 //! Process-wide requested allocation accounting for diagnostic builds only.
-//! This wraps the normal mimalloc allocator. Bytes exclude allocator metadata,
+//! This wraps the normal allocator. Bytes exclude allocator metadata,
 //! fragmentation and retained free pages. Reallocation changes logical live
 //! bytes by new size minus old size, not any temporary copying storage.
 
 use std::alloc::{GlobalAlloc, Layout};
-use std::ffi::c_void;
 use std::path::PathBuf;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 use noxi_eval::memory_marks;
 
-unsafe extern "C" {
-	fn mi_usable_size(block: *const c_void) -> usize;
-}
-
-/// The bytes of the block mimalloc serves an allocation from.
-fn block_size(ptr: *mut u8) -> u64 {
-	unsafe { mi_usable_size(ptr.cast()) as u64 }
+/// The bytes of the block an allocation of `size` bytes is served from.
+fn block_size(ptr: *mut u8, size: usize) -> u64 {
+	// SAFETY: all callers pass what the wrapped allocator returned, or null
+	// after a failure, for which mimalloc answers 0.
+	unsafe { crate::allocator::block_size(ptr, size) as u64 }
 }
 
 #[derive(Default)]
@@ -284,26 +281,34 @@ pub(crate) struct CountingMiMalloc;
 unsafe impl GlobalAlloc for CountingMiMalloc {
 	unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
 		let ptr = unsafe { crate::allocator::Allocator.alloc(layout) };
-		ACCOUNTING.allocated(layout.size(), block_size(ptr), !ptr.is_null());
+		ACCOUNTING.allocated(
+			layout.size(),
+			block_size(ptr, layout.size()),
+			!ptr.is_null(),
+		);
 		ptr
 	}
 
 	unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
 		let ptr = unsafe { crate::allocator::Allocator.alloc_zeroed(layout) };
-		ACCOUNTING.allocated(layout.size(), block_size(ptr), !ptr.is_null());
+		ACCOUNTING.allocated(
+			layout.size(),
+			block_size(ptr, layout.size()),
+			!ptr.is_null(),
+		);
 		ptr
 	}
 
 	unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
 		// Record before making the storage available to another thread.
-		ACCOUNTING.deallocated(layout.size(), block_size(ptr));
+		ACCOUNTING.deallocated(layout.size(), block_size(ptr, layout.size()));
 		unsafe { crate::allocator::Allocator.dealloc(ptr, layout) };
 	}
 
 	unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-		let old_block = block_size(ptr);
+		let old_block = block_size(ptr, layout.size());
 		let result = unsafe { crate::allocator::Allocator.realloc(ptr, layout, new_size) };
-		let blocks = [old_block, block_size(result)];
+		let blocks = [old_block, block_size(result, new_size)];
 		ACCOUNTING.reallocated(layout.size(), new_size, blocks, !result.is_null());
 		result
 	}

@@ -1015,6 +1015,7 @@ pub(crate) fn evaluate_with_builtins(
 	cwd: &Path,
 	builtins: impl FnOnce(noxi_eval::SourceCode) -> Vec<(&'static str, Value)>,
 ) -> Result<Evaluated, ExitCode> {
+	crate::allocator::claim();
 	let span = noxi_telemetry::diag::span("noxi.eval");
 	let result = evaluate_traced(options, cwd, builtins);
 	if result.is_err() {
