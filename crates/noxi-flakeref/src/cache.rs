@@ -1,7 +1,7 @@
 //! CppNix 2.35.2's fetcher-cache-v4.sqlite schema and lookup policy.
 
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rusqlite::{Connection, OptionalExtension, params};
 
@@ -47,9 +47,19 @@ impl Cache {
 	pub fn open(directory: &Path) -> Result<Self> {
 		std::fs::create_dir_all(directory)?;
 		let db = Connection::open(directory.join("fetcher-cache-v4.sqlite")).map_err(db_error)?;
-		db.busy_timeout(std::time::Duration::from_secs(60))
-			.map_err(db_error)?;
-		db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=OFF; CREATE TABLE IF NOT EXISTS Cache (domain TEXT NOT NULL, key TEXT NOT NULL, value TEXT NOT NULL, timestamp INTEGER NOT NULL, PRIMARY KEY (domain, key));").map_err(db_error)?;
+		db.busy_timeout(Duration::from_secs(60)).map_err(db_error)?;
+		// SQLite reports a busy database here without waiting for the timeout, as
+		// when several processes open a new cache at once.
+		let start = Instant::now();
+		while let Err(error) = db.execute_batch("PRAGMA journal_mode=WAL") {
+			if error.sqlite_error_code() != Some(rusqlite::ErrorCode::DatabaseBusy)
+				|| start.elapsed() >= Duration::from_secs(60)
+			{
+				return Err(db_error(error));
+			}
+			std::thread::sleep(Duration::from_millis(5));
+		}
+		db.execute_batch("PRAGMA synchronous=OFF; CREATE TABLE IF NOT EXISTS Cache (domain TEXT NOT NULL, key TEXT NOT NULL, value TEXT NOT NULL, timestamp INTEGER NOT NULL, PRIMARY KEY (domain, key));").map_err(db_error)?;
 		Ok(Self { db })
 	}
 
@@ -124,6 +134,20 @@ impl Cache {
 #[cfg(test)]
 mod tests {
 	use super::*;
+	#[test]
+	fn many_can_open_a_new_cache_at_once() {
+		for round in 0..20 {
+			let path = std::env::temp_dir()
+				.join(format!("noxi-cache-race-{}-{round}", std::process::id()));
+			std::thread::scope(|scope| {
+				for _ in 0..16 {
+					scope.spawn(|| Cache::open(&path).unwrap());
+				}
+			});
+			std::fs::remove_dir_all(&path).unwrap();
+		}
+	}
+
 	#[test]
 	fn reference_schema_json_and_ttl_boundaries() {
 		let path = std::env::temp_dir().join(format!("noxi-cache-test-{}", std::process::id()));

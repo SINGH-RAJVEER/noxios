@@ -275,7 +275,7 @@ impl DiskCache {
 		db.execute_batch("pragma foreign_keys = 1").map_err(fail)?;
 		// `SQLite::isCache`.
 		db.execute_batch("pragma synchronous = off").map_err(fail)?;
-		db.execute_batch("pragma main.journal_mode = wal")
+		crate::db::when_free(|| db.execute_batch("pragma main.journal_mode = wal"))
 			.map_err(fail)?;
 		db.execute_batch(SCHEMA).map_err(fail)?;
 		// Purge expired entries at most once per interval.

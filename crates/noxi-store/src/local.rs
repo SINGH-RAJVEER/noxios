@@ -250,6 +250,19 @@ impl LocalStore {
 		}
 
 		check_db_dir_access(&db_dir, config.read_only)?;
+		// Many processes can open a new store at once, and all hold the big lock
+		// in shared mode. One of them creates the database while the others wait
+		// here, where no process stays longer than that takes.
+		let creating = if current == 0 {
+			let directory =
+				File::open(&db_dir).context(|| format!("opening '{}'", db_dir.display()))?;
+			lock_file(&directory, LockType::Write, true)
+				.context(|| format!("locking '{}'", db_dir.display()))?;
+			current = read_schema(&schema_path)?;
+			Some(directory)
+		} else {
+			None
+		};
 		let acquire_write = |file: &File| -> Result<()> {
 			if !lock_file(file, LockType::Write, false)? {
 				tracing::info!("waiting for exclusive access to the Nix store...");
@@ -306,6 +319,7 @@ impl LocalStore {
 			};
 			db::open(&db_path, mode, &settings)?
 		};
+		drop(creating);
 
 		if !config.read_only && db::upgrade_schema(&conn, true, config.ca_derivations)? {
 			let lock = global_lock.as_ref().expect("writable store holds the lock");
@@ -2058,10 +2072,15 @@ fn read_schema(path: &Path) -> Result<i32> {
 }
 
 fn write_schema(path: &Path, version: i32) -> Result<()> {
-	let mut file = File::create(path).context(|| format!("writing '{}'", path.display()))?;
-	file.write_all(version.to_string().as_bytes())?;
-	file.sync_all()?;
-	Ok(())
+	// Another process can read it at any time, so it appears with its content.
+	let new = path.with_extension(format!("new-{}", std::process::id()));
+	File::create(&new)
+		.and_then(|mut file| {
+			file.write_all(version.to_string().as_bytes())?;
+			file.sync_all()
+		})
+		.and_then(|()| fs::rename(&new, path))
+		.context(|| format!("writing '{}'", path.display()))
 }
 
 fn check_db_dir_access(db_dir: &Path, read_only: bool) -> Result<()> {

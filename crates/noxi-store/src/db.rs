@@ -1,7 +1,7 @@
 //! Opening the store database as CppNix's `LocalStore::openDB` does.
 
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
 
@@ -47,6 +47,24 @@ pub struct DbSettings {
 	pub fsync_metadata: bool,
 }
 
+/// Run `change`, which changes the journal mode, until no other process has
+/// the database. SQLite reports that it is busy without waiting for the busy
+/// timeout here, as when several processes open a new database at once.
+pub(crate) fn when_free<T>(change: impl Fn() -> rusqlite::Result<T>) -> rusqlite::Result<T> {
+	let start = Instant::now();
+	loop {
+		match change() {
+			Err(error)
+				if error.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseBusy)
+					&& start.elapsed() < Duration::from_secs(60) =>
+			{
+				std::thread::sleep(Duration::from_millis(5));
+			}
+			result => return result,
+		}
+	}
+}
+
 pub fn open(path: &Path, mode: OpenMode, settings: &DbSettings) -> Result<Connection> {
 	let mut flags = OpenFlags::SQLITE_OPEN_URI | OpenFlags::SQLITE_OPEN_NO_MUTEX;
 	flags |= match mode {
@@ -78,11 +96,13 @@ pub fn open(path: &Path, mode: OpenMode, settings: &DbSettings) -> Result<Connec
 	let mode_name = if settings.use_wal { "wal" } else { "truncate" };
 	let previous: String = conn.query_row("pragma main.journal_mode", [], |row| row.get(0))?;
 	if previous != mode_name {
-		let _: String = conn.query_row(
-			&format!("pragma main.journal_mode = {mode_name}"),
-			[],
-			|row| row.get(0),
-		)?;
+		let _: String = when_free(|| {
+			conn.query_row(
+				&format!("pragma main.journal_mode = {mode_name}"),
+				[],
+				|row| row.get(0),
+			)
+		})?;
 	}
 
 	if settings.use_wal {
