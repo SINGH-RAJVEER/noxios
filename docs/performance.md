@@ -1435,3 +1435,22 @@ An instrumented build compared the system workload before and after five edits: 
 These shares are before the cost of checking and restoring anything. After the hostname edit, 11,357 of 11,372 derivations were the same as before, and constructing them spanned 76% of the run. Their inputs are only known once nearly all of that work is done, so it cannot be skipped. No complete package call or option could be proven unchanged when it was entered. Five times the speed of CppNix would need about 90% of the run removed. The experiment does not rule out a graph of every dependency, whose size and cost nobody has measured.
 
 Two smaller findings remain. Compiled imports are the largest reusable part. The derivation of the options documentation (`options.json`) alone took 13% of the four-output run and 10% of a single system, not counting the other derivations it needs.
+
+## Bounds of the large designs, 2026-12-31
+
+Four designs that would each take months were bounded with small experiments. None of them, alone or together, brings a cold system evaluation level with CppNix, which would need 47% less time. All figures are user cycles of builds without LTO or PGO.
+
+| Design | Most it could give on the system | On packages | Decision |
+| --- | --- | --- | --- |
+| Machine code for hot functions | 8.3% fewer cycles if compiling were free, about 7% with copied templates | 5.1%, about 3% | Rejected |
+| A heap without reference counts | 16% fewer before any collection; 2 to 4% after it at the present peak, about 10% with 50% more memory (calculated) | 12% for 38% more memory | Rejected, apart from its allocator |
+| A saved Nixpkgs heap | Nothing on a cold run; 1.53 times the speed on later ones | 11 times, later runs only | Rejected |
+| Threads that share one heap | 1.15 times the speed after atomic counts, which cost 9.5% more cycles | About 2.1 times, from an older study | Rejected |
+| Independent outputs in two processes | 1.27 times the speed, measured, for 27% more memory | 1.01 times | Open; one system gains nothing |
+
+- **Machine code.** Decoding, dispatch and moving operands are 8.3% of the cycles, spread over so many functions that the hottest holds 0.15%.
+- **No counts.** At the present peak, collections have to run in the middle of one system, while most of its memory is live. One system alone would get 4 to 7% slower.
+- **Saved heap.** Every change to `config` or `overlays` replaces the whole package set, so the heap only helps if both match exactly.
+- **Allocator.** One free list for each block size instead of mimalloc saved a median 4.0% of system cycles over 11 paired rounds, all of them faster, and changed nothing measurable on packages. A version for real use still has to be written and measured in a release build.
+
+The rest of the gap has to come from doing less work: the system takes 65.5 billion instructions in Noxi and 41.1 in CppNix.
