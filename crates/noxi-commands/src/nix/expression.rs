@@ -285,6 +285,7 @@ pub fn targets(parsed: &Parsed) -> Result<Result<Targets, ExitCode>, Failure> {
 			.collect::<Result<Vec<_>, String>>()?;
 		let mut options = options(parsed, false)?;
 		options.installables = true;
+		options.reuse = parsed.command == "build";
 		let nixpkgs = options
 			.flake
 			.as_mut()

@@ -124,7 +124,7 @@ fn populate_inputs(
 				for path in &closure {
 					let absolute = path.to_absolute_path();
 					let valid = match state.store() {
-						Some(local) => local.is_valid_path(path).unwrap_or(false),
+						Some(local) => state.is_valid(local, path).unwrap_or(false),
 						None => noxi_eval::ambient::probed::symlink_metadata(
 							&state.physical_path(std::path::Path::new(&absolute)),
 						)

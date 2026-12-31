@@ -108,6 +108,9 @@ pub struct Options {
 	/// The inputs are generated driver code even without fragments, as a
 	/// modern command's `--file` installable is.
 	pub generated: bool,
+	/// The caller uses only the store and the text of the results, so they can
+	/// come from an earlier evaluation if `NOXI_EVAL_REUSE` asks for that.
+	pub reuse: bool,
 }
 
 impl Options {
@@ -1025,6 +1028,57 @@ fn evaluate_traced(
 	cwd: &Path,
 	builtins: impl FnOnce(noxi_eval::SourceCode) -> Vec<(&'static str, Value)>,
 ) -> Result<Evaluated, ExitCode> {
+	let writable = !options.dry_run && (!options.eval || options.read_write_mode);
+	let mut opened = None;
+	let reuse = crate::reuse::derivations::Attempt::wanted(options).and_then(|closures| {
+		// If this fails, it fails again where its error is due.
+		let stores = evaluator_store(options, cwd, writable).ok()?;
+		let store = stores.1.clone()?;
+		let real_store_dir = stores.0.real_store_dir().map(Path::to_owned);
+		opened = Some(stores);
+		crate::reuse::derivations::Attempt::new(
+			options,
+			cwd,
+			closures,
+			store.clone(),
+			real_store_dir.clone(),
+		)
+		.map(|attempt| (Rc::new(attempt), store, real_store_dir))
+	});
+	if let Some((attempt, store, real_store_dir)) = &reuse {
+		if options.flake.is_none()
+			&& let Some(results) = attempt.look_up()
+		{
+			return Ok(Evaluated {
+				store: Some(store.clone()),
+				build_store: None,
+				results,
+			});
+		}
+		attempt.listen(options.flake.is_some(), real_store_dir.clone());
+	}
+	let reuse = reuse.map(|(attempt, ..)| attempt);
+	let result = evaluate_selected(options, cwd, builtins, writable, opened, reuse.clone());
+	if let Some(attempt) = reuse {
+		attempt.finish(result.as_ref().ok().map(|done| done.results.as_slice()));
+	}
+	result
+}
+
+type EvaluationStores = (
+	Rc<noxi_glue::EvaluatorStore>,
+	Option<Rc<dyn Store>>,
+	Option<Rc<dyn Store>>,
+);
+
+fn evaluate_selected(
+	options: &Options,
+	cwd: &Path,
+	builtins: impl FnOnce(noxi_eval::SourceCode) -> Vec<(&'static str, Value)>,
+	writable: bool,
+	opened: Option<EvaluationStores>,
+	reuse: Option<Rc<crate::reuse::derivations::Attempt>>,
+) -> Result<Evaluated, ExitCode> {
 	// A syntax error in an expression given on the command line is reported
 	// for that expression alone, as CppNix parses it, not for the generated
 	// code around it.
@@ -1082,9 +1136,10 @@ fn evaluate_traced(
 		}
 	})?;
 
-	let writable = !options.dry_run && (!options.eval || options.read_write_mode);
-	let (evaluator_store, store, build_store) =
-		evaluator_store(options, cwd, writable).map_err(|e| fail(&e))?;
+	let (evaluator_store, store, build_store) = match opened {
+		Some(opened) => opened,
+		None => evaluator_store(options, cwd, writable).map_err(|e| fail(&e))?,
+	};
 	// The overrides are parsed even if no flake is looked up.
 	if !options.override_flakes.is_empty() {
 		evaluator_store.registries().map_err(|e| fail(&e))?;
@@ -1104,7 +1159,7 @@ fn evaluate_traced(
 	}
 	if let Some(request) = &options.flake {
 		env.extend(
-			crate::nix::flakes::builtins(request.clone(), evaluator_store.clone())
+			crate::nix::flakes::builtins(request.clone(), evaluator_store.clone(), reuse.clone())
 				.into_iter()
 				.map(|(name, value)| (SmolStr::new(format!("__noxi_{name}")), value)),
 		);
@@ -1194,6 +1249,14 @@ fn evaluate_traced(
 			)
 	};
 
+	// Such an evaluation was ended where its result was found.
+	if let Some(results) = reuse.and_then(|attempt| attempt.reused()) {
+		return Ok(Evaluated {
+			store,
+			build_store,
+			results,
+		});
+	}
 	if !result.errors.is_empty() {
 		if lints.failed.get() {
 			return Err(ExitCode::FAILURE);
@@ -1702,6 +1765,7 @@ pub fn main(settings: Settings, args: Vec<String>) -> Result<ExitCode, crate::cl
 	})
 	.map_err(crate::cli::Failure::Usage)?;
 	options.dry_run = dry_run;
+	options.reuse = true;
 	crate::cli::print_setting_warnings(&mut options.settings);
 	if options.find_file {
 		return Ok(find_files(&options));
@@ -1741,14 +1805,7 @@ fn evaluator_store(
 	options: &Options,
 	cwd: &Path,
 	writable: bool,
-) -> Result<
-	(
-		Rc<noxi_glue::EvaluatorStore>,
-		Option<Rc<dyn Store>>,
-		Option<Rc<dyn Store>>,
-	),
-	String,
-> {
+) -> Result<EvaluationStores, String> {
 	let (opened, build) = open_evaluation_stores(options)?;
 	if let Ok(mut dir) = REAL_STORE_DIR.lock() {
 		*dir = opened

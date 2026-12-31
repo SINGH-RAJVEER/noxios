@@ -138,8 +138,9 @@ pub(crate) fn evaluate(
 	for entry in &overrides.include {
 		args.extend(["-I".to_owned(), entry.clone()]);
 	}
-	let options =
+	let mut options =
 		noxi_commands::instantiate::parse_args_with(args, settings, |_, _| None).map_err(error)?;
+	options.reuse = true;
 	let cwd = std::env::current_dir()
 		.map_err(|e| error(format!("cannot read the current directory: {e}")))?;
 	let evaluated = noxi_commands::instantiate::evaluate(&options, &cwd).map_err(|_| failed())?;

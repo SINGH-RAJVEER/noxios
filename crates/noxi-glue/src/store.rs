@@ -14,7 +14,7 @@ use bstr::ByteSlice;
 use nix_compat::derivation::{Derivation, OutputHashMode};
 use nix_compat::nixhash::{HashAlgo, NixHash};
 use nix_compat::store_path::{self, StorePath};
-use noxi_eval::ambient::{Probe, Seen, probed};
+use noxi_eval::ambient::{self, Probe, Seen, Stored, probed};
 use noxi_eval::{
 	EvalIO, FileType, NixAttrs, NixContext, NixContextElement, NixString, StdIO, Value,
 };
@@ -96,6 +96,12 @@ pub(crate) struct CapturedImport {
 	recursive: bool,
 	hash: NixHash,
 	path: StorePath,
+}
+
+/// Say that `path` is in the store because the evaluation needs it there.
+fn made(path: &StorePath) {
+	trace::made(path);
+	ambient::stored(|| path.to_absolute_path(), Stored::Made);
 }
 
 /// Bound the resident capture while preserving exactly the bytes that were hashed.
@@ -203,14 +209,16 @@ impl EvaluatorStore {
 		})
 	}
 
-	pub(crate) fn access_store(&self) -> io::Result<Option<Rc<dyn Store>>> {
+	/// The store, for `what`, which no observer hears of in another way.
+	pub(crate) fn access_store(&self, what: &'static str) -> io::Result<Option<Rc<dyn Store>>> {
 		let store = self.selected_store()?;
 		if store.is_some() {
-			noxi_eval::ambient::effect("store");
+			ambient::effect(what);
 		}
 		Ok(store)
 	}
 
+	/// The store. What it says has to be told to the observer of probes.
 	fn selected_store(&self) -> io::Result<Option<Rc<dyn Store>>> {
 		if let Some(store) = &self.store {
 			return Ok(Some(store.clone()));
@@ -224,6 +232,40 @@ impl EvaluatorStore {
 		};
 		*self.read_access.borrow_mut() = store.clone();
 		Ok(store)
+	}
+
+	/// Whether `path` is valid in `store`.
+	pub(crate) fn is_valid(&self, store: &dyn Store, path: &StorePath) -> io::Result<bool> {
+		let valid = store.is_valid_path(path).map_err(io::Error::other);
+		match valid {
+			Ok(true) => ambient::stored(|| path.to_absolute_path(), Stored::Valid),
+			// What follows is an error or another way to have the path.
+			_ => ambient::effect("store: a path that is not valid"),
+		}
+		valid
+	}
+
+	/// The references of `path`, if it is valid.
+	fn references(&self, path: &StorePath) -> Option<BTreeSet<StorePath>> {
+		let info = self
+			.selected_store()
+			.and_then(|store| match store {
+				Some(store) => store.query_path_info(path).map_err(io::Error::other),
+				None => Ok(None),
+			})
+			.inspect_err(|_| ambient::effect("store: an error"))
+			.ok()?;
+		let references = info.map(|info| info.references);
+		if ambient::prober().is_some() {
+			let texts: Option<Vec<String>> = references
+				.as_ref()
+				.map(|all| all.iter().map(StorePath::to_absolute_path).collect());
+			ambient::stored(
+				|| path.to_absolute_path(),
+				Stored::References(texts.as_deref()),
+			);
+		}
+		references
 	}
 
 	pub fn set_build_store(&self, store: Rc<dyn Store>) {
@@ -285,6 +327,34 @@ impl EvaluatorStore {
 		})
 	}
 
+	/// Where the paths of a diverted store are.
+	pub fn real_store_dir(&self) -> Option<&Path> {
+		self.real_store_dir.as_deref()
+	}
+
+	/// What the evaluation may see and how its sources are named, as text, or
+	/// why that cannot be told.
+	pub(crate) fn visible_text(&self) -> Result<String, String> {
+		if !self.mounts.borrow().is_empty() || !self.hidden_mounts.borrow().is_empty() {
+			return Err("a source is not in the store".into());
+		}
+		let access = self.access.borrow();
+		let access = access.as_ref().ok_or("the evaluation is not pure")?;
+		let sources: Vec<_> = self
+			.git_sources
+			.borrow()
+			.iter()
+			.map(|(path, source)| {
+				(
+					path.to_absolute_path(),
+					source.display.clone(),
+					source.filter.is_some(),
+				)
+			})
+			.collect();
+		Ok(format!("{} {:?} {sources:?}", access.pure, access.roots))
+	}
+
 	/// The store paths are registered in, if evaluation is writable.
 	pub fn store(&self) -> Option<&dyn Store> {
 		self.store.as_deref()
@@ -300,7 +370,7 @@ impl EvaluatorStore {
 			let path = store
 				.add_text_to_store(name, contents, references)
 				.map_err(io::Error::other)?;
-			trace::made(&path);
+			made(&path);
 			return Ok(path);
 		}
 		if self.read_only_dummy.get() {
@@ -327,7 +397,7 @@ impl EvaluatorStore {
 			let path = path.rsplit('!').next().unwrap_or(path);
 			let path = StorePath::from_absolute_path(path.as_bytes()).map_err(io::Error::other)?;
 			self.load_derivation(&path)?;
-			if deep && let Some(store) = self.access_store()? {
+			if deep && let Some(store) = self.access_store("store: a closure")? {
 				let mut pending = vec![path];
 				let mut seen = BTreeSet::new();
 				while let Some(path) = pending.pop() {
@@ -366,7 +436,7 @@ impl EvaluatorStore {
 			return Ok(());
 		}
 		let store = self
-			.access_store()?
+			.access_store("store: a derivation")?
 			.ok_or_else(|| io::Error::other("cannot read a derivation without a store"))?;
 		let mut pending: Vec<(StorePath, Option<BuildDerivation>)> = vec![(path.clone(), None)];
 		let mut active = BTreeSet::new();
@@ -470,7 +540,7 @@ impl EvaluatorStore {
 				));
 			}
 		}
-		trace::made(path);
+		made(path);
 		self.registered_derivations
 			.borrow_mut()
 			.insert(path.clone());
@@ -493,9 +563,8 @@ impl EvaluatorStore {
 		if self.is_mounted(path) {
 			return Some(self.physical_path(Path::new(&path.to_absolute_path())));
 		}
-		let store = self.access_store().ok()??;
-		store
-			.is_valid_path(path)
+		let store = self.selected_store().ok()??;
+		self.is_valid(store.as_ref(), path)
 			.ok()?
 			.then(|| store.real_path(path))
 	}
@@ -539,7 +608,7 @@ impl EvaluatorStore {
 					)
 					.map_err(io::Error::other)?;
 			}
-			trace::made(&path);
+			made(&path);
 			return Ok((path, hash));
 		}
 		let mut hasher = Sha256::new();
@@ -557,7 +626,7 @@ impl EvaluatorStore {
 		name: &str,
 		mount: &Mount,
 	) -> io::Result<(StorePath, NixHash)> {
-		let store = self.access_store()?.ok_or_else(|| {
+		let store = self.access_store("store: an archive")?.ok_or_else(|| {
 			io::Error::other("operation 'addToStoreFromDump' is not supported by store 'dummy://'")
 		})?;
 		let mut capture = SourceCapture::new(IMPORT_MEMORY_LIMIT);
@@ -672,7 +741,7 @@ impl EvaluatorStore {
 		if self.access.borrow().is_none() {
 			return Ok(());
 		}
-		let Some(store) = self.access_store()? else {
+		let Some(store) = self.access_store("store: an allowed closure")? else {
 			self.allow_store_path(path);
 			return Ok(());
 		};
@@ -922,7 +991,7 @@ impl EvaluatorStore {
 				other => lexical.push(other),
 			}
 		}
-		match std::fs::canonicalize(self.physical_path(&lexical)) {
+		match probed::canonicalize(&self.physical_path(&lexical)) {
 			Ok(physical) => self.logical_path(&physical),
 			Err(_) => lexical,
 		}
@@ -946,7 +1015,7 @@ impl EvaluatorStore {
 		{
 			return if rest.as_os_str().is_empty() {
 				real.clone()
-			} else if self.reads_host_store() && std::fs::symlink_metadata(path).is_ok() {
+			} else if self.reads_host_store() && probed::symlink_metadata(path).is_ok() {
 				path.to_owned()
 			} else {
 				real.join(rest)
@@ -1052,11 +1121,7 @@ impl EvaluatorStore {
 		let Ok((path, _)) = StorePath::from_absolute_path_full(path) else {
 			return BTreeSet::new();
 		};
-		self.access_store()
-			.ok()
-			.flatten()
-			.and_then(|store| store.query_path_info(&path).ok().flatten())
-			.map_or_else(BTreeSet::new, |info| info.references)
+		self.references(&path).unwrap_or_default()
 	}
 
 	pub(crate) fn import_captured_with_references(
@@ -1081,7 +1146,7 @@ impl EvaluatorStore {
 			let path = store
 				.add_to_store_from_capture(captured.bytes, &captured.name, method, references)
 				.map_err(io::Error::other)?;
-			trace::made(&path);
+			made(&path);
 			return Ok(path);
 		}
 		if references.is_empty() {
@@ -1142,7 +1207,7 @@ impl EvaluatorStore {
 			}
 		}
 		let absolute = drv_path.to_absolute_path();
-		let Some(store) = self.access_store()? else {
+		let Some(store) = self.access_store("store: a derivation")? else {
 			return Err(io::Error::other(format!(
 				"derivation '{absolute}' is not valid"
 			)));
@@ -1535,7 +1600,7 @@ impl StoreIO {
 		// CppNix lists the store directory through the store's accessor,
 		// which serves only store objects.
 		if path == Path::new(store_path::store_dir())
-			&& (self.store.real_store_dir.is_some() || self.store.access_store()?.is_some())
+			&& (self.store.real_store_dir.is_some() || self.store.selected_store()?.is_some())
 		{
 			return Err(io::Error::other("path '/' is not a valid store path"));
 		}
@@ -1562,7 +1627,9 @@ impl StoreIO {
 					&& physical == path
 					&& let Ok(rest) = path.strip_prefix(store_path::store_dir())
 					&& real.join(rest) != physical
-					&& let Ok(stored) = StdIO.read_dir(&real.join(rest))
+					&& let stored = StdIO.read_dir(&real.join(rest))
+					&& let () = probed::tell(&real.join(rest), Probe::Entries(stored.as_deref()))
+					&& let Ok(stored) = stored
 				{
 					let names: BTreeSet<_> = entries.iter().map(|(name, _)| name.clone()).collect();
 					entries.extend(stored.into_iter().filter(|(name, _)| !names.contains(name)));
@@ -1600,7 +1667,7 @@ impl StoreIO {
 						&BTreeSet::new(),
 					)
 					.map_err(io::Error::other)?;
-				trace::made(&imported);
+				made(&imported);
 				self.store.allow_store_path(&imported);
 				return Ok(PathBuf::from(imported.to_absolute_path()));
 			}
@@ -1685,7 +1752,7 @@ impl EvalIO for StoreIO {
 		if elements.is_empty() {
 			return Ok(path);
 		}
-		let store = self.store.access_store()?.ok_or_else(|| {
+		let store = self.store.selected_store()?.ok_or_else(|| {
 			let first = match elements[0] {
 				NixContextElement::Plain(path) | NixContextElement::Derivation(path) => path,
 				NixContextElement::Single { derivation, .. } => derivation,
@@ -1704,7 +1771,7 @@ impl EvalIO for StoreIO {
 				}
 			};
 			let path = StorePath::from_absolute_path(raw.as_bytes()).map_err(io::Error::other)?;
-			if !store.is_valid_path(&path).map_err(io::Error::other)? {
+			if !self.store.is_valid(store.as_ref(), &path)? {
 				return Err(io::Error::other(format!(
 					"path '{}' is not valid",
 					path.to_absolute_path()
@@ -1717,6 +1784,7 @@ impl EvalIO for StoreIO {
 		if requests.is_empty() {
 			return Ok(path);
 		}
+		ambient::effect("build");
 		if !self.store.allow_ifd.get().unwrap_or(true) {
 			let (drv, outputs) = requests.first_key_value().unwrap();
 			let message = format!(
@@ -1830,10 +1898,12 @@ impl EvalIO for StoreIO {
 			let path = StorePath::from_absolute_path(path.as_os_str().as_bytes())
 				.map_err(io::Error::other)?;
 			// A substituter can be asked, and what it says can be quoted.
-			if noxi_eval::ambient::observer().is_some()
-				&& !store.is_valid_path(&path).unwrap_or(false)
-			{
-				noxi_eval::ambient::begins("fetch", || None);
+			if ambient::observer().is_some() {
+				if store.is_valid_path(&path).unwrap_or(false) {
+					ambient::stored(|| path.to_absolute_path(), Stored::Valid);
+				} else {
+					ambient::begins("fetch", || None);
+				}
 			}
 			store.ensure_path(&path).map_err(io::Error::other)?;
 			trace::used(&path);
@@ -1850,7 +1920,7 @@ impl EvalIO for StoreIO {
 		if !drv_path.name().ends_with(".drv") {
 			return Ok(None);
 		}
-		let Some(store) = self.store.access_store()? else {
+		let Some(store) = self.store.access_store("store: an imported derivation")? else {
 			return Ok(None);
 		};
 		let valid = store.is_valid_path(&drv_path).map_err(io::Error::other)?;
@@ -1934,10 +2004,10 @@ impl EvalIO for StoreIO {
 		}
 		let mut context = NixContext::new();
 		if let Ok((stored, _)) = StorePath::from_absolute_path_full(path)
-			&& let Some(store) = self.store.access_store()?
-			&& let Ok(Some(info)) = store.query_path_info(&stored)
+			&& self.store.selected_store()?.is_some()
+			&& let Some(references) = self.store.references(&stored)
 		{
-			for reference in info.references {
+			for reference in references {
 				let absolute = reference.to_absolute_path();
 				let start = store_path::store_dir().len() + 1;
 				let hash = &absolute.as_bytes()[start..start + 32];

@@ -464,8 +464,8 @@ pub(crate) mod import_builtins {
 		})?;
 		// Read-only mode records the dependency without checking validity.
 		if let Some(local) = state.store() {
-			if !local
-				.is_valid_path(&store_path)
+			if !state
+				.is_valid(local, &store_path)
 				.map_err(|e| ErrorKind::NoxiError(Arc::new(e)))?
 			{
 				return Err(ErrorKind::EvalError(format!(

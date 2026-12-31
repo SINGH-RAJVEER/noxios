@@ -550,7 +550,8 @@ The [performance plan](docs/performance.md) defines 32 hypotheses and the [catal
 	- [x] Peak memory of the system workload: break down what fills it, then shrink the largest part.
 - [ ] Third round of evaluator speed work, in six parallel lanes that are merged and reviewed together:
 	- [x] Free the evaluation garbage held by reference cycles. Rejected after measuring: it lowers the peak of the four-output workload by 12% but costs 12% more cycles, and a single system gains nothing. See the [performance notes](docs/performance.md#rejected-collecting-reference-cycles-between-outputs-2026-12-31).
-	- [ ] Extend evaluation reuse to real stores, so that it covers `nix build` and system rebuilds.
+	- [x] Extend evaluation reuse to real stores, so that it covers `nix build` and system rebuilds. See [evaluation reuse](docs/evaluation-reuse.md); it stays off by default.
+	- [ ] Run `nixos-rebuild` with evaluation reuse in the NixOS VM tests before considering it for the default.
 	- [x] Cheaper parsing and compiling. The parser and compiler themselves got faster; keeping parsed files on disk and compiling function bodies on their first call were measured and would add too little on top.
 	- [x] Cheaper calls: calls of captured functions take one step instead of three. No curried call is left to shorten, and native declaration grouping for `lib/modules.nix` would not pay.
 	- [x] Measure how much of an edited system could be reused, before building anything that re-evaluates only what an edit changed. Not worth building: at most 15% of the four-output run and 18% of a single system, before any cost of checking. See the [performance notes](docs/performance.md#rejected-reusing-parts-of-an-evaluation-after-an-edit-2026-12-31).

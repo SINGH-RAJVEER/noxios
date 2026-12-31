@@ -141,6 +141,8 @@ pub(crate) fn tree_attrs(
 		attrs.push((
 			"revCount".into(),
 			Value::suspended_native_thunk(Box::new(move || {
+				// It asks the repository.
+				noxi_eval::ambient::effect("fetch");
 				match count.force().map_err(error)? {
 					Attr::Int(count) => Ok(Value::Integer(count as i64)),
 					_ => Err(error("revCount is not an integer")),
@@ -182,7 +184,11 @@ async fn fetch_tree(
 	git: bool,
 	final_input: bool,
 ) -> Result<Value, ErrorKind> {
-	noxi_eval::ambient::effect("fetch");
+	// A locked input of a flake may be in the store. If it is not, its fetch
+	// says so.
+	if !final_input {
+		noxi_eval::ambient::effect("fetch");
+	}
 	let settings = store.fetch_settings();
 	let who = if git { "fetchGit" } else { "fetchTree" };
 	let mut input = match value {
@@ -384,7 +390,6 @@ async fn fetch_url(
 	value: Value,
 	unpack: bool,
 ) -> Result<Value, ErrorKind> {
-	noxi_eval::ambient::effect("fetch");
 	let who = if unpack { "fetchTarball" } else { "fetchurl" };
 	// CppNix forces the argument with no context of its own, so an error
 	// raised while forcing it carries no "while evaluating the url" frame;
@@ -491,15 +496,16 @@ async fn fetch_url(
 	{
 		let path = path.to_owned();
 		if store.valid_store_path(&path).is_some()
-			|| store
-				.store()
-				.is_some_and(|backend| backend.ensure_path(&path).is_ok())
-		{
+			|| store.store().is_some_and(|backend| {
+				noxi_eval::ambient::effect("fetch");
+				backend.ensure_path(&path).is_ok()
+			}) {
 			store.allow_store_path(&path);
 			noxi_store::trace::used(&path);
 			return Ok(path_value(&path));
 		}
 	}
+	noxi_eval::ambient::effect("fetch");
 	let settings = store.fetch_settings();
 	let mut attrs: Attrs = [
 		(

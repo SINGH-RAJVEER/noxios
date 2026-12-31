@@ -88,6 +88,32 @@ impl LockedFlake {
 		Ok(())
 	}
 
+	/// Everything that the evaluation of the outputs gets from locking, as
+	/// text, or why that cannot be told. The code of the flakes is not in it.
+	pub fn evaluation_inputs(&self, store: &EvaluatorStore) -> Result<String, String> {
+		let (lock, keys) = self
+			.lock_file
+			.to_string_with_keys()
+			.map_err(|error| error.to_string())?;
+		let mut sources = BTreeMap::new();
+		for (node, (source, dir)) in &self.sources {
+			sources.insert(&keys[node], (source_text(source)?, dir));
+		}
+		let fetch = store.fetch_config.borrow();
+		if fetch.http.is_some() {
+			return Err("something else fetches".into());
+		}
+		Ok(format!(
+			"{lock:?}\n{sources:?}\n{:?} {:?} {:?} {:?}\n{}\n{fetch:?}\n{:?}",
+			self.original_ref.to_string(),
+			self.resolved_ref.to_string(),
+			self.locked_ref.to_string(),
+			self.out_path,
+			store.visible_text()?,
+			store.flake_config.borrow().settings(),
+		))
+	}
+
 	pub async fn evaluate(
 		&self,
 		store: &Rc<EvaluatorStore>,
@@ -144,6 +170,34 @@ impl LockedFlake {
 		)
 		.await)
 	}
+}
+
+/// The attributes that the evaluation gets of a source.
+fn source_text(source: &Value) -> Result<String, String> {
+	let Value::Attrs(attrs) = source else {
+		return Err("a source is not a set".into());
+	};
+	let mut text = String::new();
+	for (name, value) in attrs.iter_sorted() {
+		let value = match value {
+			Value::String(value) => {
+				let mut context: Vec<String> = value
+					.iter_context()
+					.flat_map(|context| context.iter())
+					.map(|element| format!("{element:?}"))
+					.collect();
+				context.sort_unstable();
+				format!("{:?} {context:?}", value.as_bytes())
+			}
+			Value::Integer(value) => value.to_string(),
+			Value::Bool(value) => value.to_string(),
+			// To count the revisions asks the repository, and says so.
+			Value::Thunk(_) if name.as_bytes() == b"revCount" => "uncounted".into(),
+			_ => return Err(format!("a source has another attribute, {name}")),
+		};
+		text.push_str(&format!("{:?} = {value};", name.as_bytes()));
+	}
+	Ok(text)
 }
 
 #[derive(Clone, Default)]

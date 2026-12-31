@@ -352,6 +352,28 @@ pub fn resolves_to_local(uri: &str) -> Result<bool, String> {
 	))
 }
 
+/// How a store that keeps the closure of each valid path is reached.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Closures {
+	/// This process has its database, which refuses a path without its
+	/// references and the removal of one that is referred to.
+	Local,
+	/// A daemon has it.
+	Daemon,
+}
+
+/// How the writable store at `uri` is reached if it keeps closures. A binary
+/// cache does not, and an overlay leaves that to the store below it.
+pub(crate) fn closures(uri: &str) -> Result<Option<Closures>, String> {
+	Ok(match resolve(uri)? {
+		Target::Local {
+			read_only: false, ..
+		} => Some(Closures::Local),
+		Target::Daemon { .. } => Some(Closures::Daemon),
+		_ => None,
+	})
+}
+
 /// The `file://` binary cache `uri` names, if it names one.
 pub fn cache(uri: &str) -> Result<Option<noxi_store::binary_cache::BinaryCache>, String> {
 	match resolve(uri)? {

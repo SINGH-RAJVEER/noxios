@@ -112,6 +112,13 @@ pub(crate) struct FlakeConfig {
 	applied: std::collections::BTreeSet<String>,
 }
 
+impl FlakeConfig {
+	/// The settings after those of the flakes were applied.
+	pub(crate) fn settings(&self) -> &Option<Settings> {
+		&self.settings
+	}
+}
+
 impl crate::EvaluatorStore {
 	pub fn configure_flake_settings(&self, settings: Settings) {
 		self.flake_config.borrow_mut().settings = Some(settings);

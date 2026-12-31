@@ -124,7 +124,7 @@ pub(crate) mod closure_builtins {
 		)
 		.map_err(error)?;
 		let destination = store
-			.access_store()
+			.access_store("store: a closure")
 			.map_err(error)?
 			.ok_or_else(|| error("fetchClosure requires an evaluation store"))?;
 		let roots = BTreeSet::from([from_path.clone()]);

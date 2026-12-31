@@ -50,6 +50,8 @@ pub struct Request {
 pub struct State {
 	pub request: Request,
 	pub store: Rc<EvaluatorStore>,
+	/// An evaluation of the outputs that may have been done before.
+	pub(crate) reuse: Option<Rc<crate::reuse::derivations::Attempt>>,
 }
 #[noxi_eval::builtin_macros::builtins(state = "Rc<State>")]
 mod operations {
@@ -506,6 +508,12 @@ mod operations {
 						.filter(|node| node.is_flake)
 						.map(|node| node.locked_ref.to_string());
 				}
+				if let Some(reuse) = &state.reuse
+					&& reuse.locked(store, &flake)
+				{
+					// The evaluation has its result and ends here.
+					return Err(ErrorKind::EvalError("the result is reused".into()));
+				}
 				return flake.evaluate(store, &co).await;
 			}
 			"show" => {
@@ -567,9 +575,17 @@ mod operations {
 		Ok(Value::from(json.to_string()))
 	}
 }
-pub fn builtins(request: Request, store: Rc<EvaluatorStore>) -> Vec<(&'static str, Value)> {
+pub(crate) fn builtins(
+	request: Request,
+	store: Rc<EvaluatorStore>,
+	reuse: Option<Rc<crate::reuse::derivations::Attempt>>,
+) -> Vec<(&'static str, Value)> {
 	let project = request.project_lock.is_some();
-	let mut builtins = operations::builtins(Rc::new(State { request, store }));
+	let mut builtins = operations::builtins(Rc::new(State {
+		request,
+		store,
+		reuse,
+	}));
 	builtins.retain(|(name, _)| project || *name != "devenv_inputs");
 	builtins
 }

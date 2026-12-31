@@ -454,7 +454,9 @@ pub(crate) fn get_cached(
 pub(crate) fn get_accessor(store: &EvaluatorStore, input: &Input) -> Result<(Mount, Input)> {
 	let span = noxi_telemetry::diag::span("noxi.fetch");
 	span.str("noxi.fetch.scheme", scheme_label(input.scheme));
-	noxi_eval::ambient::begins("fetch", || input.get_source_path());
+	if noxi_eval::ambient::prober().is_none() {
+		noxi_eval::ambient::begins("fetch", || input.get_source_path());
+	}
 	let mut found = false;
 	let result = (|| {
 		let (mount, mut result) = get_accessor_unchecked(store, input)?;
@@ -529,6 +531,10 @@ fn get_accessor_unchecked(store: &EvaluatorStore, input: &Input) -> Result<(Moun
 		// Nothing looked at the source, which may be gone or have changed.
 		noxi_store::trace::used(&path.to_owned());
 		return Ok((Mount::new(physical), input.clone()));
+	}
+	// The observer of probes has heard which path was valid instead.
+	if noxi_eval::ambient::prober().is_some() {
+		noxi_eval::ambient::begins("fetch", || input.get_source_path());
 	}
 	if let Some(path) = input.get_source_path() {
 		store.note_read(&path);
@@ -636,6 +642,14 @@ pub(crate) fn mount_input(
 		None
 	};
 	let (path, nar_hash) = add_tree(store, input, mount, worktree.as_deref())?;
+	// A tree that was used before is not looked for again.
+	match store.store() {
+		Some(_) => noxi_eval::ambient::stored(
+			|| path.to_absolute_path(),
+			noxi_eval::ambient::Stored::Valid,
+		),
+		None => noxi_eval::ambient::effect("fetch"),
+	}
 	store.allow_store_path(&path);
 	let stored = std::path::PathBuf::from(path.to_absolute_path());
 	noxi_store::trace::source(|| noxi_store::trace::Source {

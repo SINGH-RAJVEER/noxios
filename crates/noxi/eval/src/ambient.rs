@@ -135,6 +135,9 @@ pub enum Ambient<'a> {
 	/// One question to the filesystem and its answer, below what the other
 	/// events say. Only an observer of [`observe_probes`] gets these.
 	Probe { path: &'a Path, probe: Probe<'a> },
+	/// The store said something of this store path, or was given it. Only an
+	/// observer of [`observe_probes`] gets these.
+	Stored { path: &'a str, said: Stored<'a> },
 	/// Something that a stored result could not repeat, such as a message.
 	/// Only an observer of [`observe_probes`] gets these.
 	Effect(&'static str),
@@ -173,6 +176,19 @@ pub enum Probe<'a> {
 	Names(Result<&'a [std::ffi::OsString], &'a std::io::Error>),
 	/// The names in a directory with their types.
 	Entries(Result<&'a [(bytes::Bytes, FileType)], &'a std::io::Error>),
+}
+
+/// What an evaluation and its store have to do with a store path.
+#[derive(Clone, Copy, Debug)]
+pub enum Stored<'a> {
+	/// The path was asked for, and is valid.
+	Valid,
+	/// The references of the path were asked for: these, or none if it is not
+	/// valid.
+	References(Option<&'a [String]>),
+	/// The evaluation made sure that the path is there: it has what the path
+	/// says, so another evaluation would add it if it were not.
+	Made,
 }
 
 pub type Observer = Box<dyn Fn(Ambient<'_>) + Send + Sync>;
@@ -217,6 +233,17 @@ pub fn prober() -> Option<&'static Observer> {
 pub fn effect(what: &'static str) {
 	if let Some(observer) = prober() {
 		observer(Ambient::Effect(what));
+	}
+}
+
+/// Tell the observer of probes about a store path.
+#[inline]
+pub fn stored(path: impl FnOnce() -> String, said: Stored<'_>) {
+	if let Some(observer) = prober() {
+		observer(Ambient::Stored {
+			path: &path(),
+			said,
+		});
 	}
 }
 

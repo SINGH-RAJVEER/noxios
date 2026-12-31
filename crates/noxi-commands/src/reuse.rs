@@ -31,11 +31,16 @@ use std::process::ExitCode;
 use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::Instant;
 
+use nix_compat::store_path::StorePath;
 use noxi_eval::FileType;
-use noxi_eval::ambient::{self, Ambient, Probe};
+use noxi_eval::ambient::{self, Ambient, Probe, Stored};
+use noxi_store::Store;
 use serde_json::json;
 
 use crate::instantiate::Options;
+use crate::store::Closures;
+
+pub(crate) mod derivations;
 
 const MODE: &str = "NOXI_EVAL_REUSE";
 const DIR: &str = "NOXI_EVAL_REUSE_DIR";
@@ -43,7 +48,7 @@ const LOG: &str = "NOXI_EVAL_REUSE_LOG";
 const THREADS: &str = "NOXI_EVAL_REUSE_THREADS";
 
 /// Changes with the format of a record and with what is recorded.
-const MAGIC: &[u8] = b"noxi evaluation record 1\n";
+const MAGIC: &[u8] = b"noxi evaluation record 2\n";
 /// A longer output is not kept.
 const MAX_OUTPUT: usize = 8 << 20;
 /// Neither is a larger record.
@@ -77,6 +82,10 @@ pub(crate) fn run(
 			_ => return evaluate(stdout),
 		},
 	};
+	// The evaluation itself looks for a selection of derivations.
+	if options.reuse && !options.eval {
+		return evaluate(stdout);
+	}
 	let started = Instant::now();
 	let prepared = Directory::open()
 		.and_then(|directory| Ok((Request::new(options, cwd, &directory.secret)?, directory)));
@@ -209,6 +218,20 @@ impl Write for Kept<'_> {
 	}
 }
 
+/// Whether nothing else needs this evaluation to take place.
+fn unobserved() -> Result<(), String> {
+	// These write reports of an evaluation that takes place.
+	for name in ["NOXI_EVAL_DIAGNOSTICS", "NOXI_EVAL_OWNERSHIP_CENSUS"] {
+		if std::env::var_os(name).is_some() {
+			return Err(format!("{name} is set"));
+		}
+	}
+	if ambient::observer().is_some() || noxi_store::trace::recording() {
+		return Err("something else observes this evaluation".into());
+	}
+	Ok(())
+}
+
 /// What decides an evaluation before it asks for anything.
 struct Request {
 	key: Digest,
@@ -264,15 +287,29 @@ impl Request {
 		if !matches!(store.as_str(), "dummy" | "dummy://") {
 			return Err("the store is not dummy://".into());
 		}
-		// These write reports of an evaluation that takes place.
-		for name in ["NOXI_EVAL_DIAGNOSTICS", "NOXI_EVAL_OWNERSHIP_CENSUS"] {
-			if std::env::var_os(name).is_some() {
-				return Err(format!("{name} is set"));
-			}
-		}
-		if ambient::observer().is_some() || noxi_store::trace::recording() {
-			return Err("something else observes this evaluation".into());
-		}
+		unobserved()?;
+		let (text, search_path) = Self::describe(options, cwd, &format!("{store:?}"));
+		Self::keyed(secret, &text, search_path)
+	}
+
+	/// Everything that decides the evaluation of `options` before it asks for
+	/// anything, and its lookup path.
+	fn describe(options: &Options, cwd: &Path, store: &str) -> (String, Vec<String>) {
+		let search_path = crate::instantiate::search_path(options);
+		// The whole of the options, so that a new one cannot be forgotten:
+		// `Debug` quotes strings, so two requests do not read the same.
+		let text = format!(
+			"{options:?}\n{search_path:?}\n{cwd:?}\n{store}\n{:?}\n{}\n{}\n{}",
+			nix_compat::store_path::store_dir(),
+			nix_compat::log::verbosity(),
+			std::env::consts::ARCH,
+			// SAFETY: it has no preconditions.
+			unsafe { libc::geteuid() },
+		);
+		(text, search_path)
+	}
+
+	fn keyed(secret: &Digest, request: &str, search_path: Vec<String>) -> Result<Self, String> {
 		let build = match build_identity() {
 			Some(build) => build,
 			// It takes longer to read the whole program.
@@ -282,17 +319,6 @@ impl Request {
 				blake3::hash(&program).as_bytes().to_vec()
 			}
 		};
-		let search_path = crate::instantiate::search_path(options);
-		// The whole of the options, so that a new one cannot be forgotten:
-		// `Debug` quotes strings, so two requests do not read the same.
-		let request = format!(
-			"{options:?}\n{search_path:?}\n{cwd:?}\n{store:?}\n{:?}\n{}\n{}\n{}",
-			nix_compat::store_path::store_dir(),
-			nix_compat::log::verbosity(),
-			std::env::consts::ARCH,
-			// SAFETY: it has no preconditions.
-			unsafe { libc::geteuid() },
-		);
 		let mut hasher = blake3::Hasher::new_keyed(secret);
 		for part in [MAGIC, b"request", &build, request.as_bytes()] {
 			hasher.update(&(part.len() as u64).to_le_bytes());
@@ -496,8 +522,36 @@ fn recorder_of() -> MutexGuard<'static, Recorder> {
 		.unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+/// How far an evaluation is.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Phase {
+	/// The inputs of a flake are resolved, which each run does again. What
+	/// comes of it is in the request, except for the code that it evaluates.
+	Locking,
+	#[default]
+	Whole,
+	/// What follows uses the result.
+	Over,
+}
+
 #[derive(Default)]
 struct Recorder {
+	phase: Phase,
+	/// Pure evaluation: no variable of the environment has a value.
+	pure: bool,
+	/// Whether what the store says is recorded.
+	real_store: bool,
+	/// Where the files of the store can be.
+	stores: Vec<PathBuf>,
+	/// Store paths that were asked for and are valid.
+	valid: BTreeSet<String>,
+	/// Store paths that the evaluation needs in the store.
+	made: BTreeSet<String>,
+	references: BTreeMap<String, Option<Digest>>,
+	/// What a run that reuses the result gives a temporary root.
+	rooted: BTreeSet<String>,
+	/// What has to be valid too.
+	present: BTreeSet<String>,
 	secret: Digest,
 	search_path: Vec<String>,
 	paths: HashMap<Vec<u8>, Facts>,
@@ -520,8 +574,67 @@ impl Recorder {
 		self.refusal.get_or_insert_with(|| reason.into());
 	}
 
-	fn event(&mut self, event: Ambient<'_>) {
+	/// An event while the inputs of a flake are resolved. The run that reuses
+	/// the result does all of this too, with its messages and its fetches.
+	/// The code of the flake is kept from then on, so what it read counts. It
+	/// is all in the store: pure evaluation reads nothing else.
+	fn locking(&mut self, event: Ambient<'_>) {
 		match event {
+			Ambient::Probe { path, probe } => {
+				if self.stores.iter().any(|store| path.starts_with(store)) {
+					self.probe(path, probe);
+				}
+			}
+			Ambient::Effect(
+				"warning" | "trace" | "store: a path that is not valid" | "store: an archive",
+			)
+			| Ambient::Stored { .. }
+			| Ambient::File { .. }
+			| Ambient::Registry { .. }
+			| Ambient::Fetch { .. }
+			| Ambient::Begins { what: "fetch", .. }
+			| Ambient::Env { hidden: true, .. } => {}
+			Ambient::Effect(what) | Ambient::Begins { what, .. } => {
+				self.refuse(format!("effect while locking: {what}"));
+			}
+			// Pure evaluation starts without one.
+			Ambient::LookupPath { entries: [] } => {}
+			Ambient::LookupPath { .. } | Ambient::Lookup { .. } => {
+				self.refuse("locking used the lookup path");
+			}
+			Ambient::Env { .. } => self.refuse("locking used the environment"),
+			Ambient::Builtin { name, .. } => {
+				self.refuse(format!("locking used builtins.{name}"));
+			}
+		}
+	}
+
+	fn event(&mut self, event: Ambient<'_>) {
+		match self.phase {
+			Phase::Locking => return self.locking(event),
+			Phase::Over => return,
+			Phase::Whole => {}
+		}
+		match event {
+			Ambient::Stored { .. } if !self.real_store => {
+				self.refuse("a store was asked");
+			}
+			Ambient::Stored { path, said } => match said {
+				Stored::Valid => {
+					self.valid.insert(path.to_owned());
+				}
+				Stored::Made => {
+					self.made.insert(path.to_owned());
+				}
+				Stored::References(references) => {
+					let references = references.map(|all| digest_references(&self.secret, all));
+					let before = self.references.insert(path.to_owned(), references);
+					if before.is_some_and(|before| before != references) {
+						self.refuse("a store path changed during the evaluation");
+					}
+				}
+			},
+			Ambient::Env { hidden: true, .. } if self.pure => {}
 			Ambient::Probe { path, probe } => self.probe(path, probe),
 			Ambient::Effect(what) => {
 				*self.effects.entry(what).or_default() += 1;
@@ -563,6 +676,8 @@ impl Recorder {
 				self.refuse(format!("the value of builtins.{name} was used"))
 			}
 			Ambient::Registry { .. } => self.refuse("effect: registry"),
+			// A fetch says that it begins. Without that, this was in the store.
+			Ambient::Fetch { .. } if self.real_store => {}
 			Ambient::Fetch { .. } => self.refuse("effect: fetch"),
 		}
 	}
@@ -727,6 +842,48 @@ impl Recorder {
 		}
 	}
 
+	/// Work out which store paths have to be there for `selected` to be a
+	/// result again: those it names, and those the evaluation asked for or
+	/// added.
+	fn settle_store(
+		&mut self,
+		store: &dyn Store,
+		closures: Closures,
+		selected: &BTreeSet<StorePath>,
+	) -> Result<(), String> {
+		let fail = |error: noxi_store::Error| format!("the store: {error}");
+		// A valid path has valid references. Only those of a path that has
+		// its contents in its name stay the same if it is made again.
+		let mut closure = BTreeSet::new();
+		let mut pending: Vec<StorePath> = selected.iter().cloned().collect();
+		while let Some(path) = pending.pop() {
+			if !closure.insert(path.to_absolute_path()) {
+				continue;
+			}
+			let info = store
+				.query_path_info(&path)
+				.map_err(fail)?
+				.ok_or("a path of the result is not valid")?;
+			if info.ca.is_some() {
+				pending.extend(info.references);
+			}
+		}
+		let needed = std::mem::take(&mut self.valid)
+			.into_iter()
+			.chain(std::mem::take(&mut self.made));
+		let (inside, outside): (BTreeSet<_>, BTreeSet<_>) =
+			needed.partition(|path| closure.contains(path));
+		self.rooted = outside;
+		self.rooted
+			.extend(selected.iter().map(StorePath::to_absolute_path));
+		self.present = match closures {
+			Closures::Local => BTreeSet::new(),
+			// What this process cannot see is not relied on.
+			Closures::Daemon => inside.difference(&self.rooted).cloned().collect(),
+		};
+		Ok(())
+	}
+
 	/// Counts for a person, without anything that could be a secret.
 	fn summary(&self) -> serde_json::Value {
 		#[derive(Default)]
@@ -783,6 +940,9 @@ impl Recorder {
 			"lookups_without_file": self.missing_lookups,
 			"filtered_copies": self.filters,
 			"probes": self.probes,
+			"store_paths_asked_for": self.valid.len(),
+			"store_paths_made": self.made.len(),
+			"store_paths_with_references": self.references.len(),
 		})
 	}
 }
@@ -793,6 +953,11 @@ struct Record {
 	output: Vec<u8>,
 	variables: Vec<(Vec<u8>, Option<Digest>)>,
 	paths: Vec<(Vec<u8>, Facts)>,
+	/// Store paths that need a temporary root and have to be valid.
+	rooted: Vec<String>,
+	/// Store paths that have to be valid.
+	present: Vec<String>,
+	references: Vec<(String, Option<Digest>)>,
 }
 
 /// What a check looked at.
@@ -807,7 +972,52 @@ struct Checked {
 	bytes: u64,
 }
 
+/// A digest of the references of a store path, which are in order.
+fn digest_references(secret: &Digest, references: &[String]) -> Digest {
+	digest_names(secret, references.iter().map(|path| path.as_bytes()))
+}
+
+fn store_path(path: &str) -> Result<StorePath, String> {
+	StorePath::from_absolute_path(path.as_bytes()).map_err(|_| "the record is damaged".into())
+}
+
 impl Record {
+	/// Give the store paths a root, and then see that they are there: in this
+	/// order nothing can collect them in between.
+	fn check_store(&self, secret: &Digest, store: &dyn Store) -> Result<(), String> {
+		let fail = |error: noxi_store::Error| format!("the store: {error}");
+		let mut needed = BTreeSet::new();
+		for path in &self.rooted {
+			let path = store_path(path)?;
+			store.add_temp_root(&path).map_err(fail)?;
+			needed.insert(path);
+		}
+		for path in &self.present {
+			needed.insert(store_path(path)?);
+		}
+		let valid = store.query_valid_paths(&needed).map_err(fail)?;
+		if let Some(path) = needed.difference(&valid).next() {
+			return Err(format!("'{}' is not valid", path.to_absolute_path()));
+		}
+		for (path, known) in &self.references {
+			let now = store
+				.query_path_info(&store_path(path)?)
+				.map_err(fail)?
+				.map(|info| {
+					let references: Vec<String> = info
+						.references
+						.iter()
+						.map(StorePath::to_absolute_path)
+						.collect();
+					digest_references(secret, &references)
+				});
+			if now != *known {
+				return Err(format!("the references of '{path}' changed"));
+			}
+		}
+		Ok(())
+	}
+
 	fn check(&self, secret: &Digest, trust_store: bool) -> Result<Checked, String> {
 		for (name, digest) in &self.variables {
 			let now = std::env::var_os(OsStr::from_bytes(name))
@@ -1057,6 +1267,12 @@ impl Encoder {
 		self.0.extend_from_slice(bytes);
 	}
 
+	fn digest(&mut self, digest: &Option<Digest>) {
+		self.0.push(u8::from(digest.is_some()));
+		self.0
+			.extend_from_slice(digest.as_ref().map_or(&[], |digest| digest));
+	}
+
 	fn answer<T>(&mut self, answer: &Answer<T>, put: impl FnOnce(&mut Self, &T)) {
 		match answer {
 			Ok(value) => {
@@ -1144,6 +1360,17 @@ impl<'a> Decoder<'a> {
 		self.take(32)?.try_into().ok()
 	}
 
+	fn optional_digest(&mut self) -> Option<Option<Digest>> {
+		Some(match self.take(1)?[0] {
+			0 => None,
+			_ => Some(self.digest()?),
+		})
+	}
+
+	fn text(&mut self) -> Option<String> {
+		String::from_utf8(self.bytes()?.to_vec()).ok()
+	}
+
 	fn answer<T>(&mut self, get: impl FnOnce(&mut Self) -> Option<T>) -> Option<Answer<T>> {
 		match self.number()? {
 			0 => get(self).map(Ok),
@@ -1194,8 +1421,7 @@ impl Record {
 		to.number(recorder.variables.len() as u64);
 		for (name, digest) in &recorder.variables {
 			to.bytes(name);
-			to.0.push(u8::from(digest.is_some()));
-			to.0.extend_from_slice(digest.as_ref().map_or(&[], |digest| digest));
+			to.digest(digest);
 		}
 		let mut paths: Vec<_> = recorder.paths.iter().collect();
 		paths.sort_unstable_by_key(|(path, _)| *path);
@@ -1207,6 +1433,17 @@ impl Record {
 			to.bytes(&path[shared..]);
 			to.facts(facts);
 			before = path;
+		}
+		for paths in [&recorder.rooted, &recorder.present] {
+			to.number(paths.len() as u64);
+			for path in paths {
+				to.bytes(path.as_bytes());
+			}
+		}
+		to.number(recorder.references.len() as u64);
+		for (path, digest) in &recorder.references {
+			to.bytes(path.as_bytes());
+			to.digest(digest);
 		}
 		let digest = blake3::keyed_hash(&recorder.secret, &to.0);
 		to.0.extend_from_slice(digest.as_bytes());
@@ -1226,10 +1463,7 @@ impl Record {
 		};
 		for _ in 0..from.number()? {
 			let name = from.bytes()?.to_vec();
-			let digest = match from.take(1)?[0] {
-				0 => None,
-				_ => Some(from.digest()?),
-			};
+			let digest = from.optional_digest()?;
 			record.variables.push((name, digest));
 		}
 		for _ in 0..from.number()? {
@@ -1241,6 +1475,16 @@ impl Record {
 			path.extend_from_slice(from.bytes()?);
 			let facts = from.facts()?;
 			record.paths.push((path, facts));
+		}
+		for _ in 0..from.number()? {
+			record.rooted.push(from.text()?);
+		}
+		for _ in 0..from.number()? {
+			record.present.push(from.text()?);
+		}
+		for _ in 0..from.number()? {
+			let path = from.text()?;
+			record.references.push((path, from.optional_digest()?));
 		}
 		from.0.is_empty().then_some(record)
 	}
@@ -1420,6 +1664,12 @@ mod tests {
 		recorder.paths.insert(b"/a/\xff".to_vec(), missing.clone());
 		recorder.variables.insert(b"SET".to_vec(), Some([3; 32]));
 		recorder.variables.insert(b"UNSET".to_vec(), None);
+		recorder.rooted.insert("/nix/store/a".into());
+		recorder.present.insert("/nix/store/b".into());
+		recorder
+			.references
+			.insert("/nix/store/c".into(), Some([4; 32]));
+		recorder.references.insert("/nix/store/d".into(), None);
 		let bytes = Record::encode(&[9; 32], &recorder, b"[]\n");
 		assert_eq!(
 			Record::decode(&[7; 32], &[9; 32], &bytes),
@@ -1427,6 +1677,12 @@ mod tests {
 				output: b"[]\n".to_vec(),
 				variables: vec![(b"SET".to_vec(), Some([3; 32])), (b"UNSET".to_vec(), None),],
 				paths: vec![(b"/a/b".to_vec(), facts), (b"/a/\xff".to_vec(), missing)],
+				rooted: vec!["/nix/store/a".into()],
+				present: vec!["/nix/store/b".into()],
+				references: vec![
+					("/nix/store/c".into(), Some([4; 32])),
+					("/nix/store/d".into(), None),
+				],
 			})
 		);
 		assert_eq!(Record::decode(&[7; 32], &[8; 32], &bytes), None);
