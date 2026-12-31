@@ -25,6 +25,7 @@ const STDERR_LAST: u64 = 0x616c_7473;
 /// Protocol 1.21: no feature negotiation, version string or trust flag.
 const CLIENT_VERSION: u64 = 0x115;
 const IS_VALID_PATH: u64 = 1;
+const LAST_LINE: &str = "\rshutting down\u{1b}[K";
 
 fn reference_bin() -> PathBuf {
 	if let Some(path) = std::env::var_os("NOXI_REFERENCE_BIN") {
@@ -196,7 +197,8 @@ fn signalled_daemons_exit_at_once_like_cppnix() {
 			);
 			assert_eq!(
 				String::from_utf8_lossy(&actual.stderr),
-				String::from_utf8_lossy(&expected.stderr),
+				// The reference sometimes draws its last line twice.
+				String::from_utf8_lossy(&expected.stderr).replace(&LAST_LINE.repeat(2), LAST_LINE),
 				"{case}"
 			);
 			assert_eq!(actual.socket_kept, expected.socket_kept, "{case}");
