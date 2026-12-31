@@ -37,7 +37,7 @@ On 2026-11-17, a Nix linker probe using the package's declared inputs reproduced
 
 ## Continuous integration and automatic releases
 
-`.github/workflows/publish.yml` validates the release automation on pushes and pull requests. Every push builds both x86_64-linux package variants and uploads their closures to `noxios` after validation passes. A manual workflow dispatch can retry an upload. Builds use at most two cores and one concurrent Nix derivation to limit memory use. This caches the preview and replacement package; it does not build or deploy a host's NixOS configuration.
+`.github/workflows/publish.yml` runs `just ci-release-check` on pushes, pull requests and manual dispatches. Validation takes Bash, just, uv, Python and actionlint from the locked Nixpkgs input. Crate publication still uses the full development shell. Every push builds both x86_64-linux package variants and uploads their closures to `noxios` after validation passes. A manual workflow dispatch can retry an upload. Builds use at most two cores and one concurrent Nix derivation to limit memory use. This caches the preview and replacement package; it does not build or deploy a host's NixOS configuration.
 
 After a successful cache upload on the default branch, currently `main`, CI checks every publishable workspace crate against crates.io. Versions already present are skipped. Missing versions of existing crates must increment the highest published stable version by exactly one patch, including when that highest version was yanked. Yanked versions cannot be overwritten. New publishable crates are included at their initial version; mark internal crates `publish = false`. Non-default branches and pull requests do not publish crates.
 

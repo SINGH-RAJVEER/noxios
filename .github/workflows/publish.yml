@@ -27,7 +27,7 @@
 },
 {
 "name": "Lint workflows and test release automation",
-"run": "nix develop --accept-flake-config --no-write-lock-file --command just ci-release-check"
+"run": "nix shell --accept-flake-config --no-write-lock-file --inputs-from . nixpkgs#bash nixpkgs#just nixpkgs#uv nixpkgs#python3 nixpkgs#actionlint --command just ci-release-check"
 },
 {
 "name": "Check that merging into the default branch makes a release",

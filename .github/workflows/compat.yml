@@ -24,7 +24,7 @@
 },
 {
 "name": "Check the matrix evidence page",
-"run": "nix develop --accept-flake-config --no-write-lock-file --command just compat-evidence-check"
+"run": "nix shell --accept-flake-config --no-write-lock-file --inputs-from . nixpkgs#bash nixpkgs#just nixpkgs#uv nixpkgs#python3 --command just compat-evidence-check"
 },
 {
 "name": "Fast tier: format and fixture checks",
