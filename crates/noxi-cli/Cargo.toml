@@ -1,6 +1,6 @@
 [package]
 name = "noxi"
-version = "0.0.6"
+version = "0.0.7"
 rust-version.workspace = true
 edition = "2024"
 description = "Preview command-line entry point for the noxi package manager"

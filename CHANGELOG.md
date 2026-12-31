@@ -4,6 +4,10 @@ Changes to each crate in this workspace, grouped by crate and version, newest fi
 
 Changes that have not reached a version yet go under an `Unreleased` heading for that crate.
 
+## noxi 0.0.7 - 2026-12-31
+
+- The release workflow now identifies itself when reading Cachix pins. This fixes the HTTP 403 that prevented automatic pinning of 0.0.6.
+
 ## Workspace release of 2026-12-30
 
 Publishes 15 crates at their next patch version: `noxi` 0.0.6, the crates described below, and every crate that requires one of them. Those without an entry changed only the versions they require: `noxi-commands` 0.0.7, `noxi-build` 0.0.6, `noxi-store` 0.0.7, `noxi-daemon` 0.0.7, `noxi-flake` 0.0.6, `noxi-flakeref` 0.0.5, `noxi-system` 0.0.6 and `noxi-locate` 0.0.2.
