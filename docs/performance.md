@@ -1375,3 +1375,45 @@ The most expensive small case is comparing sets of one name, which takes 1.6% mo
 What is left at the peak is mostly garbage. In the ownership census, 866 of 1,152 MiB are held only by reference cycles, and about 600 MiB of that before this change was the finished NixOS system, which nothing needs once its outputs are written. `eval-allocation-diagnostics` now reports memory after each output, and `eval-diagnostics` writes an ownership census after each output and, with `NOXI_EVAL_OWNERSHIP_CENSUS_AT`, after given numbers of created sets.
 
 A separate study of what is left found no credible way to make a cold evaluation five times faster than CppNix: it would have to remove a further 85% and 88% of the instructions above. On EVAL-08, functions in the module system's `lib/modules.nix` account for 55.9% of the calls CppNix counts, which is a share of calls and not of time.
+
+## Calls of captured functions, 2026-12-31
+
+Calling a function held in a capture takes three instructions: load the capture, force it, call it. When its value is already known, the VM now runs all three as one and never puts the function on the stack. That covers 5.2 million calls of the system workload.
+
+| Comparison builds without LTO or PGO | Instructions |
+| --- | ---: |
+| Packages | -0.26% |
+| System | -0.56% |
+
+Cycles and peak memory did not change measurably. In 262 comparisons with the build before it, 136 of them of expressions that fail, output, errors and exit status were the same.
+
+Two related ideas were rejected. No curried call is left to shorten: the 3,523 that still build a function between their arguments all capture a `with` scope. Running the declaration grouping of `lib/modules.nix` natively could save about 1.7% of the system workload before the cost of the native code, with inputs that are ready when it starts. The grouping itself takes 2.6%, although that file receives 56% of all calls. Any change to those lines in Nixpkgs would also switch the native version off unnoticed.
+
+## Rejected: collecting reference cycles between outputs, 2026-12-31
+
+A prototype freed all 622 MiB of cyclic garbage between the third and fourth output of EVAL-08, with exact output. It was not adopted, because the limit was 2% more instructions and cycles.
+
+| EVAL-08, one binary with the collection off and on, three rounds | Change |
+| --- | ---: |
+| Peak RSS | 1,324 to 1,159 MiB (-12.45%) |
+| Instructions | +5.15% |
+| Cycles | +12.37% |
+
+Marking 6.9 million nodes took 311 ms and freeing 10.4 million allocations 435 ms, and each is over the limit alone. Finding the garbage needs a list of all thunks, here from a separate mimalloc heap for them. That heap probably slows evaluations that never collect: packages took 5.25% more cycles, in one code layout. Walking only from the finished output needs no list but proved 21 of 6.9 million nodes to be garbage, because older cycles still point into the system and look like live owners.
+
+A single system has no boundary between outputs and gains nothing, and a root shared by all outputs, as in a flake, keeps the finished system alive. The best shape is a file with arguments and several `-A` selections, where collecting saved 31% of the peak of two outputs for about 8% more cycles. Another attempt needs a use that accepts such a cost, a way to release the memory of an output in bulk, or an evaluator that knows every owner of a value. The builds had no LTO or PGO.
+
+## Rejected: reusing parts of an evaluation after an edit, 2026-12-31
+
+An instrumented build compared the system workload before and after five edits: the hostname, one more package, enabling OpenSSH, an overlay on one leaf package, and an added comment. The question was how much work could be skipped because its inputs were already known to be the same. All outputs matched CppNix.
+
+| Share of elapsed time with matching inputs, four substantive edits | Four outputs | One system |
+| --- | ---: | ---: |
+| Building derivations | 2.4 to 2.6% | 2.1% |
+| Merging plain option values | 0.2% | 0.2% |
+| Compiling unchanged imports | 10.4 to 11.9% | 15.2 to 15.5% |
+| Together, with the grouping of option names | 13.5 to 14.9% | 17.8 to 18.1% |
+
+These shares are before the cost of checking and restoring anything. After the hostname edit, 11,357 of 11,372 derivations were the same as before, and constructing them spanned 76% of the run. Their inputs are only known once nearly all of that work is done, so it cannot be skipped. No complete package call or option could be proven unchanged when it was entered. Five times the speed of CppNix would need about 90% of the run removed. The experiment does not rule out a graph of every dependency, whose size and cost nobody has measured.
+
+Two smaller findings remain. Compiled imports are the largest reusable part. The derivation of the options documentation (`options.json`) alone took 13% of the four-output run and 10% of a single system, not counting the other derivations it needs.

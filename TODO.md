@@ -548,6 +548,12 @@ The [performance plan](docs/performance.md) defines 32 hypotheses and the [catal
 	- [x] Reuse of finished results: record what an evaluation reads, time the check of those inputs in a fresh process, and build a restricted cache only if it fits.
 	- [x] Mapped callbacks: enter `mapAttrs` and curried callbacks without a temporary capture buffer or closure.
 	- [x] Peak memory of the system workload: break down what fills it, then shrink the largest part.
-- [ ] Free the evaluation garbage held by reference cycles: about 600 MiB of the system workload's peak is a finished NixOS system.
-- [ ] Extend evaluation reuse to real stores, so that it covers `nix build` and system rebuilds.
+- [ ] Third round of evaluator speed work, in six parallel lanes that are merged and reviewed together:
+	- [x] Free the evaluation garbage held by reference cycles. Rejected after measuring: it lowers the peak of the four-output workload by 12% but costs 12% more cycles, and a single system gains nothing. See the [performance notes](docs/performance.md#rejected-collecting-reference-cycles-between-outputs-2026-12-31).
+	- [ ] Extend evaluation reuse to real stores, so that it covers `nix build` and system rebuilds.
+	- [ ] Keep parsed code between runs, and compile function bodies only when they are first called. Measure both, since each lowers the value of the other.
+	- [x] Cheaper calls: calls of captured functions take one step instead of three. No curried call is left to shorten, and native declaration grouping for `lib/modules.nix` would not pay.
+	- [x] Measure how much of an edited system could be reused, before building anything that re-evaluates only what an edit changed. Not worth building: at most 15% of the four-output run and 18% of a single system, before any cost of checking. See the [performance notes](docs/performance.md#rejected-reusing-parts-of-an-evaluation-after-an-edit-2026-12-31).
+	- [ ] Decide on the large designs with small experiments: machine code for hot functions, another memory layout, a saved Nixpkgs heap, and parallel evaluation.
+- [ ] After the third round: run the 30-pair release benchmark on a quiet machine, and compare reuse with the flake cache of CppNix.
 - [ ] Evaluate chunked storage, lazy materialization, delta/metadata protocols, and fleet reuse in separate opt-in research lanes with first-use/full-use, offline, recovery, and compatibility import/export evidence.
