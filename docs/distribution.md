@@ -74,7 +74,7 @@ The crates below are intended for publication on crates.io under the SINGH-RAJVE
 |---|---|---|---|
 | [`noxi-eval-builtin-macros`](https://crates.io/crates/noxi-eval-builtin-macros) | 0.0.6 | GPL-3.0-or-later | Procedural macros for defining builtins, derived from `snix-eval-builtin-macros` |
 | [`noxi-eval`](https://crates.io/crates/noxi-eval) | 0.0.7 | GPL-3.0-or-later | Nix language evaluator, derived from `snix-eval` |
-| [`noxi`](https://crates.io/crates/noxi) | 0.0.6 | GPL-3.0-or-later | The `noxi` preview command |
+| [`noxi`](https://crates.io/crates/noxi) | 0.0.7 | GPL-3.0-or-later | The `noxi` preview command |
 | [`noxi-hash`](https://crates.io/crates/noxi-hash) | 0.0.5 | GPL-3.0-or-later | Hash and Nix base32 formats |
 | [`noxi-flakeref`](https://crates.io/crates/noxi-flakeref) | 0.0.5 | GPL-3.0-or-later | Flake reference parser and formatter |
 | [`noxi-compat`](https://crates.io/crates/noxi-compat) | 0.0.7 | GPL-3.0-or-later | Nix formats and protocol values |
