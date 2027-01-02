@@ -836,7 +836,7 @@ These comparisons drove the following fixes:
 - Booleans read with `>>` accept only 0 and 1, `readInt` fields any `unsigned int`, and build modes other than 0, 1 and 2 are `Invalid build mode`.
 - `QueryValidPaths` with substitution runs `queryMissing` with its activity even without substituters, as `substitutePaths` does.
 
-The daemon tier ran 65 tests and the fast tier 2,122 at `e9cb7a6`, all passing. Their records are kept in `tests/compat-results/2026-11-21-e9cb7a6-daemon` and `2026-11-21-e9cb7a6-fast`. The `72eac4f` records from earlier in the round are kept beside them.
+The daemon tier ran 65 tests and the fast tier 2,122 at `e9cb7a6`, all passing. Their records are kept in `tests/compat-results/2026-11-21-e9cb7a6-daemon` and `2026-11-21-e9cb7a6-fast`. Git history keeps the `72eac4f` and `d37ef79` records from earlier in the round at `728ba73d`.
 
 Several cases need separate users and are left to the [daemon VM mode](#disposable-vm-qualification-2026-11-09), which runs them as real users:
 
