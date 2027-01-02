@@ -1,6 +1,6 @@
 [package]
 name = "noxi"
-version = "0.0.7"
+version = "0.0.8"
 rust-version.workspace = true
 edition = "2024"
 description = "Preview command-line entry point for the noxi package manager"
@@ -20,12 +20,12 @@ comment_parser = { package = "noxi-types-comment", version = "0.0.1", path = "..
 lang_ast = { package = "noxi-types-ast", version = "0.0.1", path = "../noxi-types/ast" }
 lang_check = { package = "noxi-types-check", version = "0.0.1", path = "../noxi-types/check" }
 lang_ty = { package = "noxi-types-ty", version = "0.0.1", path = "../noxi-types/ty" }
-noxi-analysis = { path = "../noxi-analysis", version = "0.0.2" }
-noxi-commands = { path = "../noxi-commands", version = "0.0.7" }
+noxi-analysis = { path = "../noxi-analysis", version = "0.0.3" }
+noxi-commands = { path = "../noxi-commands", version = "0.0.8" }
 noxi-events = { path = "../noxi-events", version = "0.0.2" }
-noxi-flakeref = { path = "../noxi-flakeref", version = "0.0.5" }
-noxi-locate = { path = "../noxi-locate", version = "0.0.2" }
-noxi-system = { path = "../noxi-system", version = "0.0.6" }
+noxi-flakeref = { path = "../noxi-flakeref", version = "0.0.6" }
+noxi-locate = { path = "../noxi-locate", version = "0.0.3" }
+noxi-system = { path = "../noxi-system", version = "0.0.7" }
 regex.workspace = true
 toml = "1.1"
 

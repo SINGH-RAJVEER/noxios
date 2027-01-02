@@ -73,23 +73,23 @@ The crates below are intended for publication on crates.io under the SINGH-RAJVE
 | Crate | Version | License | Contents |
 |---|---|---|---|
 | [`noxi-eval-builtin-macros`](https://crates.io/crates/noxi-eval-builtin-macros) | 0.0.6 | GPL-3.0-or-later | Procedural macros for defining builtins, derived from `snix-eval-builtin-macros` |
-| [`noxi-eval`](https://crates.io/crates/noxi-eval) | 0.0.7 | GPL-3.0-or-later | Nix language evaluator, derived from `snix-eval` |
-| [`noxi`](https://crates.io/crates/noxi) | 0.0.7 | GPL-3.0-or-later | The `noxi` preview command |
+| [`noxi-eval`](https://crates.io/crates/noxi-eval) | 0.0.8 | GPL-3.0-or-later | Nix language evaluator, derived from `snix-eval` |
+| [`noxi`](https://crates.io/crates/noxi) | 0.0.8 | GPL-3.0-or-later | The `noxi` preview command |
 | [`noxi-hash`](https://crates.io/crates/noxi-hash) | 0.0.5 | GPL-3.0-or-later | Hash and Nix base32 formats |
-| [`noxi-flakeref`](https://crates.io/crates/noxi-flakeref) | 0.0.5 | GPL-3.0-or-later | Flake reference parser and formatter |
-| [`noxi-compat`](https://crates.io/crates/noxi-compat) | 0.0.7 | GPL-3.0-or-later | Nix formats and protocol values |
+| [`noxi-flakeref`](https://crates.io/crates/noxi-flakeref) | 0.0.6 | GPL-3.0-or-later | Flake reference parser and formatter |
+| [`noxi-compat`](https://crates.io/crates/noxi-compat) | 0.0.8 | GPL-3.0-or-later | Nix formats and protocol values |
 | [`noxi-compat-derive`](https://crates.io/crates/noxi-compat-derive) | 0.0.4 | GPL-3.0-or-later | Wire derive macros |
 | [`noxi-serde`](https://crates.io/crates/noxi-serde) | 0.0.4 | GPL-3.0-only | Bidirectional serde bridge. Removed from the workspace on 2026-12-22; no further releases. |
-| [`noxi-glue`](https://crates.io/crates/noxi-glue) | 0.0.6 | GPL-3.0-or-later | Read-only store-aware evaluation on Unix |
-| [`noxi-commands`](https://crates.io/crates/noxi-commands) | 0.0.7 | GPL-3.0-or-later | CppNix-compatible legacy and modern command implementations |
-| [`noxi-store`](https://crates.io/crates/noxi-store) | 0.0.7 | GPL-3.0-or-later | Experimental local store and cache substitution |
-| [`noxi-build`](https://crates.io/crates/noxi-build) | 0.0.6 | GPL-3.0-or-later | Experimental local sandboxed derivation builder |
-| [`noxi-daemon`](https://crates.io/crates/noxi-daemon) | 0.0.7 | GPL-3.0-or-later | Nix worker protocol daemon |
-| [`noxi-flake`](https://crates.io/crates/noxi-flake) | 0.0.6 | GPL-3.0-or-later | Flake graph and operations |
-| [`noxi-system`](https://crates.io/crates/noxi-system) | 0.0.6 | GPL-3.0-or-later | Native `noxi flake`, `noxi system`, `noxi snapshot` and `noxi install` operations |
+| [`noxi-glue`](https://crates.io/crates/noxi-glue) | 0.0.7 | GPL-3.0-or-later | Read-only store-aware evaluation on Unix |
+| [`noxi-commands`](https://crates.io/crates/noxi-commands) | 0.0.8 | GPL-3.0-or-later | CppNix-compatible legacy and modern command implementations |
+| [`noxi-store`](https://crates.io/crates/noxi-store) | 0.0.8 | GPL-3.0-or-later | Experimental local store and cache substitution |
+| [`noxi-build`](https://crates.io/crates/noxi-build) | 0.0.7 | GPL-3.0-or-later | Experimental local sandboxed derivation builder |
+| [`noxi-daemon`](https://crates.io/crates/noxi-daemon) | 0.0.8 | GPL-3.0-or-later | Nix worker protocol daemon |
+| [`noxi-flake`](https://crates.io/crates/noxi-flake) | 0.0.7 | GPL-3.0-or-later | Flake graph and operations |
+| [`noxi-system`](https://crates.io/crates/noxi-system) | 0.0.7 | GPL-3.0-or-later | Native `noxi flake`, `noxi system`, `noxi snapshot` and `noxi install` operations |
 | [`noxi-events`](https://crates.io/crates/noxi-events) | 0.0.2 | GPL-3.0-or-later | Structured operation events and rustc-style terminal rendering |
-| [`noxi-analysis`](https://crates.io/crates/noxi-analysis) | 0.0.2 | GPL-3.0-or-later | Static analysis of Nix files behind `noxi lint` and `noxi lsp` |
-| [`noxi-locate`](https://crates.io/crates/noxi-locate) | 0.0.2 | GPL-3.0-or-later | File index of the packages of a package set |
+| [`noxi-analysis`](https://crates.io/crates/noxi-analysis) | 0.0.3 | GPL-3.0-or-later | Static analysis of Nix files behind `noxi lint` and `noxi lsp` |
+| [`noxi-locate`](https://crates.io/crates/noxi-locate) | 0.0.3 | GPL-3.0-or-later | File index of the packages of a package set |
 | [`noxi-telemetry`](https://crates.io/crates/noxi-telemetry) | 0.0.1 | GPL-3.0-or-later | Consent, usage counts and OpenTelemetry export for noxi and Settings |
 | [`noxi-types-ast`](https://crates.io/crates/noxi-types-ast) | 0.0.1 | GPL-3.0-or-later | Syntax trees for the type checker |
 | [`noxi-types-check`](https://crates.io/crates/noxi-types-check) | 0.0.1 | GPL-3.0-or-later | Type inference behind `noxi types check` |

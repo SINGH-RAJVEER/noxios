@@ -1,6 +1,6 @@
 [package]
 name = "noxi-flake"
-version = "0.0.6"
+version = "0.0.7"
 rust-version.workspace = true
 edition = "2024"
 description = "Flake graph and operation library for noxi"
@@ -9,11 +9,11 @@ repository = "https://github.com/SINGH-RAJVEER/noxios"
 
 [dependencies]
 bstr.workspace = true
-nix-compat = { package = "noxi-compat", path = "../noxi/nix-compat", version = "0.0.7" }
-noxi-eval = { path = "../noxi/eval", version = "0.0.7", default-features = false, features = ["impure"] }
-noxi-flakeref = { path = "../noxi-flakeref", version = "0.0.5" }
-noxi-glue = { path = "../noxi-glue", version = "0.0.6" }
-noxi-store = { path = "../noxi-store", version = "0.0.7" }
+nix-compat = { package = "noxi-compat", path = "../noxi/nix-compat", version = "0.0.8" }
+noxi-eval = { path = "../noxi/eval", version = "0.0.8", default-features = false, features = ["impure"] }
+noxi-flakeref = { path = "../noxi-flakeref", version = "0.0.6" }
+noxi-glue = { path = "../noxi-glue", version = "0.0.7" }
+noxi-store = { path = "../noxi-store", version = "0.0.8" }
 serde_json.workspace = true
 sha2.workspace = true
 data-encoding.workspace = true
@@ -21,4 +21,4 @@ data-encoding.workspace = true
 [dev-dependencies]
 noxi-test-support = { path = "../noxi-test-support" }
 tempfile.workspace = true
-noxi-build = { path = "../noxi-build", version = "0.0.6" }
+noxi-build = { path = "../noxi-build", version = "0.0.7" }

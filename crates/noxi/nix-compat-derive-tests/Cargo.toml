@@ -12,7 +12,7 @@ tokio = { workspace = true, features = ["io-util", "macros", "rt"] }
 
 [dev-dependencies.nix-compat]
 package = "noxi-compat"
-version = "0.0.7"
+version = "0.0.8"
 path = "../nix-compat"
 features = ["test", "wire"]
 

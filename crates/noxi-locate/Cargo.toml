@@ -1,6 +1,6 @@
 [package]
 name = "noxi-locate"
-version = "0.0.2"
+version = "0.0.3"
 rust-version.workspace = true
 edition = "2024"
 description = "Find the nixpkgs package and output that hold a file"
@@ -13,7 +13,7 @@ byteorder = "1.5"
 grep-matcher = "0.1"
 grep-regex = "0.1"
 memchr = "2.8"
-noxi-store = { path = "../noxi-store", version = "0.0.7" }
+noxi-store = { path = "../noxi-store", version = "0.0.8" }
 regex.workspace = true
 regex-syntax = "0.8"
 serde = { workspace = true, features = ["derive"] }

@@ -1,6 +1,6 @@
 [package]
 name = "noxi-flakeref"
-version = "0.0.5"
+version = "0.0.6"
 rust-version.workspace = true
 edition = "2024"
 description = "Nix flake reference parser and formatter"

@@ -5422,7 +5422,7 @@ dependencies = [
 
 [[package]]
 name = "noxi"
-version = "0.0.7"
+version = "0.0.8"
 dependencies = [
  "libc",
  "noxi-analysis",
@@ -5445,7 +5445,7 @@ dependencies = [
 
 [[package]]
 name = "noxi-analysis"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "libc",
  "noxi-compat",
@@ -5456,7 +5456,7 @@ dependencies = [
 
 [[package]]
 name = "noxi-build"
-version = "0.0.6"
+version = "0.0.7"
 dependencies = [
  "bstr",
  "bzip2",
@@ -5477,7 +5477,7 @@ dependencies = [
 
 [[package]]
 name = "noxi-commands"
-version = "0.0.7"
+version = "0.0.8"
 dependencies = [
  "blake3",
  "bstr",
@@ -5513,7 +5513,7 @@ dependencies = [
 
 [[package]]
 name = "noxi-compat"
-version = "0.0.7"
+version = "0.0.8"
 dependencies = [
  "bitflags 2.13.1",
  "bstr",
@@ -5586,7 +5586,7 @@ dependencies = [
 
 [[package]]
 name = "noxi-daemon"
-version = "0.0.7"
+version = "0.0.8"
 dependencies = [
  "libc",
  "noxi-build",
@@ -5602,7 +5602,7 @@ dependencies = [
 
 [[package]]
 name = "noxi-eval"
-version = "0.0.7"
+version = "0.0.8"
 dependencies = [
  "bstr",
  "bytes",
@@ -5664,7 +5664,7 @@ dependencies = [
 
 [[package]]
 name = "noxi-flake"
-version = "0.0.6"
+version = "0.0.7"
 dependencies = [
  "bstr",
  "data-encoding",
@@ -5682,7 +5682,7 @@ dependencies = [
 
 [[package]]
 name = "noxi-flakeref"
-version = "0.0.5"
+version = "0.0.6"
 dependencies = [
  "noxi-hash",
  "pretty_assertions",
@@ -5694,7 +5694,7 @@ dependencies = [
 
 [[package]]
 name = "noxi-glue"
-version = "0.0.6"
+version = "0.0.7"
 dependencies = [
  "bstr",
  "bytes",
@@ -5742,7 +5742,7 @@ dependencies = [
 
 [[package]]
 name = "noxi-locate"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "byteorder",
  "grep-matcher",
@@ -5762,7 +5762,7 @@ dependencies = [
 
 [[package]]
 name = "noxi-store"
-version = "0.0.7"
+version = "0.0.8"
 dependencies = [
  "aho-corasick",
  "brotli-decompressor",
@@ -5793,7 +5793,7 @@ dependencies = [
 
 [[package]]
 name = "noxi-system"
-version = "0.0.6"
+version = "0.0.7"
 dependencies = [
  "bstr",
  "libc",

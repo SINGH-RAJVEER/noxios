@@ -1,6 +1,6 @@
 [package]
 name = "noxi-glue"
-version = "0.0.6"
+version = "0.0.7"
 rust-version.workspace = true
 edition = "2024"
 description = "Store-aware builtins for the noxi evaluator, derived from Snix's glue crates"
@@ -12,15 +12,15 @@ noxi-telemetry = { version = "0.0.1", path = "../noxi-telemetry" }
 bstr.workspace = true
 bytes.workspace = true
 data-encoding.workspace = true
-nix-compat = { package = "noxi-compat", path = "../noxi/nix-compat", version = "0.0.7", features = ["serde"] }
-noxi-eval = { path = "../noxi/eval", version = "0.0.7", default-features = false, features = ["impure"] }
-noxi-store = { path = "../noxi-store", version = "0.0.7" }
+nix-compat = { package = "noxi-compat", path = "../noxi/nix-compat", version = "0.0.8", features = ["serde"] }
+noxi-eval = { path = "../noxi/eval", version = "0.0.8", default-features = false, features = ["impure"] }
+noxi-store = { path = "../noxi-store", version = "0.0.8" }
 serde_json.workspace = true
 sha1.workspace = true
 sha2.workspace = true
 tempfile.workspace = true
 thiserror.workspace = true
-noxi-flakeref = { path = "../noxi-flakeref", version = "0.0.5" }
+noxi-flakeref = { path = "../noxi-flakeref", version = "0.0.6" }
 tar = "0.4"
 flate2 = "1.1"
 bzip2 = "0.6"

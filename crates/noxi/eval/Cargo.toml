@@ -1,6 +1,6 @@
 [package]
 name = "noxi-eval"
-version = "0.0.7"
+version = "0.0.8"
 edition = "2024"
 rust-version.workspace = true
 description = "Nix language parser, compiler and bytecode evaluator for noxi, derived from snix-eval"
@@ -20,7 +20,7 @@ genawaiter.workspace = true
 hashbrown.workspace = true
 itertools.workspace = true
 noxi-hash = { path = "../../noxi-hash", version = "0.0.5" }
-nix-compat = { path = "../nix-compat", version = "0.0.7", package = "noxi-compat" }
+nix-compat = { path = "../nix-compat", version = "0.0.8", package = "noxi-compat" }
 lexical-core = { workspace = true, features = ["format", "parse-floats"] }
 os_str_bytes = { workspace = true, features = ["conversions"] }
 path-clean.workspace = true
